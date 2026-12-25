@@ -1,257 +1,188 @@
-use clap::{Parser, ValueEnum};
-use opendst_engine::shard::{ShardManager, ShardTickReport};
-use opendst_engine::world::{ShardKind, WorldConfig, WorldId};
-use opendst_lua::{
-    LuaRuntime, OfficialCoreSummary, ScriptProvider, WorldGenConfig, WorldGenPreset,
-};
-use opendst_vfs::{DstInstallation, VirtualFs};
-use serde::Serialize;
-use std::collections::HashMap;
-use std::error::Error;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+//! Pure-Rust headless OpenDST v0.4 dedicated server.
+//!
+//! Runs standalone on headless Linux without GPU, windowing, scripting runtime,
+//! or mandatory Steam DST installation. Passing `--dst-dir` additionally verifies
+//! read-only VFS asset mounting.
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum GenerateWorldArg {
-    Forest,
-    Cave,
-    Both,
-}
+use std::path::PathBuf;
+
+use clap::Parser;
+use opendst_sim::{ShardManager, ShardTickReport, ThreadBudget};
+use opendst_vfs::{DstInstallation, VirtualFs};
+use opendst_world::{NativeComponentKind, NativeComponentMask, ShardKind, WorldConfig, WorldId};
+use serde::Serialize;
 
 #[derive(Debug, Parser)]
-#[command(name = "opendst-server", about = "OpenDST headless server")]
+#[command(
+    name = "opendst-server",
+    version,
+    about = "OpenDST v0.4 pure-Rust headless dedicated server"
+)]
 struct Cli {
+    /// Run a standalone headless boot check and print a deterministic JSON report.
     #[arg(long)]
     check_boot: bool,
-    #[arg(long, default_value_t = 5)]
+    /// Number of simulation ticks to advance.
+    #[arg(long, default_value_t = 10)]
     ticks: usize,
-    #[arg(long)]
+    /// Shared worker thread budget (0 = auto).
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+    /// Optional Steam DST install directory to verify read-only VFS asset mounting.
+    #[arg(long, alias = "dst-root")]
     dst_dir: Option<PathBuf>,
-    /// Run unmodified Steam DST `scripts/worldgen_main.lua` to generate Forest/Caves saves.
-    #[arg(long, value_enum)]
-    generate_world: Option<GenerateWorldArg>,
-    /// RNG seed for `--generate-world`.
-    #[arg(long, default_value_t = 123456)]
-    seed: u32,
-    /// Output directory for generated `.lua` save files (`m1_forest.lua`, `m1_cave.lua`).
-    #[arg(long, default_value = "saves/worldgen")]
-    out_dir: PathBuf,
 }
 
 #[derive(Serialize)]
-struct ShardReport {
+struct VfsMountSummary {
+    dst_root: String,
+    asset_entries: usize,
+    anim_zips: usize,
+    tile_textures: usize,
+}
+
+#[derive(Serialize)]
+struct ShardBootReport {
     world_id: WorldId,
     shard_kind: ShardKind,
     name: String,
-    official_core: OfficialCoreSummary,
+    alive_entities: usize,
+    digest: String,
     last_tick: Option<ShardTickReport>,
 }
 
 #[derive(Serialize)]
 struct BootReport {
-    dst_root: String,
-    shard_count: usize,
+    version: &'static str,
+    runtime: &'static str,
+    thread_budget: usize,
     ticks_executed: usize,
-    shards: Vec<ShardReport>,
+    shard_count: usize,
+    net_protocol_version: u16,
+    persistence_schema_version: u32,
+    vfs: Option<VfsMountSummary>,
+    shards: Vec<ShardBootReport>,
 }
 
-#[derive(Serialize)]
-struct GeneratedWorldSummary {
-    preset: String,
-    width: u32,
-    height: u32,
-    entity_count: usize,
-    distinct_prefabs: usize,
-    session_identifier: String,
-    elapsed_ms: u64,
-    save_path: String,
+fn seed_shard(manager: &mut ShardManager, id: WorldId, count: usize, speed_scale: f32) {
+    let world = manager.shard_mut(id).expect("shard must exist");
+    let mask = NativeComponentMask::from_kind(NativeComponentKind::Transform);
+    let mut s = world.config().seed ^ 0x517c_c1b7_2722_0a95;
+    let mut next_u64 = || {
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        s
+    };
+    for i in 0..count {
+        let rx = ((next_u64() & 0xFFFF) as f32 / 65535.0 - 0.5) * 160.0;
+        let rz = ((next_u64() & 0xFFFF) as f32 / 65535.0 - 0.5) * 160.0;
+        let dynamic = i % 3 == 0;
+        let vx = if dynamic {
+            (((next_u64() & 0xFFFF) as f32 / 65535.0) - 0.5) * 10.0 * speed_scale
+        } else {
+            0.0
+        };
+        let vz = if dynamic {
+            (((next_u64() & 0xFFFF) as f32 / 65535.0) - 0.5) * 10.0 * speed_scale
+        } else {
+            0.0
+        };
+        let prefab = if dynamic { "rabbit" } else { "evergreen" };
+        world.spawn_entity_full(prefab, rx, rz, vx, vz, mask, dynamic, 100.0, 1);
+    }
 }
 
-#[derive(Serialize)]
-struct GenerateWorldReport {
-    dst_root: String,
-    seed: u32,
-    worlds: Vec<GeneratedWorldSummary>,
+fn run_boot(cli: &Cli) -> Result<BootReport, String> {
+    let vfs = if let Some(ref root) = cli.dst_dir {
+        let install = DstInstallation::from_root(root)
+            .map_err(|e| format!("failed to validate DST install {}: {e}", root.display()))?;
+        let fs = VirtualFs::open(install)
+            .map_err(|e| format!("failed to mount read-only VFS {}: {e}", root.display()))?;
+        Some(VfsMountSummary {
+            dst_root: root.display().to_string(),
+            asset_entries: fs.entry_count(),
+            anim_zips: fs.list_anim_zips().len(),
+            tile_textures: fs.list_tile_textures().len(),
+        })
+    } else {
+        None
+    };
+
+    let mut manager = ShardManager::new(ThreadBudget::new(cli.threads))
+        .map_err(|e| format!("failed to initialize shard manager: {e}"))?;
+    let master_id = manager.add_shard(WorldConfig {
+        shard_kind: ShardKind::Master,
+        name: "master".into(),
+        seed: 1001,
+    });
+    let caves_id = manager.add_shard(WorldConfig {
+        shard_kind: ShardKind::Caves,
+        name: "caves".into(),
+        seed: 2002,
+    });
+
+    seed_shard(&mut manager, master_id, 256, 1.0);
+    seed_shard(&mut manager, caves_id, 128, 0.8);
+
+    let mut last_reports: Vec<ShardTickReport> = Vec::new();
+    for _ in 0..cli.ticks {
+        last_reports = manager.step_all_parallel(1.0 / 30.0);
+    }
+
+    let shards = manager
+        .shards()
+        .iter()
+        .map(|world| {
+            let last_tick = last_reports
+                .iter()
+                .find(|r| r.world_id == world.world_id())
+                .cloned();
+            let digest = last_tick
+                .as_ref()
+                .map(|r| r.digest.to_hex())
+                .unwrap_or_else(|| opendst_sim::compute_world_digest(world).to_hex());
+            ShardBootReport {
+                world_id: world.world_id(),
+                shard_kind: world.shard_kind(),
+                name: world.config().name.clone(),
+                alive_entities: world.alive_count(),
+                digest,
+                last_tick,
+            }
+        })
+        .collect();
+
+    Ok(BootReport {
+        version: env!("CARGO_PKG_VERSION"),
+        runtime: "native-rust-v0.4",
+        thread_budget: manager.resolved_threads(),
+        ticks_executed: cli.ticks,
+        shard_count: manager.shard_count(),
+        net_protocol_version: opendst_net::net_protocol_version(),
+        persistence_schema_version: opendst_persistence::PERSISTENCE_SCHEMA_VERSION,
+        vfs,
+        shards,
+    })
 }
 
 fn main() {
     env_logger::init();
     let cli = Cli::parse();
-    if let Some(target) = cli.generate_world {
-        match generate_worlds(&cli, target) {
-            Ok(report) => match serde_json::to_string_pretty(&report) {
-                Ok(json) => println!("{json}"),
-                Err(error) => {
-                    eprintln!("opendst-server could not serialize worldgen report: {error}");
-                    std::process::exit(1);
-                }
-            },
-            Err(error) => {
-                eprintln!("opendst-server --generate-world failed: {error}");
+    let report = match run_boot(&cli) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("opendst-server error: {err}");
+            std::process::exit(1);
+        }
+    };
+    if cli.check_boot || true {
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("opendst-server serialization error: {err}");
                 std::process::exit(1);
             }
         }
-    } else if cli.check_boot {
-        match check_boot(&cli) {
-            Ok(report) => match serde_json::to_string_pretty(&report) {
-                Ok(json) => println!("{json}"),
-                Err(error) => {
-                    eprintln!("opendst-server could not serialize boot report: {error}");
-                    std::process::exit(1);
-                }
-            },
-            Err(error) => {
-                eprintln!("opendst-server --check-boot failed: {error}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        println!(
-            "OpenDST headless server (protocol {}). Use --check-boot or --generate-world <forest|cave|both>.",
-            opendst_net::net_protocol_version()
-        );
     }
-}
-
-fn generate_worlds(
-    cli: &Cli,
-    target: GenerateWorldArg,
-) -> Result<GenerateWorldReport, Box<dyn Error>> {
-    let install = match &cli.dst_dir {
-        Some(dir) => DstInstallation::from_root(dir.clone())?,
-        None => DstInstallation::discover()?,
-    };
-    let dst_root = install.root.to_string_lossy().into_owned();
-    log::info!("opendst-server generate-world using DST root: {dst_root}");
-    std::fs::create_dir_all(&cli.out_dir)?;
-
-    let vfs = Arc::new(VirtualFs::open(install)?);
-    let provider: Arc<dyn ScriptProvider> = vfs;
-    let out_dir = cli.out_dir.clone();
-    let seed = cli.seed;
-
-    let presets: Vec<WorldGenPreset> = match target {
-        GenerateWorldArg::Forest => vec![WorldGenPreset::Forest],
-        GenerateWorldArg::Cave => vec![WorldGenPreset::Caves],
-        GenerateWorldArg::Both => vec![WorldGenPreset::Forest, WorldGenPreset::Caves],
-    };
-
-    let run_one = |preset: WorldGenPreset| -> Result<GeneratedWorldSummary, String> {
-        let cfg = match preset {
-            WorldGenPreset::Forest => WorldGenConfig::forest(seed),
-            WorldGenPreset::Caves => WorldGenConfig::caves(seed),
-        };
-        let t0 = Instant::now();
-        let runtime = LuaRuntime::new(Arc::clone(&provider))
-            .map_err(|e| format!("{}: LuaRuntime init failed: {e}", preset.as_str()))?;
-        let output = runtime
-            .generate_world(&cfg)
-            .map_err(|e| format!("{}: worldgen_main.lua failed: {e}", preset.as_str()))?;
-        let lua_save = output
-            .to_lua_save_string()
-            .map_err(|e| format!("{}: Lua save serialization failed: {e}", preset.as_str()))?;
-        let file_name = match preset {
-            WorldGenPreset::Forest => "m1_forest.lua",
-            WorldGenPreset::Caves => "m1_cave.lua",
-        };
-        let save_path = out_dir.join(file_name);
-        std::fs::write(&save_path, lua_save)
-            .map_err(|e| format!("{}: failed to write {}: {e}", preset.as_str(), save_path.display()))?;
-        let elapsed_ms = t0.elapsed().as_millis() as u64;
-        Ok(GeneratedWorldSummary {
-            preset: preset.as_str().to_string(),
-            width: output.width,
-            height: output.height,
-            entity_count: output.entity_count,
-            distinct_prefabs: output.distinct_prefabs,
-            session_identifier: output.session_identifier,
-            elapsed_ms,
-            save_path: save_path.to_string_lossy().into_owned(),
-        })
-    };
-
-    let results: Vec<Result<GeneratedWorldSummary, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = presets
-            .into_iter()
-            .map(|preset| scope.spawn(move || run_one(preset)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("worldgen worker thread panicked".into())))
-            .collect()
-    });
-
-    let mut worlds = Vec::with_capacity(results.len());
-    for res in results {
-        worlds.push(res.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?);
-    }
-
-    Ok(GenerateWorldReport {
-        dst_root,
-        seed,
-        worlds,
-    })
-}
-
-fn check_boot(cli: &Cli) -> Result<BootReport, Box<dyn Error>> {
-    let install = match &cli.dst_dir {
-        Some(dir) => DstInstallation::from_root(dir.clone())?,
-        None => DstInstallation::discover()?,
-    };
-    let dst_root = install.root.to_string_lossy().into_owned();
-    log::info!("opendst-server check-boot using DST root: {dst_root}");
-    let vfs = Arc::new(VirtualFs::open(install)?);
-    let provider: Arc<dyn ScriptProvider> = vfs.clone();
-
-    let mut shard_manager = ShardManager::new();
-    let master_id = shard_manager.add_shard(WorldConfig {
-        shard_kind: ShardKind::Master,
-        name: "Master".to_string(),
-        seed: 1001,
-    });
-    let caves_id = shard_manager.add_shard(WorldConfig {
-        shard_kind: ShardKind::Caves,
-        name: "Caves".to_string(),
-        seed: 1002,
-    });
-
-    let master_lua = LuaRuntime::new(Arc::clone(&provider))?;
-    let master_core = master_lua.boot_official_core()?;
-    let caves_lua = LuaRuntime::new(Arc::clone(&provider))?;
-    let caves_core = caves_lua.boot_official_core()?;
-
-    let mut last_reports = Vec::new();
-    for _ in 0..cli.ticks {
-        last_reports = shard_manager.step_all_parallel(1.0 / 30.0);
-    }
-
-    let mut ticks_by_world: HashMap<WorldId, ShardTickReport> = last_reports
-        .into_iter()
-        .map(|report| (report.world_id, report))
-        .collect();
-    let master_tick = ticks_by_world.remove(&master_id);
-    let caves_tick = ticks_by_world.remove(&caves_id);
-
-    Ok(BootReport {
-        dst_root,
-        shard_count: shard_manager.shard_count(),
-        ticks_executed: cli.ticks,
-        shards: vec![
-            ShardReport {
-                world_id: master_id,
-                shard_kind: ShardKind::Master,
-                name: "Master".to_string(),
-                official_core: master_core,
-                last_tick: master_tick,
-            },
-            ShardReport {
-                world_id: caves_id,
-                shard_kind: ShardKind::Caves,
-                name: "Caves".to_string(),
-                official_core: caves_core,
-                last_tick: caves_tick,
-            },
-        ],
-    })
 }

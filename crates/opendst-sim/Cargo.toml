@@ -1,11 +1,12 @@
 [package]
-name = "opendst-engine"
+name = "opendst-sim"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-serde.workspace = true
+opendst-world = { path = "../opendst-world" }
 rayon.workspace = true
 rustc-hash.workspace = true
-opendst-formats = { path = "../opendst-formats" }
+serde.workspace = true
+thiserror.workspace = true

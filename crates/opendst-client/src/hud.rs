@@ -106,7 +106,7 @@ pub fn build_hud_vertices(stats: &HudStats, viewport_w: u32, viewport_h: u32) ->
     let mut out = Vec::with_capacity(4096);
 
     let safe_label: String = stats.world_label.chars().map(|c| if c.is_ascii() { c } else { '_' }).take(28).collect();
-    let line1 = format!("OPENDST V0.3 ENGINE | {}", safe_label);
+    let line1 = format!("OPENDST V0.4 ENGINE | {}", safe_label);
     let line2 = format!(
         "FPS: {:5.1} (1%LOW: {:5.1}) | {:4.2}MS | DC: {} | TRIS: {:.1}K",
         stats.fps,

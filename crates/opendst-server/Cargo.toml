@@ -6,8 +6,9 @@ license.workspace = true
 
 [dependencies]
 opendst-vfs = { path = "../opendst-vfs" }
-opendst-engine = { path = "../opendst-engine" }
-opendst-lua = { path = "../opendst-lua" }
+opendst-world = { path = "../opendst-world" }
+opendst-sim = { path = "../opendst-sim" }
+opendst-persistence = { path = "../opendst-persistence" }
 opendst-net = { path = "../opendst-net" }
 clap.workspace = true
 serde.workspace = true

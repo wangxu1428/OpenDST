@@ -4,10 +4,10 @@ pub mod protocol;
 pub mod transport;
 
 pub use protocol::{
-    decode_packet, encode_packet, AoiDeltaSnapshot, ClientHello, ClientInput, ModEntry,
-    ModListManifest, NetError, PacketHeader, PacketKind, QuantizedEntityNetState, ServerWelcome,
-    ENTITY_NET_SIZE, FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE,
-    MAX_AOI_ENTITIES_PER_SNAPSHOT, MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION,
+    decode_packet, encode_packet, AoiDeltaSnapshot, ClientHello, ClientInput, NetError,
+    PacketHeader, PacketKind, QuantizedEntityNetState, ServerWelcome, ENTITY_NET_SIZE,
+    FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE, MAX_AOI_ENTITIES_PER_SNAPSHOT,
+    MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION,
 };
 pub use transport::{
     ClientTransport, DeliveryMode, PeerId, ServerTransport, TransportError, TransportEvent,
@@ -59,20 +59,11 @@ mod tests {
     }
 
     #[test]
-    fn mod_list_manifest_encode_decode_and_packet_roundtrip() {
-        let manifest = ModListManifest {
-            mods: vec![ModEntry {
-                workshop_id: "123456789".into(),
-                version_hash: 0x1234_5678_9abc_def0,
-            }],
-        };
-        let encoded = manifest.encode().unwrap();
-        assert_eq!(ModListManifest::decode(&encoded).unwrap(), manifest);
-
-        let packet = encode_packet(PacketKind::ModManifest, 3, 9, &encoded).unwrap();
-        let (header, payload) = decode_packet(&packet).unwrap();
-        assert_eq!(header.kind, PacketKind::ModManifest);
-        assert_eq!(ModListManifest::decode(payload).unwrap(), manifest);
+    fn reserved_packet_kind_3_is_rejected() {
+        assert!(matches!(
+            PacketKind::from_u8(3),
+            Err(NetError::UnknownPacketKind(3))
+        ));
     }
 
     #[test]

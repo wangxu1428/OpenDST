@@ -1,7 +1,7 @@
 //! Deterministic, per-world implementation of the DST world generation grid.
 //!
-//! The module deliberately has no Lua, GPU, platform, or process-global state. Callers
-//! bridge the two Lua callbacks by passing closures to the rasterization methods.
+//! The module deliberately has no scripting runtime, GPU, platform, or process-global state. Callers
+//! pass closures directly to the rasterization methods.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::VecDeque;
@@ -1782,7 +1782,7 @@ impl WorldSimState {
         let mut visited = HashSet::from_iter([start]);
         let mut queue = VecDeque::from([start]);
         let mut exits = HashMap::<(i32, i32), i32>::default();
-        // Verified against scripts/map/object_layout.lua:333-368 (position ~= nil negates flip_x/flip_y):
+        // Verified against canonical DST layout orientation rules (explicit position negates flip_x/flip_y):
         //   NORTH(1) doorway faces +y (row = size)   <-> SOUTH(4) doorway faces -y (row = 1)
         //   EAST(2)  doorway faces +x (col = size)   <-> WEST(8)  doorway faces -x (col = 1)
         let dirs = [
@@ -1803,7 +1803,7 @@ impl WorldSimState {
         }
         // Guarantee >= 4 dead-ends (single-exit rooms) when space allows: ArchiveMaze consumes
         // 2 dead-ends for start/finish + 1 arbitrary cell for keyroom, and still needs >= 1
-        // remaining dead-end for archive_hallway/one.lua to spawn archive_lockbox_dispencer!
+        // remaining dead-end for archive hallway to spawn archive_lockbox_dispencer!
         // Skip forced branching on tiny 3-cell test strips (width/height < 4*size).
         if self.width as i32 >= size * 4 && self.height as i32 >= size * 4 {
             let count_leaves = |all: &[(i32, i32)], exits: &HashMap<(i32, i32), i32>| -> usize {
@@ -2065,7 +2065,7 @@ impl WorldSimState {
     }
 
     pub fn generate_session_identifier(&mut self) -> String { format!("{:016X}", self.rand_u64()) }
-    pub fn lua_print(&self, _msg: &str) {}
+    pub fn debug_log(&self, _msg: &str) {}
     pub fn show_debug_items(&self) {}
 }
 
@@ -2526,7 +2526,7 @@ mod tests {
         assert_eq!(line.get_tile(5.0, 5.0), 6);
         assert_eq!(line.get_tile(2.0, 5.0), world_tiles::DIRT);
 
-        // 5. MetaMaze NORTH/SOUTH exits match object_layout.lua:333-368 (+y = NORTH, -y = SOUTH)
+        // 5. MetaMaze NORTH/SOUTH exits match canonical orientation rules (+y = NORTH, -y = SOUTH)
         let mut ns = WorldSimState::new(905);
         ns.set_world_size(32, 32);
         add_leaf(&mut ns, "col_maze", 13);

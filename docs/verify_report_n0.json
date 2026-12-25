@@ -1,0 +1,254 @@
+{
+  "tool": "n0_isolation_audit.py",
+  "overall": "PASS",
+  "repo": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst-v04",
+  "timestamp_utc": "2026-12-25T14:54:46.134678+00:00",
+  "gates": [
+    {
+      "gate": "gate1_cargo_lockfile",
+      "status": "PASS",
+      "summary": "Clean (10 Cargo.toml, 301 Cargo.lock packages)",
+      "findings": [],
+      "details": {
+        "cargo_tomls": [
+          "Cargo.toml",
+          "crates/opendst-bench/Cargo.toml",
+          "crates/opendst-client/Cargo.toml",
+          "crates/opendst-formats/Cargo.toml",
+          "crates/opendst-net/Cargo.toml",
+          "crates/opendst-persistence/Cargo.toml",
+          "crates/opendst-server/Cargo.toml",
+          "crates/opendst-sim/Cargo.toml",
+          "crates/opendst-vfs/Cargo.toml",
+          "crates/opendst-world/Cargo.toml"
+        ],
+        "lockfile_present": true,
+        "lockfile_packages": 301,
+        "cargo_tree": {
+          "executed": true,
+          "returncode": 0,
+          "cmd": [
+            "powershell",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst-v04\\tools\\cargo_run.ps1",
+            "tree",
+            "--workspace",
+            "--all-features"
+          ]
+        }
+      }
+    },
+    {
+      "gate": "gate2_source_hygiene",
+      "status": "PASS",
+      "summary": "Clean (38 source/build files scanned)",
+      "findings": [],
+      "details": {
+        "files_scanned": 38
+      }
+    },
+    {
+      "gate": "gate3_license_cleanroom",
+      "status": "PASS",
+      "summary": "Clean (10 Cargo.toml verified, 75 text files scanned (tracked+untracked), 0 Klei assets)",
+      "findings": [],
+      "details": {
+        "cargo_tomls_checked": 10,
+        "workspace_license": "LicenseRef-Freeware-Non-Commercial",
+        "files_text_scanned": 75,
+        "repo_files_scanned": 87
+      }
+    },
+    {
+      "gate": "gate4_binary_imports",
+      "status": "PASS",
+      "summary": "Clean (3 Windows PE, 2 Linux ELF audited)",
+      "findings": [],
+      "details": {
+        "windows": {
+          "target\\release\\opendst-server.exe": {
+            "format": "PE32+",
+            "machine": "0x8664",
+            "imports": [
+              "KERNEL32.dll",
+              "msvcrt.dll",
+              "ntdll.dll",
+              "api-ms-win-core-synch-l1-2-0.dll",
+              "USERENV.dll",
+              "WS2_32.dll",
+              "bcryptprimitives.dll",
+              "kernel32.dll",
+              "ntdll.dll"
+            ],
+            "delay_imports": [],
+            "size_bytes": 6646784,
+            "sha256": "e59d8b4537bdfe750fed599ba37ebd45def580c1e0cb653e28835457126f7484"
+          },
+          "target\\release\\opendst-client.exe": {
+            "format": "PE32+",
+            "machine": "0x8664",
+            "imports": [
+              "KERNEL32.dll",
+              "msvcrt.dll",
+              "ntdll.dll",
+              "api-ms-win-core-synch-l1-2-0.dll",
+              "api-ms-win-core-winrt-error-l1-1-0.dll",
+              "d3dcompiler_47.dll",
+              "dwmapi.dll",
+              "gdi32.dll",
+              "imm32.dll",
+              "kernel32.dll",
+              "ntdll.dll",
+              "ole32.dll",
+              "oleaut32.dll",
+              "opengl32.dll",
+              "propsys.dll",
+              "shell32.dll",
+              "user32.dll",
+              "userenv.dll",
+              "uxtheme.dll",
+              "ws2_32.dll",
+              "bcryptprimitives.dll",
+              "kernel32.dll",
+              "ntdll.dll",
+              "oleaut32.dll"
+            ],
+            "delay_imports": [],
+            "size_bytes": 20631552,
+            "sha256": "a0197ce90248452bed0ea1561b89a7bca141007a913743e24f732054107f1464"
+          },
+          "target\\release\\opendst-bench.exe": {
+            "format": "PE32+",
+            "machine": "0x8664",
+            "imports": [
+              "KERNEL32.dll",
+              "msvcrt.dll",
+              "ntdll.dll",
+              "api-ms-win-core-synch-l1-2-0.dll",
+              "USERENV.dll",
+              "WS2_32.dll",
+              "bcryptprimitives.dll",
+              "kernel32.dll",
+              "ntdll.dll"
+            ],
+            "delay_imports": [],
+            "size_bytes": 3831296,
+            "sha256": "432efe7e72a96fc58abfa4945cb4a6fd63fb8a0ea9ee22f617b745853c450ca0"
+          }
+        },
+        "linux": {
+          "target\\x86_64-unknown-linux-musl\\release\\opendst-server": {
+            "format": "ELF64",
+            "e_type": 3,
+            "e_machine": 62,
+            "is_x86_64": true,
+            "entry": "0x8add0",
+            "pt_interp": null,
+            "has_pt_dynamic": true,
+            "dt_needed": [],
+            "is_static_musl": true,
+            "size_bytes": 3300920,
+            "sha256": "f8733f584a0583eecff6de86c147cd9dcd2f69a205c23a6976bd095c677e6681"
+          },
+          "target\\x86_64-unknown-linux-musl\\release\\opendst-bench": {
+            "format": "ELF64",
+            "e_type": 3,
+            "e_machine": 62,
+            "is_x86_64": true,
+            "entry": "0x46c00",
+            "pt_interp": null,
+            "has_pt_dynamic": true,
+            "dt_needed": [],
+            "is_static_musl": true,
+            "size_bytes": 1625728,
+            "sha256": "cc37b2ae33d9cf7dbee2cdac23351d89a9c1faf948b7557269b1914be5f1051c"
+          }
+        }
+      }
+    },
+    {
+      "gate": "gate5_headless_boot_smoke",
+      "status": "PASS",
+      "summary": "Boot smoke passed with clean JSON and stderr",
+      "findings": [],
+      "details": {
+        "cmd": [
+          "target\\release\\opendst-server.exe",
+          "--check-boot",
+          "--ticks",
+          "5"
+        ],
+        "returncode": 0,
+        "boot_json": {
+          "version": "0.4.0",
+          "runtime": "native-rust-v0.4",
+          "thread_budget": 20,
+          "ticks_executed": 5,
+          "shard_count": 2,
+          "net_protocol_version": 1,
+          "persistence_schema_version": 1,
+          "vfs": null,
+          "shards": [
+            {
+              "world_id": 0,
+              "shard_kind": "Master",
+              "name": "master",
+              "alive_entities": 256,
+              "digest": "28672a9535237e84273e8a33647ad76f",
+              "last_tick": {
+                "world_id": 0,
+                "shard_kind": "Master",
+                "tick": 5,
+                "alive_entities": 256,
+                "dynamic_entities": 86,
+                "event_count": 19,
+                "timings": {
+                  "compute_us": 3,
+                  "queue_wait_us": 0,
+                  "lock_us": 0,
+                  "barrier_us": 1,
+                  "serial_commit_us": 11,
+                  "total_us": 17
+                },
+                "digest": {
+                  "lo": 2827849569368987503,
+                  "hi": 2911342504448327300
+                }
+              }
+            },
+            {
+              "world_id": 1,
+              "shard_kind": "Caves",
+              "name": "caves",
+              "alive_entities": 128,
+              "digest": "cba237cd44857c746e8e504e200bbfc5",
+              "last_tick": {
+                "world_id": 1,
+                "shard_kind": "Caves",
+                "tick": 5,
+                "alive_entities": 128,
+                "dynamic_entities": 43,
+                "event_count": 8,
+                "timings": {
+                  "compute_us": 2,
+                  "queue_wait_us": 0,
+                  "lock_us": 0,
+                  "barrier_us": 1,
+                  "serial_commit_us": 11,
+                  "total_us": 17
+                },
+                "digest": {
+                  "lo": 7966393087340298181,
+                  "hi": 14673351890683919476
+                }
+              }
+            }
+          ]
+        },
+        "stderr": ""
+      }
+    }
+  ]
+}

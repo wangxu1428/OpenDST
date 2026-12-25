@@ -17,7 +17,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const WINDOW_TITLE: &str = "OpenDST v0.3 Client (Vulkan Real-Asset Engine)";
+const WINDOW_TITLE: &str = "OpenDST v0.4 Client (Vulkan Real-Asset Engine)";
 const DEFAULT_ANIM_TIME_SEC: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -57,7 +57,7 @@ impl From<CliTimeOfDay> for TimeOfDay {
 #[derive(Debug, Parser)]
 #[command(
     name = "opendst-client",
-    about = "OpenDST v0.3 Client — Vulkan Real-Asset Engine & Steam DST Save Viewer"
+    about = "OpenDST v0.4 Client — Vulkan Real-Asset Engine & Steam DST Save Viewer"
 )]
 struct Args {
     /// 指定正版 Steam DST 安装目录（默认自动探测本机路径）

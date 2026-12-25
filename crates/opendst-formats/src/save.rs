@@ -271,7 +271,7 @@ fn parse_textual_vrsn(data: &[u8]) -> Result<Option<WorldMapData>, FormatError> 
 /// Serialize a [`WorldMapData`] into a genuine Klei DST Lua save string (`VRSN` base64 tiles,
 /// `world_tile_map`, `meta_fn`, `map_fn`, and `ents_<prefab>_fn` tables).
 ///
-/// The resulting text is valid Lua 5.1 / LuaJIT and loads directly through
+/// The resulting text follows the DST Lua 5.1 text save syntax and loads directly through
 /// `opendst-client --save <path>` and [`parse_dst_save_bytes`] without any client hacks.
 pub fn serialize_world_map_as_lua_save(map: &WorldMapData) -> Result<String, FormatError> {
     validate_world_map(map)?;

@@ -1,0 +1,110 @@
+# OpenDST 总开发路线与阶段验收总账（Master Roadmap）
+
+> **项目目标**：100% 纯原生 Rust 重写《饥荒联机版》（Don't Starve Together）底层与玩法逻辑；主线**零 Lua / 零 LuaJIT / 零工坊适配器 / 零 Klei 版权资产 / 零 MIT**（全仓统一 `LicenseRef-Freeware-Non-Commercial`）。
+> **架构依据**：[opendst_v04_native_rust_scope_corrected.md](docs/SPEC_CONTRACT.md) · 正版 Steam DST 只读资产挂载（运行时 `opendst-vfs`）· 离线真值表（本地 `.cache/dst_oracle/`，不入仓）。
+> **打勾铁律**：任何阶段只有全部通过**五道硬门禁**并完成 `git tag` + `git push private` 后，才允许将 `[ ]` 改为 `[x]` 并记录提交哈希与证据路径；未实测子系统一律如实标注 `未测`。
+
+---
+
+## 全阶段统一五道验收门禁（缺一不可）
+
+1. **零污染隔离审计**：`tools/n0_isolation_audit.py` **5/5 PASS**（零 Lua/LuaJIT/Workshop/MIT/Klei 资产，Windows PE + Linux `x86_64-unknown-linux-musl` 静态 ELF 双端干净）。
+2. **双端 Release 全绿构建与单测**：`tools/cargo_run.ps1 test --workspace --release` 退出码 `0`、`0` 警告、全部测试通过；静态 Linux `musl` 无头专服编译退出码 `0`。
+3. **官方 Steam 离线真值表核对**：本阶段新增常量、配方、地皮、属性与本地 `.cache/dst_oracle/`（`tuning_evaluated.json` / `world_tiles.json` / `prefab_catalog.json`）逐项机器比对通过。
+4. **真机 UDP + Vulkan 实机 E2E 与视觉复核**：真实 `opendst-server`（UDP）+ 真实 `opendst-client`（Vulkan）完整跑通本阶段实机流程、原子存读档冷重启状态摘要逐位一致，输出多帧实机截图及 `<= 2 MiB` 拼接预览图并由主控亲眼核验。
+5. **零上下文独立盲审**：全新零上下文 `reviewer` 子代理基于精确 `git diff` 与阶段 Spec 独立审查，清零全部 P0/P1 阻断项后放行，随后打勾、打 Tag 并推送 `private` 远端。
+
+---
+
+## 阶段总进度表
+
+- [x] **Stage 0 (`v0.4-n0` ~ `v0.4-n5`) — 纯 Rust 引擎底座工程基线（N0–N5）**
+  - **状态**：已完成并验收结项 · Tag: `v0.4-n5` (`8ba65d7`) · 报告：[docs/Full_Handover.md](docs/Full_Handover.md)
+  - **已交付核验**：
+    - [x] `N0` 9-Crate 零 Lua 工作区 + `x86_64-unknown-linux-musl` 静态无头 ELF + 5/5 隔离审计（[docs/N0_REPORT.md](docs/N0_REPORT.md)）
+    - [x] `N1` 单世界 5 阶段并行 `SimEngine` + `FlatSpatialGrid` + 1~20 线程位精确一致（[docs/N1_REPORT.md](docs/N1_REPORT.md)）
+    - [x] `N2` 10 万 Tick 浸泡 + 5 万 Tick 原子存档冷重启逐位一致 + 断电 `.tmp` 恢复（[docs/N2_REPORT.md](docs/N2_REPORT.md)）
+    - [x] `N3` RTX 4060 Vulkan 固定镜头 10,000 帧基准 + GPU 时间戳查询 + 160/240Hz 候选达标（[docs/N3_REPORT.md](docs/N3_REPORT.md)）
+    - [x] `N4` 10/10 原生 UDP 联机矩阵（丢包/慢客户端背压/重连/并发冲突裁决 + 客户端独立 AOI 副本校验）（[docs/N4_REPORT.md](docs/N4_REPORT.md)）
+    - [x] `N5` 本机容量矩阵（`20,000` 稳过，`70,000` dense_zone 首个失败档）+ 云端零独显 Linux 跨 OS 位精确一致性 + `cargo clean` 复建证据（[docs/N5_REPORT.md](docs/N5_REPORT.md)）
+
+- [x] **Stage 1 (`v0.5-slice`) — Day-1 生存可玩纵切（实机联机闭环）**
+  - **状态**：已完成并验收结项 · Tag: `v0.5-slice` (`c736df3`) · 报告：[docs/V05_REPORT.md](docs/V05_REPORT.md) · 规格：[docs/V05_VERTICAL_SLICE_SPEC.md](docs/V05_VERTICAL_SLICE_SPEC.md)
+  - **已交付核验**：
+    - [x] 权威 30 Hz UDP 实时服务端（`--serve --scenario day1_survival`）与 Vulkan 可玩客户端（`--host-play` / `--connect`）
+    - [x] 威尔逊三围（150/150/200）、秋日 `10/4/2` 昼夜时钟、饥饿/饿死、黄昏/黑夜理智衰减、查理黑夜警告与营火庇护
+    - [x] 15 格可堆叠背包 + 手部装备、采集（树枝/草/浆果）、制造斧头砍树、建造营火生火与添柴、吃浆果回饱食
+    - [x] Schema v3 (`ODSV`) 原子存档 + `RequestSave`/`SaveAck` + 冷重启重连摘要逐位一致 + 22/22 官方 TUNING 对齐 + 两轮零上下文盲审全清（`126/126` Release 测试全绿）
+
+- [ ] **Stage 2 (`v0.6-combat-ai-tech`) — 数据驱动表 + 战斗/武器护甲 + 生物 AI/StateGraph + 科技台 + 烹饪锅**
+  - **目标**：打破“单人采集生火”边界，建立纯 Rust 数据驱动规则注册表，打通采矿、科技解锁、战斗/护甲、经典生物 AI、篝火烤制与烹饪锅完整可玩闭环。
+  - **核心交付项**：
+    - [ ] 纯 Rust 类型化数据注册表（`crates/opendst-sim/src/data.rs`）：统一声明食物数值、燃料、武器伤害/耐久、护甲减伤/耐久、制作配方、生物属性与掉落表，并由自动工具对照 `.cache/dst_oracle/tuning_evaluated.json` 校验 **>= 60 项**官方常量
+    - [ ] 战斗与血量/护甲系统：武器攻速/攻击距离/耐久（`spear` 34 伤 150 次、`axe` 27.2 伤、`pickaxe` 27.2 伤）、身体装备槽与护甲吸收（`armorwood` 80% 减伤 / 450 HP）、受击硬直与击杀掉落、治疗道具（`spidergland` +8 HP / 熟食回血）；同步补齐 v0.5 遗留打磨项（`PlayerHudSnapshot` 显式权威 `charlie_hits` 计数、存档写入走有界非阻塞路径）
+    - [ ] 纯 Rust 确定性 `StateGraph` + `Brain` 生物 AI 框架：实装 **蜘蛛（`spider` + `spiderden`）**、**猪人（`pigman` + `pighouse`，黄昏归家/反击）**、**猎犬（`hound`，主动追咬）**，含仇恨范围、追击、攻击前摇/冷却、受击僵直、死亡掉落
+    - [ ] 采矿与科学机器科技树：`rock1`/`boulder`（`pickaxe` 挖掘掉 `rocks`/`flint`/`goldnugget`）、建造放置 `researchlab`（科学机器：`1 goldnugget + 4 log + 4 rocks`）、靠近解锁 `SCIENCE_ONE` 科技制作（`spear`、`armorwood`、`cookpot`、`firepit`、`rope`、`boards`、`cutstone`）及首次原型解锁 `+15` 理智奖励
+    - [ ] 烹饪锅与食物腐烂：`cookpot` 4 格投料与计时烹饪，按原版食物标签值（肉度/菜度/果度/怪物度）结算 `meatballs`、`meaty_stew`、`ratatouille`、`fistful_of_jam`、`monsterlasagna`、`wetgoop`；支持营火烤制食物与基础腐烂衰减
+    - [ ] 联机协议 + Schema v4 原子存读档（向下兼容 v1/v2/v3）+ Vulkan 客户端战斗/生物/科技台/烹饪锅交互渲染与 HUD
+    - [ ] 自动化验收工具 `tools/v06_e2e_verify.py` + 真机 E2E 实测（采矿→造科学机器→造长矛木甲→击杀蜘蛛→造烹饪锅煮肉丸吃下→存档冷重启重连一致）+ 零上下文盲审通过 → 打勾并 `git push private`
+
+- [ ] **Stage 3 (`v0.7-worldgen-seasons`) — 多生态群系原生世界生成 + 四季气候/体温潮湿 + 背包箱子/基础农耕**
+  - **目标**：将局部试验林地升级为纯 Rust 确定性生成的多生物群系饥荒大陆，并接入完整四季轮转、体温过冷过热、降雨潮湿度、容器背包与基础农田。
+  - **核心交付项**：
+    - [ ] 纯 Rust 多群系世界生成器（`crates/opendst-world/src/worldgen.rs`）：按种子生成 `Forest`、`Grasslands`、`Savanna`、`Rocky`、`Marsh`、`Deciduous`、`Mosaic` 多群系大陆、海岸线/海洋、道路拓扑与原版 `GROUND` 地皮 ID（对照 `.cache/dst_oracle/world_tiles.json` 76 项地皮真值），并在 Vulkan 客户端真实渲染多群系地皮纹理与小地图区块
+    - [ ] 四季与昼夜段表系统：秋冬春夏轮转（默认 `20/15/20/15` 天及各季昼/黄昏/夜段长）、环境温度与角色体温模型（`<0°C` 冻伤、`>70°C` 过热伤）、火堆/暖石热辐射、冬帽保暖隔热（`winterhat` / `beefalohat`）
+    - [ ] 天气与潮湿度系统：降雨状态机、淋雨增湿（`0..100`）、潮湿理智衰减与靠近火源烘干、雨伞防雨
+    - [ ] 容器与基础农耕：`backpack`（+8 扩展槽）、`treasurechest`（9 格持久箱子）、`farm_plot` 播种/水分/成熟收获闭环
+    - [ ] Schema v5 原子存读档（含世界地皮/四季温湿/容器/农田）+ `tools/v07_e2e_verify.py` 实机多群系与冬季保暖/降雨/容器重连 E2E + 视觉核验 + 零上下文盲审 → 打勾并 `git push private`
+
+- [ ] **Stage 4 (`v0.8-bosses-raids-multiplayer`) — 周期猎犬潮 + 四季巨兽 Boss + 真多客户端联机协作**
+  - **目标**：实装原版中后期核心威胁（猎犬袭击与巨兽 Boss 多阶段战斗）与真正的多人实时联机协作体验。
+  - **核心交付项**：
+    - [ ] 周期性猎犬袭击调度器：预警吠叫倒计时、按生存天数梯度刷怪（`hound` / `firehound` / `icehound`）
+    - [ ] 经典巨兽 Boss 多阶段 StateGraph：**巨鹿（`deerclops`）**（4000 HP、理智光环、扇形冰冻重击、建筑破坏、掉落 `deerclops_eyeball`）与 **熊獾（`bearger`）**（6000 HP、寻食、震地重击、季节休眠）
+    - [ ] 真多客户端联机协同（2–4 个并发实时 UDP 客户端接入同一权威世界）：共享容器/烹饪锅并发冲突裁决、多人合击 Boss、复活机制（`telltaleheart` / `resurrectionstone`）、玩家间位置与动作实时同步
+    - [ ] `tools/v08_e2e_verify.py` 双客户端实机联机合击 Boss + 猎犬潮 + 复活 + 存档重连 E2E + 视觉核验 + 零上下文盲审 → 打勾并 `git push private`
+
+- [ ] **Stage 5 (`v0.9-caves-shards-scale`) — 洞穴多层分片实机迁移 + 全生产路径性能与长稳复测**
+  - **目标**：打通主世界（Forest）与洞穴（Caves）双分片实机互通，并在**完整生产玩法路径**上重跑容量与性能大考，攻克 `70,000` 高密度瓶颈。
+  - **核心交付项**：
+    - [ ] 实机双分片服务端（`Master` 地表 + `Caves` 地下）：`cave_entrance` / `cave_exit` 落水洞传送、跨分片玩家完整状态（三围/背包/装备/科技/体温）原子迁移与防复制保护
+    - [ ] 洞穴核心规则：恒暗/洞穴光照、荧光果（`lightbulb`）与提灯（`lantern`）、洞穴理智衰减、地震落石、洞穴生物（蝙蝠/穴居猴/深渊蠕虫基础行为）
+    - [ ] 全生产路径性能再审计（按 v0.4 §6/§7 铁律）：基于真实玩法 Tick 路径重跑 1–20 线程扩展与 20k/70k/200k 容量矩阵，优化空间查询/批处理内核并公布真实最新上限与云端零独显 Linux 静态 ELF 一致性证据
+    - [ ] `tools/v09_e2e_verify.py` 地表→进洞→洞穴生存→回地表→冷重启实机 E2E + 视觉核验 + 零上下文盲审 → 打勾并 `git push private`
+
+- [ ] **Stage 6 (`v1.0-vanilla-parity-release`) — 原版核心玩法收官、多角色体系与全量一致性总审**
+  - **目标**：补齐多角色特性、核心科技与内容覆盖、完整动画帧播放与小地图 UI，交付纯 Rust 主线 `v1.0` 发布候选版本。
+  - **核心交付项**：
+    - [ ] 经典多角色可选体系：`wilson`、`willow`、`wolfgang`、`wendy`、`wx78`、`wickerbottom` 完整三围与原版专属特性规则（对照官方真值表）
+    - [ ] 炼金引擎（`researchlab2` / `SCIENCE_TWO`）与魔法初阶（`researchlab4`）核心配方补全、关键生物/资源生态闭环与客户端完整 BILD/ANIM 骨骼动画/音效钩子/小地图渲染
+    - [ ] 15 大原版子系统一致性总审报告（`docs/V10_PARITY_REPORT.md`）：逐项给出实测证据、对照用例与诚实剩余差异边界
+    - [ ] 干净源码跨平台（Windows + 静态无头 Linux musl）全量复建、`tools/v10_e2e_verify.py` 综合验收、零上下文盲审 → 打勾并 `git push private`
+
+- [ ] **Stage 7 (`v1.1-workshop-sidecar`) — 创意工坊 Mod 物理隔离兼容副仓（决策 2A）**
+  - **目标**：在**物理独立仓库、独立进程、独立构建与独立发布周期**内验证外部 Mod 兼容副仓，严守 v0.4 §5 隔离铁律（主线 `opendst` 仓**零新增兼容代码、零 Lua、零阻塞**）。
+  - **核心交付项**：
+    - [ ] 建立独立物理隔离目录/私仓 `opendst-workshop-sidecar`（绝不合入 `opendst` 主线依赖图）
+    - [ ] 仅通过 `opendst` 既有公开网络协议/只读快照边界实现外部进程通信、资源配额限制与沙箱执行
+    - [ ] 故障隔离压测（副仓慢读、堆积、异常崩溃、强杀进程均不影响 `opendst-server` 权威 Tick 延迟与状态一致性）+ `opendst` 主线零回流隔离审计 5/5 PASS → 打勾并推送
+
+---
+
+## 15 大原版玩法子系统诚实一致性总账（同步 `.cache/dst_oracle/vanilla_parity_checklist.json`）
+
+| # | 子系统 (`subsystem`) | 当前状态 | 对应验证阶段 | 证据 / 说明 |
+|---|---|---|---|---|
+| 1 | `day_night_dusk_cycle` | `已测(Day-1秋日子集)` | Stage 1 (v0.5) / Stage 3 (四季段表) | [V05_REPORT.md](docs/V05_REPORT.md) |
+| 2 | `hunger_sanity_temperature` | `已测(饥饿/理智子集; 体温/潮湿未测)` | Stage 1 (v0.5) / Stage 3 (v0.7) | [V05_REPORT.md](docs/V05_REPORT.md) |
+| 3 | `inventory_and_containers` | `已测(15格背包+手部; 箱子/背囊/腐烂未测)` | Stage 1 (v0.5) / Stage 2–3 | [V05_REPORT.md](docs/V05_REPORT.md) |
+| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3原子恢复)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V05_REPORT.md](docs/V05_REPORT.md) |
+| 5 | `multiplayer_sync` | `已测(10/10矩阵 + 单人实机UDP; 多人协同未测)` | Stage 0–1 / Stage 4 (v0.8) | [N4_REPORT.md](docs/N4_REPORT.md) / [V05_REPORT.md](docs/V05_REPORT.md) |
+| 6 | `crafting_and_recipes` | `已测(斧头/营火子集; 科技台/完整配方未测)` | Stage 1 / Stage 2 (v0.6) / Stage 6 | [V05_REPORT.md](docs/V05_REPORT.md) |
+| 7 | `prefab_lifecycle` | `已测(Day-1实体子集; 全量生命周期未测)` | Stage 1 / Stage 2–6 | [V05_REPORT.md](docs/V05_REPORT.md) |
+| 8 | `combat_and_health` | `未测` | Stage 2 (v0.6) | 武器/护甲/攻速/仇恨/掉落待实现 |
+| 9 | `ai_and_stategraphs` | `未测` | Stage 2 (v0.6) / Stage 4 (v0.8) | 生物大脑与动作状态机待实现 |
+| 10 | `farming_and_cooking` | `未测` | Stage 2 (烹饪锅) / Stage 3 (农耕) | 烹饪锅配方与农田水分待实现 |
+| 11 | `worldgen` | `未测` | Stage 3 (v0.7) | 多生态群系/道路/海洋世界生成待实现 |
+| 12 | `tiles_and_biomes` | `未测` | Stage 3 (v0.7) | 76 项官方地皮与通行性待实现 |
+| 13 | `seasons_and_weather` | `未测` | Stage 3 (v0.7) | 四季轮转、降雨、雷电与过冷过热待实现 |
+| 14 | `bosses_and_raids` | `未测` | Stage 4 (v0.8) | 猎犬潮、巨鹿、熊獾待实现 |
+| 15 | `caves_and_shards` | `未测` | Stage 5 (v0.9) | 地表↔洞穴实机双分片迁移待实现 |

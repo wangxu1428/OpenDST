@@ -21,8 +21,8 @@ use opendst_net::{
 use opendst_persistence::{
     capture_snapshot, combined_snapshot_digest, encode_snapshot, load_day1_save_verified,
     load_multi_shard_verified, migrate_v1_to_v2, restore_snapshot, rollback_v2_to_v1_metadata,
-    verify_and_recover_dir, write_day1_save_atomic, write_multi_shard_atomic,
-    BoundedSnapshotWriter, MultiShardSnapshot,
+    verify_and_recover_dir, write_multi_shard_atomic,
+    BoundedSnapshotWriter, BoundedSurvivalSaveWriter, MultiShardSnapshot,
     LEGACY_PERSISTENCE_SCHEMA_VERSION, PERSISTENCE_SCHEMA_VERSION,
 };
 use opendst_sim::{
@@ -1600,11 +1600,6 @@ fn day1_save_path(save_dir: &Path) -> PathBuf {
     save_dir.join("day1_save.odsv")
 }
 
-fn save_day1_world(world: &Day1World, save_dir: &Path) -> Result<[u8; 16], String> {
-    write_day1_save_atomic(day1_save_path(save_dir), world)
-        .map_err(|error| format!("failed to write Day-1 save {}: {error}", day1_save_path(save_dir).display()))
-}
-
 fn load_day1_world(save_dir: &Path) -> Result<Day1World, String> {
     let path = day1_save_path(save_dir);
     load_day1_save_verified(&path)
@@ -1634,12 +1629,33 @@ fn queue_live_packet(
     Ok(())
 }
 
+fn send_day1_save_ack(
+    server: &mut dyn ServerTransport,
+    peers: &mut HashMap<PeerId, LivePeer>,
+    recipients: &[PeerId],
+    ack: SaveAck,
+) {
+    let Ok(packet) = encode_packet(PacketKind::SaveAck, 0, ack.server_tick, &ack.encode()) else {
+        log::error!("SaveAck encode failed");
+        return;
+    };
+    for peer_id in recipients {
+        let Some(peer) = peers.get_mut(peer_id) else { continue; };
+        if let Err(error) = queue_live_packet(server, *peer_id, peer, packet.clone(), DeliveryMode::ReliableOrdered, ack.server_tick) {
+            log::warn!("dropping peer {peer_id:?} after SaveAck send error: {error}");
+            peers.remove(peer_id);
+            let _ = server.disconnect(*peer_id);
+        }
+    }
+}
+
 fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSnapshot> {
     let player = world.players.iter().find(|player| player.player_slot == player_slot)?;
     let (prompt, target) = world.nearest_prompt(player_slot);
     let slots = player
         .slots
         .map(|slot| (slot.item as u8, slot.count));
+    let (cookpot_slots, cookpot_progress_u8, cookpot_result) = world.cookpot_hud_state(player_slot);
     let (player_x_q16, player_z_q16) = QuantizedEntityNetState::from_world_pos(player.x, player.z);
     Some(PlayerHudSnapshot {
         server_tick: world.tick as u32,
@@ -1660,10 +1676,19 @@ fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSna
         alive: player.alive,
         hands_item: player.hands.item as u8,
         hands_uses: player.hands.uses,
+        body_item: player.body_item as u8,
+        body_uses: player.body_uses,
+        tech_tier: world.tech_tier(player_slot) as u8,
+        charlie_hits: player.charlie_hits,
         craftable_mask: world.craftable_mask(player_slot),
+        prototyped_mask: player.prototyped_mask,
         prompt_kind: prompt as u8,
         prompt_target_id: target,
         slots,
+        cookpot_slots,
+        cookpot_progress_u8,
+        cookpot_result,
+        kills: player.kills,
         world_digest: world.survival_digest(),
     })
 }
@@ -1788,12 +1813,34 @@ fn map_day1_command(command: NetCommandKind, player_slot: u32) -> Option<Surviva
             player_slot,
             recipe: CraftRecipe::Campfire,
         }),
+        NetCommandKind::CraftRecipe { recipe_id } => craft_recipe_from_code(recipe_id)
+            .map(|recipe| SurvivalCommand::CraftRecipe { player_slot, recipe }),
         NetCommandKind::UseItem { slot } => Some(SurvivalCommand::UseSlot { player_slot, slot }),
+        NetCommandKind::AttackNearest => Some(SurvivalCommand::AttackNearest { player_slot }),
+        NetCommandKind::AttackEntity { target_raw } => u32::try_from(target_raw).ok().map(|entity_id| SurvivalCommand::AttackEntity { player_slot, entity_id }),
+        NetCommandKind::CookpotInsert { slot } => Some(SurvivalCommand::CookpotInsert { player_slot, slot }),
         NetCommandKind::HarvestResource { .. }
-        | NetCommandKind::AttackEntity { .. }
         | NetCommandKind::ChatPing { .. }
-        | NetCommandKind::CraftRecipe { .. }
         | NetCommandKind::RequestSave => None,
+    }
+}
+
+fn craft_recipe_from_code(code: u8) -> Option<CraftRecipe> {
+    match code {
+        1 => Some(CraftRecipe::Axe),
+        2 => Some(CraftRecipe::Campfire),
+        3 => Some(CraftRecipe::Pickaxe),
+        4 => Some(CraftRecipe::Torch),
+        5 => Some(CraftRecipe::ArmorGrass),
+        6 => Some(CraftRecipe::ResearchLab),
+        7 => Some(CraftRecipe::Firepit),
+        8 => Some(CraftRecipe::Rope),
+        9 => Some(CraftRecipe::Boards),
+        10 => Some(CraftRecipe::CutStone),
+        11 => Some(CraftRecipe::Spear),
+        12 => Some(CraftRecipe::ArmorWood),
+        13 => Some(CraftRecipe::Cookpot),
+        _ => None,
     }
 }
 
@@ -1810,8 +1857,8 @@ fn run_live_day1_server_inner(
         .as_deref()
         .ok_or_else(|| "live server requires --serve".to_owned())?;
     let scenario = cli.scenario.as_deref().unwrap_or("day1_survival");
-    if scenario != "day1_survival" {
-        return Err(format!("unsupported live scenario {scenario:?}; expected day1_survival"));
+    if scenario != "day1_survival" && scenario != "v06_survival" {
+        return Err(format!("unsupported live scenario {scenario:?}; expected day1_survival or v06_survival"));
     }
     if cli.resume_day1 && cli.save_dir.is_none() {
         return Err("--resume-day1 requires --save-dir".into());
@@ -1819,7 +1866,8 @@ fn run_live_day1_server_inner(
     let world = if cli.resume_day1 {
         load_day1_world(cli.save_dir.as_deref().expect("checked above"))?
     } else {
-        Day1World::new_day1_clearing(cli.seed)
+        if scenario == "v06_survival" { Day1World::new_v06_clearing(cli.seed) }
+        else { Day1World::new_day1_clearing(cli.seed) }
     };
     let server = UdpServerTransport::bind(address)
         .map_err(|error| format!("failed to bind UDP server at {address}: {error}"))?;
@@ -1838,12 +1886,27 @@ fn run_live_day1_server_transport(
     mut server: UdpServerTransport,
     mut world: Day1World,
 ) -> Result<(), String> {
+    let save_writer = BoundedSurvivalSaveWriter::new();
+    let mut pending_save_completions: HashMap<u64, Vec<PeerId>> = HashMap::new();
     let mut peers: HashMap<PeerId, LivePeer> = HashMap::new();
     let mut commands = Vec::new();
     let mut save_requested_by = Vec::new();
     let mut next_tick = Instant::now();
     loop {
-        if cli.max_ticks.is_some_and(|limit| world.tick >= limit) {
+        for completion in save_writer.drain_completions() {
+            let Some(requests) = pending_save_completions.remove(&completion.server_tick) else { continue; };
+            if !completion.saved_ok {
+                let reason = completion.error.as_deref().unwrap_or("unknown error");
+                log::error!("Day-1 save request failed at tick {}: {reason}", completion.server_tick);
+            }
+            let ack = SaveAck {
+                server_tick: completion.server_tick as u32,
+                saved_ok: completion.saved_ok,
+                world_digest: completion.world_digest,
+            };
+            send_day1_save_ack(&mut server, &mut peers, &requests, ack);
+        }
+        if cli.max_ticks.is_some_and(|limit| world.tick >= limit) && pending_save_completions.is_empty() {
             log::info!("Day-1 live server stopped at tick {}", world.tick);
             return Ok(());
         }
@@ -1884,22 +1947,39 @@ fn run_live_day1_server_transport(
                             resume_tick: world.tick as u32,
                             full_resync_required: true,
                         };
-                        let packet = encode_packet(
+                        let packet = match encode_packet(
                             PacketKind::ServerReconnectAck,
                             header.seq,
                             world.tick as u32,
                             &ack.encode(),
-                        )
-                        .map_err(|error| error.to_string())?;
-                        queue_live_packet(
+                        ) {
+                            Ok(packet) => packet,
+                            Err(err) => {
+                                eprintln!("opendst-server: reconnect ack encode failed for {peer_id:?}: {err}");
+                                peers.remove(&peer_id);
+                                let _ = server.disconnect(peer_id);
+                                continue;
+                            }
+                        };
+                        if let Err(err) = queue_live_packet(
                             &mut server,
                             peer_id,
                             &mut peer,
                             packet,
                             DeliveryMode::ReliableOrdered,
                             world.tick as u32,
-                        )?;
-                        send_day1_snapshots(&mut server, peer_id, &mut peer, &world)?;
+                        ) {
+                            eprintln!("opendst-server: reconnect ack send failed for {peer_id:?}: {err}");
+                            peers.remove(&peer_id);
+                            let _ = server.disconnect(peer_id);
+                            continue;
+                        }
+                        if let Err(err) = send_day1_snapshots(&mut server, peer_id, &mut peer, &world) {
+                            eprintln!("opendst-server: reconnect snapshot send failed for {peer_id:?}: {err}");
+                            peers.remove(&peer_id);
+                            let _ = server.disconnect(peer_id);
+                            continue;
+                        }
                         peer.last_seen = Instant::now();
                         let was_empty = peers.is_empty();
                         peers.insert(peer_id, peer);
@@ -1922,91 +2002,141 @@ fn run_live_day1_server_transport(
                             }
                             let mut peer = new_live_peer(slot);
                             let was_empty = peers.is_empty();
-                            send_day1_welcome(&mut server, peer_id, &mut peer, &world)?;
+                            if let Err(err) = send_day1_welcome(&mut server, peer_id, &mut peer, &world) {
+                                eprintln!("opendst-server: welcome send failed for {peer_id:?}: {err}");
+                                peers.remove(&peer_id);
+                                let _ = server.disconnect(peer_id);
+                                continue;
+                            }
                             peers.insert(peer_id, peer);
                             if was_empty {
                                 next_tick = Instant::now() + Duration::from_millis(150);
                             }
-                        } else if let Some(peer) = peers.get_mut(&peer_id) {
-                            peer.last_seen = Instant::now();
-                            send_day1_welcome(&mut server, peer_id, peer, &world)?;
+                        } else {
+                            let welcome_res = if let Some(peer) = peers.get_mut(&peer_id) {
+                                peer.last_seen = Instant::now();
+                                send_day1_welcome(&mut server, peer_id, peer, &world)
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(err) = welcome_res {
+                                eprintln!("opendst-server: repeat welcome send failed for {peer_id:?}: {err}");
+                                peers.remove(&peer_id);
+                                let _ = server.disconnect(peer_id);
+                                continue;
+                            }
                         }
                         continue;
                     }
-                    let Some(peer) = peers.get_mut(&peer_id) else {
+                    let mut peer_send_err: Option<String> = None;
+                    {
+                        let Some(peer) = peers.get_mut(&peer_id) else {
+                            continue;
+                        };
+                        peer.last_seen = Instant::now();
+                        peer.outbound.record_received(payload.len());
+                        match header.kind {
+                            PacketKind::Ping => {
+                                match encode_packet(PacketKind::Pong, header.seq, header.tick, body) {
+                                    Ok(packet) => {
+                                        if let Err(err) = queue_live_packet(
+                                            &mut server,
+                                            peer_id,
+                                            peer,
+                                            packet,
+                                            DeliveryMode::Unreliable,
+                                            header.tick,
+                                        ) {
+                                            peer_send_err = Some(format!("pong send failed: {err}"));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        peer_send_err = Some(format!("pong encode failed: {err}"));
+                                    }
+                                }
+                            }
+                            PacketKind::ClientCommand => {
+                                let Ok(command) = ClientCommandPacket::decode(body) else {
+                                    continue;
+                                };
+                                let Ok(validated) = peer.validator.validate(command, world.tick as u32) else {
+                                    continue;
+                                };
+                                if matches!(validated.kind, NetCommandKind::RequestSave) {
+                                    if !save_requested_by.contains(&peer_id) {
+                                        save_requested_by.push(peer_id);
+                                    }
+                                } else {
+                                    if let Some(mapped) = map_day1_command(validated.kind, peer.player_slot) {
+                                        commands.push(mapped);
+                                    }
+                                }
+                            }
+                            PacketKind::AoiDeltaSnapshot => {
+                                if let Ok(ack) = opendst_net::AoiDeltaSnapshot::decode(body) {
+                                    peer.tracker.acknowledge_all_chunks(ack.server_tick);
+                                }
+                            }
+                            PacketKind::ClientReconnect => {
+                                let Ok(request) = ClientReconnect::decode(body) else {
+                                    continue;
+                                };
+                                let accepted = request.session_token
+                                    == live_session_token(world.seed, peer.player_slot);
+                                let ack = ServerReconnectAck {
+                                    accepted,
+                                    session_token: live_session_token(world.seed, peer.player_slot),
+                                    resume_tick: world.tick as u32,
+                                    full_resync_required: true,
+                                };
+                                match encode_packet(
+                                    PacketKind::ServerReconnectAck,
+                                    header.seq,
+                                    world.tick as u32,
+                                    &ack.encode(),
+                                ) {
+                                    Ok(packet) => {
+                                        if let Err(err) = queue_live_packet(
+                                            &mut server,
+                                            peer_id,
+                                            peer,
+                                            packet,
+                                            DeliveryMode::ReliableOrdered,
+                                            world.tick as u32,
+                                        ) {
+                                            peer_send_err = Some(format!("reconnect ack send failed: {err}"));
+                                        } else if accepted {
+                                            peer.tracker.invalidate_baseline();
+                                            if let Err(err) = send_day1_snapshots(&mut server, peer_id, peer, &world) {
+                                                peer_send_err = Some(format!("reconnect snapshot send failed: {err}"));
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        peer_send_err = Some(format!("reconnect ack encode failed: {err}"));
+                                    }
+                                }
+                            }
+                            PacketKind::Disconnect => disconnect.push(peer_id),
+                            PacketKind::Pong
+                            | PacketKind::ClientInput
+                            | PacketKind::ClientHello
+                            | PacketKind::ServerWelcome
+                            | PacketKind::ServerReconnectAck
+                            | PacketKind::AoiEntityDelta
+                            | PacketKind::PlayerHudSnapshot
+                            | PacketKind::SaveAck => {}
+                        }
+                    }
+                    if let Some(err) = peer_send_err {
+                        eprintln!("opendst-server: isolating failing peer {peer_id:?}: {err}");
+                        peers.remove(&peer_id);
+                        save_requested_by.retain(|requested| *requested != peer_id);
+                        for requests in pending_save_completions.values_mut() {
+                            requests.retain(|requested| *requested != peer_id);
+                        }
+                        let _ = server.disconnect(peer_id);
                         continue;
-                    };
-                    peer.last_seen = Instant::now();
-                    peer.outbound.record_received(payload.len());
-                    match header.kind {
-                        PacketKind::Ping => {
-                            let packet = encode_packet(PacketKind::Pong, header.seq, header.tick, body)
-                                .map_err(|error| error.to_string())?;
-                            queue_live_packet(&mut server, peer_id, peer, packet, DeliveryMode::Unreliable, header.tick)?;
-                        }
-                        PacketKind::ClientCommand => {
-                            let Ok(command) = ClientCommandPacket::decode(body) else {
-                                continue;
-                            };
-                            let Ok(validated) = peer.validator.validate(command, world.tick as u32) else {
-                                continue;
-                            };
-                            if matches!(validated.kind, NetCommandKind::RequestSave) {
-                                if !save_requested_by.contains(&peer_id) {
-                                    save_requested_by.push(peer_id);
-                                }
-                            } else {
-                                if let Some(mapped) = map_day1_command(validated.kind, peer.player_slot) {
-                                    commands.push(mapped);
-                                }
-                            }
-                        }
-                        PacketKind::AoiDeltaSnapshot => {
-                            if let Ok(ack) = opendst_net::AoiDeltaSnapshot::decode(body) {
-                                peer.tracker.acknowledge_all_chunks(ack.server_tick);
-                            }
-                        }
-                        PacketKind::ClientReconnect => {
-                            let Ok(request) = ClientReconnect::decode(body) else {
-                                continue;
-                            };
-                            let accepted = request.session_token
-                                == live_session_token(world.seed, peer.player_slot);
-                            let ack = ServerReconnectAck {
-                                accepted,
-                                session_token: live_session_token(world.seed, peer.player_slot),
-                                resume_tick: world.tick as u32,
-                                full_resync_required: true,
-                            };
-                            let packet = encode_packet(
-                                PacketKind::ServerReconnectAck,
-                                header.seq,
-                                world.tick as u32,
-                                &ack.encode(),
-                            )
-                            .map_err(|error| error.to_string())?;
-                            queue_live_packet(
-                                &mut server,
-                                peer_id,
-                                peer,
-                                packet,
-                                DeliveryMode::ReliableOrdered,
-                                world.tick as u32,
-                            )?;
-                            if accepted {
-                                peer.tracker.invalidate_baseline();
-                                send_day1_snapshots(&mut server, peer_id, peer, &world)?;
-                            }
-                        }
-                        PacketKind::Disconnect => disconnect.push(peer_id),
-                        PacketKind::Pong
-                        | PacketKind::ClientInput
-                        | PacketKind::ClientHello
-                        | PacketKind::ServerWelcome
-                        | PacketKind::ServerReconnectAck
-                        | PacketKind::AoiEntityDelta
-                        | PacketKind::PlayerHudSnapshot
-                        | PacketKind::SaveAck => {}
                     }
                 }
             }
@@ -2021,6 +2151,7 @@ fn run_live_day1_server_transport(
         for peer_id in disconnect {
             peers.remove(&peer_id);
             save_requested_by.retain(|requested| *requested != peer_id);
+            for requests in pending_save_completions.values_mut() { requests.retain(|requested| *requested != peer_id); }
             next_tick = Instant::now() + LIVE_TICK_INTERVAL;
             let _ = server.disconnect(peer_id);
         }
@@ -2031,15 +2162,23 @@ fn run_live_day1_server_transport(
         }
         let now = Instant::now();
         if now >= next_tick {
+            if cli.max_ticks.is_some_and(|limit| world.tick >= limit) {
+                next_tick = Instant::now() + LIVE_TICK_INTERVAL;
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             let requests = std::mem::take(&mut save_requested_by);
             world.step_tick(1.0 / 30.0, cli.time_scale, &commands);
             commands.clear();
-            let save_result = if requests.is_empty() {
+            let save_error = if requests.is_empty() {
                 None
             } else if let Some(save_dir) = cli.save_dir.as_deref() {
-                Some(save_day1_world(&world, save_dir))
+                match save_writer.enqueue(day1_save_path(save_dir), &world) {
+                    Ok(()) => { pending_save_completions.insert(world.tick, requests.clone()); None }
+                    Err(error) => Some(error.to_string()),
+                }
             } else {
-                Some(Err("server started without --save-dir; refusing to write save into current working directory".to_string()))
+                Some("server started without --save-dir; refusing to write save into current working directory".to_string())
             };
             let mut failed_peers = Vec::new();
             for (&peer_id, peer) in &mut peers {
@@ -2048,44 +2187,14 @@ fn run_live_day1_server_transport(
                     failed_peers.push(peer_id);
                 }
             }
-            if let Some(result) = save_result {
-                let (saved_ok, digest) = match result {
-                    Ok(digest) => (true, digest),
-                    Err(error) => {
-                        log::error!("Day-1 save request failed: {error}");
-                        (false, world.survival_digest())
-                    }
-                };
+            if let Some(error) = save_error {
+                log::error!("Day-1 save request failed: {error}");
                 let ack = SaveAck {
                     server_tick: world.tick as u32,
-                    saved_ok,
-                    world_digest: digest,
+                    saved_ok: false,
+                    world_digest: world.survival_digest(),
                 };
-                for peer_id in requests {
-                    if let Some(peer) = peers.get_mut(&peer_id) {
-                        match encode_packet(
-                            PacketKind::SaveAck,
-                            0,
-                            ack.server_tick,
-                            &ack.encode(),
-                        ) {
-                            Ok(packet) => {
-                                if let Err(error) = queue_live_packet(
-                                    &mut server,
-                                    peer_id,
-                                    peer,
-                                    packet,
-                                    DeliveryMode::ReliableOrdered,
-                                    ack.server_tick,
-                                ) {
-                                    log::warn!("dropping peer {peer_id:?} after SaveAck send error: {error}");
-                                    failed_peers.push(peer_id);
-                                }
-                            }
-                            Err(error) => log::error!("SaveAck encode failed: {error}"),
-                        }
-                    }
-                }
+                send_day1_save_ack(&mut server, &mut peers, &requests, ack);
             }
             for peer_id in failed_peers {
                 peers.remove(&peer_id);
@@ -2396,5 +2505,82 @@ mod live_tests {
         let result = server_thread.join().expect("join live server thread");
         result.expect("live server should exit cleanly at max tick");
         fs::remove_dir_all(save_dir).expect("remove live test save directory");
+    }
+
+    #[test]
+    fn live_v06_udp_scenario_hud_commands_and_save_roundtrip() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-v06-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create v06 live test save directory");
+        let mut cli = test_cli(save_dir.clone());
+        cli.scenario = Some("v06_survival".into());
+        cli.max_ticks = Some(2);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server_thread = thread::spawn(move || run_live_day1_server_inner(&cli, Some(ready_tx)));
+        let address = ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("v06 live server should publish its bound address");
+        let mut client = UdpClientTransport::connect(address).expect("connect v06 UDP client");
+        let hello = ClientHello { name: "v06-test".into() };
+        client
+            .send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientHello, 1, 0, &hello.encode()).unwrap(),
+            )
+            .unwrap();
+        for (seq, kind) in [
+            (2u32, NetCommandKind::AttackNearest),
+            (3u32, NetCommandKind::CookpotInsert { slot: 0 }),
+            (4u32, NetCommandKind::RequestSave),
+        ] {
+            let pkt = ClientCommandPacket { client_seq: seq, client_tick: 0, kind };
+            client
+                .send(
+                    DeliveryMode::ReliableOrdered,
+                    &encode_packet(PacketKind::ClientCommand, seq as u16, 0, &pkt.encode()).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_v06_entity = false;
+        let mut last_hud: Option<PlayerHudSnapshot> = None;
+        let mut save_ack: Option<SaveAck> = None;
+        while Instant::now() < deadline && save_ack.is_none() {
+            for event in client.poll_events().expect("poll v06 UDP client") {
+                let TransportEvent::Message { payload, .. } = event else { continue };
+                let (header, body) = decode_packet(&payload).expect("decode v06 server packet");
+                match header.kind {
+                    PacketKind::PlayerHudSnapshot => {
+                        last_hud = Some(PlayerHudSnapshot::decode(body).expect("decode v06 HUD"));
+                    }
+                    PacketKind::AoiEntityDelta => {
+                        let frame = AoiDeltaFrame::decode(body).expect("decode v06 AOI");
+                        if frame.upserts.iter().any(|e| matches!(e.prefab_id, 39 | 43 | 44 | 45 | 46)) {
+                            saw_v06_entity = true;
+                        }
+                    }
+                    PacketKind::SaveAck => {
+                        save_ack = Some(SaveAck::decode(body).expect("decode v06 SaveAck"));
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let ack = save_ack.expect("v06 server should send SaveAck via BoundedSurvivalSaveWriter");
+        let hud = last_hud.expect("v06 server should send PlayerHudSnapshot");
+        assert!(ack.saved_ok);
+        assert!(saw_v06_entity, "v06_survival clearing must replicate v0.6 rocks/mobs");
+        assert_eq!(hud.charlie_hits, 0);
+        let saved = load_day1_save_verified(save_dir.join("day1_save.odsv")).expect("load saved v0.6 world");
+        assert_eq!(saved.tick as u32, ack.server_tick);
+        assert_eq!(saved.survival_digest(), ack.world_digest);
+        let result = server_thread.join().expect("join v06 live server thread");
+        result.expect("v06 live server should exit cleanly at max tick");
+        fs::remove_dir_all(save_dir).expect("remove v06 live test save directory");
     }
 }

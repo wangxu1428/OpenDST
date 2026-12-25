@@ -28,7 +28,9 @@ pub const SNAPSHOT_HEADER_SIZE: usize = 24;
 /// Magic bytes for the Day-1 survival save format.
 pub const SURVIVAL_MAGIC: [u8; 4] = *b"ODSV";
 /// Current Day-1 survival save schema.
-pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 3;
+pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 4;
+/// Previous Day-1 survival save schema.
+pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 3;
 /// `magic + schema + tick + digest + payload length + CRC32`.
 pub const SURVIVAL_HEADER_SIZE: usize = 40;
 
@@ -187,6 +189,27 @@ pub struct BoundedSnapshotWriter {
     queue_depth: Arc<AtomicUsize>,
     completed: Arc<AtomicU64>,
     active_since: Arc<Mutex<Option<Instant>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+enum SurvivalWriterMessage {
+    Write(PathBuf, Day1World),
+    Stop,
+}
+
+/// Result of one queued Day-1 save attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveCompletion {
+    pub server_tick: u64,
+    pub saved_ok: bool,
+    pub world_digest: [u8; 16],
+    pub error: Option<String>,
+}
+
+/// Serial background Day-1 save I/O with a fixed four-job pending queue.
+pub struct BoundedSurvivalSaveWriter {
+    sender: mpsc::SyncSender<SurvivalWriterMessage>,
+    completions: mpsc::Receiver<SaveCompletion>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -516,7 +539,9 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
         return Err(PersistenceError::BadMagic);
     }
     let schema_version = u32::from_le_bytes(bytes[4..8].try_into().expect("fixed header range"));
-    if schema_version != SURVIVAL_PERSISTENCE_SCHEMA_VERSION {
+    if schema_version != SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+    {
         return Err(PersistenceError::UnsupportedSchema {
             got: schema_version,
             expected: SURVIVAL_PERSISTENCE_SCHEMA_VERSION,
@@ -542,7 +567,11 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
     }
     let world: Day1World = serde_json::from_slice(payload)
         .map_err(|error| PersistenceError::Codec(error.to_string()))?;
-    let got_digest = world.survival_digest();
+    let got_digest = if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION {
+        world.survival_digest_v3()
+    } else {
+        world.survival_digest()
+    };
     if got_digest != expected_digest {
         return Err(PersistenceError::SurvivalDigestMismatch {
             got: got_digest,
@@ -890,6 +919,91 @@ impl BoundedSnapshotWriter {
             .recv()
             .map_err(|_| PersistenceError::WorkerStopped)?
             .map_err(PersistenceError::Codec)
+    }
+}
+
+impl BoundedSurvivalSaveWriter {
+    pub fn new() -> Self {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let (completion_sender, completions) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("opendst-survival-save-writer".into())
+            .spawn(move || {
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        SurvivalWriterMessage::Write(path, world) => {
+                            let error = match write_day1_save_atomic(&path, &world) {
+                                Ok(_) => None,
+                                Err(error) => {
+                                    eprintln!(
+                                        "opendst-persistence: async Day-1 save failed for {} at tick {}: {error}",
+                                        path.display(),
+                                        world.tick
+                                    );
+                                    Some(error.to_string())
+                                }
+                            };
+                            let completion = SaveCompletion {
+                                server_tick: world.tick,
+                                saved_ok: error.is_none(),
+                                world_digest: world.survival_digest(),
+                                error,
+                            };
+                            if completion_sender.send(completion).is_err() {
+                                break;
+                            }
+                        }
+                        SurvivalWriterMessage::Stop => break,
+                    }
+                }
+            })
+            .expect("failed to start bounded survival save writer thread");
+        Self {
+            sender,
+            completions,
+            worker: Some(worker),
+        }
+    }
+
+    /// Queue a cloned world for persistence without waiting for queue capacity.
+    pub fn enqueue(
+        &self,
+        path: impl AsRef<Path>,
+        world: &Day1World,
+    ) -> Result<(), PersistenceError> {
+        match self.sender.try_send(SurvivalWriterMessage::Write(
+            path.as_ref().to_owned(),
+            world.clone(),
+        )) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => Err(PersistenceError::QueueFull),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(PersistenceError::WorkerStopped),
+        }
+    }
+
+    /// Return the next completed save, if the worker has one ready.
+    pub fn poll_completion(&self) -> Option<SaveCompletion> {
+        self.completions.try_recv().ok()
+    }
+
+    /// Drain all save completions currently available from the worker.
+    pub fn drain_completions(&self) -> Vec<SaveCompletion> {
+        self.completions.try_iter().collect()
+    }
+}
+
+impl Default for BoundedSurvivalSaveWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for BoundedSurvivalSaveWriter {
+    fn drop(&mut self) {
+        let _ = self.sender.send(SurvivalWriterMessage::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -1263,6 +1377,39 @@ mod tests {
     fn remove_day1_test_files(path: &Path) {
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(survival_backup_path(path));
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("survival.save");
+        let _ = fs::remove_file(path.with_file_name(format!("{name}.tmp")));
+    }
+
+    fn encode_legacy_day1_v3(world: &Day1World) -> Vec<u8> {
+        let mut payload_value = serde_json::to_value(world).unwrap();
+        let players = payload_value["players"].as_array_mut().unwrap();
+        for player in players {
+            player.as_object_mut().unwrap().remove("body_item");
+            player.as_object_mut().unwrap().remove("body_uses");
+            player.as_object_mut().unwrap().remove("attack_cooldown_s");
+            player.as_object_mut().unwrap().remove("kills");
+            player.as_object_mut().unwrap().remove("prototyped_mask");
+            for slot in player["slots"].as_array_mut().unwrap() {
+                slot.as_object_mut().unwrap().remove("freshness_permille");
+            }
+            player["hands"]
+                .as_object_mut()
+                .unwrap()
+                .remove("freshness_permille");
+        }
+        let payload = serde_json::to_vec(&payload_value).unwrap();
+        let payload_len = u32::try_from(payload.len()).unwrap();
+        let digest = world.survival_digest_v3();
+        let mut bytes = Vec::with_capacity(SURVIVAL_HEADER_SIZE + payload.len());
+        bytes.extend_from_slice(&SURVIVAL_MAGIC);
+        bytes.extend_from_slice(&LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&world.tick.to_le_bytes());
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(&payload_len.to_le_bytes());
+        bytes.extend_from_slice(&crc32_of(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
     }
 
     #[test]
@@ -1294,9 +1441,50 @@ mod tests {
         write_day1_save_atomic(&path, &previous).unwrap();
         write_day1_save_atomic(&path, &current).unwrap();
         assert!(survival_backup_path(&path).is_file());
+        let temp = path.with_file_name(format!(
+            "{}.tmp",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        fs::write(&temp, b"corrupt temp save").unwrap();
 
         fs::write(&path, b"corrupt primary save").unwrap();
-        assert_eq!(load_day1_save_verified(&path).unwrap(), previous);
+        let (loaded, used_backup) = load_day1_save_verified_with_status(&path).unwrap();
+        assert!(used_backup);
+        assert_eq!(loaded, previous);
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn day1_save_ignores_corrupt_backup_when_primary_is_valid() {
+        let path = day1_test_path("bad-backup");
+        remove_day1_test_files(&path);
+        let current = Day1World::new_day1_clearing(303);
+        write_day1_save_atomic(&path, &current).unwrap();
+        fs::write(survival_backup_path(&path), b"corrupt backup save").unwrap();
+
+        let (loaded, used_backup) = load_day1_save_verified_with_status(&path).unwrap();
+        assert!(!used_backup);
+        assert_eq!(loaded, current);
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn day1_save_loads_real_legacy_v3_file() {
+        let path = day1_test_path("legacy-v3");
+        remove_day1_test_files(&path);
+        let mut legacy_world = Day1World::new_day1_clearing(0x3A11);
+        legacy_world.tick = 91;
+        let bytes = encode_legacy_day1_v3(&legacy_world);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        );
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = load_day1_save_verified(&path).unwrap();
+        assert_eq!(loaded.tick, legacy_world.tick);
+        assert_eq!(loaded.seed, legacy_world.seed);
+        assert_eq!(loaded.survival_digest_v3(), legacy_world.survival_digest_v3());
         remove_day1_test_files(&path);
     }
 
@@ -1581,6 +1769,53 @@ mod tests {
             .unwrap();
         assert!(writer.flush_all().is_err());
         let _ = fs::remove_file(parent_file);
+    }
+
+    #[test]
+    fn bounded_survival_writer_reports_success_and_failure_completions() {
+        let path = day1_test_path("async-writer");
+        remove_day1_test_files(&path);
+        let blocked_parent = day1_test_path("async-writer-parent-file");
+        remove_day1_test_files(&blocked_parent);
+        fs::write(&blocked_parent, b"not a directory").unwrap();
+
+        let writer = BoundedSurvivalSaveWriter::new();
+        let mut world = Day1World::new_day1_clearing(0xB017);
+        world.tick = 44;
+        let expected_digest = world.survival_digest();
+        writer.enqueue(&path, &world).unwrap();
+        world.tick = 45;
+        writer
+            .enqueue(blocked_parent.join("save.odsv"), &world)
+            .unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        let mut completions = Vec::new();
+        while completions.len() < 2 {
+            completions.extend(writer.drain_completions());
+            if completions.len() == 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "survival writer completions timed out");
+            thread::yield_now();
+        }
+        assert_eq!(
+            completions[0],
+            SaveCompletion {
+                server_tick: 44,
+                saved_ok: true,
+                world_digest: expected_digest,
+                error: None,
+            }
+        );
+        assert_eq!(completions[1].server_tick, 45);
+        assert!(!completions[1].saved_ok);
+        assert!(completions[1].error.is_some());
+        assert_eq!(completions[1].world_digest, world.survival_digest());
+        assert_eq!(load_day1_save_verified(&path).unwrap().tick, 44);
+
+        remove_day1_test_files(&path);
+        remove_day1_test_files(&blocked_parent);
     }
 
     #[test]

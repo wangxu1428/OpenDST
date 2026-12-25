@@ -77,6 +77,8 @@ pub enum NetCommandKind {
     SmartAction,
     CraftRecipe { recipe_id: u8 },
     RequestSave,
+    AttackNearest,
+    CookpotInsert { slot: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +122,11 @@ impl ClientCommandPacket {
                 out.push(recipe_id);
             }
             NetCommandKind::RequestSave => out.push(7),
+            NetCommandKind::AttackNearest => out.push(8),
+            NetCommandKind::CookpotInsert { slot } => {
+                out.push(9);
+                out.push(slot);
+            }
         }
         out
     }
@@ -149,7 +156,9 @@ impl ClientCommandPacket {
             5 if data.len() == 9 => NetCommandKind::SmartAction,
             6 if data.len() == 10 => NetCommandKind::CraftRecipe { recipe_id: data[9] },
             7 if data.len() == 9 => NetCommandKind::RequestSave,
-            0..=7 => {
+            8 if data.len() == 9 => NetCommandKind::AttackNearest,
+            9 if data.len() == 10 => NetCommandKind::CookpotInsert { slot: data[9] },
+            0..=9 => {
                 return Err(NetError::BadPayload(
                     "invalid ClientCommandPacket length".into(),
                 ))
@@ -347,10 +356,12 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
         }
         NetCommandKind::HarvestResource { target_raw, amount } => *target_raw != 0 && *amount != 0,
         NetCommandKind::AttackEntity { target_raw } => *target_raw != 0,
-        NetCommandKind::UseItem { slot } => *slot < 16,
+        NetCommandKind::UseItem { slot } => *slot < 15,
         NetCommandKind::ChatPing { .. } => true,
         NetCommandKind::SmartAction | NetCommandKind::RequestSave => true,
-        NetCommandKind::CraftRecipe { recipe_id } => *recipe_id == 1 || *recipe_id == 2,
+        NetCommandKind::AttackNearest => true,
+        NetCommandKind::CookpotInsert { slot } => *slot < 15,
+        NetCommandKind::CraftRecipe { recipe_id } => (1..=13).contains(recipe_id),
     }
 }
 
@@ -439,7 +450,11 @@ mod tests {
             NetCommandKind::SmartAction,
             NetCommandKind::CraftRecipe { recipe_id: 1 },
             NetCommandKind::CraftRecipe { recipe_id: 2 },
+            NetCommandKind::CraftRecipe { recipe_id: 3 },
+            NetCommandKind::CraftRecipe { recipe_id: 13 },
             NetCommandKind::RequestSave,
+            NetCommandKind::AttackNearest,
+            NetCommandKind::CookpotInsert { slot: 3 },
         ];
         let mut validator = InputValidator::new(8);
         for (index, kind) in commands.into_iter().enumerate() {
@@ -452,7 +467,7 @@ mod tests {
             assert!(validator.validate(packet, 12).is_ok());
         }
 
-        for (index, recipe_id) in [0, 99].into_iter().enumerate() {
+        for (index, recipe_id) in [0, 14, 99].into_iter().enumerate() {
             let invalid = ClientCommandPacket {
                 client_seq: index as u32 + 5,
                 client_tick: 12,
@@ -463,6 +478,26 @@ mod tests {
                 Err(CommandRejectReason::InvalidBounds)
             );
         }
+
+        let invalid_cookpot_slot = ClientCommandPacket {
+            client_seq: 20,
+            client_tick: 12,
+            kind: NetCommandKind::CookpotInsert { slot: 15 },
+        };
+        assert_eq!(
+            validator.validate(invalid_cookpot_slot, 12),
+            Err(CommandRejectReason::InvalidBounds)
+        );
+
+        let invalid_use_slot = ClientCommandPacket {
+            client_seq: 21,
+            client_tick: 12,
+            kind: NetCommandKind::UseItem { slot: 15 },
+        };
+        assert_eq!(
+            validator.validate(invalid_use_slot, 12),
+            Err(CommandRejectReason::InvalidBounds)
+        );
     }
 
     #[test]

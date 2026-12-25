@@ -202,7 +202,7 @@ impl ServerWelcome {
     }
 }
 
-const PLAYER_HUD_SNAPSHOT_SIZE: usize = 116;
+const PLAYER_HUD_SNAPSHOT_SIZE: usize = 133;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerHudSnapshot {
@@ -224,10 +224,19 @@ pub struct PlayerHudSnapshot {
     pub alive: bool,
     pub hands_item: u8,
     pub hands_uses: u16,
-    pub craftable_mask: u8,
+    pub body_item: u8,
+    pub body_uses: u16,
+    pub tech_tier: u8,
+    pub charlie_hits: u16,
+    pub craftable_mask: u16,
+    pub prototyped_mask: u16,
     pub prompt_kind: u8,
     pub prompt_target_id: u32,
     pub slots: [(u8, u16); 15],
+    pub cookpot_slots: [u8; 4],
+    pub cookpot_progress_u8: u8,
+    pub cookpot_result: u8,
+    pub kills: u16,
     pub world_digest: [u8; 16],
 }
 
@@ -252,13 +261,22 @@ impl PlayerHudSnapshot {
         out.push(u8::from(self.alive));
         out.push(self.hands_item);
         out.extend_from_slice(&self.hands_uses.to_le_bytes());
-        out.push(self.craftable_mask);
+        out.push(self.body_item);
+        out.extend_from_slice(&self.body_uses.to_le_bytes());
+        out.push(self.tech_tier);
+        out.extend_from_slice(&self.charlie_hits.to_le_bytes());
+        out.extend_from_slice(&self.craftable_mask.to_le_bytes());
+        out.extend_from_slice(&self.prototyped_mask.to_le_bytes());
         out.push(self.prompt_kind);
         out.extend_from_slice(&self.prompt_target_id.to_le_bytes());
         for (item_kind, count) in self.slots {
             out.push(item_kind);
             out.extend_from_slice(&count.to_le_bytes());
         }
+        out.extend_from_slice(&self.cookpot_slots);
+        out.push(self.cookpot_progress_u8);
+        out.push(self.cookpot_result);
+        out.extend_from_slice(&self.kills.to_le_bytes());
         out.extend_from_slice(&self.world_digest);
         out
     }
@@ -283,6 +301,17 @@ impl PlayerHudSnapshot {
                 "non-finite PlayerHudSnapshot stat".into(),
             ));
         }
+        if max_health <= 0.0
+            || max_hunger <= 0.0
+            || max_sanity <= 0.0
+            || health < 0.0
+            || hunger < 0.0
+            || sanity < 0.0
+        {
+            return Err(NetError::BadPayload(
+                "out-of-range PlayerHudSnapshot stat".into(),
+            ));
+        }
         if data[40] > 2 || data[43..46].iter().any(|flag| *flag > 1) {
             return Err(NetError::BadPayload(
                 "invalid PlayerHudSnapshot phase or flags".into(),
@@ -291,14 +320,16 @@ impl PlayerHudSnapshot {
 
         let mut slots = [(0, 0); 15];
         for (index, slot) in slots.iter_mut().enumerate() {
-            let offset = 55 + index * 3;
+            let offset = 64 + index * 3;
             *slot = (
                 data[offset],
                 u16::from_le_bytes([data[offset + 1], data[offset + 2]]),
             );
         }
+        let mut cookpot_slots = [0; 4];
+        cookpot_slots.copy_from_slice(&data[109..113]);
         let mut world_digest = [0; 16];
-        world_digest.copy_from_slice(&data[100..116]);
+        world_digest.copy_from_slice(&data[117..133]);
         Ok(Self {
             server_tick: u32::from_le_bytes(data[0..4].try_into().unwrap()),
             player_entity_id: u32::from_le_bytes(data[4..8].try_into().unwrap()),
@@ -318,10 +349,19 @@ impl PlayerHudSnapshot {
             alive: data[45] == 1,
             hands_item: data[46],
             hands_uses: u16::from_le_bytes([data[47], data[48]]),
-            craftable_mask: data[49],
-            prompt_kind: data[50],
-            prompt_target_id: u32::from_le_bytes(data[51..55].try_into().unwrap()),
+            body_item: data[49],
+            body_uses: u16::from_le_bytes([data[50], data[51]]),
+            tech_tier: data[52],
+            charlie_hits: u16::from_le_bytes([data[53], data[54]]),
+            craftable_mask: u16::from_le_bytes([data[55], data[56]]),
+            prototyped_mask: u16::from_le_bytes([data[57], data[58]]),
+            prompt_kind: data[59],
+            prompt_target_id: u32::from_le_bytes(data[60..64].try_into().unwrap()),
             slots,
+            cookpot_slots,
+            cookpot_progress_u8: data[113],
+            cookpot_result: data[114],
+            kills: u16::from_le_bytes([data[115], data[116]]),
             world_digest,
         })
     }

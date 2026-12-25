@@ -239,11 +239,15 @@ impl WorldScene {
             let phase_offset = (state.entity_id.wrapping_mul(2654435761) % 1000) as f32 * 0.01
                 + facing as f32 * 0.001;
             let depleted = anim_state == 3 && matches!(key, "sapling" | "grass" | "berrybush");
+            let is_fire = matches!(key, "campfire" | "firepit");
             let extinguished = anim_state == 7 && key == "campfire";
-            let lit = key == "campfire" && (4..=6).contains(&anim_state);
+            let lit = is_fire && (4..=6).contains(&anim_state);
+            let cooking = key == "cookpot" && anim_state == 5;
             let render_key = if extinguished { "ash" } else { spec.key };
             let tint = if lit {
                 [1.3, 0.72, 0.34, 1.0]
+            } else if cooking {
+                [1.22, 0.92, 0.56, 1.0]
             } else if extinguished || depleted {
                 [0.42, 0.39, 0.34, 1.0]
             } else if self.procedural_sprites {
@@ -254,12 +258,21 @@ impl WorldScene {
             let scale_mul = if depleted { 0.62 } else if extinguished { 0.78 } else { 1.0 };
             let light = if lit {
                 let frac = (state.hp_pct as f32 / 100.0).clamp(0.15, 1.0);
-                Some((11.0 + frac * 4.5, [1.0, 0.52, 0.20], 0.42 + frac * 0.46))
+                let base_radius = if key == "firepit" { 13.5 } else { 11.0 };
+                Some((base_radius + frac * 4.5, [1.0, 0.54, 0.22], 0.48 + frac * 0.48))
+            } else if cooking {
+                Some((6.5, [1.0, 0.62, 0.24], 0.55))
             } else {
                 None
             };
             let index = self.entities.len() as u32;
-            self.spatial.insert(index, x, z, if matches!(key, "wilson" | "evergreen" | "campfire") { 1 } else { 2 });
+            let is_major = matches!(
+                key,
+                "wilson" | "evergreen" | "campfire" | "firepit" | "rock1"
+                    | "researchlab" | "cookpot" | "spiderden" | "pighouse"
+                    | "spider" | "pigman" | "hound"
+            );
+            self.spatial.insert(index, x, z, if is_major { 1 } else { 2 });
             self.entities.push(SceneEntity {
                 prefab_key: render_key,
                 x,
@@ -583,6 +596,40 @@ pub fn prefab_name(prefab_id: u16) -> Option<&'static str> {
         11 => Some("berries"),
         12 => Some("pinecone"),
         13 => Some("axe"),
+        14 => Some("rocks"),
+        15 => Some("goldnugget"),
+        16 => Some("pickaxe"),
+        17 => Some("torch"),
+        18 => Some("rope"),
+        19 => Some("boards"),
+        20 => Some("cutstone"),
+        21 => Some("spear"),
+        22 => Some("armorwood"),
+        23 => Some("armorgrass"),
+        24 => Some("meat"),
+        25 => Some("cookedmeat"),
+        26 => Some("monstermeat"),
+        27 => Some("cookedmonstermeat"),
+        28 => Some("berries_cooked"),
+        29 => Some("silk"),
+        30 => Some("spidergland"),
+        31 => Some("charcoal"),
+        32 => Some("meatballs"),
+        33 => Some("meaty_stew"),
+        34 => Some("ratatouille"),
+        35 => Some("fistful_of_jam"),
+        36 => Some("monsterlasagna"),
+        37 => Some("wetgoop"),
+        38 => Some("spoiled_food"),
+        39 => Some("rock1"),
+        40 => Some("researchlab"),
+        41 => Some("firepit"),
+        42 => Some("cookpot"),
+        43 => Some("spiderden"),
+        44 => Some("pighouse"),
+        45 => Some("spider"),
+        46 => Some("pigman"),
+        47 => Some("hound"),
         _ => None,
     }
 }
@@ -595,13 +642,26 @@ fn fallback_prefab_tint(key: &str) -> [f32; 4] {
         "grass" => [0.70, 0.68, 0.34, 1.0],
         "flint" => [0.72, 0.75, 0.78, 1.0],
         "berrybush" => [0.38, 0.59, 0.28, 1.0],
-        "campfire" => [0.95, 0.38, 0.12, 1.0],
-        "log" => [0.48, 0.28, 0.14, 1.0],
-        "twigs" => [0.58, 0.39, 0.19, 1.0],
-        "cutgrass" => [0.71, 0.69, 0.36, 1.0],
-        "berries" => [0.82, 0.12, 0.18, 1.0],
+        "campfire" | "firepit" => [0.95, 0.38, 0.12, 1.0],
+        "log" | "boards" | "armorwood" => [0.48, 0.28, 0.14, 1.0],
+        "twigs" | "rope" => [0.58, 0.39, 0.19, 1.0],
+        "cutgrass" | "armorgrass" => [0.71, 0.69, 0.36, 1.0],
+        "berries" | "berries_cooked" => [0.82, 0.12, 0.18, 1.0],
         "pinecone" => [0.52, 0.32, 0.15, 1.0],
-        "axe" => [0.72, 0.73, 0.76, 1.0],
+        "axe" | "pickaxe" | "spear" => [0.72, 0.73, 0.76, 1.0],
+        "rock1" | "rocks" | "cutstone" => [0.56, 0.57, 0.59, 1.0],
+        "goldnugget" => [0.95, 0.78, 0.20, 1.0],
+        "charcoal" => [0.22, 0.23, 0.25, 1.0],
+        "researchlab" => [0.76, 0.66, 0.42, 1.0],
+        "cookpot" => [0.34, 0.36, 0.40, 1.0],
+        "spiderden" => [0.82, 0.80, 0.74, 1.0],
+        "spider" => [0.20, 0.16, 0.24, 1.0],
+        "pighouse" | "pigman" => [0.86, 0.62, 0.54, 1.0],
+        "hound" => [0.45, 0.36, 0.32, 1.0],
+        "monstermeat" | "cookedmonstermeat" | "monsterlasagna" => [0.58, 0.24, 0.52, 1.0],
+        "meat" | "cookedmeat" | "meatballs" | "meaty_stew" => [0.80, 0.32, 0.22, 1.0],
+        "silk" => [0.88, 0.88, 0.92, 1.0],
+        "spidergland" => [0.42, 0.74, 0.46, 1.0],
         _ => [0.85, 0.85, 0.85, 1.0],
     }
 }

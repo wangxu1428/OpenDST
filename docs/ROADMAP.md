@@ -36,16 +36,16 @@
     - [x] 15 格可堆叠背包 + 手部装备、采集（树枝/草/浆果）、制造斧头砍树、建造营火生火与添柴、吃浆果回饱食
     - [x] Schema v3 (`ODSV`) 原子存档 + `RequestSave`/`SaveAck` + 冷重启重连摘要逐位一致 + 22/22 官方 TUNING 对齐 + 两轮零上下文盲审全清（`126/126` Release 测试全绿）
 
-- [ ] **Stage 2 (`v0.6-combat-ai-tech`) — 数据驱动表 + 战斗/武器护甲 + 生物 AI/StateGraph + 科技台 + 烹饪锅**
-  - **目标**：打破“单人采集生火”边界，建立纯 Rust 数据驱动规则注册表，打通采矿、科技解锁、战斗/护甲、经典生物 AI、篝火烤制与烹饪锅完整可玩闭环。
-  - **核心交付项**：
-    - [ ] 纯 Rust 类型化数据注册表（`crates/opendst-sim/src/data.rs`）：统一声明食物数值、燃料、武器伤害/耐久、护甲减伤/耐久、制作配方、生物属性与掉落表，并由自动工具对照 `.cache/dst_oracle/tuning_evaluated.json` 校验 **>= 60 项**官方常量
-    - [ ] 战斗与血量/护甲系统：武器攻速/攻击距离/耐久（`spear` 34 伤 150 次、`axe` 27.2 伤、`pickaxe` 27.2 伤）、身体装备槽与护甲吸收（`armorwood` 80% 减伤 / 450 HP）、受击硬直与击杀掉落、治疗道具（`spidergland` +8 HP / 熟食回血）；同步补齐 v0.5 遗留打磨项（`PlayerHudSnapshot` 显式权威 `charlie_hits` 计数、存档写入走有界非阻塞路径）
-    - [ ] 纯 Rust 确定性 `StateGraph` + `Brain` 生物 AI 框架：实装 **蜘蛛（`spider` + `spiderden`）**、**猪人（`pigman` + `pighouse`，黄昏归家/反击）**、**猎犬（`hound`，主动追咬）**，含仇恨范围、追击、攻击前摇/冷却、受击僵直、死亡掉落
-    - [ ] 采矿与科学机器科技树：`rock1`/`boulder`（`pickaxe` 挖掘掉 `rocks`/`flint`/`goldnugget`）、建造放置 `researchlab`（科学机器：`1 goldnugget + 4 log + 4 rocks`）、靠近解锁 `SCIENCE_ONE` 科技制作（`spear`、`armorwood`、`cookpot`、`firepit`、`rope`、`boards`、`cutstone`）及首次原型解锁 `+15` 理智奖励
-    - [ ] 烹饪锅与食物腐烂：`cookpot` 4 格投料与计时烹饪，按原版食物标签值（肉度/菜度/果度/怪物度）结算 `meatballs`、`meaty_stew`、`ratatouille`、`fistful_of_jam`、`monsterlasagna`、`wetgoop`；支持营火烤制食物与基础腐烂衰减
-    - [ ] 联机协议 + Schema v4 原子存读档（向下兼容 v1/v2/v3）+ Vulkan 客户端战斗/生物/科技台/烹饪锅交互渲染与 HUD
-    - [ ] 自动化验收工具 `tools/v06_e2e_verify.py` + 真机 E2E 实测（采矿→造科学机器→造长矛木甲→击杀蜘蛛→造烹饪锅煮肉丸吃下→存档冷重启重连一致）+ 零上下文盲审通过 → 打勾并 `git push private`
+- [x] **Stage 2 (`v0.6-combat-ai-tech`) — 数据驱动表 + 战斗/武器护甲 + 生物 AI/StateGraph + 科技台 + 烹饪锅**
+  - **状态**：已完成并验收结项 · Tag: `v0.6-combat-ai-tech` · 报告：[docs/V06_REPORT.md](docs/V06_REPORT.md) · 规格：[docs/V06_SPEC.md](docs/V06_SPEC.md) · 实机预览：[opendst_v06_preview.png](docs/screenshots/opendst_v06_preview.png)
+  - **已交付核验**：
+    - [x] 纯 Rust 类型化数据注册表（`crates/opendst-sim/src/data.rs`）：统一声明食物数值、燃料、武器伤害/耐久、护甲减伤/耐久、13 项制作配方、生物属性与确定性掉落表，自动对照 `.cache/dst_oracle/tuning_evaluated.json` 校验 **68/68** 官方常量全绿
+    - [x] 战斗与血量/护甲系统：武器攻速/攻击距离/耐久（`spear` 34 伤 150 次、`axe` 27.2 伤、`pickaxe` 27.2 伤）、身体装备槽与护甲吸收（`armorwood` 80% 减伤 / 官方实值 `315` HP，`armorgrass` 60% / `157.5` HP）、受击硬直与击杀掉落、治疗道具（`spidergland` +8 HP / 熟食回血）；补齐 `PlayerHudSnapshot` 显式权威 `charlie_hits` 计数与有界非阻塞 `BoundedSurvivalSaveWriter`
+    - [x] 纯 Rust 确定性 `StateGraph` + `Brain` 生物 AI 框架（`crates/opendst-sim/src/ai.rs`）：实装 **蜘蛛（`spider` + `spiderden`）**、**猪人（`pigman` + `pighouse`，黄昏归家/反击/主动清敌）**、**猎犬（`hound`，主动追咬）**，含仇恨范围、追击、攻击前摇/冷却、受击僵直、死亡掉落与 128 位状态摘要覆盖
+    - [x] 采矿与科学机器科技树：`rock1`/`boulder`（`pickaxe` `ROCKS_MINE=6` 击挖掘掉 `rocks`/`flint`/`goldnugget`）、建造放置 `researchlab`（科学机器：`1 goldnugget + 4 log + 4 rocks`）、靠近解锁 `SCIENCE_ONE` 科技制作（全部 13 配方含 `spear`、`armorwood`、`armorgrass`、`torch`、`cookpot`、`firepit`、`rope`、`boards`、`cutstone`）及首次原型解锁 `+15` 理智奖励
+    - [x] 烹饪锅与食物腐烂：`cookpot` 4 格食材白名单投料与 `BASE_COOK_TIME=19.998s` 计时烹饪，按原版标签结算 `meatballs`、`meaty_stew`、`ratatouille`、`fistful_of_jam`、`monsterlasagna`、`wetgoop`；支持营火烤制食物（满包安全落盘不丢件）与加权新鲜度腐烂衰减
+    - [x] 联机协议 + Schema v4 原子存读档（向下兼容 v1/v2/v3）+ 双端 `WSAEMSGSIZE (10040)` / `EMSGSIZE (90)` 超大包保护 + Vulkan 客户端战斗/生物/科技台/烹饪锅交互渲染与 HUD（115 项 Steam 实测 Prefab 目录）
+    - [x] `tools/v06_e2e_verify.py --round 2` **9/9 PASS**（冷重启摘要逐位一致 `a2be03bcceb7e9ae5cc4855f477f0b88`、`charlie_hits=0`、6 帧真机 Vulkan 截图与 `1.75 MiB` 预览图主控亲眼核验）+ `v05` 回归 **8/8 PASS** + `149/149` Release 单测 0 警告 + `n0_isolation_audit` **5/5 PASS** + A100 云端 Linux 静态 `musl` ELF 实跑全绿 + 两轮零上下文盲审 **APPROVED（0 P0/P1）**
 
 - [ ] **Stage 3 (`v0.7-worldgen-seasons`) — 多生态群系原生世界生成 + 四季气候/体温潮湿 + 背包箱子/基础农耕**
   - **目标**：将局部试验林地升级为纯 Rust 确定性生成的多生物群系饥荒大陆，并接入完整四季轮转、体温过冷过热、降雨潮湿度、容器背包与基础农田。
@@ -95,14 +95,14 @@
 |---|---|---|---|---|
 | 1 | `day_night_dusk_cycle` | `已测(Day-1秋日子集)` | Stage 1 (v0.5) / Stage 3 (四季段表) | [V05_REPORT.md](docs/V05_REPORT.md) |
 | 2 | `hunger_sanity_temperature` | `已测(饥饿/理智子集; 体温/潮湿未测)` | Stage 1 (v0.5) / Stage 3 (v0.7) | [V05_REPORT.md](docs/V05_REPORT.md) |
-| 3 | `inventory_and_containers` | `已测(15格背包+手部; 箱子/背囊/腐烂未测)` | Stage 1 (v0.5) / Stage 2–3 | [V05_REPORT.md](docs/V05_REPORT.md) |
-| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3原子恢复)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V05_REPORT.md](docs/V05_REPORT.md) |
-| 5 | `multiplayer_sync` | `已测(10/10矩阵 + 单人实机UDP; 多人协同未测)` | Stage 0–1 / Stage 4 (v0.8) | [N4_REPORT.md](docs/N4_REPORT.md) / [V05_REPORT.md](docs/V05_REPORT.md) |
-| 6 | `crafting_and_recipes` | `已测(斧头/营火子集; 科技台/完整配方未测)` | Stage 1 / Stage 2 (v0.6) / Stage 6 | [V05_REPORT.md](docs/V05_REPORT.md) |
-| 7 | `prefab_lifecycle` | `已测(Day-1实体子集; 全量生命周期未测)` | Stage 1 / Stage 2–6 | [V05_REPORT.md](docs/V05_REPORT.md) |
-| 8 | `combat_and_health` | `未测` | Stage 2 (v0.6) | 武器/护甲/攻速/仇恨/掉落待实现 |
-| 9 | `ai_and_stategraphs` | `未测` | Stage 2 (v0.6) / Stage 4 (v0.8) | 生物大脑与动作状态机待实现 |
-| 10 | `farming_and_cooking` | `未测` | Stage 2 (烹饪锅) / Stage 3 (农耕) | 烹饪锅配方与农田水分待实现 |
+| 3 | `inventory_and_containers` | `已测(15格背包+手/身装备+腐烂; 箱子/背囊待Stage 3)` | Stage 1–2 / Stage 3 | [V06_REPORT.md](docs/V06_REPORT.md) |
+| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3/v4 有界异步原子恢复)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V06_REPORT.md](docs/V06_REPORT.md) |
+| 5 | `multiplayer_sync` | `已测(10/10矩阵 + 单人实机UDP + 超大包防护; 多人协同待Stage 4)` | Stage 0–2 / Stage 4 (v0.8) | [N4_REPORT.md](docs/N4_REPORT.md) / [V06_REPORT.md](docs/V06_REPORT.md) |
+| 6 | `crafting_and_recipes` | `已测(13项Tier0/SCI-1配方+原型理智; 炼金/魔法待Stage 6)` | Stage 1–2 (v0.6) / Stage 6 | [V06_REPORT.md](docs/V06_REPORT.md) |
+| 7 | `prefab_lifecycle` | `已测(Day-1+采矿/战斗/科技/烹饪锅实体; 115项资产目录已校验)` | Stage 1–2 / Stage 3–6 | [V06_REPORT.md](docs/V06_REPORT.md) |
+| 8 | `combat_and_health` | `已测(v0.6武器/木甲80%减伤/耐久/掉落/回血; Boss战待Stage 4)` | Stage 2 (v0.6) / Stage 4 | [V06_REPORT.md](docs/V06_REPORT.md) |
+| 9 | `ai_and_stategraphs` | `已测(蜘蛛/猪人/猎犬确定性StateGraph; 巨兽与洞穴生物待Stage 4–5)` | Stage 2 (v0.6) / Stage 4–5 | [V06_REPORT.md](docs/V06_REPORT.md) |
+| 10 | `farming_and_cooking` | `已测(烹饪锅6配方+篝火烤制; 农耕水分待Stage 3)` | Stage 2 (烹饪锅) / Stage 3 (农耕) | [V06_REPORT.md](docs/V06_REPORT.md) |
 | 11 | `worldgen` | `未测` | Stage 3 (v0.7) | 多生态群系/道路/海洋世界生成待实现 |
 | 12 | `tiles_and_biomes` | `未测` | Stage 3 (v0.7) | 76 项官方地皮与通行性待实现 |
 | 13 | `seasons_and_weather` | `未测` | Stage 3 (v0.7) | 四季轮转、降雨、雷电与过冷过热待实现 |

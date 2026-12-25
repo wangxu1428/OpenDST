@@ -92,10 +92,10 @@ impl ServerTransport for UdpServerTransport {
             match self.socket.recv_from(&mut buffer) {
                 Ok((size, addr)) => {
                     if size > MAX_UDP_PACKET {
-                        return Err(TransportError::PacketTooLarge {
-                            size,
-                            max: MAX_UDP_PACKET,
-                        });
+                        eprintln!(
+                            "opendst-net: dropping oversized UDP datagram ({size} > {MAX_UDP_PACKET}) from {addr}"
+                        );
+                        continue;
                     }
                     let peer = match self.peers_by_addr.get(&addr).copied() {
                         Some(peer) => peer,
@@ -115,6 +115,12 @@ impl ServerTransport for UdpServerTransport {
                         peer,
                         payload: buffer[..size].to_vec(),
                     });
+                }
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(10040) | Some(90)) =>
+                {
+                    eprintln!("opendst-net: dropping OS-truncated oversized UDP datagram: {error}");
+                    continue;
                 }
                 Err(error)
                     if error.kind() == ErrorKind::WouldBlock
@@ -222,15 +228,22 @@ impl ClientTransport for UdpClientTransport {
             match self.socket.recv(&mut buffer) {
                 Ok(size) => {
                     if size > MAX_UDP_PACKET {
-                        return Err(TransportError::PacketTooLarge {
-                            size,
-                            max: MAX_UDP_PACKET,
-                        });
+                        eprintln!(
+                            "opendst-net: client dropping oversized UDP datagram ({size} > {MAX_UDP_PACKET}) from {}",
+                            self.remote_addr
+                        );
+                        continue;
                     }
                     events.push(TransportEvent::Message {
                         peer: PeerId(0),
                         payload: buffer[..size].to_vec(),
                     });
+                }
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(10040) | Some(90)) =>
+                {
+                    eprintln!("opendst-net: client dropping OS-truncated oversized UDP datagram: {error}");
+                    continue;
                 }
                 Err(error)
                     if error.kind() == ErrorKind::WouldBlock
@@ -270,5 +283,106 @@ impl ClientTransport for UdpClientTransport {
         self.pending_events
             .push(TransportEvent::Disconnected(PeerId(0)));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn oversized_udp_datagram_is_dropped_without_closing_server() {
+        let mut server = UdpServerTransport::bind("127.0.0.1:0").expect("bind UDP server");
+        let server_addr = server.local_addr().expect("read server local addr");
+
+        let sender = UdpSocket::bind("127.0.0.1:0").expect("bind raw UDP sender");
+        let oversized = vec![0xABu8; 1464];
+        sender
+            .send_to(&oversized, server_addr)
+            .expect("send oversized 1464-byte UDP datagram");
+
+        let valid_payload = b"opendst-valid-packet";
+        let mut client =
+            UdpClientTransport::connect(server_addr).expect("connect valid UDP client");
+        client
+            .send(DeliveryMode::Unreliable, valid_payload)
+            .expect("send valid UDP packet");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut received_valid = false;
+        while Instant::now() < deadline && !received_valid {
+            let events = server
+                .poll_events()
+                .expect("oversized datagram must not fail or close server");
+            for event in events {
+                if let TransportEvent::Message { payload, .. } = event {
+                    assert!(
+                        payload.len() <= MAX_UDP_PACKET,
+                        "server must drop oversized datagrams (got {} bytes)",
+                        payload.len()
+                    );
+                    assert_ne!(payload, oversized);
+                    if payload == valid_payload {
+                        received_valid = true;
+                    }
+                }
+            }
+            if !received_valid {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            received_valid,
+            "server must continue receiving valid UDP packets after dropping an oversized datagram"
+        );
+    }
+
+    #[test]
+    fn oversized_udp_datagram_is_dropped_without_closing_client() {
+        let raw_server = UdpSocket::bind("127.0.0.1:0").expect("bind raw UDP server");
+        let server_addr = raw_server.local_addr().expect("read raw server addr");
+
+        let mut client =
+            UdpClientTransport::connect(server_addr).expect("connect UDP client");
+        let client_addr = client.local_addr().expect("read client local addr");
+
+        let oversized = vec![0xCDu8; 1464];
+        raw_server
+            .send_to(&oversized, client_addr)
+            .expect("send oversized 1464-byte UDP datagram to client");
+
+        let valid_payload = b"opendst-valid-client-packet";
+        raw_server
+            .send_to(valid_payload, client_addr)
+            .expect("send valid UDP packet to client");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut received_valid = false;
+        while Instant::now() < deadline && !received_valid {
+            let events = client
+                .poll_events()
+                .expect("oversized datagram must not fail or close client");
+            for event in events {
+                if let TransportEvent::Message { payload, .. } = event {
+                    assert!(
+                        payload.len() <= MAX_UDP_PACKET,
+                        "client must drop oversized datagrams (got {} bytes)",
+                        payload.len()
+                    );
+                    assert_ne!(payload, oversized);
+                    if payload == valid_payload {
+                        received_valid = true;
+                    }
+                }
+            }
+            if !received_valid {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            received_valid,
+            "client must continue receiving valid UDP packets after dropping an oversized datagram"
+        );
     }
 }

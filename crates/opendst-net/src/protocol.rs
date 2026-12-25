@@ -1,0 +1,359 @@
+//! OpenDST v0.2 紧凑 UDP 协议帧（16B `ODST` 帧头 + CRC32 + 12B 量化实体状态，严格 <= 1400B MTU）。
+
+use crc32fast::Hasher;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const PROTO_MAGIC: [u8; 4] = *b"ODST";
+pub const PROTO_VERSION: u8 = 1;
+pub const HEADER_SIZE: usize = 16;
+pub const MAX_UDP_PACKET: usize = 1400;
+pub const MAX_AOI_ENTITIES_PER_SNAPSHOT: usize = 96;
+pub const ENTITY_NET_SIZE: usize = 12;
+
+pub const FLAG_SMART_ACTION: u8 = 1 << 0;
+pub const FLAG_ATTACK: u8 = 1 << 1;
+pub const FLAG_USE_SLOT: u8 = 1 << 2;
+
+#[derive(Debug, Error)]
+pub enum NetError {
+    #[error("网络 IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("数据包过短: {0}")]
+    PacketTooShort(usize),
+    #[error("数据包超过 MTU ({0} > {MAX_UDP_PACKET})")]
+    PacketTooLarge(usize),
+    #[error("非法协议头 Magic")]
+    BadMagic,
+    #[error("不支持的协议版本: {0}")]
+    BadVersion(u8),
+    #[error("未知包类型: {0}")]
+    UnknownPacketKind(u8),
+    #[error("CRC32 校验失败 (got={got:#010x}, want={want:#010x})")]
+    CrcMismatch { got: u32, want: u32 },
+    #[error("载荷格式错误: {0}")]
+    BadPayload(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PacketKind {
+    ClientHello = 1,
+    ServerWelcome = 2,
+    ClientInput = 3,
+    ReliableCmd = 4,
+    AoiDeltaSnapshot = 5,
+    Disconnect = 6,
+}
+
+impl PacketKind {
+    pub fn from_u8(v: u8) -> Result<Self, NetError> {
+        match v {
+            1 => Ok(Self::ClientHello),
+            2 => Ok(Self::ServerWelcome),
+            3 => Ok(Self::ClientInput),
+            4 => Ok(Self::ReliableCmd),
+            5 => Ok(Self::AoiDeltaSnapshot),
+            6 => Ok(Self::Disconnect),
+            other => Err(NetError::UnknownPacketKind(other)),
+        }
+    }
+}
+
+/// 严格 16 字节帧头：`magic(4) + ver(1) + kind(1) + seq(2) + tick(4) + crc32(4)`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketHeader {
+    pub version: u8,
+    pub kind: PacketKind,
+    pub seq: u16,
+    pub tick: u32,
+    pub crc32: u32,
+}
+
+/// 严格 12 字节量化实体状态：`entity_id(4) + x_q16(2) + z_q16(2) + prefab_id(2) + sg_and_facing(1) + hp_pct(1)`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuantizedEntityNetState {
+    pub entity_id: u32,
+    pub x_q16: i16,
+    pub z_q16: i16,
+    pub prefab_id: u16,
+    pub sg_and_facing: u8,
+    pub hp_pct: u8,
+}
+
+impl QuantizedEntityNetState {
+    pub fn from_world_pos(x: f32, z: f32) -> (i16, i16) {
+        let xq = (x * 16.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let zq = (z * 16.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        (xq, zq)
+    }
+
+    pub fn to_world_pos(xq: i16, zq: i16) -> (f32, f32) {
+        (xq as f32 / 16.0, zq as f32 / 16.0)
+    }
+
+    pub fn pack_sg_facing(sg_state: u8, facing_rad: f32) -> u8 {
+        let sg = (sg_state & 0x0F) << 4;
+        let norm = facing_rad.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+        let dir = ((norm * 16.0).round() as u8) & 0x0F;
+        sg | dir
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.entity_id.to_le_bytes());
+        out.extend_from_slice(&self.x_q16.to_le_bytes());
+        out.extend_from_slice(&self.z_q16.to_le_bytes());
+        out.extend_from_slice(&self.prefab_id.to_le_bytes());
+        out.push(self.sg_and_facing);
+        out.push(self.hp_pct);
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() < ENTITY_NET_SIZE {
+            return Err(NetError::BadPayload("entity net state truncated".into()));
+        }
+        Ok(Self {
+            entity_id: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+            x_q16: i16::from_le_bytes([data[4], data[5]]),
+            z_q16: i16::from_le_bytes([data[6], data[7]]),
+            prefab_id: u16::from_le_bytes([data[8], data[9]]),
+            sg_and_facing: data[10],
+            hp_pct: data[11],
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientHello {
+    pub name: String,
+}
+
+impl ClientHello {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = self.name.as_bytes().to_vec();
+        bytes.truncate(64);
+        let mut out = Vec::with_capacity(1 + bytes.len());
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(&bytes);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.is_empty() {
+            return Err(NetError::BadPayload("empty ClientHello".into()));
+        }
+        let len = data[0] as usize;
+        if data.len() < 1 + len {
+            return Err(NetError::BadPayload("truncated ClientHello".into()));
+        }
+        let name = String::from_utf8_lossy(&data[1..1 + len]).into_owned();
+        Ok(Self { name })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerWelcome {
+    pub client_id: u32,
+    pub player_slot: u32,
+    pub world_seed: u64,
+    pub world_w: u32,
+    pub world_h: u32,
+}
+
+impl ServerWelcome {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24);
+        out.extend_from_slice(&self.client_id.to_le_bytes());
+        out.extend_from_slice(&self.player_slot.to_le_bytes());
+        out.extend_from_slice(&self.world_seed.to_le_bytes());
+        out.extend_from_slice(&self.world_w.to_le_bytes());
+        out.extend_from_slice(&self.world_h.to_le_bytes());
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() < 24 {
+            return Err(NetError::BadPayload("truncated ServerWelcome".into()));
+        }
+        Ok(Self {
+            client_id: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+            player_slot: u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
+            world_seed: u64::from_le_bytes([
+                data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+            ]),
+            world_w: u32::from_le_bytes([data[16], data[17], data[18], data[19]]),
+            world_h: u32::from_le_bytes([data[20], data[21], data[22], data[23]]),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientInput {
+    pub client_tick: u32,
+    pub move_x_i8: i8,
+    pub move_z_i8: i8,
+    pub action_flags: u8,
+    pub hotbar_slot: u8,
+}
+
+impl ClientInput {
+    pub fn encode(&self) -> [u8; 8] {
+        let t = self.client_tick.to_le_bytes();
+        [
+            t[0],
+            t[1],
+            t[2],
+            t[3],
+            self.move_x_i8 as u8,
+            self.move_z_i8 as u8,
+            self.action_flags,
+            self.hotbar_slot,
+        ]
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() < 8 {
+            return Err(NetError::BadPayload("truncated ClientInput".into()));
+        }
+        Ok(Self {
+            client_tick: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+            move_x_i8: data[4] as i8,
+            move_z_i8: data[5] as i8,
+            action_flags: data[6],
+            hotbar_slot: data[7],
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AoiDeltaSnapshot {
+    pub server_tick: u32,
+    pub last_acked_input_tick: u32,
+    pub self_x_q16: i16,
+    pub self_z_q16: i16,
+    pub hp_pct: u8,
+    pub hunger_pct: u8,
+    pub sanity_pct: u8,
+    pub temp_c_i8: i8,
+    pub entities: Vec<QuantizedEntityNetState>,
+}
+
+impl AoiDeltaSnapshot {
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let count = self.entities.len().min(MAX_AOI_ENTITIES_PER_SNAPSHOT);
+        out.clear();
+        out.reserve(18 + count * ENTITY_NET_SIZE);
+        out.extend_from_slice(&self.server_tick.to_le_bytes());
+        out.extend_from_slice(&self.last_acked_input_tick.to_le_bytes());
+        out.extend_from_slice(&self.self_x_q16.to_le_bytes());
+        out.extend_from_slice(&self.self_z_q16.to_le_bytes());
+        out.push(self.hp_pct);
+        out.push(self.hunger_pct);
+        out.push(self.sanity_pct);
+        out.push(self.temp_c_i8 as u8);
+        out.extend_from_slice(&(count as u16).to_le_bytes());
+        for ent in &self.entities[..count] {
+            ent.encode(out);
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() < 18 {
+            return Err(NetError::BadPayload("truncated AoiDeltaSnapshot".into()));
+        }
+        let count = u16::from_le_bytes([data[16], data[17]]) as usize;
+        if count > MAX_AOI_ENTITIES_PER_SNAPSHOT || data.len() < 18 + count * ENTITY_NET_SIZE {
+            return Err(NetError::BadPayload("invalid entity count in snapshot".into()));
+        }
+        let mut entities = Vec::with_capacity(count);
+        let mut off = 18;
+        for _ in 0..count {
+            entities.push(QuantizedEntityNetState::decode(&data[off..off + ENTITY_NET_SIZE])?);
+            off += ENTITY_NET_SIZE;
+        }
+        Ok(Self {
+            server_tick: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
+            last_acked_input_tick: u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
+            self_x_q16: i16::from_le_bytes([data[8], data[9]]),
+            self_z_q16: i16::from_le_bytes([data[10], data[11]]),
+            hp_pct: data[12],
+            hunger_pct: data[13],
+            sanity_pct: data[14],
+            temp_c_i8: data[15] as i8,
+            entities,
+        })
+    }
+}
+
+fn compute_crc(kind: u8, seq: u16, tick: u32, payload: &[u8]) -> u32 {
+    let mut hasher = Hasher::new();
+    hasher.update(&PROTO_MAGIC);
+    hasher.update(&[PROTO_VERSION, kind]);
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&tick.to_le_bytes());
+    hasher.update(payload);
+    hasher.finalize()
+}
+
+pub fn encode_packet(
+    kind: PacketKind,
+    seq: u16,
+    tick: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, NetError> {
+    let total = HEADER_SIZE + payload.len();
+    if total > MAX_UDP_PACKET {
+        return Err(NetError::PacketTooLarge(total));
+    }
+    let crc = compute_crc(kind as u8, seq, tick, payload);
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(&PROTO_MAGIC);
+    buf.push(PROTO_VERSION);
+    buf.push(kind as u8);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&tick.to_le_bytes());
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(payload);
+    Ok(buf)
+}
+
+pub fn decode_packet(bytes: &[u8]) -> Result<(PacketHeader, &[u8]), NetError> {
+    if bytes.len() < HEADER_SIZE {
+        return Err(NetError::PacketTooShort(bytes.len()));
+    }
+    if bytes[0..4] != PROTO_MAGIC {
+        return Err(NetError::BadMagic);
+    }
+    let version = bytes[4];
+    if version != PROTO_VERSION {
+        return Err(NetError::BadVersion(version));
+    }
+    let kind = PacketKind::from_u8(bytes[5])?;
+    let seq = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let tick = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let got_crc = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let payload = &bytes[HEADER_SIZE..];
+    let want_crc = compute_crc(kind as u8, seq, tick, payload);
+    if got_crc != want_crc {
+        return Err(NetError::CrcMismatch {
+            got: got_crc,
+            want: want_crc,
+        });
+    }
+    Ok((
+        PacketHeader {
+            version,
+            kind,
+            seq,
+            tick,
+            crc32: got_crc,
+        },
+        payload,
+    ))
+}

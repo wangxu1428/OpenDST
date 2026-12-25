@@ -1456,6 +1456,7 @@ dependencies = [
  "opendst-sim",
  "opendst-vfs",
  "opendst-world",
+ "rayon",
  "serde",
  "serde_json",
 ]

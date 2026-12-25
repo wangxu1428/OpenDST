@@ -1,0 +1,110 @@
+{
+  "tool": "n1_report_gen.py",
+  "kind": "spatial_compare_suite",
+  "seed": 1337,
+  "queries": 2000,
+  "scenarios": [
+    "sparse",
+    "dense_zone",
+    "cross_zone_motion"
+  ],
+  "entities": [
+    20000,
+    70000
+  ],
+  "bench_bin": "target\\release\\opendst-bench.exe",
+  "bench_bin_sha256": "e583a3e12451572db819808b90bf00d7e60a5a3288093923c46239b0ba17c747",
+  "timestamp_utc": "2026-12-25T15:30:05.819964+00:00",
+  "results": [
+    {
+      "scenario": "sparse",
+      "entities": 20000,
+      "queries": 2000,
+      "parity_queries_checked": 256,
+      "flat_matches_naive": true,
+      "hash_matches_naive": true,
+      "flat_rebuild_us": 528,
+      "flat_query_us": 1415,
+      "flat_total_us": 1943,
+      "hash_rebuild_us": 2819,
+      "hash_query_us": 8271,
+      "hash_total_us": 11090,
+      "winner": "flat"
+    },
+    {
+      "scenario": "sparse",
+      "entities": 70000,
+      "queries": 2000,
+      "parity_queries_checked": 256,
+      "flat_matches_naive": true,
+      "hash_matches_naive": true,
+      "flat_rebuild_us": 1719,
+      "flat_query_us": 3251,
+      "flat_total_us": 4970,
+      "hash_rebuild_us": 8190,
+      "hash_query_us": 17935,
+      "hash_total_us": 26125,
+      "winner": "flat"
+    },
+    {
+      "scenario": "dense_zone",
+      "entities": 20000,
+      "queries": 2000,
+      "parity_queries_checked": 256,
+      "flat_matches_naive": true,
+      "hash_matches_naive": true,
+      "flat_rebuild_us": 360,
+      "flat_query_us": 9808,
+      "flat_total_us": 10168,
+      "hash_rebuild_us": 1684,
+      "hash_query_us": 21299,
+      "hash_total_us": 22983,
+      "winner": "flat"
+    },
+    {
+      "scenario": "dense_zone",
+      "entities": 70000,
+      "queries": 2000,
+      "parity_queries_checked": 256,
+      "flat_matches_naive": true,
+      "hash_matches_naive": true,
+      "flat_rebuild_us": 1304,
+      "flat_query_us": 34330,
+      "flat_total_us": 35634,
+      "hash_rebuild_us": 6074,
+      "hash_query_us": 90093,
+      "hash_total_us": 96167,
+      "winner": "flat"
+    },
+    {
+      "scenario": "cross_zone_motion",
+      "entities": 20000,
+      "queries": 2000,
+      "parity_queries_checked": 256,
+      "flat_matches_naive": true,
+      "hash_matches_naive": true,
+      "flat_rebuild_us": 478,
+      "flat_query_us": 3191,
+      "flat_total_us": 3669,
+      "hash_rebuild_us": 2008,
+      "hash_query_us": 10432,
+      "hash_total_us": 12440,
+      "winner": "flat"
+    },
+    {
+      "scenario": "cross_zone_motion",
+      "entities": 70000,
+      "queries": 2000,
+      "parity_queries_checked": 256,
+      "flat_matches_naive": true,
+      "hash_matches_naive": true,
+      "flat_rebuild_us": 1626,
+      "flat_query_us": 9597,
+      "flat_total_us": 11223,
+      "hash_rebuild_us": 7119,
+      "hash_query_us": 27232,
+      "hash_total_us": 34351,
+      "winner": "flat"
+    }
+  ]
+}

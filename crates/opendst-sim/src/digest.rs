@@ -112,6 +112,15 @@ impl DigestHasher {
 
 /// Compute a canonical 128-bit digest of authoritative world state.
 pub fn compute_world_digest(world: &WorldState) -> WorldDigest {
+    compute_world_digest_version(world, true)
+}
+
+/// Compute the v0.4 N0 digest used to verify schema v1 snapshots.
+pub fn compute_legacy_world_digest(world: &WorldState) -> WorldDigest {
+    compute_world_digest_version(world, false)
+}
+
+fn compute_world_digest_version(world: &WorldState, include_n1_fields: bool) -> WorldDigest {
     let mut h = DigestHasher::new();
     h.write_u32(world.world_id().0);
     h.write_u8(match world.shard_kind() {
@@ -140,6 +149,11 @@ pub fn compute_world_digest(world: &WorldState) -> WorldDigest {
         h.write_u64(world.native_masks[slot]);
         h.write_f32(world.health[slot]);
         h.write_u16(world.resource_charges[slot]);
+        if include_n1_fields {
+            h.write_u8(world.sleeping[slot]);
+            h.write_u64(world.wake_tick[slot]);
+            h.write_u32(world.harvest_count[slot]);
+        }
     }
 
     // Include netvars in canonical ascending ID order if present.

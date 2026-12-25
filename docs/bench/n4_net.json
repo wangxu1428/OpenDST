@@ -1,0 +1,538 @@
+{
+  "schema": "opendst.n4_net.v1",
+  "generated_at_utc": "2026-12-25T16:43:54.073533+00:00",
+  "host": {
+    "os": "Windows",
+    "release": "10",
+    "machine": "AMD64",
+    "cpu_count": 20,
+    "python": "3.12.7"
+  },
+  "config": {
+    "server_bin": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+    "required_modes": [
+      "host_play_loopback",
+      "dedicated_server"
+    ],
+    "required_profiles": [
+      "clean",
+      "lossy_jitter",
+      "slow_client_backpressure",
+      "disconnect_reconnect",
+      "concurrent_conflict"
+    ],
+    "tick_p99_max_us": 16666.0,
+    "max_queue_depth": 256
+  },
+  "scenarios": [
+    {
+      "mode": "host_play_loopback",
+      "profile": "clean",
+      "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+      "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 28513.338139870222,
+          "tx_kbps": 853.6409516943042
+        },
+        {
+          "id": "client-1",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 28513.338139870222,
+          "tx_kbps": 853.6409516943042
+        },
+        {
+          "id": "client-2",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 28513.338139870222,
+          "tx_kbps": 853.6409516943042
+        },
+        {
+          "id": "client-3",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 28513.338139870222,
+          "tx_kbps": 853.6409516943042
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 0,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 0,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 2.0,
+        "p95": 3.0,
+        "p99": 16.0,
+        "max": 24.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "host_play_loopback",
+      "profile": "lossy_jitter",
+      "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+      "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 27.245076865314335,
+          "tx_kbps": 0.8900738168804015
+        },
+        {
+          "id": "client-1",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 27.245076865314335,
+          "tx_kbps": 0.8156713615993773
+        },
+        {
+          "id": "client-2",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 27.245076865314335,
+          "tx_kbps": 0.8156713615993773
+        },
+        {
+          "id": "client-3",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 27.245076865314335,
+          "tx_kbps": 0.8156713615993773
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 0,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 0,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 8.0,
+        "p95": 30.0,
+        "p99": 43.0,
+        "max": 49.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "host_play_loopback",
+      "profile": "slow_client_backpressure",
+      "server_digest": "06c7e5a70024de03858f0c0b8bca086e",
+      "authoritative_world_digest": "94eeafc7a8eb53fcf97fce1ea45d14e4",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 29710.823909531504,
+          "tx_kbps": 1176.0904684975767
+        },
+        {
+          "id": "client-1",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 29710.823909531504,
+          "tx_kbps": 1176.0904684975767
+        },
+        {
+          "id": "client-2",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 29710.823909531504,
+          "tx_kbps": 1176.0904684975767
+        },
+        {
+          "id": "client-3",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 30852.988691437804,
+          "tx_kbps": 1176.0904684975767
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 0,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 8,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 5.0,
+        "p95": 16.0,
+        "p99": 20.0,
+        "max": 36.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "host_play_loopback",
+      "profile": "disconnect_reconnect",
+      "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+      "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 30374.807987711214,
+          "tx_kbps": 909.3701996927804
+        },
+        {
+          "id": "client-1",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 30374.807987711214,
+          "tx_kbps": 909.3701996927804
+        },
+        {
+          "id": "client-2",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 30374.807987711214,
+          "tx_kbps": 909.3701996927804
+        },
+        {
+          "id": "client-3",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 30374.807987711214,
+          "tx_kbps": 909.3701996927804
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 0,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 0,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 2.0,
+        "p95": 4.0,
+        "p99": 5.0,
+        "max": 16.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "host_play_loopback",
+      "profile": "concurrent_conflict",
+      "server_digest": "06c7e5a70024de03858f0c0b8bca086e",
+      "authoritative_world_digest": "94eeafc7a8eb53fcf97fce1ea45d14e4",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 27418.56131196422,
+          "tx_kbps": 235.5572120760343
+        },
+        {
+          "id": "client-1",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 27418.56131196422,
+          "tx_kbps": 235.5572120760343
+        },
+        {
+          "id": "client-2",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 27418.56131196422,
+          "tx_kbps": 235.5572120760343
+        },
+        {
+          "id": "client-3",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 27418.56131196422,
+          "tx_kbps": 235.5572120760343
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 1,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 0,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 5.0,
+        "p95": 17.0,
+        "p99": 39.0,
+        "max": 62.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "dedicated_server",
+      "profile": "clean",
+      "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+      "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 9971.759959657085,
+          "tx_kbps": 298.5375693393848
+        },
+        {
+          "id": "client-1",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 9971.759959657085,
+          "tx_kbps": 298.5375693393848
+        },
+        {
+          "id": "client-2",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 9971.759959657085,
+          "tx_kbps": 298.5375693393848
+        },
+        {
+          "id": "client-3",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 9971.759959657085,
+          "tx_kbps": 298.5375693393848
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 0,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 0,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 2.0,
+        "p95": 3.0,
+        "p99": 19.0,
+        "max": 60.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "dedicated_server",
+      "profile": "lossy_jitter",
+      "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+      "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 10723.427331887202,
+          "tx_kbps": 321.0412147505423
+        },
+        {
+          "id": "client-1",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 10723.427331887202,
+          "tx_kbps": 321.0412147505423
+        },
+        {
+          "id": "client-2",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 10723.427331887202,
+          "tx_kbps": 321.0412147505423
+        },
+        {
+          "id": "client-3",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 10723.427331887202,
+          "tx_kbps": 321.0412147505423
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 0,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 0,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 2.0,
+        "p95": 3.0,
+        "p99": 5.0,
+        "max": 14.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "dedicated_server",
+      "profile": "slow_client_backpressure",
+      "server_digest": "06c7e5a70024de03858f0c0b8bca086e",
+      "authoritative_world_digest": "94eeafc7a8eb53fcf97fce1ea45d14e4",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 13535.234590616375,
+          "tx_kbps": 535.7865685372585
+        },
+        {
+          "id": "client-1",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 13535.234590616375,
+          "tx_kbps": 535.7865685372585
+        },
+        {
+          "id": "client-2",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 13535.234590616375,
+          "tx_kbps": 535.7865685372585
+        },
+        {
+          "id": "client-3",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 14055.565777368905,
+          "tx_kbps": 535.7865685372585
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 0,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 8,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 6.0,
+        "p95": 16.0,
+        "p99": 17.0,
+        "max": 33.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "dedicated_server",
+      "profile": "disconnect_reconnect",
+      "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+      "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 7724.973141908389,
+          "tx_kbps": 231.27258521339974
+        },
+        {
+          "id": "client-1",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 7724.973141908389,
+          "tx_kbps": 231.27258521339974
+        },
+        {
+          "id": "client-2",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 7724.973141908389,
+          "tx_kbps": 231.27258521339974
+        },
+        {
+          "id": "client-3",
+          "world_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+          "rx_kbps": 7724.973141908389,
+          "tx_kbps": 231.27258521339974
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 0,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 0,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 2.0,
+        "p95": 3.0,
+        "p99": 3.0,
+        "max": 15.0
+      },
+      "exit_code": 0
+    },
+    {
+      "mode": "dedicated_server",
+      "profile": "concurrent_conflict",
+      "server_digest": "06c7e5a70024de03858f0c0b8bca086e",
+      "authoritative_world_digest": "94eeafc7a8eb53fcf97fce1ea45d14e4",
+      "clients": [
+        {
+          "id": "client-0",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 13885.239713099283,
+          "tx_kbps": 119.29029822574556
+        },
+        {
+          "id": "client-1",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 13885.239713099283,
+          "tx_kbps": 119.29029822574556
+        },
+        {
+          "id": "client-2",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 13885.239713099283,
+          "tx_kbps": 119.29029822574556
+        },
+        {
+          "id": "client-3",
+          "world_digest": "06c7e5a70024de03858f0c0b8bca086e",
+          "rx_kbps": 13885.239713099283,
+          "tx_kbps": 119.29029822574556
+        }
+      ],
+      "duplicate_commits": 0,
+      "conflict_winners": 1,
+      "bounded_queue": true,
+      "slow_client_queue_peak": 0,
+      "reconnect_converged": true,
+      "tick_latency_us": {
+        "p50": 6.0,
+        "p95": 17.0,
+        "p99": 29.0,
+        "max": 35.0
+      },
+      "exit_code": 0
+    }
+  ],
+  "evaluation": {
+    "verdict": "PASS",
+    "vanilla_parity": "未测",
+    "passed_cells": 10,
+    "total_cells": 10,
+    "cells": [
+      {
+        "mode": "host_play_loopback",
+        "profile": "clean",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "host_play_loopback",
+        "profile": "lossy_jitter",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "host_play_loopback",
+        "profile": "slow_client_backpressure",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "host_play_loopback",
+        "profile": "disconnect_reconnect",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "host_play_loopback",
+        "profile": "concurrent_conflict",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "dedicated_server",
+        "profile": "clean",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "dedicated_server",
+        "profile": "lossy_jitter",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "dedicated_server",
+        "profile": "slow_client_backpressure",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "dedicated_server",
+        "profile": "disconnect_reconnect",
+        "status": "PASS",
+        "issues": []
+      },
+      {
+        "mode": "dedicated_server",
+        "profile": "concurrent_conflict",
+        "status": "PASS",
+        "issues": []
+      }
+    ],
+    "failures": []
+  }
+}

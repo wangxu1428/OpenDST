@@ -88,6 +88,30 @@ pub enum SimCommand {
         entity: EntityId,
         amount: f32,
     },
+    SetSleeping {
+        entity: EntityId,
+        sleeping: bool,
+        wake_tick: u64,
+    },
+}
+
+/// Worker-emitted state changes. These are sorted and committed serially.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimIntent {
+    HarvestResource {
+        target: EntityId,
+        actor: EntityId,
+        amount: u16,
+    },
+    ApplyDamage {
+        target: EntityId,
+        actor: EntityId,
+        amount_bits: u32,
+    },
+    WakeEntity {
+        target: EntityId,
+        actor: EntityId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -106,10 +130,18 @@ pub struct TickOutcome {
     pub shard_kind: ShardKind,
     pub tick: u64,
     pub alive_entities: usize,
+    pub total_entities: usize,
+    pub active_entities: usize,
+    pub visible_entities: usize,
     pub dynamic_entities: usize,
     pub query_count: usize,
     pub candidate_pairs: u64,
     pub event_count: usize,
+    pub structural_mutations: usize,
+    pub bytes_accessed_est: u64,
+    pub intents_generated: usize,
+    pub intents_committed: usize,
+    pub intents_rejected: usize,
     pub timings: TickPhaseTimings,
     pub digest: WorldDigest,
 }

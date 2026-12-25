@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use wgpu::util::DeviceExt;
 
@@ -27,22 +28,32 @@ impl DynamicVertexBuffer {
         Self { buffer, capacity_bytes: cap }
     }
 
-    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8]) {
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        bytes: &[u8],
+    ) -> Option<(u64, u64)> {
         if bytes.is_empty() {
-            return;
+            return None;
         }
         let needed = bytes.len() as u64;
+        let mut replacement = None;
         if needed > self.capacity_bytes {
             let new_cap = needed.next_power_of_two().max(4096);
+            let old_cap = self.capacity_bytes;
             self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: new_cap,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            replacement = Some((old_cap, new_cap));
             self.capacity_bytes = new_cap;
         }
         queue.write_buffer(&self.buffer, 0, bytes);
+        replacement
     }
 }
 
@@ -80,9 +91,16 @@ pub struct WgpuRenderer {
 
     terrain_vb: Option<wgpu::Buffer>,
     terrain_vertex_count: u32,
+    terrain_vb_bytes: u64,
     shadow_vb: DynamicVertexBuffer,
     sprite_vb: DynamicVertexBuffer,
     hud_vb: DynamicVertexBuffer,
+    vram_allocated_bytes: u64,
+    vram_peak_bytes: u64,
+    timestamp_queries: Option<wgpu::QuerySet>,
+    timestamp_resolve: Option<wgpu::Buffer>,
+    timestamp_frame_count: usize,
+    timestamp_period_ns: f32,
 }
 
 impl WgpuRenderer {
@@ -126,10 +144,16 @@ impl WgpuRenderer {
     ) -> Result<Self, String> {
         let info = adapter.get_info();
         let adapter_label = format!("{} ({:?})", info.name, info.backend);
+        let timestamp_supported = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let required_features = if timestamp_supported {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("OpenDST GPU Device"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
@@ -492,10 +516,26 @@ impl WgpuRenderer {
             cache: None,
         });
 
+        let shadow_vb = DynamicVertexBuffer::new(&device, "ShadowVB", 64 * 1024);
+        let sprite_vb = DynamicVertexBuffer::new(&device, "SpriteVB", 256 * 1024);
+        let hud_vb = DynamicVertexBuffer::new(&device, "HudVB", 64 * 1024);
+        let mut vram_allocated_bytes = shadow_vb.capacity_bytes
+            + sprite_vb.capacity_bytes
+            + hud_vb.capacity_bytes
+            + std::mem::size_of::<CameraUniform>() as u64
+            + (MAX_LIGHTS * std::mem::size_of::<PointLightGpu>()) as u64
+            + (512u64 * 512 * 4 * 4)
+            + 16;
+        if headless_color.is_some() {
+            vram_allocated_bytes += width as u64 * height as u64 * 8;
+        } else {
+            vram_allocated_bytes += width as u64 * height as u64 * 4;
+        }
+        let timestamp_period_ns = queue.get_timestamp_period();
         Ok(Self {
-            shadow_vb: DynamicVertexBuffer::new(&device, "ShadowVB", 64 * 1024),
-            sprite_vb: DynamicVertexBuffer::new(&device, "SpriteVB", 256 * 1024),
-            hud_vb: DynamicVertexBuffer::new(&device, "HudVB", 64 * 1024),
+            shadow_vb,
+            sprite_vb,
+            hud_vb,
             device,
             queue,
             adapter_label,
@@ -523,11 +563,134 @@ impl WgpuRenderer {
             fallback_sprite_bg,
             terrain_vb: None,
             terrain_vertex_count: 0,
+            terrain_vb_bytes: 0,
+            vram_allocated_bytes,
+            vram_peak_bytes: vram_allocated_bytes,
+            timestamp_queries: None,
+            timestamp_resolve: None,
+            timestamp_frame_count: 0,
+            timestamp_period_ns,
         })
     }
 
     pub fn adapter_name(&self) -> String {
         self.adapter_label.clone()
+    }
+
+    pub fn gpu_timing_method(&self) -> &'static str {
+        if self.timestamp_queries.is_some() {
+            "vulkan_timestamp_query"
+        } else {
+            "vulkan_fence_completion"
+        }
+    }
+
+    pub fn vram_peak_mb(&self) -> f64 {
+        self.vram_peak_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    fn account_allocation(&mut self, bytes: u64) {
+        self.vram_allocated_bytes = self.vram_allocated_bytes.saturating_add(bytes);
+        self.vram_peak_bytes = self.vram_peak_bytes.max(self.vram_allocated_bytes);
+    }
+
+    fn account_release(&mut self, bytes: u64) {
+        self.vram_allocated_bytes = self.vram_allocated_bytes.saturating_sub(bytes);
+    }
+
+    pub fn configure_benchmark_timestamps(&mut self, frame_count: usize) {
+        if frame_count == 0 {
+            if self.timestamp_frame_count != 0 {
+                self.account_release(self.timestamp_frame_count as u64 * 16);
+            }
+            self.timestamp_queries = None;
+            self.timestamp_resolve = None;
+            self.timestamp_frame_count = 0;
+            return;
+        }
+        if self.timestamp_frame_count != 0 {
+            self.account_release(self.timestamp_frame_count as u64 * 16);
+        }
+        self.timestamp_queries = None;
+        self.timestamp_resolve = None;
+        self.timestamp_frame_count = 0;
+        if !self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return;
+        }
+        let batch_frames = frame_count.min(1024);
+        let query_count = batch_frames.saturating_mul(2).min(u32::MAX as usize) as u32;
+        if query_count < 2 {
+            return;
+        }
+        let query_bytes = query_count as u64 * 8;
+        self.timestamp_queries = Some(self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("OpenDST Benchmark GPU Timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: query_count,
+        }));
+        self.timestamp_resolve = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("OpenDST Timestamp Resolve Buffer"),
+            size: query_bytes,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }));
+        self.timestamp_frame_count = (query_count / 2) as usize;
+        self.account_allocation(query_bytes);
+    }
+
+    pub fn benchmark_timestamp_capacity(&self) -> usize {
+        self.timestamp_frame_count
+    }
+
+    pub fn read_benchmark_gpu_times_ms(&mut self, frame_count: usize) -> Result<Vec<f64>, String> {
+        let Some(query_set) = &self.timestamp_queries else {
+            return Ok(Vec::new());
+        };
+        let Some(resolve_buffer) = &self.timestamp_resolve else {
+            return Err("GPU timestamp resolve buffer was not initialized".to_string());
+        };
+        let frames_to_read = frame_count.min(self.timestamp_frame_count);
+        let query_count = frames_to_read as u32 * 2;
+        if query_count == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = query_count as u64 * 8;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("OpenDST Timestamp Readback Buffer"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("OpenDST Timestamp Resolve Encoder"),
+        });
+        encoder.resolve_query_set(query_set, 0..query_count, resolve_buffer, 0);
+        encoder.copy_buffer_to_buffer(resolve_buffer, 0, &readback, 0, byte_len);
+        self.queue.submit(Some(encoder.finish()));
+        self.account_allocation(byte_len);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| format!("GPU timestamp readback channel failed: {e}"))?
+            .map_err(|e| format!("GPU timestamp readback mapping failed: {e:?}"))?;
+        let mapped = slice.get_mapped_range();
+        let timestamps: Vec<u64> = mapped
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("8-byte timestamp")))
+            .collect();
+        let period_ms = self.timestamp_period_ns as f64 / 1_000_000.0;
+        let times = timestamps
+            .chunks_exact(2)
+            .map(|pair| pair[1].wrapping_sub(pair[0]) as f64 * period_ms)
+            .collect();
+        drop(mapped);
+        readback.unmap();
+        self.account_release(byte_len);
+        Ok(times)
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -537,36 +700,54 @@ impl WgpuRenderer {
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
+        let color_targets = if self.headless_color.is_some() { 2 } else { 1 };
+        let old_bytes = self.width as u64 * self.height as u64 * 4 * color_targets;
+        let new_bytes = w as u64 * h as u64 * 4 * color_targets;
+        self.account_allocation(new_bytes);
         self.width = w;
         self.height = h;
-        self.depth_view = create_depth_view(&self.device, w, h);
         if let (Some(surf), Some(cfg)) = (&self.surface, &mut self.surface_config) {
+            self.depth_view = create_depth_view(&self.device, w, h);
             cfg.width = w;
             cfg.height = h;
             surf.configure(&self.device, cfg);
         } else {
             let tex = create_headless_color(&self.device, w, h, self.color_format);
+            let depth_view = create_depth_view(&self.device, w, h);
             self.headless_color_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
             self.headless_color = Some(tex);
+            self.depth_view = depth_view;
         }
+        self.account_release(old_bytes);
     }
 
     pub fn upload_ground_textures(&mut self, layers: &[TextureUpload]) {
+        let bytes = 512u64 * 512 * 4 * 4;
+        self.account_allocation(bytes);
         self.ground_bg = build_ground_array_bg(&self.device, &self.queue, &self.ground_bgl, &self.ground_sampler, layers);
+        self.account_release(bytes);
     }
 
     pub fn upload_terrain_mesh(&mut self, vertices: &[TerrainVertex]) {
+        let old_bytes = self.terrain_vb_bytes;
         if vertices.is_empty() {
             self.terrain_vb = None;
             self.terrain_vertex_count = 0;
+            self.terrain_vb_bytes = 0;
+            self.account_release(old_bytes);
             return;
         }
-        self.terrain_vb = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let bytes = std::mem::size_of_val(vertices) as u64;
+        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("TerrainStaticVB"),
             contents: bytemuck::cast_slice(vertices),
             usage: wgpu::BufferUsages::VERTEX,
-        }));
+        });
+        self.account_allocation(bytes);
+        self.terrain_vb = Some(buffer);
         self.terrain_vertex_count = vertices.len() as u32;
+        self.terrain_vb_bytes = bytes;
+        self.account_release(old_bytes);
     }
 
     pub fn upload_sprite_textures(&mut self, uploads: &[TextureUpload]) {
@@ -576,6 +757,7 @@ impl WgpuRenderer {
             }
             let entry = create_sprite_texture_bg(&self.device, &self.queue, &self.sprite_bgl, &self.sprite_sampler, up);
             self.sprite_textures.insert(up.id, entry);
+            self.account_allocation(up.width as u64 * up.height as u64 * 4);
         }
     }
 
@@ -585,6 +767,7 @@ impl WgpuRenderer {
         color_view: &wgpu::TextureView,
         packet: &FrameRenderPacket,
         hud: &HudStats,
+        timestamps: Option<(&wgpu::QuerySet, u32, u32)>,
     ) -> (usize, usize) {
         self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&packet.camera));
         let mut lights_arr = [PointLightGpu { pos_radius: [0.0; 4], color_intensity: [0.0; 4] }; MAX_LIGHTS];
@@ -593,8 +776,12 @@ impl WgpuRenderer {
         }
         self.queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&lights_arr));
 
-        self.shadow_vb.write(&self.device, &self.queue, "ShadowVB", bytemuck::cast_slice(&packet.shadow_vertices));
-        self.sprite_vb.write(&self.device, &self.queue, "SpriteVB", bytemuck::cast_slice(&packet.sprite_vertices));
+        let shadow_replacement = self.shadow_vb.write(&self.device, &self.queue, "ShadowVB", bytemuck::cast_slice(&packet.shadow_vertices));
+        let sprite_replacement = self.sprite_vb.write(&self.device, &self.queue, "SpriteVB", bytemuck::cast_slice(&packet.sprite_vertices));
+        for (old_bytes, new_bytes) in [shadow_replacement, sprite_replacement].into_iter().flatten() {
+            self.account_allocation(new_bytes);
+            self.account_release(old_bytes);
+        }
 
         let mut draw_calls = 0usize;
         let mut triangles = 0usize;
@@ -623,7 +810,11 @@ impl WgpuRenderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: timestamps.map(|(query_set, start, _)| wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(start),
+                    end_of_pass_write_index: None,
+                }),
                 occlusion_query_set: None,
             });
 
@@ -678,7 +869,10 @@ impl WgpuRenderer {
         hud_with_stats.triangles = triangles;
         let hud_verts = build_hud_vertices(&hud_with_stats, self.width, self.height);
         if !hud_verts.is_empty() {
-            self.hud_vb.write(&self.device, &self.queue, "HudVB", bytemuck::cast_slice(&hud_verts));
+            if let Some((old_bytes, new_bytes)) = self.hud_vb.write(&self.device, &self.queue, "HudVB", bytemuck::cast_slice(&hud_verts)) {
+                self.account_allocation(new_bytes);
+                self.account_release(old_bytes);
+            }
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("OpenDST HUD Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -687,7 +881,11 @@ impl WgpuRenderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timestamps.map(|(query_set, _, end)| wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(end),
+                }),
                 occlusion_query_set: None,
             });
             rp.set_pipeline(&self.hud_pipeline);
@@ -721,7 +919,7 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("SurfaceEncoder"),
             });
-        let stats = self.record_frame(&mut encoder, &view, packet, hud);
+        let stats = self.record_frame(&mut encoder, &view, packet, hud, None);
         self.queue.submit(Some(encoder.finish()));
         frame.present();
         Ok(stats)
@@ -741,10 +939,101 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("HeadlessBenchEncoder"),
             });
-        let stats = self.record_frame(&mut encoder, &view, packet, hud);
+        let stats = self.record_frame(&mut encoder, &view, packet, hud, None);
         self.queue.submit(Some(encoder.finish()));
         self.device.poll(wgpu::Maintain::Wait);
         Ok(stats)
+    }
+
+    pub fn render_headless_bench(
+        &mut self,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        frame_index: usize,
+        capture_pixels: bool,
+        input_started: Instant,
+    ) -> Result<(Vec<u8>, usize, usize, f64, f64, f64), String> {
+        let tex = self.headless_color.clone()
+            .ok_or_else(|| "当前渲染器非无头离屏模式".to_string())?;
+        let view = self.headless_color_view.clone()
+            .ok_or_else(|| "无离屏视图".to_string())?;
+        let readback_layout = if capture_pixels {
+            let unpadded_bpr = self.width * 4;
+            let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let byte_len = padded_bpr as u64 * self.height as u64;
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Benchmark Screenshot Readback"),
+                size: byte_len,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.account_allocation(byte_len);
+            Some((buffer, unpadded_bpr, padded_bpr, byte_len))
+        } else {
+            None
+        };
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("HeadlessBenchmarkEncoder"),
+        });
+        let timestamp_query_set = self.timestamp_queries.clone();
+        let query_pair = timestamp_query_set.as_ref().and_then(|query_set| {
+            let first = frame_index.checked_rem(self.timestamp_frame_count)?.checked_mul(2)?;
+            (first + 1 < self.timestamp_frame_count * 2)
+                .then_some((query_set, first as u32, (first + 1) as u32))
+        });
+        let stats = self.record_frame(&mut encoder, &view, packet, hud, query_pair);
+        if let Some((readback, _, padded_bpr, _)) = &readback_layout {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(*padded_bpr),
+                        rows_per_image: Some(self.height),
+                    },
+                },
+                wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+        let cpu_submit_ms = input_started.elapsed().as_secs_f64() * 1000.0;
+        let fence_started = Instant::now();
+        self.device.poll(wgpu::Maintain::Wait);
+        let fence_completion_ms = fence_started.elapsed().as_secs_f64() * 1000.0;
+        let input_latency_ms = input_started.elapsed().as_secs_f64() * 1000.0;
+
+        let rgba = if let Some((readback, unpadded_bpr, padded_bpr, byte_len)) = readback_layout {
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            self.device.poll(wgpu::Maintain::Wait);
+            rx.recv()
+                .map_err(|e| format!("截图回读通道失败: {e}"))?
+                .map_err(|e| format!("截图显存映射失败: {e:?}"))?;
+            let mapped = slice.get_mapped_range();
+            let mut rgba = Vec::with_capacity((unpadded_bpr * self.height) as usize);
+            for row in 0..self.height as usize {
+                let start = row * padded_bpr as usize;
+                rgba.extend_from_slice(&mapped[start..start + unpadded_bpr as usize]);
+            }
+            drop(mapped);
+            readback.unmap();
+            self.account_release(byte_len);
+            rgba
+        } else {
+            Vec::new()
+        };
+        Ok((rgba, stats.0, stats.1, cpu_submit_ms, fence_completion_ms, input_latency_ms))
     }
 
     pub fn render_headless_rgba(
@@ -775,7 +1064,7 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("HeadlessReadbackEncoder"),
             });
-        let (dc, tris) = self.record_frame(&mut encoder, &view, packet, hud);
+        let (dc, tris) = self.record_frame(&mut encoder, &view, packet, hud, None);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,

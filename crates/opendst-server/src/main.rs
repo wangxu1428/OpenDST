@@ -4,12 +4,36 @@
 //! or mandatory Steam DST installation. Passing `--dst-dir` additionally verifies
 //! read-only VFS asset mounting.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use clap::Parser;
-use opendst_sim::{ShardManager, ShardTickReport, ThreadBudget};
+use clap::{Parser, ValueEnum};
+use opendst_net::{
+    decode_packet, encode_packet, AoiConfig, AoiDeltaFrame, AoiSelfState, BoundedOutboundQueue,
+    ClientCommandPacket, ClientReconnect, ClientSessionState, ClientTransport, ClientAoiTracker,
+    ClientHello, DeliveryMode, EntityNetSnapshot, InputValidator, LinkImpairmentConfig,
+    NetCommandKind, PacketKind, PeerId, QuantizedEntityNetState, ServerReconnectAck,
+    ServerTransport, ServerWelcome, SessionToken, SimulatedNetworkHub, TransportEvent,
+    UdpClientTransport, UdpServerTransport,
+};
+use opendst_persistence::{
+    capture_snapshot, combined_snapshot_digest, encode_snapshot, load_multi_shard_verified,
+    migrate_v1_to_v2, restore_snapshot, rollback_v2_to_v1_metadata, verify_and_recover_dir,
+    write_multi_shard_atomic, BoundedSnapshotWriter, MultiShardSnapshot,
+    LEGACY_PERSISTENCE_SCHEMA_VERSION, PERSISTENCE_SCHEMA_VERSION,
+};
+use opendst_sim::{
+    build_thread_pool, compute_world_digest, ShardManager, ShardTickReport, SimEngine,
+    SimCommand, ThreadBudget, TickOutcome,
+};
 use opendst_vfs::{DstInstallation, VirtualFs};
-use opendst_world::{NativeComponentKind, NativeComponentMask, ShardKind, WorldConfig, WorldId};
+use opendst_world::{
+    EntityId, NativeComponentKind, NativeComponentMask, ShardKind, WorldConfig, WorldId,
+    WorldState,
+};
+use rayon::prelude::*;
 use serde::Serialize;
 
 #[derive(Debug, Parser)]
@@ -31,6 +55,100 @@ struct Cli {
     /// Optional Steam DST install directory to verify read-only VFS asset mounting.
     #[arg(long, alias = "dst-root")]
     dst_dir: Option<PathBuf>,
+    /// Run the deterministic multi-world soak for this many simulation ticks.
+    #[arg(long)]
+    soak_ticks: Option<u64>,
+    /// Number of worlds to create for a new soak (ignored when resuming).
+    #[arg(long, default_value_t = 2)]
+    worlds: usize,
+    /// Seed used to initialize new soak worlds and the simulated network.
+    #[arg(long, default_value_t = 1337)]
+    seed: u64,
+    /// Directory for periodic multi-shard snapshots.
+    #[arg(long)]
+    snapshot_dir: Option<PathBuf>,
+    /// Write the final multi-shard snapshot to this path.
+    #[arg(long)]
+    snapshot_out: Option<PathBuf>,
+    /// Restore a verified multi-shard snapshot before running the soak.
+    #[arg(long)]
+    resume_from: Option<PathBuf>,
+    /// Corrupt a generated recovery fixture, then verify recovery in snapshot-dir.
+    #[arg(long)]
+    verify_corrupt_recovery: bool,
+    /// Run the transport, protocol, validation, AOI, queue, and reconnect verification.
+    #[arg(long)]
+    net_verify: bool,
+    /// Network transport mode used by --net-verify.
+    #[arg(long, value_enum, default_value_t = NetMode::Host)]
+    mode: NetMode,
+    /// Verification workload size.
+    #[arg(long, value_enum, default_value_t = Profile::Clean)]
+    profile: Profile,
+    /// Emit JSON for the extended verification reports.
+    #[arg(long)]
+    json: bool,
+    /// Verify persistence schema v1->v2 migration and v2->v1 rollback parity.
+    #[arg(long)]
+    verify_schema_migration: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum NetMode {
+    #[value(name = "host_play_loopback")]
+    Host,
+    #[value(name = "dedicated_server")]
+    Dedicated,
+}
+
+impl NetMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host_play_loopback",
+            Self::Dedicated => "dedicated_server",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Profile {
+    #[value(name = "clean")]
+    Clean,
+    #[value(name = "lossy_jitter")]
+    LossyJitter,
+    #[value(name = "slow_client_backpressure")]
+    SlowClientBackpressure,
+    #[value(name = "disconnect_reconnect")]
+    DisconnectReconnect,
+    #[value(name = "concurrent_conflict")]
+    ConcurrentConflict,
+}
+
+impl Profile {
+    fn command_count(self) -> usize {
+        match self {
+            Self::Clean | Self::LossyJitter | Self::DisconnectReconnect => 8,
+            Self::SlowClientBackpressure => 24,
+            Self::ConcurrentConflict => 2,
+        }
+    }
+
+    fn entity_count(self) -> usize {
+        match self {
+            Self::Clean | Self::LossyJitter | Self::DisconnectReconnect => 16,
+            Self::SlowClientBackpressure | Self::ConcurrentConflict => 64,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::LossyJitter => "lossy_jitter",
+            Self::SlowClientBackpressure => "slow_client_backpressure",
+            Self::DisconnectReconnect => "disconnect_reconnect",
+            Self::ConcurrentConflict => "concurrent_conflict",
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -62,6 +180,89 @@ struct BootReport {
     persistence_schema_version: u32,
     vfs: Option<VfsMountSummary>,
     shards: Vec<ShardBootReport>,
+}
+
+#[derive(Serialize)]
+struct SoakShardMetric {
+    id: String,
+    digest: String,
+}
+
+#[derive(Serialize)]
+struct SleepWakeMetrics {
+    expected_timers: usize,
+    expired_timers: usize,
+    missed_expiries: usize,
+}
+
+#[derive(Serialize)]
+struct MultiWorldMetrics {
+    worlds: usize,
+    slowest_world_id: String,
+    slowest_world_timeout_ms: f64,
+    deadline_miss_rate_pct: f64,
+}
+
+#[derive(Serialize)]
+struct SoakReport {
+    ticks_executed: u64,
+    world_digest: String,
+    shards: Vec<SoakShardMetric>,
+    deadline_miss_rate_pct: f64,
+    sleep_wake: SleepWakeMetrics,
+    multi_world: MultiWorldMetrics,
+}
+
+#[derive(Serialize)]
+struct NetClientMetric {
+    id: String,
+    world_digest: String,
+    rx_kbps: f64,
+    tx_kbps: f64,
+}
+
+#[derive(Serialize)]
+struct TickLatencyMetrics {
+    p50: f64,
+    p95: f64,
+    p99: f64,
+    max: f64,
+}
+
+#[derive(Serialize)]
+struct NetVerifyReport {
+    mode: &'static str,
+    profile: &'static str,
+    server_digest: String,
+    authoritative_world_digest: String,
+    clients: Vec<NetClientMetric>,
+    duplicate_commits: usize,
+    conflict_winners: usize,
+    bounded_queue: bool,
+    slow_client_queue_peak: usize,
+    reconnect_converged: bool,
+    tick_latency_us: TickLatencyMetrics,
+}
+
+#[derive(Serialize)]
+struct RecoveryReportOutput {
+    corrupted_rejected: bool,
+    last_good_preserved: bool,
+    pre_corrupt_digest: String,
+    recovered_digest: String,
+}
+
+#[derive(Serialize)]
+struct SchemaMigrationReport {
+    schema_from: String,
+    schema_to: String,
+    migration_ok: bool,
+    rollback_ok: bool,
+    pre_migration_digest: String,
+    migrated_v2_digest: String,
+    post_rollback_digest: String,
+    v1_encoded_bytes: usize,
+    v2_encoded_bytes: usize,
 }
 
 fn seed_shard(manager: &mut ShardManager, id: WorldId, count: usize, speed_scale: f32) {
@@ -166,9 +367,1330 @@ fn run_boot(cli: &Cli) -> Result<BootReport, String> {
     })
 }
 
+fn make_soak_worlds(cli: &Cli) -> Result<Vec<WorldState>, String> {
+    if cli.worlds == 0 {
+        return Err("--worlds must be at least 1".into());
+    }
+    let transform = NativeComponentMask::from_kind(NativeComponentKind::Transform);
+    let mut worlds = Vec::with_capacity(cli.worlds);
+    for index in 0..cli.worlds {
+        let kind = if index == 0 { ShardKind::Master } else { ShardKind::Caves };
+        let world_id = WorldId(index as u32);
+        let name = match index {
+            0 => "master".to_owned(),
+            1 => "caves".to_owned(),
+            _ => format!("shard_{index}"),
+        };
+        let config = WorldConfig {
+            shard_kind: kind,
+            name,
+            seed: cli.seed.wrapping_add(index as u64),
+        };
+        let mut world = WorldState::with_capacity(world_id, config, 256);
+        let offset = (cli.seed & 0xFFFF) as f32 / 65_535.0;
+        for timer_index in 0..100usize {
+            let x = (timer_index % 256) as f32 - 128.0 + offset;
+            let z = ((timer_index / 256) % 256) as f32 - 128.0;
+            let entity = world.spawn_entity_full(
+                "soak_timer",
+                x,
+                z,
+                0.0,
+                0.0,
+                transform,
+                false,
+                100.0,
+                0,
+            );
+            let wake_tick = 1 + (timer_index as u64 * 99_999 / 99);
+            world.set_sleeping(entity, true, wake_tick);
+        }
+        for index in 0..56usize {
+            let (prefab, dynamic, charges) = match index % 3 {
+                0 => ("rabbit", true, 0),
+                1 => ("evergreen", false, 0),
+                _ => ("berrybush", false, 10),
+            };
+            world.spawn_entity_full(
+                prefab,
+                (index % 16) as f32 - 8.0,
+                (index / 16) as f32 - 2.0,
+                if dynamic { 0.5 } else { 0.0 },
+                0.0,
+                transform,
+                dynamic,
+                100.0,
+                charges,
+            );
+        }
+        worlds.push(world);
+    }
+    Ok(worlds)
+}
+
+fn capture_multi_snapshot(worlds: &[WorldState]) -> MultiShardSnapshot {
+    MultiShardSnapshot {
+        schema_version: PERSISTENCE_SCHEMA_VERSION,
+        shards: worlds.iter().map(capture_snapshot).collect(),
+    }
+}
+
+fn enqueue_boundary_snapshots(
+    writer: &BoundedSnapshotWriter,
+    base_dir: &Path,
+    tick_label: &str,
+    worlds: &[WorldState],
+) -> Result<usize, String> {
+    let mut enqueued = 0;
+    for world in worlds {
+        let path = base_dir
+            .join(tick_label)
+            .join(format!("shard_{}.odss", world.world_id().0));
+        writer
+            .enqueue(path, capture_snapshot(world))
+            .map_err(|error| format!("failed to enqueue snapshot for world {}: {error}", world.world_id().0))?;
+        enqueued += 1;
+    }
+    Ok(enqueued)
+}
+
+fn run_soak<F>(
+    cli: &Cli,
+    requested_ticks: u64,
+    pool: &rayon::ThreadPool,
+    step_world: &F,
+) -> Result<SoakReport, String>
+where
+    F: Fn(&mut WorldState) -> TickOutcome + Sync,
+{
+    let mut worlds = if let Some(path) = &cli.resume_from {
+        let snapshot = load_multi_shard_verified(path)
+            .map_err(|error| format!("failed to load verified cluster {}: {error}", path.display()))?;
+        snapshot
+            .shards
+            .iter()
+            .map(restore_snapshot)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("failed to restore cluster worlds: {error}"))?
+    } else {
+        make_soak_worlds(cli)?
+    };
+    if worlds.is_empty() {
+        return Err("soak requires at least one world".into());
+    }
+
+    let split_at = requested_ticks / 2;
+    let should_check_split = requested_ticks > 1
+        && (cli.snapshot_dir.is_some() || cli.snapshot_out.is_some() || cli.resume_from.is_some());
+    let mut split_snapshot = None;
+    let snapshot_writer = if cli.snapshot_dir.is_some() || cli.snapshot_out.is_some() {
+        let checkpoint_boundaries = 8usize;
+        Some(BoundedSnapshotWriter::new(
+            worlds.len().saturating_mul(checkpoint_boundaries).max(1),
+        ))
+    } else {
+        None
+    };
+    let mut measured_steps = 0usize;
+    let mut deadline_misses = 0usize;
+    let mut world_total_us = vec![0u128; worlds.len()];
+    let mut world_max_us = vec![0u128; worlds.len()];
+    let _start = Instant::now();
+    let interval = requested_ticks.div_ceil(8).max(1);
+    for completed in 1..=requested_ticks {
+        let measured = pool.install(|| {
+            worlds
+                .par_iter_mut()
+                .enumerate()
+                .map(|(index, world)| {
+                    let started = Instant::now();
+                    let outcome = step_world(world);
+                    (index, outcome, started.elapsed().as_micros())
+                })
+                .collect::<Vec<_>>()
+        });
+        for (index, outcome, elapsed_us) in measured {
+            measured_steps += 1;
+            if elapsed_us > 33_333 {
+                deadline_misses += 1;
+            }
+            world_total_us[index] = world_total_us[index].saturating_add(elapsed_us);
+            world_max_us[index] = world_max_us[index].max(elapsed_us);
+            if outcome.digest.to_hex().is_empty() {
+                return Err("simulation produced an empty digest".into());
+            }
+        }
+        if should_check_split && completed == split_at {
+            split_snapshot = Some(capture_multi_snapshot(&worlds));
+        }
+        if let (Some(writer), Some(dir)) = (&snapshot_writer, &cli.snapshot_dir) {
+            if completed < requested_ticks && completed % interval == 0 {
+                let _ = enqueue_boundary_snapshots(
+                    writer,
+                    dir,
+                    &format!("periodic_{completed:012}"),
+                    &worlds,
+                )?;
+            }
+        }
+    }
+
+    if let Some(checkpoint) = split_snapshot.as_ref() {
+        let mut resumed = checkpoint
+            .shards
+            .iter()
+            .map(restore_snapshot)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("failed to restore split checkpoint: {error}"))?;
+        for _ in split_at..requested_ticks {
+            pool.install(|| {
+                resumed.par_iter_mut().for_each(|world| {
+                    step_world(world);
+                });
+            });
+        }
+        let split_matches = resumed.iter().zip(&worlds).all(|(left, right)| {
+            compute_world_digest(left) == compute_world_digest(right)
+        });
+        if !split_matches {
+            return Err("split snapshot resume diverged from uninterrupted simulation".into());
+        }
+    }
+
+    let final_snapshot = capture_multi_snapshot(&worlds);
+    if let Some(writer) = &snapshot_writer {
+        if let Some(dir) = &cli.snapshot_dir {
+            let _ = enqueue_boundary_snapshots(
+                writer,
+                dir,
+                "periodic_final",
+                &worlds,
+            )?;
+        } else if let Some(path) = &cli.snapshot_out {
+            let _ = enqueue_boundary_snapshots(
+                writer,
+                path,
+                "periodic_final",
+                &worlds,
+            )?;
+        }
+        writer
+            .flush_all()
+            .map_err(|error| format!("failed to flush background snapshots: {error}"))?;
+    }
+
+    if let Some(dir) = cli.snapshot_dir.as_ref().filter(|_| !cli.verify_corrupt_recovery) {
+        write_multi_shard_atomic(dir, &final_snapshot)
+            .map_err(|error| format!("failed to commit final snapshot directory {}: {error}", dir.display()))?;
+    }
+    if let Some(path) = &cli.snapshot_out {
+        if cli.snapshot_dir.as_ref() != Some(path) {
+            write_multi_shard_atomic(path, &final_snapshot)
+                .map_err(|error| format!("failed to write final snapshot {}: {error}", path.display()))?;
+        }
+    }
+
+    if cli.verify_corrupt_recovery {
+        let dir = cli
+            .snapshot_dir
+            .as_deref()
+            .ok_or_else(|| "--verify-corrupt-recovery requires --snapshot-dir".to_owned())?;
+        let report = verify_and_recover_dir(dir)
+            .map_err(|error| format!("snapshot recovery verification failed in {}: {error}", dir.display()))?;
+        if !report.corrupted_rejected || !report.last_good_preserved {
+            return Err(format!(
+                "snapshot recovery failed: corrupted_rejected={}, last_good_preserved={}",
+                report.corrupted_rejected, report.last_good_preserved
+            ));
+        }
+        eprintln!(
+            "recovery verified: pre_corrupt_digest={} recovered_digest={} corrupted_rejected={} last_good_preserved={}",
+            report.pre_corrupt_digest,
+            report.recovered_digest,
+            report.corrupted_rejected,
+            report.last_good_preserved,
+        );
+    }
+
+    let mut expected_timers = 0usize;
+    let mut expired_timers = 0usize;
+    let mut missed_expiries = 0usize;
+    for world in &worlds {
+        for slot in 0..world.slot_count() {
+            if world.alive[slot] == 0 || world.prefab_name(world.prefab_ids[slot]) != Some("soak_timer") {
+                continue;
+            }
+            let wake_tick = 1 + (slot as u64 * 99_999 / 99);
+            if wake_tick <= world.tick() {
+                expected_timers += 1;
+                if world.sleeping[slot] == 0 {
+                    expired_timers += 1;
+                } else {
+                    missed_expiries += 1;
+                }
+            }
+        }
+    }
+
+    let deadline_miss_rate_pct = if measured_steps == 0 {
+        0.0
+    } else {
+        deadline_misses as f64 * 100.0 / measured_steps as f64
+    };
+    let slowest_index = world_total_us
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, elapsed)| **elapsed)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let shards = worlds
+        .iter()
+        .map(|world| SoakShardMetric {
+            id: world.config().name.clone(),
+            digest: compute_world_digest(world).to_hex(),
+        })
+        .collect();
+
+    Ok(SoakReport {
+        ticks_executed: requested_ticks,
+        world_digest: combined_snapshot_digest(&final_snapshot).to_hex(),
+        shards,
+        deadline_miss_rate_pct,
+        sleep_wake: SleepWakeMetrics {
+            expected_timers,
+            expired_timers,
+            missed_expiries,
+        },
+        multi_world: MultiWorldMetrics {
+            worlds: worlds.len(),
+            slowest_world_id: worlds[slowest_index].config().name.clone(),
+            slowest_world_timeout_ms: world_max_us[slowest_index] as f64 / 1_000.0,
+            deadline_miss_rate_pct,
+        },
+    })
+}
+
+fn receive_server_message(
+    server: &mut dyn ServerTransport,
+    timeout: Duration,
+) -> Result<Option<(PeerId, Vec<u8>)>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        for event in server.poll_events().map_err(|error| error.to_string())? {
+            if let TransportEvent::Message { peer, payload } = event {
+                return Ok(Some((peer, payload)));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn receive_client_message(
+    client: &mut dyn ClientTransport,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        for event in client.poll_events().map_err(|error| error.to_string())? {
+            if let TransportEvent::Message { payload, .. } = event {
+                return Ok(Some(payload));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn decode_expected_packet(bytes: &[u8], expected: PacketKind) -> Result<(u32, Vec<u8>), String> {
+    let (header, payload) = decode_packet(bytes).map_err(|error| error.to_string())?;
+    if header.kind != expected {
+        return Err(format!("expected {expected:?} packet, received {:?}", header.kind));
+    }
+    Ok((header.tick, payload.to_vec()))
+}
+
+fn send_client_until_server(
+    server: &mut dyn ServerTransport,
+    client: &mut dyn ClientTransport,
+    packet: &[u8],
+    expected: PacketKind,
+    tx_bytes: &mut u64,
+) -> Result<(PeerId, u32, Vec<u8>), String> {
+    for _ in 0..8 {
+        client
+            .send(DeliveryMode::ReliableOrdered, packet)
+            .map_err(|error| error.to_string())?;
+        *tx_bytes = tx_bytes.saturating_add(packet.len() as u64);
+        if let Some((peer, incoming)) =
+            receive_server_message(server, Duration::from_millis(80))?
+        {
+            let (tick, body) = decode_expected_packet(&incoming, expected)?;
+            return Ok((peer, tick, body));
+        }
+    }
+    Err(format!("client packet delivery timed out for {expected:?}"))
+}
+
+fn queue_and_send_server_packet(
+    server: &mut dyn ServerTransport,
+    client: &mut dyn ClientTransport,
+    run: &mut NetClientRun,
+    peer: PeerId,
+    packet: &[u8],
+    mode: DeliveryMode,
+    expected: PacketKind,
+    tick: u32,
+) -> Result<Vec<u8>, String> {
+    match mode {
+        DeliveryMode::ReliableOrdered => run
+            .queue
+            .enqueue_reliable(packet.to_vec(), tick)
+            .map_err(|error| format!("server reliable queue rejected {} bytes", error.payload.len()))?,
+        DeliveryMode::Unreliable => run.queue.enqueue_snapshot(packet.to_vec()),
+    }
+    run.queue_peak = run.queue_peak.max(run.queue.queue_depth());
+    send_prequeued_server_packet(server, client, run, peer, packet, mode, expected)
+}
+
+fn send_prequeued_server_packet(
+    server: &mut dyn ServerTransport,
+    client: &mut dyn ClientTransport,
+    run: &mut NetClientRun,
+    peer: PeerId,
+    packet: &[u8],
+    mode: DeliveryMode,
+    expected: PacketKind,
+) -> Result<Vec<u8>, String> {
+    for attempt in 0..8 {
+        if attempt == 0 {
+            run.queue
+                .flush_next(server, peer)
+                .map_err(|error| error.to_string())?;
+        } else {
+            server
+                .send(peer, mode, packet)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(incoming) = receive_client_message(client, Duration::from_millis(80))? {
+            if let Ok((_, body)) = decode_expected_packet(&incoming, expected) {
+                run.rx_bytes = run.rx_bytes.saturating_add(incoming.len() as u64);
+                return Ok(body);
+            }
+        }
+    }
+    Err(format!("server packet delivery timed out for {expected:?}"))
+}
+
+struct NetClientRun {
+    id: usize,
+    peer: PeerId,
+    session: ClientSessionState,
+    validator: InputValidator,
+    queue: BoundedOutboundQueue,
+    tracker: ClientAoiTracker,
+    client_replica: BTreeMap<u32, QuantizedEntityNetState>,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    queue_peak: usize,
+    duplicate_rejected: usize,
+    duplicate_commits: usize,
+    conflict_command: Option<SimCommand>,
+}
+
+fn compute_aoi_replica_digest(entities: &BTreeMap<u32, QuantizedEntityNetState>) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mix = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h1 ^= u64::from(b);
+            *h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            *h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b);
+        }
+    };
+    mix(&mut h1, &mut h2, &(entities.len() as u64).to_le_bytes());
+    for (&id, st) in entities {
+        mix(&mut h1, &mut h2, &id.to_le_bytes());
+        mix(&mut h1, &mut h2, &st.entity_id.to_le_bytes());
+        mix(&mut h1, &mut h2, &st.x_q16.to_le_bytes());
+        mix(&mut h1, &mut h2, &st.z_q16.to_le_bytes());
+        mix(&mut h1, &mut h2, &st.prefab_id.to_le_bytes());
+        mix(&mut h1, &mut h2, &[st.sg_and_facing, st.hp_pct]);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn compute_authoritative_aoi_digest(world: &WorldState) -> String {
+    let radius_sq = AoiConfig::default().radius * AoiConfig::default().radius;
+    let mut map = BTreeMap::new();
+    for cand in candidates_from_world(world) {
+        let q = QuantizedEntityNetState::from(cand);
+        let dx = q.x_q16 as f32 / 16.0;
+        let dz = q.z_q16 as f32 / 16.0;
+        if dx * dx + dz * dz <= radius_sq {
+            map.insert(q.entity_id, q);
+        }
+    }
+    compute_aoi_replica_digest(&map)
+}
+
+fn setup_net_client(
+    server: &mut dyn ServerTransport,
+    client: &mut dyn ClientTransport,
+    client_index: usize,
+    profile: Profile,
+    seed: u64,
+    resource_id: EntityId,
+    actor_id: EntityId,
+) -> Result<NetClientRun, String> {
+    let mut tx_bytes = 0u64;
+    let hello = ClientHello {
+        name: format!("client-{client_index}"),
+    };
+    let hello_packet = encode_packet(PacketKind::ClientHello, 1, 0, &hello.encode())
+        .map_err(|error| error.to_string())?;
+    let (peer, _, hello_body) = send_client_until_server(
+        server,
+        client,
+        &hello_packet,
+        PacketKind::ClientHello,
+        &mut tx_bytes,
+    )?;
+    ClientHello::decode(&hello_body).map_err(|error| error.to_string())?;
+
+    let welcome = ServerWelcome {
+        client_id: client_index as u32 + 1,
+        player_slot: client_index as u32,
+        world_seed: seed,
+        world_w: 256,
+        world_h: 256,
+    };
+    let welcome_packet = encode_packet(PacketKind::ServerWelcome, 1, 0, &welcome.encode())
+        .map_err(|error| error.to_string())?;
+    let mut run = NetClientRun {
+        id: client_index,
+        peer,
+        session: ClientSessionState::new(
+            SessionToken(seed ^ 0x4e45_545f_5345_5353 ^ client_index as u64),
+            welcome.player_slot,
+            welcome.client_id,
+            16,
+        ),
+        validator: InputValidator::new(16),
+        queue: BoundedOutboundQueue::new(8, 8, 3),
+        tracker: ClientAoiTracker::new(AoiConfig::default()),
+        client_replica: BTreeMap::new(),
+        tx_bytes,
+        rx_bytes: 0,
+        queue_peak: 0,
+        duplicate_rejected: 0,
+        duplicate_commits: 0,
+        conflict_command: None,
+    };
+    let welcome_body = queue_and_send_server_packet(
+        server,
+        client,
+        &mut run,
+        peer,
+        &welcome_packet,
+        DeliveryMode::ReliableOrdered,
+        PacketKind::ServerWelcome,
+        0,
+    )?;
+    let decoded_welcome = ServerWelcome::decode(&welcome_body).map_err(|error| error.to_string())?;
+    if decoded_welcome.client_id != client_index as u32 + 1 {
+        return Err("welcome packet returned an unexpected client ID".into());
+    }
+
+    let command_count = profile.command_count();
+    let mut last_command = None;
+    for sequence in 0..command_count {
+        let client_tick = if profile == Profile::ConcurrentConflict {
+            1
+        } else {
+            sequence as u32 + 1
+        };
+        let kind = if profile == Profile::ConcurrentConflict {
+            NetCommandKind::HarvestResource {
+                target_raw: resource_id.to_raw(),
+                amount: 1,
+            }
+        } else {
+            NetCommandKind::ChatPing {
+                code: (client_index * 100 + sequence) as u16,
+            }
+        };
+        let command = ClientCommandPacket {
+            client_seq: sequence as u32,
+            client_tick,
+            kind,
+        };
+        let packet = encode_packet(
+            PacketKind::ClientCommand,
+            sequence as u16,
+            command.client_tick,
+            &command.encode(),
+        )
+        .map_err(|error| error.to_string())?;
+        let (command_peer, tick, body) = send_client_until_server(
+            server,
+            client,
+            &packet,
+            PacketKind::ClientCommand,
+            &mut run.tx_bytes,
+        )?;
+        run.queue.record_received(packet.len());
+        if command_peer != run.peer {
+            return Err("command arrived from an unexpected client peer".into());
+        }
+        let decoded = ClientCommandPacket::decode(&body).map_err(|error| error.to_string())?;
+        let validator_result = run.validator.validate(decoded.clone(), tick);
+        let session_result = run.session.validate_command(decoded.clone(), tick);
+        if validator_result.is_err() || session_result.is_err() {
+            return Err("generated valid command was rejected by production validation".into());
+        }
+        if let NetCommandKind::HarvestResource { target_raw, amount } = decoded.kind {
+            run.conflict_command = Some(SimCommand::ConsumeResource {
+                entity: EntityId::from_raw(target_raw),
+                amount,
+                actor: actor_id,
+            });
+        }
+        last_command = Some(decoded);
+    }
+
+    if let Some(command) = last_command {
+        let replay = encode_packet(
+            PacketKind::ClientCommand,
+            command.client_seq as u16,
+            command.client_tick,
+            &command.encode(),
+        )
+        .map_err(|error| error.to_string())?;
+        let (replay_peer, tick, body) = send_client_until_server(
+            server,
+            client,
+            &replay,
+            PacketKind::ClientCommand,
+            &mut run.tx_bytes,
+        )?;
+        let replay = ClientCommandPacket::decode(&body).map_err(|error| error.to_string())?;
+        let rejected = run.validator.validate(replay.clone(), tick).is_err()
+            && run.session.validate_command(replay, tick).is_err();
+        if replay_peer != run.peer || !rejected {
+            run.duplicate_commits += 1;
+            return Err("duplicate command was not rejected for its original client".into());
+        }
+        run.duplicate_rejected += 1;
+    }
+    Ok(run)
+}
+
+fn candidates_from_world(world: &WorldState) -> Vec<EntityNetSnapshot> {
+    (0..world.slot_count())
+        .filter_map(|slot| {
+            if world.alive[slot] == 0 {
+                return None;
+            }
+            let id = world.entity_id_at(slot)?;
+            let (x_q16, z_q16) =
+                opendst_net::QuantizedEntityNetState::from_world_pos(world.pos_x[slot], world.pos_z[slot]);
+            Some(EntityNetSnapshot {
+                entity_id: id.index(),
+                x_q16,
+                z_q16,
+                prefab_id: world.prefab_ids[slot].min(u16::MAX as u32) as u16,
+                sg_and_facing: 0,
+                hp_pct: world.health[slot].clamp(0.0, 100.0) as u8,
+            })
+        })
+        .collect()
+}
+
+fn send_aoi_update(
+    server: &mut dyn ServerTransport,
+    client: &mut dyn ClientTransport,
+    run: &mut NetClientRun,
+    world: &WorldState,
+    tick: u32,
+    profile: Profile,
+) -> Result<(), String> {
+    if run.queue.take_baseline_invalidated() {
+        run.tracker.invalidate_baseline();
+    }
+    let candidates = candidates_from_world(world);
+    let frames = run.tracker.build_delta_chunks(
+        tick,
+        run.validator.sequence_watermark().unwrap_or(0),
+        0.0,
+        0.0,
+        AoiSelfState {
+            x_q16: 0,
+            z_q16: 0,
+            hp_pct: 100,
+            hunger_pct: 100,
+            sanity_pct: 100,
+            temp_c_i8: 20,
+        },
+        &candidates,
+    );
+    let frames = frames
+        .into_iter()
+        .flat_map(|frame| {
+            let body = frame.encode();
+            let packet = encode_packet(
+                PacketKind::AoiEntityDelta,
+                frame.chunk_index as u16,
+                frame.server_tick,
+                &body,
+            )
+            .expect("AOI frame fits protocol MTU");
+            std::iter::once((frame, packet))
+        })
+        .collect::<Vec<_>>();
+
+    for (frame, packet) in frames {
+        let burst = if profile == Profile::SlowClientBackpressure && run.id == 3 && tick == 120 {
+            24
+        } else {
+            1
+        };
+        let mut queued = Vec::with_capacity(burst);
+        for index in 0..burst {
+            let outgoing = if burst == 1 {
+                packet.clone()
+            } else {
+                encode_packet(
+                    PacketKind::AoiEntityDelta,
+                    tick.wrapping_add(index as u32) as u16,
+                    tick,
+                    &frame.encode(),
+                )
+                .map_err(|error| error.to_string())?
+            };
+            run.queue.enqueue_snapshot(outgoing.clone());
+            run.queue_peak = run.queue_peak.max(run.queue.queue_depth());
+            queued.push(outgoing);
+        }
+        let keep_from = queued.len().saturating_sub(run.queue.max_snapshot_depth());
+        for outgoing in queued.into_iter().skip(keep_from) {
+            let body = send_prequeued_server_packet(
+                server,
+                client,
+                run,
+                run.peer,
+                &outgoing,
+                DeliveryMode::Unreliable,
+                PacketKind::AoiEntityDelta,
+            )?;
+            let received = AoiDeltaFrame::decode(&body).map_err(|error| error.to_string())?;
+            if received.is_full_resync && received.chunk_index == 0 {
+                run.client_replica.clear();
+            }
+            for entity in &received.upserts {
+                run.client_replica.insert(entity.entity_id, *entity);
+            }
+            for removed_id in &received.removes {
+                run.client_replica.remove(removed_id);
+            }
+            run.tracker.acknowledge_chunk(tick, received.chunk_index);
+        }
+    }
+    Ok(())
+}
+
+fn reconnect_client(
+    server: &mut dyn ServerTransport,
+    client: &mut dyn ClientTransport,
+    run: &mut NetClientRun,
+    current_tick: u32,
+) -> Result<bool, String> {
+    let request = ClientReconnect {
+        session_token: run.session.session_token.0,
+        last_received_tick: current_tick,
+    };
+    let packet = encode_packet(
+        PacketKind::ClientReconnect,
+        0,
+        current_tick,
+        &request.encode(),
+    )
+    .map_err(|error| error.to_string())?;
+    let (peer, _, body) = send_client_until_server(
+        server,
+        client,
+        &packet,
+        PacketKind::ClientReconnect,
+        &mut run.tx_bytes,
+    )?;
+    run.queue.record_received(packet.len());
+    let request = ClientReconnect::decode(&body).map_err(|error| error.to_string())?;
+    let ack = run
+        .session
+        .reconnect(request, current_tick, current_tick.saturating_sub(1));
+    let ack_packet = encode_packet(
+        PacketKind::ServerReconnectAck,
+        0,
+        current_tick,
+        &ack.encode(),
+    )
+    .map_err(|error| error.to_string())?;
+    let body = queue_and_send_server_packet(
+        server,
+        client,
+        run,
+        peer,
+        &ack_packet,
+        DeliveryMode::ReliableOrdered,
+        PacketKind::ServerReconnectAck,
+        current_tick,
+    )?;
+    let decoded = ServerReconnectAck::decode(&body).map_err(|error| error.to_string())?;
+    run.peer = peer;
+    Ok(decoded.accepted
+        && decoded.session_token == run.session.session_token.0
+        && decoded.resume_tick == current_tick)
+}
+
+struct NetScenario {
+    world: WorldState,
+    runs: Vec<NetClientRun>,
+    server_digest: String,
+    tick_latencies_us: Vec<f64>,
+    conflict_winners: usize,
+    reconnect_converged: bool,
+}
+
+fn net_world(seed: u64, profile: Profile) -> (WorldState, Vec<EntityId>, EntityId) {
+    let mut world = WorldState::new(
+        WorldId(0),
+        WorldConfig {
+            shard_kind: ShardKind::Master,
+            name: "net-server".into(),
+            seed,
+        },
+    );
+    let transform = NativeComponentMask::from_kind(NativeComponentKind::Transform);
+    let mut actors = Vec::with_capacity(4);
+    for index in 0..4 {
+        actors.push(world.spawn_entity_full(
+            "wilson",
+            index as f32 - 1.5,
+            -2.0,
+            0.15,
+            0.0,
+            transform,
+            true,
+            100.0,
+            0,
+        ));
+    }
+    let resource = world.spawn_entity_full(
+        "berrybush",
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        transform,
+        false,
+        100.0,
+        1,
+    );
+    let wanted = profile.entity_count().max(5);
+    while world.alive_count() < wanted {
+        let index = world.alive_count();
+        let dynamic = index % 3 == 0;
+        world.spawn_entity_full(
+            if dynamic { "rabbit" } else { "evergreen" },
+            (index % 16) as f32 - 8.0,
+            (index / 16) as f32 - 4.0,
+            if dynamic { 0.2 } else { 0.0 },
+            0.0,
+            transform,
+            dynamic,
+            100.0,
+            0,
+        );
+    }
+    (world, actors, resource)
+}
+
+fn run_net_scenario<F, G>(
+    server: &mut dyn ServerTransport,
+    transports: &mut [Box<dyn ClientTransport>],
+    cli: &Cli,
+    step_world: &F,
+    step_with_commands: &G,
+) -> Result<NetScenario, String>
+where
+    F: Fn(&mut WorldState) -> TickOutcome + Sync,
+    G: Fn(&mut WorldState, &[SimCommand]) -> TickOutcome + Sync,
+{
+    if transports.len() != 4 {
+        return Err(format!("network verification requires 4 clients, got {}", transports.len()));
+    }
+    let (mut world, actors, resource) = net_world(cli.seed, cli.profile);
+    let mut runs = Vec::with_capacity(transports.len());
+    for index in 0..transports.len() {
+        runs.push(setup_net_client(
+            server,
+            &mut *transports[index],
+            index,
+            cli.profile,
+            cli.seed,
+            resource,
+            actors[index],
+        )?);
+    }
+
+    let mut tick_latencies_us = Vec::with_capacity(120);
+    let mut conflict_winners = 0usize;
+    let mut server_digest = compute_world_digest(&world).to_hex();
+    for tick in 1..=120u32 {
+        let tick_start = Instant::now();
+        let outcome = if tick == 1 && cli.profile == Profile::ConcurrentConflict {
+            let commands: Vec<SimCommand> = runs
+                .iter_mut()
+                .filter_map(|run| run.conflict_command.take())
+                .collect();
+            let before = world.harvest_count.iter().map(|&count| count as usize).sum::<usize>();
+            let outcome = step_with_commands(&mut world, &commands);
+            let after = world.harvest_count.iter().map(|&count| count as usize).sum::<usize>();
+            conflict_winners = after.saturating_sub(before);
+            outcome
+        } else {
+            step_world(&mut world)
+        };
+        tick_latencies_us.push(tick_start.elapsed().as_micros().min(u64::MAX as u128) as f64);
+        server_digest = outcome.digest.to_hex();
+        for index in 0..runs.len() {
+            send_aoi_update(
+                server,
+                &mut *transports[index],
+                &mut runs[index],
+                &world,
+                outcome.tick as u32,
+                cli.profile,
+            )?;
+        }
+    }
+
+    if cli.profile == Profile::ConcurrentConflict && conflict_winners != 1 {
+        return Err(format!("concurrent conflict produced {conflict_winners} winners, expected one"));
+    }
+    if !runs.iter().all(|run| run.duplicate_rejected == 1) {
+        return Err("not every client replay was rejected by input validation".into());
+    }
+    Ok(NetScenario {
+        world,
+        runs,
+        server_digest,
+        tick_latencies_us,
+        conflict_winners,
+        reconnect_converged: false,
+    })
+}
+
+fn host_reconnect_all(
+    server: &mut SimulatedNetworkHub,
+    transports: &mut Vec<Box<dyn ClientTransport>>,
+    runs: &mut [NetClientRun],
+    world: &WorldState,
+    tick: u32,
+) -> Result<bool, String> {
+    for transport in transports.iter_mut() {
+        transport.disconnect().map_err(|error| error.to_string())?;
+    }
+    transports.clear();
+    for _ in 0..runs.len() {
+        let peer = server.connect_client();
+        transports.push(Box::new(server.client_transport(peer)));
+    }
+    let mut converged = true;
+    for (run, transport) in runs.iter_mut().zip(transports.iter_mut()) {
+        let ok = reconnect_client(server, &mut **transport, run, tick)?;
+        if ok {
+            run.tracker.invalidate_baseline();
+            run.client_replica.clear();
+            send_aoi_update(server, &mut **transport, run, world, tick, Profile::Clean)?;
+        }
+        converged &= ok;
+    }
+    Ok(converged)
+}
+
+fn percentile(sorted: &[f64], percentile: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let index = ((sorted.len() as f64 * percentile).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[index]
+}
+
+fn run_net_verify<F, G>(cli: &Cli, step_world: &F, step_with_commands: &G) -> Result<NetVerifyReport, String>
+where
+    F: Fn(&mut WorldState) -> TickOutcome + Sync,
+    G: Fn(&mut WorldState, &[SimCommand]) -> TickOutcome + Sync,
+{
+    let started = Instant::now();
+    let scenario = match cli.mode {
+        NetMode::Host => {
+            let impairment = if cli.profile == Profile::LossyJitter {
+                LinkImpairmentConfig {
+                    base_latency_ms: 2,
+                    jitter_ms: 4,
+                    packet_loss_pct: 3.0,
+                    seed: cli.seed,
+                    ..LinkImpairmentConfig::default()
+                }
+            } else {
+                LinkImpairmentConfig {
+                    seed: cli.seed,
+                    ..LinkImpairmentConfig::default()
+                }
+            };
+            let mut server = SimulatedNetworkHub::new(impairment);
+            let mut transports: Vec<Box<dyn ClientTransport>> = (0..4)
+                .map(|_| {
+                    let peer = server.connect_client();
+                    Box::new(server.client_transport(peer)) as Box<dyn ClientTransport>
+                })
+                .collect();
+            let mut scenario = run_net_scenario(
+                &mut server,
+                &mut transports,
+                cli,
+                step_world,
+                step_with_commands,
+            )?;
+            scenario.reconnect_converged = host_reconnect_all(
+                &mut server,
+                &mut transports,
+                &mut scenario.runs,
+                &scenario.world,
+                120,
+            )?;
+            scenario
+        }
+        NetMode::Dedicated => {
+            let mut server = UdpServerTransport::bind("127.0.0.1:0")
+                .map_err(|error| format!("failed to bind UDP server transport: {error}"))?;
+            let address = server.local_addr().map_err(|error| error.to_string())?;
+            let mut transports: Vec<Box<dyn ClientTransport>> = (0..4)
+                .map(|_| {
+                    UdpClientTransport::connect(address)
+                        .map(|client| Box::new(client) as Box<dyn ClientTransport>)
+                        .map_err(|error| format!("failed to connect UDP client: {error}"))
+                })
+                .collect::<Result<_, _>>()?;
+            let mut scenario = run_net_scenario(
+                &mut server,
+                &mut transports,
+                cli,
+                step_world,
+                step_with_commands,
+            )?;
+            for transport in transports.iter_mut() {
+                transport.disconnect().map_err(|error| error.to_string())?;
+            }
+            for run in &scenario.runs {
+                ServerTransport::disconnect(&mut server, run.peer)
+                    .map_err(|error| error.to_string())?;
+            }
+            transports.clear();
+            for _ in 0..scenario.runs.len() {
+                let client = UdpClientTransport::connect(address)
+                    .map_err(|error| format!("failed to reconnect UDP client: {error}"))?;
+                transports.push(Box::new(client));
+            }
+            let mut converged = true;
+            for (run, transport) in scenario.runs.iter_mut().zip(transports.iter_mut()) {
+                let ok = reconnect_client(&mut server, &mut **transport, run, 120)?;
+                if ok {
+                    run.tracker.invalidate_baseline();
+                    run.client_replica.clear();
+                    send_aoi_update(
+                        &mut server,
+                        &mut **transport,
+                        run,
+                        &scenario.world,
+                        120,
+                        Profile::Clean,
+                    )?;
+                }
+                converged &= ok;
+            }
+            scenario.reconnect_converged = converged;
+            scenario
+        }
+    };
+
+    if !scenario.reconnect_converged {
+        return Err("one or more client sessions did not converge after reconnect".into());
+    }
+    let elapsed_us = started.elapsed().as_micros().max(1).min(u64::MAX as u128) as u64;
+    let authoritative_aoi_digest = compute_authoritative_aoi_digest(&scenario.world);
+    let clients = scenario
+        .runs
+        .iter()
+        .map(|run| NetClientMetric {
+            id: format!("client-{}", run.id),
+            world_digest: compute_aoi_replica_digest(&run.client_replica),
+            rx_kbps: run.rx_bytes as f64 * 8_000.0 / elapsed_us as f64,
+            tx_kbps: run.tx_bytes as f64 * 8_000.0 / elapsed_us as f64,
+        })
+        .collect();
+    let duplicate_commits = scenario.runs.iter().map(|run| run.duplicate_commits).sum();
+    let slow_client_queue_peak = if cli.profile == Profile::SlowClientBackpressure {
+        scenario.runs.get(3).map_or(0, |run| run.queue_peak)
+    } else {
+        0
+    };
+    let bounded_queue = scenario.runs.iter().all(|run| {
+        run.queue.max_snapshot_depth() <= 8 && run.queue_peak <= run.queue.max_snapshot_depth()
+    });
+    let mut latencies = scenario.tick_latencies_us;
+    latencies.sort_by(f64::total_cmp);
+    Ok(NetVerifyReport {
+        mode: cli.mode.as_str(),
+        profile: cli.profile.as_str(),
+        server_digest: authoritative_aoi_digest,
+        authoritative_world_digest: scenario.server_digest,
+        clients,
+        duplicate_commits,
+        conflict_winners: scenario.conflict_winners,
+        bounded_queue,
+        slow_client_queue_peak,
+        reconnect_converged: scenario.reconnect_converged,
+        tick_latency_us: TickLatencyMetrics {
+            p50: percentile(&latencies, 0.50),
+            p95: percentile(&latencies, 0.95),
+            p99: percentile(&latencies, 0.99),
+            max: latencies.last().copied().unwrap_or(0.0),
+        },
+    })
+}
+
+fn run_verify_schema_migration(seed: u64) -> Result<SchemaMigrationReport, String> {
+    let (world, _, _) = net_world(seed, Profile::Clean);
+    let v2_initial = capture_snapshot(&world);
+    let v1_initial = rollback_v2_to_v1_metadata(&v2_initial)
+        .map_err(|e| format!("failed to synthesize v1 fixture: {e}"))?;
+    let v1_bytes = serde_json::to_vec(&v1_initial)
+        .map_err(|e| format!("failed to serialize v1 snapshot: {e}"))?;
+    if encode_snapshot(&v1_initial).is_ok() {
+        return Err("version guard failed: encode_snapshot accepted legacy v1 schema".into());
+    }
+    let pre_migration_digest = v1_initial.digest.to_hex();
+
+    let migrated_v2 = migrate_v1_to_v2(&v1_initial)
+        .map_err(|e| format!("failed to migrate v1->v2: {e}"))?;
+    let (_, v2_bytes) = encode_snapshot(&migrated_v2)
+        .map_err(|e| format!("failed to encode migrated v2 snapshot: {e}"))?;
+    let migrated_v2_digest = migrated_v2.digest.to_hex();
+
+    let rolled_back_v1 = rollback_v2_to_v1_metadata(&migrated_v2)
+        .map_err(|e| format!("failed to rollback v2->v1: {e}"))?;
+    let post_rollback_digest = rolled_back_v1.digest.to_hex();
+
+    let migration_ok = migrated_v2.schema_version == PERSISTENCE_SCHEMA_VERSION
+        && restore_snapshot(&migrated_v2).is_ok();
+    let rollback_ok = rolled_back_v1.schema_version == LEGACY_PERSISTENCE_SCHEMA_VERSION
+        && restore_snapshot(&rolled_back_v1).is_ok()
+        && post_rollback_digest == pre_migration_digest;
+
+    Ok(SchemaMigrationReport {
+        schema_from: format!("v{LEGACY_PERSISTENCE_SCHEMA_VERSION}"),
+        schema_to: format!("v{PERSISTENCE_SCHEMA_VERSION}"),
+        migration_ok,
+        rollback_ok,
+        pre_migration_digest,
+        migrated_v2_digest,
+        post_rollback_digest,
+        v1_encoded_bytes: v1_bytes.len(),
+        v2_encoded_bytes: v2_bytes.len(),
+    })
+}
+
+fn run_extended_soak(cli: &Cli) -> Result<SoakReport, String> {
+    let pool = build_thread_pool(ThreadBudget::new(cli.threads))
+        .map_err(|error| format!("failed to initialize bounded Rayon pool: {error}"))?;
+    let engine = SimEngine::new();
+    let step_world = |world: &mut WorldState| {
+        engine.step_tick(world, 1.0 / 30.0, &[], &pool, 8.0, 4)
+    };
+    run_soak(
+        cli,
+        cli.soak_ticks.unwrap_or(cli.ticks as u64),
+        &pool,
+        &step_world,
+    )
+}
+
+fn run_extended_net(cli: &Cli) -> Result<NetVerifyReport, String> {
+    let pool = build_thread_pool(ThreadBudget::new(cli.threads))
+        .map_err(|error| format!("failed to initialize bounded Rayon pool: {error}"))?;
+    let engine = SimEngine::new();
+    let step_world = |world: &mut WorldState| {
+        engine.step_tick(world, 1.0 / 30.0, &[], &pool, 8.0, 4)
+    };
+    let step_with_commands = |world: &mut WorldState, commands: &[SimCommand]| {
+        engine.step_tick(world, 1.0 / 30.0, commands, &pool, 8.0, 4)
+    };
+    run_net_verify(cli, &step_world, &step_with_commands)
+}
+
 fn main() {
     env_logger::init();
     let cli = Cli::parse();
+    if cli.verify_schema_migration {
+        let report = match run_verify_schema_migration(cli.seed) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("opendst-server error: {error}");
+                std::process::exit(1);
+            }
+        };
+        if cli.json {
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{json}"),
+                Err(error) => {
+                    eprintln!("opendst-server serialization error: {error}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!(
+                "schema-migration: {}->{} migration_ok={} rollback_ok={} pre={} post={}",
+                report.schema_from,
+                report.schema_to,
+                report.migration_ok,
+                report.rollback_ok,
+                report.pre_migration_digest,
+                report.post_rollback_digest,
+            );
+        }
+        if !report.migration_ok || !report.rollback_ok {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli.net_verify {
+        let report = match run_extended_net(&cli) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("opendst-server error: {error}");
+                std::process::exit(1);
+            }
+        };
+        if cli.json {
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{json}"),
+                Err(error) => {
+                    eprintln!("opendst-server serialization error: {error}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!(
+                "net-verify: mode={} profile={} server_digest={} clients={} dup={} winners={} bounded_queue={} slow_peak={} reconnect_converged={} p99_us={:.1}",
+                report.mode,
+                report.profile,
+                report.server_digest,
+                report.clients.len(),
+                report.duplicate_commits,
+                report.conflict_winners,
+                report.bounded_queue,
+                report.slow_client_queue_peak,
+                report.reconnect_converged,
+                report.tick_latency_us.p99,
+            );
+        }
+        return;
+    }
+    if cli.verify_corrupt_recovery && cli.soak_ticks.is_none() && cli.resume_from.is_none() {
+        let dir = match cli.snapshot_dir.as_deref() {
+            Some(dir) => dir,
+            None => {
+                eprintln!("opendst-server error: --verify-corrupt-recovery requires --snapshot-dir");
+                std::process::exit(1);
+            }
+        };
+        let recovery = match verify_and_recover_dir(dir) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("opendst-server error: snapshot recovery verification failed in {}: {error}", dir.display());
+                std::process::exit(1);
+            }
+        };
+        let output = RecoveryReportOutput {
+            corrupted_rejected: recovery.corrupted_rejected,
+            last_good_preserved: recovery.last_good_preserved,
+            pre_corrupt_digest: recovery.pre_corrupt_digest,
+            recovered_digest: recovery.recovered_digest,
+        };
+        if cli.json {
+            match serde_json::to_string_pretty(&output) {
+                Ok(json) => println!("{json}"),
+                Err(error) => {
+                    eprintln!("opendst-server serialization error: {error}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!(
+                "recovery: rejected={} last_good_preserved={} pre_corrupt_digest={} recovered_digest={}",
+                output.corrupted_rejected,
+                output.last_good_preserved,
+                output.pre_corrupt_digest,
+                output.recovered_digest,
+            );
+        }
+        return;
+    }
+    if cli.soak_ticks.is_some()
+        || cli.resume_from.is_some()
+        || cli.snapshot_dir.is_some()
+        || cli.snapshot_out.is_some()
+        || cli.verify_corrupt_recovery
+    {
+        let report = match run_extended_soak(&cli) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("opendst-server error: {error}");
+                std::process::exit(1);
+            }
+        };
+        if cli.json {
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{json}"),
+                Err(error) => {
+                    eprintln!("opendst-server serialization error: {error}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            println!(
+                "soak: worlds={} ticks={} digest={} miss_pct={:.4} timers={}/{} missed={} slowest={}({:.3}ms)",
+                report.multi_world.worlds,
+                report.ticks_executed,
+                report.world_digest,
+                report.deadline_miss_rate_pct,
+                report.sleep_wake.expired_timers,
+                report.sleep_wake.expected_timers,
+                report.sleep_wake.missed_expiries,
+                report.multi_world.slowest_world_id,
+                report.multi_world.slowest_world_timeout_ms,
+            );
+        }
+        return;
+    }
     let report = match run_boot(&cli) {
         Ok(r) => r,
         Err(err) => {
@@ -176,13 +1698,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if cli.check_boot || true {
-        match serde_json::to_string_pretty(&report) {
-            Ok(json) => println!("{json}"),
-            Err(err) => {
-                eprintln!("opendst-server serialization error: {err}");
-                std::process::exit(1);
-            }
+    match serde_json::to_string_pretty(&report) {
+        Ok(json) => println!("{json}"),
+        Err(err) => {
+            eprintln!("opendst-server serialization error: {err}");
+            std::process::exit(1);
         }
     }
 }

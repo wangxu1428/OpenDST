@@ -3,13 +3,13 @@ use std::collections::HashMap;
 /// Half-width of the bounded flat grid's world, in world units.
 pub const WORLD_HALF: f32 = 1024.0;
 /// Width and height of one flat-grid cell, in world units.
-pub const CELL_SIZE: f32 = 16.0;
-/// Number of cells along each flat-grid axis (128x128 = 16384 cells, 64KB fits in L1/L2 cache).
-pub const GRID_DIM: usize = 128;
+pub const CELL_SIZE: f32 = 8.0;
+/// Number of cells along each flat-grid axis (256x256 cells).
+pub const GRID_DIM: usize = 256;
 /// Total number of flat-grid cells.
 pub const NUM_CELLS: usize = GRID_DIM * GRID_DIM;
 const INV_CELL_SIZE_F64: f64 = 1.0 / (CELL_SIZE as f64);
-const _: () = assert!(NUM_CELLS < (u16::MAX as usize));
+const _: () = assert!(NUM_CELLS < (u32::MAX as usize));
 
 #[inline]
 fn spread(mut value: u32) -> u32 {
@@ -221,7 +221,7 @@ struct FlatLayer {
     cell_tag_union: Vec<u64>,
     world_tag_union: u64,
     touched_cells: Vec<u32>,
-    entity_cells: Vec<u16>,
+    entity_cells: Vec<u32>,
     sorted_slots: Vec<u32>,
     sorted_x: Vec<f32>,
     sorted_z: Vec<f32>,
@@ -280,20 +280,20 @@ impl FlatLayer {
         self.touched_cells.clear();
 
         let n = subset_slots.len();
-        self.entity_cells.resize(n, u16::MAX);
+        self.entity_cells.resize(n, u32::MAX);
         let bounds = xs.len().min(zs.len()).min(tags.len()).min(alive.len());
 
         for (k, &slot_u32) in subset_slots.iter().enumerate() {
             let idx = slot_u32 as usize;
             if idx >= bounds || alive[idx] == 0 {
-                self.entity_cells[k] = u16::MAX;
+                self.entity_cells[k] = u32::MAX;
                 continue;
             }
             let x = xs[idx];
             let z = zs[idx];
             if x.is_finite() && z.is_finite() {
                 let cell = FlatSpatialGrid::cell_index(x, z);
-                self.entity_cells[k] = cell as u16;
+                self.entity_cells[k] = cell as u32;
                 let prev = self.cell_counts[cell];
                 if prev == 0 {
                     self.touched_cells.push(cell as u32);
@@ -303,7 +303,7 @@ impl FlatLayer {
                 self.cell_tag_union[cell] |= tag;
                 self.world_tag_union |= tag;
             } else {
-                self.entity_cells[k] = u16::MAX;
+                self.entity_cells[k] = u32::MAX;
             }
         }
 
@@ -323,7 +323,7 @@ impl FlatLayer {
 
         for (k, &slot_u32) in subset_slots.iter().enumerate() {
             let cell_u16 = self.entity_cells[k];
-            if cell_u16 == u16::MAX {
+            if cell_u16 == u32::MAX {
                 continue;
             }
             let idx = slot_u32 as usize;
@@ -348,9 +348,9 @@ impl FlatLayer {
         must_tags: u64,
         cant_tags: u64,
         out: &mut Vec<u32>,
-    ) {
+    ) -> u64 {
         if self.sorted_slots.is_empty() || (self.world_tag_union & must_tags) != must_tags {
-            return;
+            return 0;
         }
         let min_x = FlatSpatialGrid::cell_index_f64(cx as f64 - radius, cz as f64);
         let max_x = FlatSpatialGrid::cell_index_f64(cx as f64 + radius, cz as f64);
@@ -361,6 +361,7 @@ impl FlatLayer {
         let min_grid_z = min_z / GRID_DIM;
         let max_grid_z = max_z / GRID_DIM;
 
+        let mut candidates_examined = 0u64;
         for grid_z in min_grid_z..=max_grid_z {
             for grid_x in min_grid_x..=max_grid_x {
                 let cell = grid_z * GRID_DIM + grid_x;
@@ -371,6 +372,7 @@ impl FlatLayer {
                 let start = self.cell_starts[cell] as usize;
                 let end = start + count;
                 for index in start..end {
+                    candidates_examined += 1;
                     let tags = self.sorted_tags[index];
                     if tags & must_tags != must_tags || tags & cant_tags != 0 {
                         continue;
@@ -383,6 +385,68 @@ impl FlatLayer {
                 }
             }
         }
+        candidates_examined
+    }
+
+    #[inline]
+    fn visit_radius_append<F>(
+        &self,
+        cx: f32,
+        cz: f32,
+        radius: f64,
+        radius_squared: f64,
+        must_tags: u64,
+        cant_tags: u64,
+        visit: &mut F,
+    ) -> u64
+    where
+        F: FnMut(u32, f64, f64, f64),
+    {
+        if self.sorted_slots.is_empty() || (self.world_tag_union & must_tags) != must_tags {
+            return 0;
+        }
+        let cx64 = cx as f64;
+        let cz64 = cz as f64;
+        let min_x = FlatSpatialGrid::cell_index_f64(cx64 - radius, cz64);
+        let max_x = FlatSpatialGrid::cell_index_f64(cx64 + radius, cz64);
+        let min_z = FlatSpatialGrid::cell_index_f64(cx64, cz64 - radius);
+        let max_z = FlatSpatialGrid::cell_index_f64(cx64, cz64 + radius);
+        let min_grid_x = min_x % GRID_DIM;
+        let max_grid_x = max_x % GRID_DIM;
+        let min_grid_z = min_z / GRID_DIM;
+        let max_grid_z = max_z / GRID_DIM;
+
+        let mut candidates_examined = 0u64;
+        for grid_z in min_grid_z..=max_grid_z {
+            let row_offset = grid_z * GRID_DIM;
+            for grid_x in min_grid_x..=max_grid_x {
+                let cell = row_offset + grid_x;
+                let count = self.cell_counts[cell] as usize;
+                if count == 0 || (self.cell_tag_union[cell] & must_tags) != must_tags {
+                    continue;
+                }
+                let start = self.cell_starts[cell] as usize;
+                let end = start + count;
+                let slots = &self.sorted_slots[start..end];
+                let xs = &self.sorted_x[start..end];
+                let zs = &self.sorted_z[start..end];
+                let tags = &self.sorted_tags[start..end];
+                candidates_examined += count as u64;
+                for i in 0..count {
+                    let t = tags[i];
+                    if t & must_tags != must_tags || t & cant_tags != 0 {
+                        continue;
+                    }
+                    let dx = cx64 - xs[i] as f64;
+                    let dz = cz64 - zs[i] as f64;
+                    let dist_sq = dx * dx + dz * dz;
+                    if dist_sq <= radius_squared {
+                        visit(slots[i], dx, dz, dist_sq);
+                    }
+                }
+            }
+        }
+        candidates_examined
     }
 
     fn find_nearest_into(
@@ -555,16 +619,82 @@ impl FlatSpatialGrid {
         cant_tags: u64,
         out: &mut Vec<u32>,
     ) {
+        let _ = self.query_radius_counted(cx, cz, radius, must_tags, cant_tags, out);
+    }
+
+    /// Query entities and return the number of entries examined in matching grid cells.
+    /// Tag and exact-distance filtering happen after a candidate is counted.
+    pub fn query_radius_counted(
+        &self,
+        cx: f32,
+        cz: f32,
+        radius: f32,
+        must_tags: u64,
+        cant_tags: u64,
+        out: &mut Vec<u32>,
+    ) -> u64 {
         out.clear();
         if !cx.is_finite() || !cz.is_finite() || !radius.is_finite() || radius < 0.0 {
-            return;
+            return 0;
         }
         let radius = radius as f64;
         let radius_squared = radius * radius;
-        self.dynamic_layer
-            .query_radius_append(cx, cz, radius, radius_squared, must_tags, cant_tags, out);
-        self.static_layer
-            .query_radius_append(cx, cz, radius, radius_squared, must_tags, cant_tags, out);
+        self.dynamic_layer.query_radius_append(
+            cx,
+            cz,
+            radius,
+            radius_squared,
+            must_tags,
+            cant_tags,
+            out,
+        ) + self.static_layer.query_radius_append(
+            cx,
+            cz,
+            radius,
+            radius_squared,
+            must_tags,
+            cant_tags,
+            out,
+        )
+    }
+
+    /// Zero-allocation radius visitor handing `(slot, cx - x, cz - z, dist_sq)` directly
+    /// from cell-contiguous CSR slices. Returns the total candidate entries examined.
+    #[inline]
+    pub fn visit_radius_counted<F>(
+        &self,
+        cx: f32,
+        cz: f32,
+        radius: f32,
+        must_tags: u64,
+        cant_tags: u64,
+        mut visit: F,
+    ) -> u64
+    where
+        F: FnMut(u32, f64, f64, f64),
+    {
+        if !cx.is_finite() || !cz.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return 0;
+        }
+        let radius = radius as f64;
+        let radius_squared = radius * radius;
+        self.dynamic_layer.visit_radius_append(
+            cx,
+            cz,
+            radius,
+            radius_squared,
+            must_tags,
+            cant_tags,
+            &mut visit,
+        ) + self.static_layer.visit_radius_append(
+            cx,
+            cz,
+            radius,
+            radius_squared,
+            must_tags,
+            cant_tags,
+            &mut visit,
+        )
     }
 
     pub fn find_nearest(
@@ -765,5 +895,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counted_radius_reports_examined_entries_and_rejects_nan() {
+        let slots: Vec<u32> = (0..128).collect();
+        let xs = vec![0.0f32; 128];
+        let zs = vec![0.0f32; 128];
+        let tags = vec![1u64; 128];
+        let alive = vec![1u8; 128];
+        let mut grid = FlatSpatialGrid::new();
+        grid.rebuild(&slots, &xs, &zs, &tags, &alive);
+
+        let mut found = Vec::new();
+        let candidates = grid.query_radius_counted(0.0, 0.0, 0.0, 1, 0, &mut found);
+        assert_eq!(found, slots);
+        assert_eq!(candidates, 128, "all colocated-cell entries were examined");
+        assert_eq!(grid.query_radius_counted(f32::NAN, 0.0, 1.0, 1, 0, &mut found), 0);
+        assert!(found.is_empty());
+        assert_eq!(grid.query_radius_counted(0.0, 0.0, f32::NAN, 1, 0, &mut found), 0);
+        assert!(found.is_empty());
     }
 }

@@ -10,6 +10,7 @@ opendst-world = { path = "../opendst-world" }
 opendst-sim = { path = "../opendst-sim" }
 opendst-persistence = { path = "../opendst-persistence" }
 opendst-net = { path = "../opendst-net" }
+rayon.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

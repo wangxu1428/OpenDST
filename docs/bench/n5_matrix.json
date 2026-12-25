@@ -1,0 +1,555 @@
+{
+  "schema": "opendst.n5_matrix.v1",
+  "generated_at_utc": "2026-12-25T17:12:50.386293+00:00",
+  "config": {
+    "tiers": [
+      20000,
+      70000,
+      200000
+    ],
+    "scenarios": [
+      "sparse",
+      "dense_zone",
+      "cross_zone_motion"
+    ],
+    "deadline_miss_max_pct": 1.0
+  },
+  "windows_local": {
+    "env_class": "windows_local",
+    "generated_at_utc": "2026-12-25T17:12:50.313625+00:00",
+    "host": {
+      "os": "Windows 10",
+      "machine": "AMD64",
+      "cpu": "Intel Core i7-12700KF (20 logical threads)",
+      "gpu": "NVIDIA GeForce RTX 4060 8GB (Vulkan)",
+      "cpu_count": 20
+    },
+    "threads_used": 12,
+    "ticks_per_cell": 300,
+    "tick_budget_ms": 33.333,
+    "sustain_secs": 10.0,
+    "claimed_highest_passing_tier": 20000,
+    "claimed_first_failing_tier": 70000,
+    "parity_digests": {
+      "20000_sparse_5t": "ee4361a5130c416c2286d90c1c76eeae",
+      "20000_dense_zone_5t": "ae1a92fb5688f6fc196973912f457adc",
+      "20000_cross_zone_motion_5t": "1cb42acd7668270cbe549b7474c7d948",
+      "70000_sparse_5t": "b9934af111061624fc3127330bc7ec15",
+      "70000_dense_zone_5t": "f2263e2b442b2e2c4b0dfd9b230cb15a",
+      "70000_cross_zone_motion_5t": "1499b1788c77bd2490ca72a95f77ed91",
+      "200000_sparse_5t": "7f87a88b2b03b4d47226fc00c2b944ff",
+      "200000_dense_zone_5t": "63b5034407304fecc2e40c6b513d3cf8",
+      "200000_cross_zone_motion_5t": "328db64a44c04364509e4d7eba889f23"
+    },
+    "cells": [
+      {
+        "entities": 20000,
+        "scenario": "sparse",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 0.708,
+        "status": "PASS",
+        "deadline_miss_rate_pct": 0.0,
+        "tick_p50_ms": 2.154,
+        "tick_p95_ms": 2.519,
+        "tick_p99_ms": 3.045,
+        "tick_max_ms": 3.437,
+        "rss_peak_mb": 10.33,
+        "rss_samples": 12,
+        "world_digest": "ae54070bd75ab4d47ff2c1d0d47b5d23",
+        "parity_digest_10t": "ee4361a5130c416c2286d90c1c76eeae",
+        "digest_ok": true,
+        "rss_ok": true
+      },
+      {
+        "entities": 20000,
+        "scenario": "dense_zone",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 2.061,
+        "status": "PASS",
+        "deadline_miss_rate_pct": 0.3333,
+        "tick_p50_ms": 3.214,
+        "tick_p95_ms": 24.946,
+        "tick_p99_ms": 29.176,
+        "tick_max_ms": 39.15,
+        "rss_peak_mb": 10.47,
+        "rss_samples": 34,
+        "world_digest": "e7625dc1143f77a44e35755aa7bcf98b",
+        "parity_digest_10t": "ae1a92fb5688f6fc196973912f457adc",
+        "digest_ok": true,
+        "rss_ok": true
+      },
+      {
+        "entities": 20000,
+        "scenario": "cross_zone_motion",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 0.837,
+        "status": "PASS",
+        "deadline_miss_rate_pct": 0.0,
+        "tick_p50_ms": 2.599,
+        "tick_p95_ms": 3.317,
+        "tick_p99_ms": 3.843,
+        "tick_max_ms": 4.278,
+        "rss_peak_mb": 10.73,
+        "rss_samples": 14,
+        "world_digest": "a63ff89cddd35da4db008788b41ad063",
+        "parity_digest_10t": "1cb42acd7668270cbe549b7474c7d948",
+        "digest_ok": true,
+        "rss_ok": true
+      },
+      {
+        "entities": 70000,
+        "scenario": "sparse",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 2.152,
+        "status": "PASS",
+        "deadline_miss_rate_pct": 0.0,
+        "tick_p50_ms": 6.892,
+        "tick_p95_ms": 7.938,
+        "tick_p99_ms": 8.819,
+        "tick_max_ms": 10.669,
+        "rss_peak_mb": 14.6,
+        "rss_samples": 35,
+        "world_digest": "a8cab0745addd394ff9e73a1999b86e7",
+        "parity_digest_10t": "b9934af111061624fc3127330bc7ec15",
+        "digest_ok": true,
+        "rss_ok": true
+      },
+      {
+        "entities": 70000,
+        "scenario": "dense_zone",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 13.737,
+        "status": "FAIL",
+        "deadline_miss_rate_pct": 24.3333,
+        "tick_p50_ms": 12.08,
+        "tick_p95_ms": 253.596,
+        "tick_p99_ms": 321.079,
+        "tick_max_ms": 382.055,
+        "rss_peak_mb": 32.95,
+        "rss_samples": 223,
+        "world_digest": "4458026a728a072cc9f648e4e12ad9a2",
+        "parity_digest_10t": "f2263e2b442b2e2c4b0dfd9b230cb15a",
+        "digest_ok": true,
+        "rss_ok": true
+      },
+      {
+        "entities": 70000,
+        "scenario": "cross_zone_motion",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 3.73,
+        "status": "PASS",
+        "deadline_miss_rate_pct": 0.0,
+        "tick_p50_ms": 11.364,
+        "tick_p95_ms": 17.778,
+        "tick_p99_ms": 19.417,
+        "tick_max_ms": 24.153,
+        "rss_peak_mb": 14.76,
+        "rss_samples": 61,
+        "world_digest": "de528ba0332116e4f91c078e5764f4f9",
+        "parity_digest_10t": "1499b1788c77bd2490ca72a95f77ed91",
+        "digest_ok": true,
+        "rss_ok": true
+      },
+      {
+        "entities": 200000,
+        "scenario": "sparse",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 6.618,
+        "status": "PASS",
+        "deadline_miss_rate_pct": 0.0,
+        "tick_p50_ms": 21.629,
+        "tick_p95_ms": 23.516,
+        "tick_p99_ms": 25.221,
+        "tick_max_ms": 26.712,
+        "rss_peak_mb": 26.05,
+        "rss_samples": 107,
+        "world_digest": "6aad365b3bff5844af31421c77597f77",
+        "parity_digest_10t": "7f87a88b2b03b4d47226fc00c2b944ff",
+        "digest_ok": true,
+        "rss_ok": true
+      },
+      {
+        "entities": 200000,
+        "scenario": "dense_zone",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 83.885,
+        "status": "FAIL",
+        "deadline_miss_rate_pct": 61.0,
+        "tick_p50_ms": 40.57,
+        "tick_p95_ms": 1906.645,
+        "tick_p99_ms": 2506.944,
+        "tick_max_ms": 3093.159,
+        "rss_peak_mb": 173.1,
+        "rss_samples": 1358,
+        "world_digest": "69bcfb7e5e1416ccf68556cc4e5e135e",
+        "parity_digest_10t": "63b5034407304fecc2e40c6b513d3cf8",
+        "digest_ok": true,
+        "rss_ok": true
+      },
+      {
+        "entities": 200000,
+        "scenario": "cross_zone_motion",
+        "env_class": "windows_local",
+        "os": "Windows 10",
+        "host_label": "i7-12700KF RTX 4060",
+        "threads": 12,
+        "ticks": 300,
+        "elapsed_s": 17.041,
+        "status": "FAIL",
+        "deadline_miss_rate_pct": 80.3333,
+        "tick_p50_ms": 47.322,
+        "tick_p95_ms": 102.343,
+        "tick_p99_ms": 108.261,
+        "tick_max_ms": 127.448,
+        "rss_peak_mb": 28.13,
+        "rss_samples": 276,
+        "world_digest": "a15e5c5fc98d9a445fca82a4ce050eff",
+        "parity_digest_10t": "328db64a44c04364509e4d7eba889f23",
+        "digest_ok": true,
+        "rss_ok": true
+      }
+    ]
+  },
+  "linux_headless_cloud": {
+    "env_class": "linux_headless_cloud",
+    "generated_at_utc": "2026-12-25T16:56:00+00:00",
+    "host": {
+      "os": "Linux 6.6.159+",
+      "machine": "x86_64",
+      "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+      "cpu_count": 2,
+      "gpu": "none",
+      "display_env": null,
+      "has_nvidia_smi": false
+    },
+    "is_static_musl": true,
+    "ldd_server": "statically linked",
+    "ldd_bench": "statically linked",
+    "digest_parity_match": true,
+    "boot": {
+      "version": "0.4.0",
+      "runtime": "native-rust-v0.4",
+      "thread_budget": 2,
+      "ticks_executed": 10,
+      "shard_count": 2,
+      "net_protocol_version": 1,
+      "persistence_schema_version": 2,
+      "master_digest": "72391c1f2e64907c1e2150a65850aeee",
+      "caves_digest": "ac809fa666a820c449ca9f04080deca5"
+    },
+    "schema_migration": {
+      "schema_from": "v1",
+      "schema_to": "v2",
+      "migration_ok": true,
+      "rollback_ok": true,
+      "pre_migration_digest": "2ec68beef6eb5feca34137e3193c183e",
+      "migrated_v2_digest": "323791c49ae3afec7fba171fc624da76",
+      "post_rollback_digest": "2ec68beef6eb5feca34137e3193c183e",
+      "v1_encoded_bytes": 3950,
+      "v2_encoded_bytes": 7732
+    },
+    "soak_20k": {
+      "baseline_digest": "8bc59911eba8fd7c45db70a329898726",
+      "restart_digest": "8bc59911eba8fd7c45db70a329898726",
+      "restart_match": true,
+      "deadline_miss_rate_pct": 0.0,
+      "elapsed_s": 1.259,
+      "corrupt_recovery": {
+        "corrupted_rejected": true,
+        "last_good_preserved": true,
+        "pre_corrupt_digest": "9d6ec1536af3abf428b713a36f5a873d",
+        "recovered_digest": "9d6ec1536af3abf428b713a36f5a873d"
+      }
+    },
+    "net_dedicated_5x": [
+      {
+        "profile": "clean",
+        "rc": 0,
+        "converged": true,
+        "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+        "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+        "duplicate_commits": 0,
+        "conflict_winners": 0,
+        "bounded_queue": true,
+        "slow_client_queue_peak": 0,
+        "reconnect_converged": true,
+        "p99_us": 25.0
+      },
+      {
+        "profile": "lossy_jitter",
+        "rc": 0,
+        "converged": true,
+        "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+        "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+        "duplicate_commits": 0,
+        "conflict_winners": 0,
+        "bounded_queue": true,
+        "slow_client_queue_peak": 0,
+        "reconnect_converged": true,
+        "p99_us": 49.0
+      },
+      {
+        "profile": "slow_client_backpressure",
+        "rc": 0,
+        "converged": true,
+        "server_digest": "06c7e5a70024de03858f0c0b8bca086e",
+        "authoritative_world_digest": "94eeafc7a8eb53fcf97fce1ea45d14e4",
+        "duplicate_commits": 0,
+        "conflict_winners": 0,
+        "bounded_queue": true,
+        "slow_client_queue_peak": 8,
+        "reconnect_converged": true,
+        "p99_us": 54.0
+      },
+      {
+        "profile": "disconnect_reconnect",
+        "rc": 0,
+        "converged": true,
+        "server_digest": "7d0248357840bc05e8ffd3ee4de6d2a4",
+        "authoritative_world_digest": "c901638f54163824f9f3bd52e09fcccb",
+        "duplicate_commits": 0,
+        "conflict_winners": 0,
+        "bounded_queue": true,
+        "slow_client_queue_peak": 0,
+        "reconnect_converged": true,
+        "p99_us": 26.0
+      },
+      {
+        "profile": "concurrent_conflict",
+        "rc": 0,
+        "converged": true,
+        "server_digest": "06c7e5a70024de03858f0c0b8bca086e",
+        "authoritative_world_digest": "94eeafc7a8eb53fcf97fce1ea45d14e4",
+        "duplicate_commits": 0,
+        "conflict_winners": 1,
+        "bounded_queue": true,
+        "slow_client_queue_peak": 0,
+        "reconnect_converged": true,
+        "p99_us": 118.0
+      }
+    ],
+    "parity_10t": {
+      "20000_sparse_10t": "eb04dbfe6879cef40b26a4a6643b11fb",
+      "20000_cross_zone_motion_10t": "8b49bb08b7caa84c8940f8bc1d39ca94",
+      "20000_dense_zone_10t": "f2478e88ecc7b584bbe69ac6bb113ead"
+    },
+    "cells": [
+      {
+        "entities": 20000,
+        "scenario": "sparse",
+        "env_class": "linux_headless_cloud",
+        "ticks": 60,
+        "threads": 2,
+        "elapsed_s": 0.409,
+        "deadline_miss_rate_pct": 0.0,
+        "tick_p99_ms": 7.409,
+        "tick_p50_ms": 6.618,
+        "world_digest": "a3df550394d5c63c6de27f04989f2f4e",
+        "status": "PASS"
+      },
+      {
+        "entities": 20000,
+        "scenario": "cross_zone_motion",
+        "env_class": "linux_headless_cloud",
+        "ticks": 60,
+        "threads": 2,
+        "elapsed_s": 1.465,
+        "deadline_miss_rate_pct": 1.6667,
+        "tick_p99_ms": 31.974,
+        "tick_p50_ms": 23.807,
+        "world_digest": "948fca992db5ebccd5050027491a7e5e",
+        "status": "FAIL"
+      },
+      {
+        "entities": 20000,
+        "scenario": "dense_zone",
+        "env_class": "linux_headless_cloud",
+        "ticks": 20,
+        "threads": 2,
+        "elapsed_s": 9.731,
+        "deadline_miss_rate_pct": 100.0,
+        "tick_p99_ms": 666.588,
+        "tick_p50_ms": 477.377,
+        "world_digest": "8208d43780d8dd8ce6c369e8b4062698",
+        "status": "FAIL"
+      }
+    ]
+  },
+  "clean_rebuild": {
+    "clean_build_ok": true,
+    "clean_requested": true,
+    "cargo_clean_elapsed_s": 100.702,
+    "isolation_audit_passed": 5,
+    "isolation_audit_total": 5,
+    "isolation_audit_overall": "PASS",
+    "cargo_test_passed": 111,
+    "cargo_test_failed": 0,
+    "cargo_warnings": 0,
+    "command": "python tools/full_build_and_audit.py --repo . --clean",
+    "audit_json": "docs/bench/build_audit.json"
+  },
+  "schema_migration": {
+    "schema_from": "v1",
+    "schema_to": "v2",
+    "migration_ok": true,
+    "rollback_ok": true,
+    "pre_migration_digest": "2ec68beef6eb5feca34137e3193c183e",
+    "migrated_v2_digest": "323791c49ae3afec7fba171fc624da76",
+    "post_rollback_digest": "2ec68beef6eb5feca34137e3193c183e",
+    "v1_encoded_bytes": 3950,
+    "v2_encoded_bytes": 7732
+  },
+  "evaluation": {
+    "verdict": "PASS",
+    "vanilla_parity": "未测",
+    "matrix": {
+      "ok": true,
+      "issues": [],
+      "cells": [
+        {
+          "entities": 20000,
+          "scenario": "sparse",
+          "status": "PASS",
+          "deadline_miss_rate_pct": 0.0,
+          "tick_p99_ms": 3.045,
+          "reasons": []
+        },
+        {
+          "entities": 20000,
+          "scenario": "dense_zone",
+          "status": "PASS",
+          "deadline_miss_rate_pct": 0.3333,
+          "tick_p99_ms": 29.176,
+          "reasons": []
+        },
+        {
+          "entities": 20000,
+          "scenario": "cross_zone_motion",
+          "status": "PASS",
+          "deadline_miss_rate_pct": 0.0,
+          "tick_p99_ms": 3.843,
+          "reasons": []
+        },
+        {
+          "entities": 70000,
+          "scenario": "sparse",
+          "status": "PASS",
+          "deadline_miss_rate_pct": 0.0,
+          "tick_p99_ms": 8.819,
+          "reasons": []
+        },
+        {
+          "entities": 70000,
+          "scenario": "dense_zone",
+          "status": "FAIL",
+          "deadline_miss_rate_pct": 24.3333,
+          "tick_p99_ms": 321.079,
+          "reasons": [
+            "deadline_miss_rate_pct=24.3333 (req < 1.0)"
+          ]
+        },
+        {
+          "entities": 70000,
+          "scenario": "cross_zone_motion",
+          "status": "PASS",
+          "deadline_miss_rate_pct": 0.0,
+          "tick_p99_ms": 19.417,
+          "reasons": []
+        },
+        {
+          "entities": 200000,
+          "scenario": "sparse",
+          "status": "PASS",
+          "deadline_miss_rate_pct": 0.0,
+          "tick_p99_ms": 25.221,
+          "reasons": []
+        },
+        {
+          "entities": 200000,
+          "scenario": "dense_zone",
+          "status": "FAIL",
+          "deadline_miss_rate_pct": 61.0,
+          "tick_p99_ms": 2506.944,
+          "reasons": [
+            "deadline_miss_rate_pct=61.0 (req < 1.0)"
+          ]
+        },
+        {
+          "entities": 200000,
+          "scenario": "cross_zone_motion",
+          "status": "FAIL",
+          "deadline_miss_rate_pct": 80.3333,
+          "tick_p99_ms": 108.261,
+          "reasons": [
+            "deadline_miss_rate_pct=80.3333 (req < 1.0)"
+          ]
+        }
+      ],
+      "highest_passing_tier": 20000,
+      "first_failing_tier": 70000,
+      "full_matrix_passed": false,
+      "sustain_secs": 10.0,
+      "reference_sustain_secs": 1800.0,
+      "short_window_warning": true
+    },
+    "checks": {
+      "env_separation": {
+        "pass": true,
+        "detail": "windows_local and linux_headless_cloud strictly separated"
+      },
+      "capacity_matrix": {
+        "pass": true,
+        "detail": "highest_passing=20000, first_failing=70000, sustain_secs=10.0 vs ref=1800.0"
+      },
+      "clean_rebuild_and_isolation": {
+        "pass": true,
+        "detail": "clean_build=True, isolation=5/5 (PASS), tests=111 passed/0 failed, warnings=0"
+      },
+      "schema_migration_rollback": {
+        "pass": true,
+        "detail": "v1->v2, migration_ok=True, rollback_ok=True, digest_match=True"
+      }
+    },
+    "failures": []
+  },
+  "stage_summary": {
+    "N0": "PASS",
+    "N1": "PASS",
+    "N2": "PASS",
+    "N3": "PASS",
+    "N4": "PASS",
+    "N5": "PASS"
+  }
+}

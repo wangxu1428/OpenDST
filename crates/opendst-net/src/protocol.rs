@@ -45,6 +45,11 @@ pub enum PacketKind {
     AoiDeltaSnapshot = 5,
     Ping = 6,
     Pong = 7,
+    ClientReconnect = 8,
+    ServerReconnectAck = 9,
+    ClientCommand = 10,
+    AoiEntityDelta = 11,
+    Disconnect = 12,
 }
 
 impl PacketKind {
@@ -56,6 +61,11 @@ impl PacketKind {
             5 => Ok(Self::AoiDeltaSnapshot),
             6 => Ok(Self::Ping),
             7 => Ok(Self::Pong),
+            8 => Ok(Self::ClientReconnect),
+            9 => Ok(Self::ServerReconnectAck),
+            10 => Ok(Self::ClientCommand),
+            11 => Ok(Self::AoiEntityDelta),
+            12 => Ok(Self::Disconnect),
             other => Err(NetError::UnknownPacketKind(other)),
         }
     }
@@ -325,6 +335,9 @@ pub fn encode_packet(
 }
 
 pub fn decode_packet(bytes: &[u8]) -> Result<(PacketHeader, &[u8]), NetError> {
+    if bytes.len() > MAX_UDP_PACKET {
+        return Err(NetError::PacketTooLarge(bytes.len()));
+    }
     if bytes.len() < HEADER_SIZE {
         return Err(NetError::PacketTooShort(bytes.len()));
     }

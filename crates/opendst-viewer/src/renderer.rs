@@ -1,0 +1,1042 @@
+use std::collections::HashMap;
+
+use wgpu::util::DeviceExt;
+
+use crate::hud::{build_hud_vertices, build_survival_hud_vertices, HudVertex};
+use crate::types::{
+    CameraUniform, FrameRenderPacket, HudStats, PointLightGpu, SpriteVertex, SurvivalHudData,
+    TerrainVertex, TextureUpload,
+};
+
+const MAX_LIGHTS: usize = 16;
+
+struct DynamicVertexBuffer {
+    buffer: wgpu::Buffer,
+    capacity_bytes: u64,
+}
+
+impl DynamicVertexBuffer {
+    fn new(device: &wgpu::Device, label: &str, initial_bytes: u64) -> Self {
+        let cap = initial_bytes.max(1024);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: cap,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { buffer, capacity_bytes: cap }
+    }
+
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let needed = bytes.len() as u64;
+        if needed > self.capacity_bytes {
+            let new_cap = needed.next_power_of_two().max(4096);
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: new_cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.capacity_bytes = new_cap;
+        }
+        queue.write_buffer(&self.buffer, 0, bytes);
+    }
+}
+
+pub struct WgpuRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_label: String,
+    surface: Option<wgpu::Surface<'static>>,
+    surface_config: Option<wgpu::SurfaceConfiguration>,
+    color_format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+
+    headless_color: Option<wgpu::Texture>,
+    headless_color_view: Option<wgpu::TextureView>,
+    depth_view: wgpu::TextureView,
+
+    camera_buf: wgpu::Buffer,
+    lights_buf: wgpu::Buffer,
+    global_bg: wgpu::BindGroup,
+
+    terrain_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    sprite_pipeline: wgpu::RenderPipeline,
+    hud_pipeline: wgpu::RenderPipeline,
+
+    ground_bgl: wgpu::BindGroupLayout,
+    ground_sampler: wgpu::Sampler,
+    ground_bg: wgpu::BindGroup,
+
+    sprite_bgl: wgpu::BindGroupLayout,
+    sprite_sampler: wgpu::Sampler,
+    sprite_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
+    fallback_sprite_bg: wgpu::BindGroup,
+
+    terrain_vb: Option<wgpu::Buffer>,
+    terrain_vertex_count: u32,
+    shadow_vb: DynamicVertexBuffer,
+    sprite_vb: DynamicVertexBuffer,
+    hud_vb: DynamicVertexBuffer,
+}
+
+impl WgpuRenderer {
+    pub fn new_headless(width: u32, height: u32) -> Result<Self, String> {
+        // On Windows GNU targets, prefer Vulkan (pure C ABI) to avoid MinGW vs MSVC DX12 COM sret mismatch.
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .ok_or_else(|| "未找到支持 Vulkan 的 GPU 适配器".to_string())?;
+        Self::init_with_adapter(adapter, None, width, height, true)
+    }
+
+    pub fn new_for_surface(
+        instance: &wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+        unlocked_fps: bool,
+    ) -> Result<Self, String> {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .ok_or_else(|| "未找到兼容窗口 Surface 的 GPU 适配器".to_string())?;
+        Self::init_with_adapter(adapter, Some(surface), width, height, unlocked_fps)
+    }
+
+    fn init_with_adapter(
+        adapter: wgpu::Adapter,
+        surface: Option<wgpu::Surface<'static>>,
+        width: u32,
+        height: u32,
+        unlocked_fps: bool,
+    ) -> Result<Self, String> {
+        let info = adapter.get_info();
+        let adapter_label = format!("{} ({:?})", info.name, info.backend);
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("OpenDST GPU Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .map_err(|e| format!("创建 GPU Device 失败: {e}"))?;
+
+        let width = width.max(1);
+        let height = height.max(1);
+        let (surface_config, color_format, headless_color, headless_color_view) =
+            if let Some(ref surf) = surface {
+                let caps = surf.get_capabilities(&adapter);
+                let format = caps
+                    .formats
+                    .iter()
+                    .copied()
+                    .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+                    .unwrap_or(caps.formats[0]);
+                let present_mode = if unlocked_fps {
+                    [
+                        wgpu::PresentMode::Immediate,
+                        wgpu::PresentMode::Mailbox,
+                        wgpu::PresentMode::AutoNoVsync,
+                        wgpu::PresentMode::Fifo,
+                    ]
+                    .into_iter()
+                    .find(|m| caps.present_modes.contains(m))
+                    .unwrap_or(wgpu::PresentMode::Fifo)
+                } else {
+                    wgpu::PresentMode::Fifo
+                };
+                let cfg = wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format,
+                    width,
+                    height,
+                    present_mode,
+                    alpha_mode: caps.alpha_modes[0],
+                    view_formats: vec![],
+                    desired_maximum_frame_latency: 2,
+                };
+                surf.configure(&device, &cfg);
+                (Some(cfg), format, None, None)
+            } else {
+                let format = wgpu::TextureFormat::Rgba8Unorm;
+                let tex = create_headless_color(&device, width, height, format);
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                (None, format, Some(tex), Some(view))
+            };
+
+        let depth_view = create_depth_view(&device, width, height);
+
+        let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("CameraUniform"),
+            contents: bytemuck::bytes_of(&CameraUniform {
+                view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                camera_pos: [0.0, 20.0, 20.0, 1.0],
+                camera_right: [1.0, 0.0, 0.0, 0.0],
+                ambient_color: [1.0, 1.0, 1.0, 0.0],
+                sun_dir_shadow: [0.6, -0.8, 0.3, 0.4],
+                light_count_pad: [0; 4],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let lights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("PointLightArray"),
+            contents: bytemuck::cast_slice(&[PointLightGpu {
+                pos_radius: [0.0; 4],
+                color_intensity: [0.0; 4],
+            }; MAX_LIGHTS]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("GlobalBGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("GlobalBG"),
+            layout: &global_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: camera_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: lights_buf.as_entire_binding() },
+            ],
+        });
+
+        let ground_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("GroundBGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sprite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("SpriteBGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let ground_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("GroundSampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let sprite_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("SpriteSampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let default_ground_bg = build_ground_array_bg(&device, &queue, &ground_bgl, &ground_sampler, &[]);
+        let (_, fallback_sprite_bg) = create_sprite_texture_bg(
+            &device,
+            &queue,
+            &sprite_bgl,
+            &sprite_sampler,
+            &TextureUpload {
+                id: u32::MAX,
+                label: "fallback_white".into(),
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+            },
+        );
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("OpenDST Unified Shaders"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+        });
+
+        let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("TerrainPipelineLayout"),
+            bind_group_layouts: &[&global_bgl, &ground_bgl],
+            push_constant_ranges: &[],
+        });
+        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("TerrainPipeline"),
+            layout: Some(&terrain_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_terrain"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 12, shader_location: 1 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 20, shader_location: 2 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 36, shader_location: 3 },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_terrain"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let sprite_vb_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SpriteVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 12, shader_location: 1 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 20, shader_location: 2 },
+            ],
+        };
+
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ShadowPipelineLayout"),
+            bind_group_layouts: &[&global_bgl],
+            push_constant_ranges: &[],
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ShadowPipeline"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: Default::default(),
+                buffers: &[sprite_vb_layout.clone()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let sprite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("SpritePipelineLayout"),
+            bind_group_layouts: &[&global_bgl, &sprite_bgl],
+            push_constant_ranges: &[],
+        });
+        let sprite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("SpritePipeline"),
+            layout: Some(&sprite_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sprite"),
+                compilation_options: Default::default(),
+                buffers: &[sprite_vb_layout],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sprite"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                // Sprites are strictly back-to-front painter sorted after terrain+shadows; Always avoids flat y=0 terrain slicing sprite roots (y < 0).
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let hud_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("HudPipelineLayout"),
+            bind_group_layouts: &[],
+            push_constant_ranges: &[],
+        });
+        let hud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("HudPipeline"),
+            layout: Some(&hud_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_hud"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<HudVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 8, shader_location: 1 },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_hud"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        Ok(Self {
+            shadow_vb: DynamicVertexBuffer::new(&device, "ShadowVB", 64 * 1024),
+            sprite_vb: DynamicVertexBuffer::new(&device, "SpriteVB", 256 * 1024),
+            hud_vb: DynamicVertexBuffer::new(&device, "HudVB", 64 * 1024),
+            device,
+            queue,
+            adapter_label,
+            surface,
+            surface_config,
+            color_format,
+            width,
+            height,
+            headless_color,
+            headless_color_view,
+            depth_view,
+            camera_buf,
+            lights_buf,
+            global_bg,
+            terrain_pipeline,
+            shadow_pipeline,
+            sprite_pipeline,
+            hud_pipeline,
+            ground_bgl,
+            ground_sampler,
+            ground_bg: default_ground_bg,
+            sprite_bgl,
+            sprite_sampler,
+            sprite_textures: HashMap::new(),
+            fallback_sprite_bg,
+            terrain_vb: None,
+            terrain_vertex_count: 0,
+        })
+    }
+
+    pub fn adapter_name(&self) -> String {
+        self.adapter_label.clone()
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.width = w;
+        self.height = h;
+        self.depth_view = create_depth_view(&self.device, w, h);
+        if let (Some(surf), Some(cfg)) = (&self.surface, &mut self.surface_config) {
+            cfg.width = w;
+            cfg.height = h;
+            surf.configure(&self.device, cfg);
+        } else {
+            let tex = create_headless_color(&self.device, w, h, self.color_format);
+            self.headless_color_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.headless_color = Some(tex);
+        }
+    }
+
+    pub fn upload_ground_textures(&mut self, layers: &[TextureUpload]) {
+        self.ground_bg = build_ground_array_bg(&self.device, &self.queue, &self.ground_bgl, &self.ground_sampler, layers);
+    }
+
+    pub fn upload_terrain_mesh(&mut self, vertices: &[TerrainVertex]) {
+        if vertices.is_empty() {
+            self.terrain_vb = None;
+            self.terrain_vertex_count = 0;
+            return;
+        }
+        self.terrain_vb = Some(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("TerrainStaticVB"),
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        }));
+        self.terrain_vertex_count = vertices.len() as u32;
+    }
+
+    pub fn upload_sprite_textures(&mut self, uploads: &[TextureUpload]) {
+        for up in uploads {
+            if self.sprite_textures.contains_key(&up.id) || up.width == 0 || up.height == 0 {
+                continue;
+            }
+            let entry = create_sprite_texture_bg(&self.device, &self.queue, &self.sprite_bgl, &self.sprite_sampler, up);
+            self.sprite_textures.insert(up.id, entry);
+        }
+    }
+
+    fn record_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        survival: Option<&SurvivalHudData>,
+    ) -> (usize, usize) {
+        self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&packet.camera));
+        let mut lights_arr = [PointLightGpu { pos_radius: [0.0; 4], color_intensity: [0.0; 4] }; MAX_LIGHTS];
+        for (i, l) in packet.point_lights.iter().take(MAX_LIGHTS).enumerate() {
+            lights_arr[i] = *l;
+        }
+        self.queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&lights_arr));
+
+        self.shadow_vb.write(&self.device, &self.queue, "ShadowVB", bytemuck::cast_slice(&packet.shadow_vertices));
+        self.sprite_vb.write(&self.device, &self.queue, "SpriteVB", bytemuck::cast_slice(&packet.sprite_vertices));
+
+        let mut draw_calls = 0usize;
+        let mut triangles = 0usize;
+
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("OpenDST Main Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: packet.clear_color[0] as f64,
+                            g: packet.clear_color[1] as f64,
+                            b: packet.clear_color[2] as f64,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            if let Some(ref vb) = self.terrain_vb {
+                if self.terrain_vertex_count > 0 {
+                    rp.set_pipeline(&self.terrain_pipeline);
+                    rp.set_bind_group(0, &self.global_bg, &[]);
+                    rp.set_bind_group(1, &self.ground_bg, &[]);
+                    rp.set_vertex_buffer(0, vb.slice(..));
+                    rp.draw(0..self.terrain_vertex_count, 0..1);
+                    draw_calls += 1;
+                    triangles += (self.terrain_vertex_count / 3) as usize;
+                }
+            }
+
+            if !packet.shadow_vertices.is_empty() {
+                let count = packet.shadow_vertices.len() as u32;
+                rp.set_pipeline(&self.shadow_pipeline);
+                rp.set_bind_group(0, &self.global_bg, &[]);
+                rp.set_vertex_buffer(0, self.shadow_vb.buffer.slice(..));
+                rp.draw(0..count, 0..1);
+                draw_calls += 1;
+                triangles += (count / 3) as usize;
+            }
+
+            if !packet.sprite_vertices.is_empty() && !packet.sprite_batches.is_empty() {
+                rp.set_pipeline(&self.sprite_pipeline);
+                rp.set_bind_group(0, &self.global_bg, &[]);
+                rp.set_vertex_buffer(0, self.sprite_vb.buffer.slice(..));
+                for batch in &packet.sprite_batches {
+                    if batch.vertex_count == 0 {
+                        continue;
+                    }
+                    let bg = self
+                        .sprite_textures
+                        .get(&batch.texture_id)
+                        .map(|(_, b)| b)
+                        .unwrap_or(&self.fallback_sprite_bg);
+                    rp.set_bind_group(1, bg, &[]);
+                    let end = (batch.vertex_start + batch.vertex_count).min(packet.sprite_vertices.len() as u32);
+                    if end > batch.vertex_start {
+                        rp.draw(batch.vertex_start..end, 0..1);
+                        draw_calls += 1;
+                        triangles += ((end - batch.vertex_start) / 3) as usize;
+                    }
+                }
+            }
+        }
+
+        let mut hud_with_stats = hud.clone();
+        hud_with_stats.draw_calls = draw_calls + 1;
+        hud_with_stats.triangles = triangles;
+        let hud_verts = match survival {
+            Some(s) => build_survival_hud_vertices(&hud_with_stats, s, self.width, self.height),
+            None => build_hud_vertices(&hud_with_stats, self.width, self.height),
+        };
+        if !hud_verts.is_empty() {
+            self.hud_vb.write(&self.device, &self.queue, "HudVB", bytemuck::cast_slice(&hud_verts));
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("OpenDST HUD Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.hud_pipeline);
+            rp.set_vertex_buffer(0, self.hud_vb.buffer.slice(..));
+            rp.draw(0..hud_verts.len() as u32, 0..1);
+            draw_calls += 1;
+            triangles += hud_verts.len() / 3;
+        }
+
+        (draw_calls, triangles)
+    }
+
+    pub fn render_to_surface(&mut self, packet: &FrameRenderPacket, hud: &HudStats) -> Result<(usize, usize), String> {
+        self.render_to_surface_survival(packet, hud, None)
+    }
+
+    pub fn render_to_surface_survival(
+        &mut self,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        survival: Option<&SurvivalHudData>,
+    ) -> Result<(usize, usize), String> {
+        let frame = {
+            let surf = self.surface.as_ref().ok_or_else(|| "当前渲染器为无头模式，无窗口 Surface".to_string())?;
+            surf.get_current_texture().map_err(|e| format!("获取 Surface 纹理失败: {e}"))?
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("SurfaceEncoder") });
+        let stats = self.record_frame(&mut encoder, &view, packet, hud, survival);
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
+        Ok(stats)
+    }
+
+    pub fn render_headless_no_readback(&mut self, packet: &FrameRenderPacket, hud: &HudStats) -> Result<(usize, usize), String> {
+        self.render_headless_survival_no_readback(packet, hud, None)
+    }
+
+    pub fn render_headless_survival_no_readback(
+        &mut self,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        survival: Option<&SurvivalHudData>,
+    ) -> Result<(usize, usize), String> {
+        let view = self.headless_color_view.clone().ok_or_else(|| "当前渲染器非无头离屏模式".to_string())?;
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("HeadlessBenchEncoder") });
+        let stats = self.record_frame(&mut encoder, &view, packet, hud, survival);
+        self.queue.submit(Some(encoder.finish()));
+        self.device.poll(wgpu::Maintain::Wait);
+        Ok(stats)
+    }
+
+    pub fn render_headless_rgba(&mut self, packet: &FrameRenderPacket, hud: &HudStats) -> Result<(Vec<u8>, usize, usize), String> {
+        self.render_headless_survival_rgba(packet, hud, None)
+    }
+
+    pub fn render_headless_survival_rgba(
+        &mut self,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        survival: Option<&SurvivalHudData>,
+    ) -> Result<(Vec<u8>, usize, usize), String> {
+        let tex = self.headless_color.clone().ok_or_else(|| "当前渲染器非无头离屏模式".to_string())?;
+        let view = self.headless_color_view.clone().ok_or_else(|| "无离屏视图".to_string())?;
+        let unpadded_bpr = self.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ReadbackBuffer"),
+            size: (padded_bpr * self.height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("HeadlessReadbackEncoder") });
+        let (dc, tris) = self.record_frame(&mut encoder, &view, packet, hud, survival);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().map_err(|e| format!("回读通道失败: {e}"))?.map_err(|e| format!("显存映射失败: {e:?}"))?;
+
+        let mapped = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((unpadded_bpr * self.height) as usize);
+        for row in 0..self.height as usize {
+            let start = row * padded_bpr as usize;
+            rgba.extend_from_slice(&mapped[start..start + unpadded_bpr as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok((rgba, dc, tris))
+    }
+}
+
+fn create_headless_color(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("HeadlessColorTarget"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("DepthBuffer"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn resample_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == dw && sh == dh && src.len() == (sw * sh * 4) as usize {
+        return src.to_vec();
+    }
+    let mut dst = vec![200u8; (dw * dh * 4) as usize];
+    if sw == 0 || sh == 0 || src.len() < (sw * sh * 4) as usize {
+        return dst;
+    }
+    for y in 0..dh {
+        let sy = ((y as u64 * sh as u64) / dh as u64).min(sh as u64 - 1) as usize;
+        for x in 0..dw {
+            let sx = ((x as u64 * sw as u64) / dw as u64).min(sw as u64 - 1) as usize;
+            let si = (sy * sw as usize + sx) * 4;
+            let di = (y as usize * dw as usize + x as usize) * 4;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    dst
+}
+
+fn build_ground_array_bg(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    layers: &[TextureUpload],
+) -> wgpu::BindGroup {
+    const TARGET: u32 = 512;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("GroundNoiseArray4"),
+        size: wgpu::Extent3d { width: TARGET, height: TARGET, depth_or_array_layers: 4 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for layer_idx in 0..4usize {
+        let pixels = if let Some(up) = layers.get(layer_idx) {
+            resample_rgba(&up.rgba, up.width, up.height, TARGET, TARGET)
+        } else {
+            let mut p = vec![0u8; (TARGET * TARGET * 4) as usize];
+            for y in 0..TARGET {
+                for x in 0..TARGET {
+                    let v = (170u32 + ((x.wrapping_mul(37) ^ y.wrapping_mul(17) ^ (layer_idx as u32 * 53)) & 31)) as u8;
+                    let i = ((y * TARGET + x) * 4) as usize;
+                    p[i] = v;
+                    p[i + 1] = v;
+                    p[i + 2] = v;
+                    p[i + 3] = 255;
+                }
+            }
+            p
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: layer_idx as u32 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(TARGET * 4),
+                rows_per_image: Some(TARGET),
+            },
+            wgpu::Extent3d { width: TARGET, height: TARGET, depth_or_array_layers: 1 },
+        );
+    }
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("GroundArrayBG"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    })
+}
+
+fn create_sprite_texture_bg(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    up: &TextureUpload,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(&up.label),
+        size: wgpu::Extent3d { width: up.width, height: up.height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &up.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(up.width * 4),
+            rows_per_image: Some(up.height),
+        },
+        wgpu::Extent3d { width: up.width, height: up.height, depth_or_array_layers: 1 },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(&up.label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    });
+    (tex, bg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{SpriteBatch, TimeOfDay};
+
+    #[test]
+    fn headless_gpu_renders_nonblack_frame() {
+        let mut r = WgpuRenderer::new_headless(640, 360).expect("init headless GPU");
+        eprintln!("GPU Adapter: {}", r.adapter_name());
+        r.upload_terrain_mesh(&[
+            TerrainVertex { pos: [-10.0, 0.0, -10.0], uv: [0.0, 0.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
+            TerrainVertex { pos: [ 10.0, 0.0, -10.0], uv: [2.0, 0.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
+            TerrainVertex { pos: [ 10.0, 0.0,  10.0], uv: [2.0, 2.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
+            TerrainVertex { pos: [-10.0, 0.0, -10.0], uv: [0.0, 0.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
+            TerrainVertex { pos: [ 10.0, 0.0,  10.0], uv: [2.0, 2.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
+            TerrainVertex { pos: [-10.0, 0.0,  10.0], uv: [0.0, 2.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
+        ]);
+        r.upload_sprite_textures(&[TextureUpload {
+            id: 1,
+            label: "test_sprite".into(),
+            width: 2,
+            height: 2,
+            rgba: vec![235, 80, 50, 255, 240, 200, 60, 255, 60, 190, 90, 255, 70, 140, 235, 255],
+        }]);
+        let eye = glam::Vec3::new(0.0, 10.0, 14.0);
+        let view = glam::Mat4::look_at_rh(eye, glam::Vec3::ZERO, glam::Vec3::Y);
+        let proj = glam::Mat4::perspective_rh(36.0_f32.to_radians(), 640.0 / 360.0, 0.5, 500.0);
+        let packet = FrameRenderPacket {
+            camera: CameraUniform {
+                view_proj: (proj * view).to_cols_array_2d(),
+                camera_pos: [eye.x, eye.y, eye.z, 1.0],
+                camera_right: [1.0, 0.0, 0.0, 0.0],
+                ambient_color: [0.95, 0.92, 0.86, 1.0],
+                sun_dir_shadow: [0.6, -0.8, 0.3, 0.4],
+                light_count_pad: [1, 0, 0, 0],
+            },
+            clear_color: [0.08, 0.18, 0.25],
+            point_lights: vec![PointLightGpu { pos_radius: [0.0, 1.0, 0.0, 8.0], color_intensity: [1.0, 0.6, 0.2, 1.2] }],
+            shadow_vertices: vec![
+                SpriteVertex { pos: [-1.0, 0.02, -1.0], uv: [0.0, 0.0], color: [0.0, 0.0, 0.0, 0.4] },
+                SpriteVertex { pos: [ 1.5, 0.02, -1.0], uv: [0.0, 0.0], color: [0.0, 0.0, 0.0, 0.4] },
+                SpriteVertex { pos: [ 1.5, 0.02,  1.0], uv: [0.0, 0.0], color: [0.0, 0.0, 0.0, 0.4] },
+            ],
+            sprite_vertices: vec![
+                SpriteVertex { pos: [-1.2, 0.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4] },
+                SpriteVertex { pos: [ 1.2, 0.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4] },
+                SpriteVertex { pos: [ 0.0, 3.0, 0.0], uv: [0.5, 0.0], color: [1.0; 4] },
+            ],
+            sprite_batches: vec![SpriteBatch { texture_id: 1, vertex_start: 0, vertex_count: 3 }],
+            visible_entities: 1,
+            total_entities: 1,
+        };
+        let hud = HudStats {
+            fps: 240.0,
+            p1_low_fps: 200.0,
+            frame_ms: 4.1,
+            visible_entities: 1,
+            total_entities: 1,
+            draw_calls: 4,
+            triangles: 10,
+            heading_deg: 45.0,
+            zoom: 14.0,
+            time_of_day: TimeOfDay::Day,
+            world_label: "GPU_SMOKE".into(),
+        };
+        let (rgba, dc, tris) = r.render_headless_rgba(&packet, &hud).expect("render headless frame");
+        assert_eq!(rgba.len(), 640 * 360 * 4);
+        assert!(dc >= 4);
+        assert!(tris >= 4);
+        let mut unique = std::collections::HashSet::new();
+        for px in rgba.chunks_exact(4).step_by(31) {
+            unique.insert((px[0] / 8, px[1] / 8, px[2] / 8));
+        }
+        eprintln!("Headless GPU smoke PASS: dc={}, tris={}, unique_color_buckets={}", dc, tris, unique.len());
+        assert!(unique.len() >= 8, "rendered frame looks flat/blank: only {} color buckets", unique.len());
+    }
+}

@@ -1,0 +1,146 @@
+{
+  "overall": "PASS",
+  "timestamp": "2026-12-25 09:56:02",
+  "workload": {
+    "mode": "true_spawnprefab_full_update_vs_parallel_rust_ecs",
+    "matched_entities": 6000,
+    "mobile_ai_pct": 20,
+    "official_ticks_per_round": 15,
+    "rounds": 3
+  },
+  "official_median_tick_ms": 23.867,
+  "official_median_tps": 41.899,
+  "opendst_median_tick_ms": 0.1453,
+  "opendst_median_tps": 6880.95,
+  "speedup_x": 164.23,
+  "min_speedup_target": 100.0,
+  "leftover_temp_junctions": [],
+  "microbench_cpp_findentities_reference": {
+    "note": "Earlier bare CreateEntity() + C++ TheSim:FindEntities only (no Brain/StateGraph/Perishable/Growable/Combat/GC)",
+    "entities": 10000,
+    "official_median_tick_ms": 8.95,
+    "official_median_tps": 111.73,
+    "opendst_10k_tick_ms_now": 0.3204,
+    "opendst_vs_bare_cpp_speedup_x": 27.93
+  },
+  "official_trials": [
+    {
+      "mode": "true_spawnprefab_update",
+      "entities": 6000,
+      "mobile_count": 1200,
+      "ticks": 15,
+      "total_ms": 358.0,
+      "avg_tick_ms": 23.867,
+      "p99_tick_ms": 36.0,
+      "equivalent_tps": 41.899,
+      "lua_mem_mb": 500.09,
+      "active_stats": "[BENCH_ACTIVE_STATS] total_ents=21906 awake=70 updating_ents=0 brains_active=1200",
+      "server_binary": "D:\\steam\\steamapps\\common\\Don't Starve Together\\bin64\\dontstarve_dedicated_server_nullrenderer_x64.exe",
+      "discovery_method": "dst_locator"
+    },
+    {
+      "mode": "true_spawnprefab_update",
+      "entities": 6000,
+      "mobile_count": 1200,
+      "ticks": 15,
+      "total_ms": 365.0,
+      "avg_tick_ms": 24.333,
+      "p99_tick_ms": 38.0,
+      "equivalent_tps": 41.096,
+      "lua_mem_mb": 503.4,
+      "active_stats": "[BENCH_ACTIVE_STATS] total_ents=22150 awake=73 updating_ents=0 brains_active=1200",
+      "server_binary": "D:\\steam\\steamapps\\common\\Don't Starve Together\\bin64\\dontstarve_dedicated_server_nullrenderer_x64.exe",
+      "discovery_method": "dst_locator"
+    },
+    {
+      "mode": "true_spawnprefab_update",
+      "entities": 6000,
+      "mobile_count": 1200,
+      "ticks": 15,
+      "total_ms": 343.0,
+      "avg_tick_ms": 22.867,
+      "p99_tick_ms": 32.0,
+      "equivalent_tps": 43.732,
+      "lua_mem_mb": 503.99,
+      "active_stats": "[BENCH_ACTIVE_STATS] total_ents=21902 awake=81 updating_ents=0 brains_active=1200",
+      "server_binary": "D:\\steam\\steamapps\\common\\Don't Starve Together\\bin64\\dontstarve_dedicated_server_nullrenderer_x64.exe",
+      "discovery_method": "dst_locator"
+    }
+  ],
+  "opendst_trials": [
+    {
+      "entity_count": 6000,
+      "mobile_count": 1200,
+      "ticks": 150,
+      "total_ms": 21.799300000000002,
+      "avg_tick_ms": 0.1453286666666667,
+      "p99_tick_ms": 0.21660000000000001,
+      "equivalent_tps": 6880.954893047024,
+      "total_queries": 254972,
+      "total_hits": 133860,
+      "threads_used": 20
+    },
+    {
+      "entity_count": 6000,
+      "mobile_count": 1200,
+      "ticks": 150,
+      "total_ms": 21.5319,
+      "avg_tick_ms": 0.143546,
+      "p99_tick_ms": 0.2129,
+      "equivalent_tps": 6966.407980716983,
+      "total_queries": 254972,
+      "total_hits": 133860,
+      "threads_used": 20
+    },
+    {
+      "entity_count": 6000,
+      "mobile_count": 1200,
+      "ticks": 150,
+      "total_ms": 21.965700000000002,
+      "avg_tick_ms": 0.146438,
+      "p99_tick_ms": 0.2111,
+      "equivalent_tps": 6828.828582744915,
+      "total_queries": 254972,
+      "total_hits": 133860,
+      "threads_used": 20
+    }
+  ],
+  "opendst_scaling": {
+    "entities_10k": {
+      "entity_count": 10000,
+      "mobile_count": 2000,
+      "ticks": 160,
+      "total_ms": 51.2683,
+      "avg_tick_ms": 0.320426875,
+      "p99_tick_ms": 0.6865,
+      "equivalent_tps": 3120.8368524019716,
+      "total_queries": 467850,
+      "total_hits": 315849,
+      "threads_used": 20
+    },
+    "entities_50k": {
+      "entity_count": 50000,
+      "mobile_count": 10000,
+      "ticks": 120,
+      "total_ms": 159.262,
+      "avg_tick_ms": 1.3271833333333334,
+      "p99_tick_ms": 2.4767,
+      "equivalent_tps": 753.4754053069784,
+      "total_queries": 2107349,
+      "total_hits": 3092733,
+      "threads_used": 20
+    },
+    "entities_100k": {
+      "entity_count": 100000,
+      "mobile_count": 20000,
+      "ticks": 60,
+      "total_ms": 145.7567,
+      "avg_tick_ms": 2.4292783333333334,
+      "p99_tick_ms": 7.020099999999999,
+      "equivalent_tps": 411.6448849349635,
+      "total_queries": 2282737,
+      "total_hits": 3646862,
+      "threads_used": 20
+    }
+  }
+}

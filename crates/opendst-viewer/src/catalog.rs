@@ -1,0 +1,506 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use opendst_formats::anim::{self, EvaluatedVertex, LoadedAnimZip};
+use opendst_formats::ktex;
+use opendst_vfs::VirtualFs;
+
+use crate::types::TextureUpload;
+
+#[derive(Clone, Copy, Debug)]
+pub struct PrefabSpec {
+    pub key: &'static str,
+    pub build_zip: &'static str,
+    pub extra_build_zip: Option<&'static str>,
+    pub anim_zip: &'static str,
+    pub clip: &'static str,
+    pub preferred_facing: u8,
+    pub scale: f32,
+    pub light: Option<(f32, [f32; 3], f32)>,
+}
+
+macro_rules! spec {
+    ($key:literal, $build:literal, $anim:literal, $clip:literal, $scale:literal) => {
+        PrefabSpec {
+            key: $key,
+            build_zip: $build,
+            extra_build_zip: None,
+            anim_zip: $anim,
+            clip: $clip,
+            preferred_facing: 0x04,
+            scale: $scale,
+            light: None,
+        }
+    };
+}
+
+pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
+    Some(match key {
+        "wilson" => spec!("wilson", "wilson.zip", "player_idles.zip", "idle_loop", 1.0),
+        "wilson_run" => spec!("wilson_run", "wilson.zip", "player_basic.zip", "run_loop", 1.0),
+        "evergreen" => spec!("evergreen", "evergreen_new.zip", "evergreen_tall_old.zip", "sway1_loop_tall", 1.08),
+        "evergreen_sparse" => spec!("evergreen_sparse", "evergreen_new.zip", "evergreen_short_normal.zip", "sway1_loop_short", 0.95),
+        "deciduoustree" => PrefabSpec {
+            key: "deciduoustree",
+            build_zip: "tree_leaf_trunk_build.zip",
+            extra_build_zip: Some("tree_leaf_green_build.zip"),
+            anim_zip: "tree_leaf_short.zip",
+            clip: "sway1_loop_short",
+            preferred_facing: 0xFF,
+            scale: 1.0,
+            light: None,
+        },
+        "twiggytree" => spec!("twiggytree", "twiggy_build.zip", "twiggy_short_normal.zip", "sway1_loop_short", 0.95),
+        "grass" => spec!("grass", "grass1.zip", "grass.zip", "idle", 0.95),
+        "sapling" => spec!("sapling", "sapling.zip", "sapling.zip", "sway", 0.95),
+        "berrybush" => spec!("berrybush", "berrybush.zip", "berrybush.zip", "idle", 0.95),
+        "berrybush2" => spec!("berrybush2", "berrybush2.zip", "berrybush2.zip", "idle", 0.95),
+        "berrybush_juicy" => spec!("berrybush_juicy", "berrybush_juicy.zip", "berrybush_juicy.zip", "idle", 0.95),
+        "flower" | "flower_evil" => spec!("flower", "flowers.zip", "flowers.zip", "f1", 0.85),
+        "rock1" => spec!("rock1", "rock.zip", "rock.zip", "full", 1.0),
+        "rock2" => spec!("rock2", "rock2.zip", "rock2.zip", "full", 1.0),
+        "rock_flintless" | "rock_moon" => spec!("rock_flintless", "rock_flintless.zip", "rock_flintless.zip", "full", 1.0),
+        "firepit" => PrefabSpec {
+            key: "firepit",
+            build_zip: "firepit.zip",
+            extra_build_zip: None,
+            anim_zip: "firepit.zip",
+            clip: "idle",
+            preferred_facing: 0xFF,
+            scale: 1.0,
+            light: Some((15.0, [1.0, 0.62, 0.24], 1.75)),
+        },
+        "campfire" => PrefabSpec {
+            key: "campfire",
+            build_zip: "campfire.zip",
+            extra_build_zip: None,
+            anim_zip: "campfire.zip",
+            clip: "idle",
+            preferred_facing: 0xFF,
+            scale: 1.0,
+            light: Some((12.0, [1.0, 0.56, 0.20], 1.5)),
+        },
+        "campfire_fire" => spec!("campfire_fire", "campfire_fire.zip", "campfire_fire.zip", "level3", 0.9),
+        "pigman" => spec!("pigman", "pig_build.zip", "ds_pig_basic.zip", "idle_loop", 1.0),
+        "pighouse" => spec!("pighouse", "pig_house.zip", "pig_house.zip", "idle", 1.0),
+        "beefalo" => spec!("beefalo", "beefalo_build.zip", "beefalo_basic.zip", "idle_loop", 1.05),
+        "cookpot" => spec!("cookpot", "cook_pot.zip", "cook_pot.zip", "idle_empty", 1.0),
+        "icebox" => spec!("icebox", "ice_box.zip", "ice_box.zip", "closed", 1.0),
+        "chester" => spec!("chester", "chester_build.zip", "chester.zip", "idle_loop", 0.95),
+        "tent" => spec!("tent", "tent.zip", "tent.zip", "idle", 1.0),
+        "researchlab" => spec!("researchlab", "researchlab.zip", "researchlab.zip", "idle", 1.0),
+        "researchlab2" => spec!("researchlab2", "researchlab2.zip", "researchlab2.zip", "idle", 1.0),
+        "multiplayer_portal" | "multiplayer_portal_moonrock" => spec!("multiplayer_portal", "portal_stone.zip", "portal_stone.zip", "idle_loop", 1.05),
+        "wormhole" => spec!("wormhole", "teleporter_worm_build.zip", "teleporter_worm.zip", "idle_loop", 1.0),
+        "moonglass" | "moonglass_rock" | "moon_altar_rock_glass" => PrefabSpec {
+            key: "moonglass",
+            build_zip: "moonglass_rock.zip",
+            extra_build_zip: None,
+            anim_zip: "moonglass_rock.zip",
+            clip: "full",
+            preferred_facing: 0xFF,
+            scale: 1.0,
+            light: Some((6.5, [0.45, 0.78, 1.0], 0.65)),
+        },
+        "spiderden" => spec!("spiderden", "spider_cocoon.zip", "spider_cocoon.zip", "cocoon_medium", 1.0),
+        "beehive" => spec!("beehive", "beehive.zip", "beehive.zip", "cocoon_small", 1.0),
+        "fireflies" => PrefabSpec {
+            key: "fireflies",
+            build_zip: "fireflies.zip",
+            extra_build_zip: None,
+            anim_zip: "fireflies.zip",
+            clip: "swarm_loop",
+            preferred_facing: 0xFF,
+            scale: 0.85,
+            light: Some((5.5, [0.95, 0.92, 0.45], 0.85)),
+        },
+        // Portable resources use their official item animation/build zip names.
+        "log" => spec!("log", "log.zip", "log.zip", "idle", 0.8),
+        "twigs" => spec!("twigs", "twigs.zip", "twigs.zip", "idle", 0.8),
+        "cutgrass" => spec!("cutgrass", "cutgrass.zip", "cutgrass.zip", "idle", 0.8),
+        "flint" => spec!("flint", "flint.zip", "flint.zip", "idle", 0.8),
+        "rocks" => spec!("rocks", "rocks.zip", "rocks.zip", "idle", 0.8),
+        "goldnugget" => spec!("goldnugget", "gold_nugget.zip", "gold_nugget.zip", "idle", 0.8),
+        "berries" => spec!("berries", "berries.zip", "berries.zip", "idle", 0.8),
+        "meat" => spec!("meat", "meat.zip", "meat.zip", "idle", 0.8),
+        "cookedmeat" => spec!("cookedmeat", "cooked_meat.zip", "cooked_meat.zip", "idle", 0.8),
+        "monstermeat" => spec!("monstermeat", "monstermeat.zip", "monstermeat.zip", "idle", 0.8),
+        "meatballs" => spec!("meatballs", "meatballs.zip", "meatballs.zip", "idle", 0.8),
+        "spoiled_food" => spec!("spoiled_food", "spoiled_food.zip", "spoiled_food.zip", "idle", 0.8),
+        "ash" => spec!("ash", "ash.zip", "ash.zip", "idle", 0.8),
+        "charcoal" => spec!("charcoal", "charcoal.zip", "charcoal.zip", "idle", 0.8),
+        "rope" => spec!("rope", "rope.zip", "rope.zip", "idle", 0.8),
+        "boards" => spec!("boards", "boards.zip", "boards.zip", "idle", 0.8),
+        "cutstone" => spec!("cutstone", "cutstone.zip", "cutstone.zip", "idle", 0.8),
+        // Tool/armor prefabs retain their game asset names (logsuit is armorwood in DST).
+        "axe" => spec!("axe", "axe.zip", "axe.zip", "idle", 0.9),
+        "pickaxe" => spec!("pickaxe", "pickaxe.zip", "pickaxe.zip", "idle", 0.9),
+        "torch" => PrefabSpec {
+            key: "torch",
+            build_zip: "torch.zip",
+            extra_build_zip: None,
+            anim_zip: "torch.zip",
+            clip: "idle",
+            preferred_facing: 0xFF,
+            scale: 0.9,
+            light: Some((7.0, [1.0, 0.70, 0.28], 0.8)),
+        },
+        "spear" => spec!("spear", "spear.zip", "spear.zip", "idle", 0.9),
+        "logsuit" => spec!("logsuit", "armor_wood.zip", "armor_wood.zip", "idle", 0.9),
+        "footballhat" => spec!("footballhat", "footballhat.zip", "footballhat.zip", "idle", 0.9),
+        // Creatures use their official build/basic animation bank zip names.
+        "spider" => spec!("spider", "spider_build.zip", "ds_spider_basic.zip", "idle", 1.0),
+        "deerclops" => spec!("deerclops", "deerclops_build.zip", "deerclops_basic.zip", "idle_loop", 1.25),
+        "dragonfly" => spec!("dragonfly", "dragonfly_build.zip", "dragonfly_basic.zip", "idle_loop", 1.25),
+        "hound" => spec!("hound", "hound.zip", "hound_basic.zip", "idle_loop", 1.0),
+        "tentacle" => spec!("tentacle", "tentacle.zip", "tentacle.zip", "idle_loop", 1.0),
+        "rabbit" => spec!("rabbit", "rabbit_build.zip", "ds_rabbit_basic.zip", "idle_loop", 0.75),
+        "rabbithole" => spec!("rabbithole", "rabbit_hole.zip", "rabbit_hole.zip", "idle", 0.95),
+        _ => return None,
+    })
+}
+
+/// Maps an ECS state to a conventional Klei animation clip name.
+/// `select_best_clip` checks the base clip and available bank for asset-specific fallbacks.
+pub fn clip_name_for_state(base_clip: &str, state_name: &str) -> &'static str {
+    let state = state_name.trim().to_ascii_lowercase();
+    match state.as_str() {
+        "idle" => {
+            if base_clip == "idle" || base_clip == "full" || base_clip == "closed" {
+                "idle"
+            } else {
+                "idle_loop"
+            }
+        }
+        "run" => {
+            if base_clip == "run" { "run" } else { "run_loop" }
+        }
+        "attack" => "atk",
+        "chop" => "chop",
+        "mine" => "mine",
+        "pick" => "pick",
+        "hit" => "hit",
+        "death" => "death",
+        _ => "idle",
+    }
+}
+
+/// Selects the mapped clip when present, then the prefab's base clip, known state aliases,
+/// and finally the first available clip so sparse banks remain safe to render.
+pub fn select_best_clip(available_clips: &[String], base_clip: &str, state_name: &str) -> Option<String> {
+    if available_clips.is_empty() {
+        return None;
+    }
+
+    let state = state_name.trim().to_ascii_lowercase();
+    let mut candidates = vec![clip_name_for_state(base_clip, &state), base_clip];
+    let aliases: &[&str] = match state.as_str() {
+        "idle" => &["idle_loop", "idle", "idle_loop_01"],
+        "run" => &["run_loop", "run", "walk_loop"],
+        "attack" => &["atk", "attack", "attack_loop", "attack_pst"],
+        "chop" => &["chop", "chop_loop"],
+        "mine" => &["mine", "mine_loop"],
+        "pick" => &["pick", "pick_loop"],
+        "hit" => &["hit", "hit_loop"],
+        "death" => &["death", "death_loop"],
+        _ => &[],
+    };
+    candidates.extend_from_slice(aliases);
+
+    for candidate in &candidates {
+        if let Some(clip) = available_clips.iter().find(|clip| clip.as_str() == *candidate) {
+            return Some(clip.clone());
+        }
+    }
+    for candidate in &candidates {
+        if let Some(clip) = available_clips.iter().find(|clip| clip.eq_ignore_ascii_case(candidate)) {
+            return Some(clip.clone());
+        }
+    }
+    available_clips.first().cloned()
+}
+
+pub fn tile_visual(name: &str) -> ([f32; 4], u32) {
+    let n = name.to_ascii_uppercase();
+    let (rgb, layer, land) = match n.as_str() {
+        "GRASS" => ([0.424, 0.549, 0.259], 0, true),
+        "FOREST" => ([0.286, 0.396, 0.204], 0, true),
+        "SAVANNA" => ([0.725, 0.588, 0.282], 0, true),
+        "DECIDUOUS" => ([0.651, 0.408, 0.220], 0, true),
+        "MARSH" => ([0.333, 0.329, 0.392], 3, true),
+        "ROCKY" => ([0.510, 0.502, 0.471], 1, true),
+        "DIRT" | "DESERT_DIRT" => ([0.588, 0.439, 0.290], 1, true),
+        "ROAD" => ([0.435, 0.365, 0.278], 1, true),
+        "METEOR" => ([0.388, 0.365, 0.361], 1, true),
+        "PEBBLEBEACH" | "SHELLBEACH" => ([0.690, 0.580, 0.424], 1, true),
+        "MONKEY_GROUND" => ([0.365, 0.333, 0.251], 1, true),
+        "MONKEY_DOCK" => ([0.388, 0.333, 0.255], 2, true),
+        "MOON_FUNGUS" | "FUNGUSMOON" => ([0.439, 0.482, 0.420], 0, true),
+        "WOODFLOOR" => ([0.565, 0.369, 0.220], 2, true),
+        "CARPET" | "CARPET2" => ([0.533, 0.286, 0.259], 2, true),
+        "CHECKER" => ([0.447, 0.431, 0.380], 2, true),
+        "CAVE" => ([0.365, 0.333, 0.298], 2, true),
+        "FUNGUS" | "FUNGUSRED" | "FUNGUSGREEN" => ([0.384, 0.431, 0.290], 0, true),
+        "MUD" => ([0.376, 0.318, 0.263], 1, true),
+        "UNDERROCK" => ([0.318, 0.306, 0.286], 1, true),
+        "SINKHOLE" => ([0.239, 0.247, 0.239], 3, true),
+        "IMPASSABLE" | "INVALID" => ([0.110, 0.125, 0.155], 3, false),
+        "OCEAN_COASTAL" | "OCEAN_COASTAL_SHORE" | "OCEAN_WATERLOG" => ([0.135, 0.415, 0.505], 3, false),
+        "OCEAN_SWELL" => ([0.068, 0.265, 0.360], 3, false),
+        "OCEAN_ROUGH" => ([0.048, 0.185, 0.280], 3, false),
+        "OCEAN_HAZARDOUS" => ([0.032, 0.098, 0.165], 3, false),
+        "OCEAN_BRINEPOOL" | "OCEAN_BRINEPOOL_SHORE" => ([0.122, 0.365, 0.365], 3, false),
+        _ if n.starts_with("OCEAN_") => ([0.075, 0.255, 0.355], 3, false),
+        _ if n.contains("BRICK") || n.contains("TILES") || n.contains("FLOOR") => ([0.48, 0.42, 0.34], 2, true),
+        _ => ([0.424, 0.549, 0.259], 0, true),
+    };
+    ([rgb[0], rgb[1], rgb[2], if land { 1.0 } else { 0.0 }], layer)
+}
+
+pub fn load_ground_textures(vfs: &VirtualFs) -> Vec<TextureUpload> {
+    let paths = [
+        "levels/textures/Ground_noise_grass_detail.tex",
+        "levels/textures/Ground_noise_dirt.tex",
+        "levels/textures/Ground_noise.tex",
+        "levels/textures/Ground_noise_marsh.tex",
+    ];
+    let fallbacks = [
+        "levels/tiles/grass.tex",
+        "levels/tiles/dirt.tex",
+        "levels/tiles/carpet.tex",
+        "levels/tiles/cave.tex",
+    ];
+    paths
+        .iter()
+        .zip(fallbacks)
+        .enumerate()
+        .map(|(i, (path, fallback))| {
+            let image = vfs
+                .read_file(path)
+                .ok()
+                .and_then(|b| ktex::decode_mip0(&b, true).ok().map(|v| v.0))
+                .or_else(|| {
+                    vfs.read_file(fallback)
+                        .ok()
+                        .and_then(|b| ktex::decode_mip0(&b, true).ok().map(|v| v.0))
+                })
+                .unwrap_or_else(|| noise_image(i as u32));
+            TextureUpload {
+                id: i as u32,
+                label: (*path).to_string(),
+                width: image.width,
+                height: image.height,
+                rgba: image.rgba,
+            }
+        })
+        .collect()
+}
+
+fn noise_image(seed: u32) -> ktex::DecodedImage {
+    let (width, height) = (64u32, 64u32);
+    let rgba = (0..width * height)
+        .flat_map(|i| {
+            let x = i % width;
+            let y = i / width;
+            let v = (((x * 17 + y * 31 + seed * 43) ^ (x * y + seed * 7)) & 31) as u8 + 112;
+            [v, v, v, 255]
+        })
+        .collect();
+    ktex::DecodedImage { width, height, rgba }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedPrefabAnim {
+    pub spec: PrefabSpec,
+    pub fps: f32,
+    pub atlas_texture_ids: Vec<u32>,
+    pub frames: Vec<Vec<EvaluatedVertex>>,
+    pub max_height_px: f32,
+    pub half_width_px: f32,
+}
+
+pub struct SpriteLibrary {
+    vfs: Arc<VirtualFs>,
+    zips: HashMap<String, Option<LoadedAnimZip>>,
+    cached: HashMap<String, Option<CachedPrefabAnim>>,
+    build_texture_ids: HashMap<(String, usize), u32>,
+    pending_uploads: Vec<TextureUpload>,
+    next_tex_id: u32,
+}
+
+impl SpriteLibrary {
+    pub fn new(vfs: Arc<VirtualFs>) -> Self {
+        Self {
+            vfs,
+            zips: HashMap::new(),
+            cached: HashMap::new(),
+            build_texture_ids: HashMap::new(),
+            pending_uploads: Vec::new(),
+            next_tex_id: 10,
+        }
+    }
+
+    fn load_zip_cached(&mut self, name: &str) -> Option<&LoadedAnimZip> {
+        if !self.zips.contains_key(name) {
+            let loaded = self
+                .vfs
+                .read_anim_zip(name)
+                .ok()
+                .and_then(|bytes| anim::load_anim_zip(&bytes).ok());
+            self.zips.insert(name.to_string(), loaded);
+        }
+        self.zips.get(name).and_then(Option::as_ref)
+    }
+
+    pub fn get_or_load(&mut self, prefab_key: &str) -> Option<&CachedPrefabAnim> {
+        let spec = prefab_spec(prefab_key)?;
+        if !self.cached.contains_key(spec.key) {
+            let built = self.build_cached_entry(spec);
+            self.cached.insert(spec.key.to_string(), built);
+        }
+        self.cached.get(spec.key).and_then(Option::as_ref)
+    }
+
+    fn build_cached_entry(&mut self, spec: PrefabSpec) -> Option<CachedPrefabAnim> {
+        let build_zip = self.load_zip_cached(spec.build_zip)?.clone();
+        let mut build = build_zip.build.clone()?;
+        let anim_zip = if spec.anim_zip == spec.build_zip {
+            build_zip.clone()
+        } else {
+            self.load_zip_cached(spec.anim_zip)?.clone()
+        };
+        let bank = anim_zip.bank.as_ref()?;
+        let clip = anim::find_clip(bank, spec.clip, spec.preferred_facing)
+            .or_else(|| bank.clips.iter().find(|c| !c.frames.is_empty()))?;
+        if clip.frames.is_empty() {
+            return None;
+        }
+
+        // CRITICAL: Atlas textures come from `build_zip` (e.g. wilson.zip), NOT `anim_zip` (player_idles.zip)!
+        let atlas_count = build.atlases.len().max(build_zip.textures.len()).max(1);
+        let mut atlas_texture_ids = Vec::with_capacity(atlas_count);
+        for atlas_idx in 0..atlas_count {
+            let key = (spec.build_zip.to_string(), atlas_idx);
+            let tex_id = if let Some(&existing) = self.build_texture_ids.get(&key) {
+                existing
+            } else {
+                let id = self.next_tex_id;
+                self.next_tex_id += 1;
+                self.build_texture_ids.insert(key, id);
+                let img = build_zip
+                    .textures
+                    .get(atlas_idx)
+                    .or_else(|| anim_zip.textures.get(atlas_idx))
+                    .cloned()
+                    .unwrap_or_else(|| noise_image(id));
+                self.pending_uploads.push(TextureUpload {
+                    id,
+                    label: format!("{}#atlas{}", spec.build_zip, atlas_idx),
+                    width: img.width,
+                    height: img.height,
+                    rgba: img.rgba,
+                });
+                id
+            };
+            atlas_texture_ids.push(tex_id);
+        }
+
+        // Optional secondary symbol donor build (e.g. tree_leaf_green_build.zip for deciduoustree canopy)
+        if let Some(extra_name) = spec.extra_build_zip {
+            if let Some(extra_zip) = self.load_zip_cached(extra_name).cloned() {
+                if let Some(extra_build) = extra_zip.build {
+                    let base_atlas_offset = atlas_texture_ids.len();
+                    let extra_atlases = extra_build.atlases.len().max(extra_zip.textures.len()).max(1);
+                    for aidx in 0..extra_atlases {
+                        let key = (extra_name.to_string(), aidx);
+                        let tex_id = if let Some(&existing) = self.build_texture_ids.get(&key) {
+                            existing
+                        } else {
+                            let id = self.next_tex_id;
+                            self.next_tex_id += 1;
+                            self.build_texture_ids.insert(key, id);
+                            let img = extra_zip.textures.get(aidx).cloned().unwrap_or_else(|| noise_image(id));
+                            self.pending_uploads.push(TextureUpload {
+                                id,
+                                label: format!("{}#atlas{}", extra_name, aidx),
+                                width: img.width,
+                                height: img.height,
+                                rgba: img.rgba,
+                            });
+                            id
+                        };
+                        atlas_texture_ids.push(tex_id);
+                    }
+                    let vb_offset = build.vertices.len() as u32;
+                    for mut v in extra_build.vertices {
+                        v.w += base_atlas_offset as f32;
+                        build.vertices.push(v);
+                    }
+                    for mut sym in extra_build.symbols {
+                        for f in &mut sym.frames {
+                            f.vb_start += vb_offset;
+                        }
+                        if !build.symbols.iter().any(|s| s.hash == sym.hash) {
+                            build.symbols.push(sym);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut frames = Vec::with_capacity(clip.frames.len());
+        let mut max_h = 80.0f32;
+        let mut max_w = 40.0f32;
+        for fidx in 0..clip.frames.len() {
+            let verts = anim::evaluate_frame(clip, fidx, &build, &[]);
+            if fidx == 0 {
+                for v in &verts {
+                    if v.y > max_h {
+                        max_h = v.y;
+                    }
+                    if v.x.abs() > max_w {
+                        max_w = v.x.abs();
+                    }
+                }
+            }
+            frames.push(verts);
+        }
+
+        if frames.iter().all(|f| f.is_empty()) {
+            return None;
+        }
+
+        Some(CachedPrefabAnim {
+            spec,
+            fps: if clip.fps > 1.0 { clip.fps } else { 30.0 },
+            atlas_texture_ids,
+            frames,
+            max_height_px: max_h.clamp(40.0, 900.0),
+            half_width_px: max_w.clamp(25.0, 450.0),
+        })
+    }
+
+    pub fn drain_pending_textures(&mut self) -> Vec<TextureUpload> {
+        std::mem::take(&mut self.pending_uploads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn biomes_and_ocean_alpha() {
+        assert_eq!(tile_visual("GRASS").0, [0.424, 0.549, 0.259, 1.0]);
+        assert_eq!(tile_visual("OCEAN_HAZARDOUS").0[3], 0.0);
+        assert_eq!(tile_visual("OCEAN_WATERLOG").0[3], 0.0);
+        assert_eq!(tile_visual("OCEAN_ROUGH").1, 3);
+    }
+
+    #[test]
+    fn top_prefabs_have_known_mappings() {
+        for k in ["wilson", "wilson_run", "evergreen", "firepit", "pigman", "beefalo", "campfire_fire", "rabbithole"] {
+            assert!(prefab_spec(k).is_some(), "{k}");
+        }
+    }
+}

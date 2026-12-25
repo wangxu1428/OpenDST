@@ -4,9 +4,17 @@
 //! handle with zero process-global statics, enabling concurrent multi-world
 //! simulations (e.g. Forest + Caves) inside a single host process.
 
+pub mod netvar_bindings;
+pub mod save_loader;
+pub mod server_env;
 pub mod worldgen_env;
 pub mod worldsim;
 
+pub use netvar_bindings::{flush_dirty_netvars, install_netvar_constructors, NetVarHandle};
+pub use save_loader::{PersistentStore, StagedWorldSave};
+pub use server_env::{
+    install_server_env, DedicatedServerConfig, MapHandle, PathfinderHandle, ServerRuntimeState,
+};
 pub use worldgen_env::{WorldGenConfig, WorldGenOutput, WorldGenPreset};
 pub use worldsim::{install_worldsim, WorldSimHandle};
 

@@ -122,6 +122,7 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
         "rocks" => spec!("rocks", "rocks.zip", "rocks.zip", "idle", 0.8),
         "goldnugget" => spec!("goldnugget", "gold_nugget.zip", "gold_nugget.zip", "idle", 0.8),
         "berries" => spec!("berries", "berries.zip", "berries.zip", "idle", 0.8),
+        "pinecone" => spec!("pinecone", "pinecone.zip", "pinecone.zip", "idle", 0.75),
         "meat" => spec!("meat", "meat.zip", "meat.zip", "idle", 0.8),
         "cookedmeat" => spec!("cookedmeat", "cooked_meat.zip", "cooked_meat.zip", "idle", 0.8),
         "monstermeat" => spec!("monstermeat", "monstermeat.zip", "monstermeat.zip", "idle", 0.8),
@@ -296,6 +297,21 @@ pub fn load_ground_textures(vfs: &VirtualFs) -> Vec<TextureUpload> {
         .collect()
 }
 
+pub fn fallback_ground_textures() -> Vec<TextureUpload> {
+    (0..4u32)
+        .map(|i| {
+            let image = noise_image(i);
+            TextureUpload {
+                id: i,
+                label: format!("procedural_ground_{i}"),
+                width: image.width,
+                height: image.height,
+                rgba: image.rgba,
+            }
+        })
+        .collect()
+}
+
 fn noise_image(seed: u32) -> ktex::DecodedImage {
     let (width, height) = (64u32, 64u32);
     let rgba = (0..width * height)
@@ -320,7 +336,7 @@ pub struct CachedPrefabAnim {
 }
 
 pub struct SpriteLibrary {
-    vfs: Arc<VirtualFs>,
+    vfs: Option<Arc<VirtualFs>>,
     zips: HashMap<String, Option<LoadedAnimZip>>,
     cached: HashMap<String, Option<CachedPrefabAnim>>,
     build_texture_ids: HashMap<(String, usize), u32>,
@@ -331,7 +347,18 @@ pub struct SpriteLibrary {
 impl SpriteLibrary {
     pub fn new(vfs: Arc<VirtualFs>) -> Self {
         Self {
-            vfs,
+            vfs: Some(vfs),
+            zips: HashMap::new(),
+            cached: HashMap::new(),
+            build_texture_ids: HashMap::new(),
+            pending_uploads: Vec::new(),
+            next_tex_id: 10,
+        }
+    }
+
+    pub fn fallback() -> Self {
+        Self {
+            vfs: None,
             zips: HashMap::new(),
             cached: HashMap::new(),
             build_texture_ids: HashMap::new(),
@@ -344,6 +371,7 @@ impl SpriteLibrary {
         if !self.zips.contains_key(name) {
             let loaded = self
                 .vfs
+                .as_ref()?
                 .read_anim_zip(name)
                 .ok()
                 .and_then(|bytes| anim::load_anim_zip(&bytes).ok());
@@ -355,7 +383,7 @@ impl SpriteLibrary {
     pub fn get_or_load(&mut self, prefab_key: &str) -> Option<&CachedPrefabAnim> {
         let spec = prefab_spec(prefab_key)?;
         if !self.cached.contains_key(spec.key) {
-            let built = self.build_cached_entry(spec);
+            let built = self.build_cached_entry(spec).or_else(|| Some(fallback_cached_entry(spec)));
             self.cached.insert(spec.key.to_string(), built);
         }
         self.cached.get(spec.key).and_then(Option::as_ref)
@@ -482,6 +510,32 @@ impl SpriteLibrary {
 
     pub fn drain_pending_textures(&mut self) -> Vec<TextureUpload> {
         std::mem::take(&mut self.pending_uploads)
+    }
+}
+
+fn fallback_cached_entry(spec: PrefabSpec) -> CachedPrefabAnim {
+    let (half_width, height) = match spec.key {
+        "wilson" => (48.0, 118.0),
+        "evergreen" => (88.0, 210.0),
+        "sapling" | "grass" | "berrybush" => (52.0, 76.0),
+        "campfire" => (56.0, 50.0),
+        _ => (38.0, 36.0),
+    };
+    let vertices = vec![
+        EvaluatedVertex { x: -half_width, y: 0.0, u: 0.0, v: 1.0, atlas_index: 0 },
+        EvaluatedVertex { x: half_width, y: 0.0, u: 1.0, v: 1.0, atlas_index: 0 },
+        EvaluatedVertex { x: half_width, y: height, u: 1.0, v: 0.0, atlas_index: 0 },
+        EvaluatedVertex { x: -half_width, y: 0.0, u: 0.0, v: 1.0, atlas_index: 0 },
+        EvaluatedVertex { x: half_width, y: height, u: 1.0, v: 0.0, atlas_index: 0 },
+        EvaluatedVertex { x: -half_width, y: height, u: 0.0, v: 0.0, atlas_index: 0 },
+    ];
+    CachedPrefabAnim {
+        spec,
+        fps: 1.0,
+        atlas_texture_ids: vec![u32::MAX],
+        frames: vec![vertices],
+        max_height_px: height,
+        half_width_px: half_width,
     }
 }
 

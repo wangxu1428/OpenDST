@@ -8,6 +8,9 @@ license.workspace = true
 opendst-vfs = { path = "../opendst-vfs" }
 opendst-formats = { path = "../opendst-formats" }
 opendst-world = { path = "../opendst-world" }
+opendst-sim = { path = "../opendst-sim" }
+opendst-persistence = { path = "../opendst-persistence" }
+opendst-net = { path = "../opendst-net" }
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true

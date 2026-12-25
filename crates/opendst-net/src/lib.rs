@@ -9,7 +9,8 @@ pub mod impairment;
 
 pub use protocol::{
     decode_packet, encode_packet, AoiDeltaSnapshot, ClientHello, ClientInput, NetError,
-    PacketHeader, PacketKind, QuantizedEntityNetState, ServerWelcome, ENTITY_NET_SIZE,
+    PacketHeader, PacketKind, PlayerHudSnapshot, QuantizedEntityNetState, SaveAck, ServerWelcome,
+    ENTITY_NET_SIZE,
     FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE, MAX_AOI_ENTITIES_PER_SNAPSHOT,
     MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION,
 };
@@ -82,6 +83,98 @@ mod tests {
             decode_packet(&packet),
             Err(NetError::CrcMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn player_hud_snapshot_roundtrips_in_crc_checked_packet() {
+        let snapshot = PlayerHudSnapshot {
+            server_tick: 0x1234_5678,
+            player_entity_id: 0x8765_4321,
+            player_x_q16: -321,
+            player_z_q16: 654,
+            health: 91.5,
+            max_health: 150.0,
+            hunger: 44.25,
+            max_hunger: 150.0,
+            sanity: 82.75,
+            max_sanity: 200.0,
+            day_count: 17,
+            phase: 2,
+            phase_progress_u16: 0xABCD,
+            charlie_warning: true,
+            in_light: false,
+            alive: true,
+            hands_item: 23,
+            hands_uses: 0x1234,
+            craftable_mask: 0b1010_0101,
+            prompt_kind: 7,
+            prompt_target_id: 0x1020_3040,
+            slots: std::array::from_fn(|index| (index as u8 + 1, index as u16 * 101)),
+            world_digest: [0xA5; 16],
+        };
+        let payload = snapshot.encode();
+        assert_eq!(payload.len(), 116);
+        let packet =
+            encode_packet(PacketKind::PlayerHudSnapshot, 31, snapshot.server_tick, &payload)
+                .unwrap();
+        let (header, body) = decode_packet(&packet).unwrap();
+        assert_eq!(header.kind, PacketKind::PlayerHudSnapshot);
+        assert_eq!(header.seq, 31);
+        assert_eq!(header.tick, snapshot.server_tick);
+        assert_eq!(PlayerHudSnapshot::decode(body).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn player_hud_snapshot_rejects_bad_length_and_non_finite_stats() {
+        let snapshot = PlayerHudSnapshot {
+            server_tick: 1,
+            player_entity_id: 2,
+            player_x_q16: 3,
+            player_z_q16: 4,
+            health: 5.0,
+            max_health: 6.0,
+            hunger: 7.0,
+            max_hunger: 8.0,
+            sanity: 9.0,
+            max_sanity: 10.0,
+            day_count: 1,
+            phase: 0,
+            phase_progress_u16: 0,
+            charlie_warning: false,
+            in_light: true,
+            alive: true,
+            hands_item: 0,
+            hands_uses: 0,
+            craftable_mask: 0,
+            prompt_kind: 0,
+            prompt_target_id: 0,
+            slots: [(0, 0); 15],
+            world_digest: [0; 16],
+        };
+        let mut payload = snapshot.encode();
+        assert!(PlayerHudSnapshot::decode(&payload[..payload.len() - 1]).is_err());
+        payload.push(0);
+        assert!(PlayerHudSnapshot::decode(&payload).is_err());
+        payload.truncate(116);
+        payload[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(PlayerHudSnapshot::decode(&payload).is_err());
+    }
+
+    #[test]
+    fn save_ack_roundtrips_in_crc_checked_packet() {
+        let ack = SaveAck {
+            server_tick: 0x1020_3040,
+            saved_ok: true,
+            world_digest: [0x5A; 16],
+        };
+        let payload = ack.encode();
+        assert_eq!(payload.len(), 21);
+        let packet = encode_packet(PacketKind::SaveAck, 9, ack.server_tick, &payload).unwrap();
+        let (header, body) = decode_packet(&packet).unwrap();
+        assert_eq!(header.kind, PacketKind::SaveAck);
+        assert_eq!(header.seq, 9);
+        assert_eq!(header.tick, ack.server_tick);
+        assert_eq!(SaveAck::decode(body).unwrap(), ack);
     }
 
     #[test]

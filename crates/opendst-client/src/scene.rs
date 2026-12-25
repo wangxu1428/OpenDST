@@ -1,13 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use glam::Vec3;
 use opendst_formats::save::{WorldEntityRecord, WorldMapData};
 use opendst_world::spatial::SpatialGrid2D;
-use opendst_vfs::VirtualFs;
+use opendst_net::QuantizedEntityNetState;
+use opendst_vfs::{DstInstallation, VirtualFs};
 
 use crate::camera::DstCamera;
-use crate::catalog::{load_ground_textures, prefab_spec, tile_visual, SpriteLibrary};
+use crate::catalog::{fallback_ground_textures, load_ground_textures, prefab_spec, tile_visual, SpriteLibrary};
 use crate::types::{
     CameraMode, CameraUniform, FrameRenderPacket, PointLightGpu, SpriteBatch, SpriteVertex,
     TerrainVertex, TextureUpload, TimeOfDay,
@@ -22,7 +24,9 @@ struct SceneEntity {
     x: f32,
     z: f32,
     phase_offset: f32,
+    facing: u8,
     scale_mul: f32,
+    tint: [f32; 4],
     light: Option<(f32, [f32; 3], f32)>,
 }
 
@@ -37,6 +41,7 @@ pub struct WorldScene {
     sprites: SpriteLibrary,
     total_raw_entities: usize,
     query_buf: Vec<u32>,
+    procedural_sprites: bool,
 }
 
 impl WorldScene {
@@ -69,7 +74,9 @@ impl WorldScene {
                     x: rec.x,
                     z: rec.z,
                     phase_offset: phase,
+                    facing: 0,
                     scale_mul: 1.0,
+                    tint: [1.0; 4],
                     light: spec.light,
                 });
                 // If it's a firepit, add a crackling animated flame overlay right on top!
@@ -82,7 +89,9 @@ impl WorldScene {
                             x: rec.x,
                             z: rec.z + 0.02,
                             phase_offset: phase + 0.3,
+                            facing: 0,
                             scale_mul: 0.95,
+                            tint: [1.0; 4],
                             light: None,
                         });
                     }
@@ -103,7 +112,9 @@ impl WorldScene {
                     x: wx,
                     z: wz,
                     phase_offset: 0.0,
+                    facing: 0,
                     scale_mul: 1.05,
+                    tint: [1.0; 4],
                     light: None,
                 });
             }
@@ -121,7 +132,9 @@ impl WorldScene {
                     x: fx,
                     z: fz,
                     phase_offset: 0.0,
+                    facing: 0,
                     scale_mul: 1.0,
+                    tint: [1.0; 4],
                     light: fp.light,
                 });
                 let id2 = entities.len() as u32;
@@ -131,7 +144,9 @@ impl WorldScene {
                     x: fx,
                     z: fz + 0.02,
                     phase_offset: 0.2,
+                    facing: 0,
                     scale_mul: 0.95,
+                    tint: [1.0; 4],
                     light: None,
                 });
             }
@@ -153,7 +168,126 @@ impl WorldScene {
             sprites,
             total_raw_entities,
             query_buf: Vec::with_capacity(2048),
+            procedural_sprites: false,
         }
+    }
+
+    pub fn build_day1_ground_scene(dst_dir: Option<&Path>) -> Self {
+        let installation = dst_dir
+            .and_then(|path| DstInstallation::from_root(path).ok())
+            .or_else(|| if dst_dir.is_none() { DstInstallation::discover().ok() } else { None });
+        let vfs = installation.and_then(|install| VirtualFs::open(install).ok()).map(Arc::new);
+        let ground_textures = vfs.as_ref().map_or_else(fallback_ground_textures, |fs| load_ground_textures(fs));
+        let mut tiles = vec![0u16; 60 * 60];
+        let mut tile_id_to_name = HashMap::new();
+        tile_id_to_name.insert(0, "GRASS".to_string());
+        tile_id_to_name.insert(1, "FOREST".to_string());
+        tile_id_to_name.insert(2, "SAVANNA".to_string());
+        tile_id_to_name.insert(3, "DIRT".to_string());
+        for z in 0..60 {
+            for x in 0..60 {
+                let wx = (x as f32 - 30.0) * 4.0;
+                let wz = (z as f32 - 30.0) * 4.0;
+                let radius = wx.hypot(wz);
+                let tid = if radius < 12.0 {
+                    3
+                } else if radius > 74.0 || (x * 13 + z * 7) % 11 < 5 {
+                    1
+                } else if x > 39 && z > 36 {
+                    2
+                } else {
+                    0
+                };
+                tiles[z * 60 + x] = tid;
+            }
+        }
+        let map = WorldMapData {
+            width: 60,
+            height: 60,
+            tile_scale: 4.0,
+            tiles,
+            tile_id_to_name,
+            entities: Vec::new(),
+            seed: Some(1337),
+            world_name: "OPENDST_DAY1_CLEARING".to_string(),
+        };
+        let sprites = vfs.clone().map_or_else(SpriteLibrary::fallback, SpriteLibrary::new);
+        Self {
+            world_label: "DAY1_FOREST".to_string(),
+            world_span: 240.0,
+            default_focus: (0.0, 0.0),
+            terrain_vertices: build_terrain_mesh(&map),
+            ground_textures,
+            entities: Vec::new(),
+            spatial: SpatialGrid2D::new(8.0),
+            sprites,
+            total_raw_entities: 0,
+            query_buf: Vec::with_capacity(2048),
+            procedural_sprites: vfs.is_none(),
+        }
+    }
+
+    pub fn sync_from_net_entities(&mut self, entities: &BTreeMap<u32, QuantizedEntityNetState>) {
+        self.entities.clear();
+        self.spatial = SpatialGrid2D::new(8.0);
+        for state in entities.values() {
+            let Some(key) = prefab_name(state.prefab_id) else { continue };
+            let Some(spec) = prefab_spec(key) else { continue };
+            let (x, z) = QuantizedEntityNetState::to_world_pos(state.x_q16, state.z_q16);
+            let anim_state = state.sg_and_facing >> 2;
+            let facing = state.sg_and_facing & 0x03;
+            let phase_offset = (state.entity_id.wrapping_mul(2654435761) % 1000) as f32 * 0.01
+                + facing as f32 * 0.001;
+            let depleted = anim_state == 3 && matches!(key, "sapling" | "grass" | "berrybush");
+            let extinguished = anim_state == 7 && key == "campfire";
+            let lit = key == "campfire" && (4..=6).contains(&anim_state);
+            let render_key = if extinguished { "ash" } else { spec.key };
+            let tint = if lit {
+                [1.3, 0.72, 0.34, 1.0]
+            } else if extinguished || depleted {
+                [0.42, 0.39, 0.34, 1.0]
+            } else if self.procedural_sprites {
+                fallback_prefab_tint(key)
+            } else {
+                [1.0; 4]
+            };
+            let scale_mul = if depleted { 0.62 } else if extinguished { 0.78 } else { 1.0 };
+            let light = if lit {
+                let frac = (state.hp_pct as f32 / 100.0).clamp(0.15, 1.0);
+                Some((11.0 + frac * 4.5, [1.0, 0.52, 0.20], 0.42 + frac * 0.46))
+            } else {
+                None
+            };
+            let index = self.entities.len() as u32;
+            self.spatial.insert(index, x, z, if matches!(key, "wilson" | "evergreen" | "campfire") { 1 } else { 2 });
+            self.entities.push(SceneEntity {
+                prefab_key: render_key,
+                x,
+                z,
+                phase_offset,
+                facing,
+                scale_mul,
+                tint,
+                light,
+            });
+            if lit {
+                if let Some(fire_spec) = prefab_spec("campfire_fire") {
+                    let fire_index = self.entities.len() as u32;
+                    self.spatial.insert(fire_index, x, z + 0.02, 1);
+                    self.entities.push(SceneEntity {
+                        prefab_key: fire_spec.key,
+                        x,
+                        z: z + 0.02,
+                        phase_offset: phase_offset + 0.2,
+                        facing,
+                        scale_mul: 0.95,
+                        tint: [1.35, 0.86, 0.48, 0.96],
+                        light: None,
+                    });
+                }
+            }
+        }
+        self.total_raw_entities = entities.len();
     }
 
     pub fn build_showcase_scene(vfs: Arc<VirtualFs>) -> Self {
@@ -323,7 +457,7 @@ impl WorldScene {
                 light_candidates.push((
                     d2,
                     PointLightGpu {
-                        pos_radius: [ent.x, 1.0, ent.z, rad],
+                        pos_radius: [ent.x, 1.5, ent.z, rad],
                         color_intensity: [col[0], col[1], col[2], base_intensity * flicker],
                     },
                 ));
@@ -375,13 +509,10 @@ impl WorldScene {
                 );
             }
 
-            let tint = if ent.prefab_key == "campfire_fire" {
-                [1.35, 1.15, 0.92, 0.95]
-            } else {
-                [1.0, 1.0, 1.0, 1.0]
-            };
+            let tint = ent.tint;
 
             // Emit evaluated triangles grouped into contiguous texture_id batches
+            let facing_scale = if ent.facing & 1 != 0 { -1.0 } else { 1.0 };
             for tri in eval_verts.chunks_exact(3) {
                 let atlas_idx = tri[0].atlas_index as usize;
                 let tex_id = *cached
@@ -391,7 +522,7 @@ impl WorldScene {
                     .unwrap_or(&0);
                 let vstart = sprite_vertices.len() as u32;
                 for v in tri {
-                    let lx = v.x * scale;
+                    let lx = v.x * scale * facing_scale;
                     let ly = v.y * scale;
                     let wx = ent.x + cam_right.x * lx;
                     let wy = ly;
@@ -434,6 +565,44 @@ impl WorldScene {
             visible_entities: rendered_count,
             total_entities: self.total_entity_count(),
         }
+    }
+}
+
+pub fn prefab_name(prefab_id: u16) -> Option<&'static str> {
+    match prefab_id {
+        1 => Some("wilson"),
+        2 => Some("evergreen"),
+        3 => Some("sapling"),
+        4 => Some("grass"),
+        5 => Some("flint"),
+        6 => Some("berrybush"),
+        7 => Some("campfire"),
+        8 => Some("log"),
+        9 => Some("twigs"),
+        10 => Some("cutgrass"),
+        11 => Some("berries"),
+        12 => Some("pinecone"),
+        13 => Some("axe"),
+        _ => None,
+    }
+}
+
+fn fallback_prefab_tint(key: &str) -> [f32; 4] {
+    match key {
+        "wilson" => [0.82, 0.24, 0.19, 1.0],
+        "evergreen" => [0.28, 0.47, 0.25, 1.0],
+        "sapling" => [0.42, 0.67, 0.30, 1.0],
+        "grass" => [0.70, 0.68, 0.34, 1.0],
+        "flint" => [0.72, 0.75, 0.78, 1.0],
+        "berrybush" => [0.38, 0.59, 0.28, 1.0],
+        "campfire" => [0.95, 0.38, 0.12, 1.0],
+        "log" => [0.48, 0.28, 0.14, 1.0],
+        "twigs" => [0.58, 0.39, 0.19, 1.0],
+        "cutgrass" => [0.71, 0.69, 0.36, 1.0],
+        "berries" => [0.82, 0.12, 0.18, 1.0],
+        "pinecone" => [0.52, 0.32, 0.15, 1.0],
+        "axe" => [0.72, 0.73, 0.76, 1.0],
+        _ => [0.85, 0.85, 0.85, 1.0],
     }
 }
 

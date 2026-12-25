@@ -2,7 +2,7 @@
   "tool": "n0_isolation_audit.py",
   "overall": "PASS",
   "repo": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
-  "timestamp_utc": "2026-12-25T17:16:16.202872+00:00",
+  "timestamp_utc": "2026-12-25T19:02:15.511061+00:00",
   "gates": [
     {
       "gate": "gate1_cargo_lockfile",
@@ -43,22 +43,22 @@
     {
       "gate": "gate2_source_hygiene",
       "status": "PASS",
-      "summary": "Clean (43 source/build files scanned)",
+      "summary": "Clean (45 source/build files scanned)",
       "findings": [],
       "details": {
-        "files_scanned": 43
+        "files_scanned": 45
       }
     },
     {
       "gate": "gate3_license_cleanroom",
       "status": "PASS",
-      "summary": "Clean (10 Cargo.toml verified, 110 text files scanned (tracked+untracked), 0 Klei assets)",
+      "summary": "Clean (10 Cargo.toml verified, 116 text files scanned (tracked+untracked), 0 Klei assets)",
       "findings": [],
       "details": {
         "cargo_tomls_checked": 10,
         "workspace_license": "LicenseRef-Freeware-Non-Commercial",
-        "files_text_scanned": 110,
-        "repo_files_scanned": 126
+        "files_text_scanned": 116,
+        "repo_files_scanned": 138
       }
     },
     {
@@ -83,8 +83,8 @@
               "ntdll.dll"
             ],
             "delay_imports": [],
-            "size_bytes": 7840768,
-            "sha256": "521fdfee450773dfbb942698f1fadf0640996114acef35ab1ca4d22615973952"
+            "size_bytes": 8094720,
+            "sha256": "f5b6e39c046adff62267dd38656179bc32a32d8824275c509cbb6d354091c445"
           },
           "target\\release\\opendst-client.exe": {
             "format": "PE32+",
@@ -116,8 +116,8 @@
               "oleaut32.dll"
             ],
             "delay_imports": [],
-            "size_bytes": 20701184,
-            "sha256": "ee2a8113112135679ff675d7b2f7e487c806d71de95547dc65d05937e2ff47b6"
+            "size_bytes": 22379008,
+            "sha256": "c7b6aeebd0834686128213fafb780f7611e71def67504e2ceb79c92aab753bc7"
           },
           "target\\release\\opendst-bench.exe": {
             "format": "PE32+",
@@ -134,8 +134,8 @@
               "ntdll.dll"
             ],
             "delay_imports": [],
-            "size_bytes": 3972096,
-            "sha256": "eafa90396c4cbc70d7f2a16ad01d42577d22a4e8229d055723dcf4b5add42016"
+            "size_bytes": 4003840,
+            "sha256": "56d9651d1bba10d2cb0abccc0c3bab27594553e1ff5ad2e2de5f2cf89799ab8b"
           }
         },
         "linux": {
@@ -144,13 +144,13 @@
             "e_type": 3,
             "e_machine": 62,
             "is_x86_64": true,
-            "entry": "0xb4ec0",
+            "entry": "0xbe600",
             "pt_interp": null,
             "has_pt_dynamic": true,
             "dt_needed": [],
             "is_static_musl": true,
-            "size_bytes": 4442032,
-            "sha256": "911bd1a88d258ec17bbdafe58c1e6db3c63f8d2adb58dec656217c70dfdb31c6"
+            "size_bytes": 4699752,
+            "sha256": "4dfd179005cf596abf55649b3161eb8c1567ae62260613e1234938eccbc469fd"
           },
           "target\\x86_64-unknown-linux-musl\\release\\opendst-bench": {
             "format": "ELF64",
@@ -162,8 +162,8 @@
             "has_pt_dynamic": true,
             "dt_needed": [],
             "is_static_musl": true,
-            "size_bytes": 1773256,
-            "sha256": "d789559cfed06b4f5764475da99f94b8bb523889678840a7c0f83b1f01c7f323"
+            "size_bytes": 1772688,
+            "sha256": "4c5ed4b46720377024bd1d3c8f5bb017d0a024e97e8f1a27bf1553a4bee17c24"
           }
         }
       }
@@ -205,12 +205,12 @@
                 "dynamic_entities": 86,
                 "event_count": 19,
                 "timings": {
-                  "compute_us": 30,
+                  "compute_us": 19,
                   "queue_wait_us": 0,
                   "lock_us": 0,
-                  "barrier_us": 2,
-                  "serial_commit_us": 14,
-                  "total_us": 48
+                  "barrier_us": 3,
+                  "serial_commit_us": 29,
+                  "total_us": 52
                 },
                 "digest": {
                   "lo": 9147173177835247327,
@@ -232,12 +232,12 @@
                 "dynamic_entities": 43,
                 "event_count": 8,
                 "timings": {
-                  "compute_us": 11,
+                  "compute_us": 4,
                   "queue_wait_us": 0,
                   "lock_us": 0,
-                  "barrier_us": 2,
-                  "serial_commit_us": 14,
-                  "total_us": 31
+                  "barrier_us": 1,
+                  "serial_commit_us": 15,
+                  "total_us": 23
                 },
                 "digest": {
                   "lo": 1634578215116521111,

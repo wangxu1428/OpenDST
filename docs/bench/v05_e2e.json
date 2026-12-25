@@ -1,0 +1,468 @@
+{
+  "schema": "opendst_v05_e2e_v1",
+  "round_header": "Round 3 | 2026-12-25 19:02",
+  "ports": {
+    "server_1": 52088,
+    "server_2": 52090
+  },
+  "time_scale": 15.0,
+  "seed": 1337,
+  "server_1": {
+    "exit_code": 1,
+    "summary": null
+  },
+  "server_2": {
+    "exit_code": 1,
+    "summary": null
+  },
+  "playthrough": {
+    "charlie_hits": 0,
+    "engine_tuning": {
+      "AXE_USES": 100.0,
+      "CALORIES_SMALL": 12.5,
+      "CALORIES_TINY": 9.375,
+      "CAMPFIRE_FUEL_MAX": 270.0,
+      "CAMPFIRE_FUEL_START": 135.0,
+      "EVERGREEN_CHOPS_NORMAL": 10.0,
+      "EVERGREEN_CHOPS_SMALL": 5.0,
+      "EVERGREEN_CHOPS_TALL": 15.0,
+      "HEALING_TINY": 1.0,
+      "LARGE_FUEL": 180.0,
+      "MED_FUEL": 45.0,
+      "SANITY_NIGHT_DARK": -0.8333333134651184,
+      "SANITY_NIGHT_MID": -0.0833333358168602,
+      "SEG_TIME": 30.0,
+      "SMALL_FUEL": 15.0,
+      "STARVE_KILL_TIME": 120.0,
+      "TOTAL_DAY_TIME": 480.0,
+      "WILSON_HEALTH": 150.0,
+      "WILSON_HUNGER": 150.0,
+      "WILSON_HUNGER_RATE": 0.15625,
+      "WILSON_RUN_SPEED": 6.0,
+      "WILSON_SANITY": 200.0
+    },
+    "final_state": {
+      "campfire": {
+        "fuel_pct": 9,
+        "lit": true
+      },
+      "day": 1,
+      "hands": {
+        "item": 7,
+        "uses": 75
+      },
+      "hp": 150.0,
+      "hunger": 83.4375,
+      "inventory": [
+        [
+          4,
+          1
+        ],
+        [
+          5,
+          1
+        ]
+      ],
+      "sanity": 189.45704650878906
+    },
+    "in_light": true,
+    "ok": true,
+    "save_ack_digest": "43e94a7698228f711467e8761f3add8d",
+    "save_ack_received": true,
+    "screenshots": {
+      "01_spawn": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\01_spawn.png",
+      "02_axe_crafted": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\02_axe_crafted.png",
+      "03_tree_chopped": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\03_tree_chopped.png",
+      "04_night_campfire": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\04_night_campfire.png"
+    },
+    "world_digest": "43e94a7698228f711467e8761f3add8d",
+    "exit_code": 0
+  },
+  "reconnect": {
+    "final_state": {
+      "campfire": {
+        "fuel_pct": 9,
+        "lit": true
+      },
+      "day": 1,
+      "hands": {
+        "item": 7,
+        "uses": 75
+      },
+      "hp": 150.0,
+      "hunger": 83.4375,
+      "inventory": [
+        [
+          4,
+          1
+        ],
+        [
+          5,
+          1
+        ]
+      ],
+      "sanity": 189.45704650878906
+    },
+    "ok": true,
+    "world_digest": "43e94a7698228f711467e8761f3add8d",
+    "exit_code": 0
+  },
+  "save_check": {
+    "ok": true,
+    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v05_save_tjq3bfng",
+    "committed_count": 1,
+    "files": [
+      {
+        "rel": "day1_save.odsv",
+        "bytes": 18575,
+        "is_tmp": false,
+        "sha256": "fa2968929fde9261476d126940e2c32455ba4db49a0aa9513e27f57c0f165925"
+      }
+    ],
+    "error": null
+  },
+  "screenshots": [
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\01_spawn.png",
+      "exists": true,
+      "valid": true,
+      "bytes": 1336774,
+      "width": 1280,
+      "height": 720,
+      "sha256": "80d1573163a63138ffbe1da97c5d736ee563b2a05d4644f55844e17f0a2b08b8",
+      "error": null
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\02_axe_crafted.png",
+      "exists": true,
+      "valid": true,
+      "bytes": 1531221,
+      "width": 1280,
+      "height": 720,
+      "sha256": "0a6ae09a910d7754a5893b94897e65934f08c1dbc37e493c30a1d9f5117aaf60",
+      "error": null
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\03_tree_chopped.png",
+      "exists": true,
+      "valid": true,
+      "bytes": 1570432,
+      "width": 1280,
+      "height": 720,
+      "sha256": "1709165ac7b4db3dffb766d7d884714f493b59a40e6ad0e0d30495032f079bd6",
+      "error": null
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\04_night_campfire.png",
+      "exists": true,
+      "valid": true,
+      "bytes": 1132911,
+      "width": 1280,
+      "height": 720,
+      "sha256": "59199e38e5c828aad8f63c4ccd08abaed5c416e2fdfee5ba08755c41944d5bec",
+      "error": null
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\05_reconnected.png",
+      "exists": true,
+      "valid": true,
+      "bytes": 1133339,
+      "width": 1280,
+      "height": 720,
+      "sha256": "2d0233bea1bc38af115da3fbb6b518fc9f3ce57a1422e03243e43d902bdf527d",
+      "error": null
+    }
+  ],
+  "preview": {
+    "ok": true,
+    "method": "pillow_grid_3x2",
+    "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v05_preview.png",
+    "width": 1968,
+    "height": 834,
+    "bytes": 1500711,
+    "max_bytes": 2097152,
+    "watermark": "Round 3 | 2026-12-25 19:02",
+    "sha256": "28461a987295eced826180f5245a41841009d4acc3493ffa88e643d9410bd135"
+  },
+  "oracle_tuning": {
+    "oracle_present": true,
+    "oracle_path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\dst_oracle\\tuning_evaluated.json",
+    "engine_reported": true,
+    "ok": true,
+    "status": "matched",
+    "matched": [
+      {
+        "key": "AXE_USES",
+        "engine": 100.0,
+        "oracle": 100.0
+      },
+      {
+        "key": "CALORIES_SMALL",
+        "engine": 12.5,
+        "oracle": 12.5
+      },
+      {
+        "key": "CALORIES_TINY",
+        "engine": 9.375,
+        "oracle": 9.375
+      },
+      {
+        "key": "CAMPFIRE_FUEL_MAX",
+        "engine": 270.0,
+        "oracle": 270.0
+      },
+      {
+        "key": "CAMPFIRE_FUEL_START",
+        "engine": 135.0,
+        "oracle": 135.0
+      },
+      {
+        "key": "EVERGREEN_CHOPS_NORMAL",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "EVERGREEN_CHOPS_SMALL",
+        "engine": 5.0,
+        "oracle": 5.0
+      },
+      {
+        "key": "EVERGREEN_CHOPS_TALL",
+        "engine": 15.0,
+        "oracle": 15.0
+      },
+      {
+        "key": "HEALING_TINY",
+        "engine": 1.0,
+        "oracle": 1.0
+      },
+      {
+        "key": "LARGE_FUEL",
+        "engine": 180.0,
+        "oracle": 180.0
+      },
+      {
+        "key": "MED_FUEL",
+        "engine": 45.0,
+        "oracle": 45.0
+      },
+      {
+        "key": "SANITY_NIGHT_DARK",
+        "engine": -0.8333333134651184,
+        "oracle": -0.8333333333333334
+      },
+      {
+        "key": "SANITY_NIGHT_MID",
+        "engine": -0.0833333358168602,
+        "oracle": -0.08333333333333333
+      },
+      {
+        "key": "SEG_TIME",
+        "engine": 30.0,
+        "oracle": 30.0
+      },
+      {
+        "key": "SMALL_FUEL",
+        "engine": 15.0,
+        "oracle": 15.0
+      },
+      {
+        "key": "STARVE_KILL_TIME",
+        "engine": 120.0,
+        "oracle": 120.0
+      },
+      {
+        "key": "TOTAL_DAY_TIME",
+        "engine": 480.0,
+        "oracle": 480.0
+      },
+      {
+        "key": "WILSON_HEALTH",
+        "engine": 150.0,
+        "oracle": 150.0
+      },
+      {
+        "key": "WILSON_HUNGER",
+        "engine": 150.0,
+        "oracle": 150.0
+      },
+      {
+        "key": "WILSON_HUNGER_RATE",
+        "engine": 0.15625,
+        "oracle": 0.15625
+      },
+      {
+        "key": "WILSON_RUN_SPEED",
+        "engine": 6.0,
+        "oracle": 6.0
+      },
+      {
+        "key": "WILSON_SANITY",
+        "engine": 200.0,
+        "oracle": 200.0
+      }
+    ],
+    "mismatched": [],
+    "missing_in_oracle": []
+  },
+  "evaluation": {
+    "verdict": "PASS",
+    "overall_ok": true,
+    "core_ok": true,
+    "checks": {
+      "playthrough_steps_ok": true,
+      "charlie_night_survival_ok": true,
+      "save_atomic_and_ack_ok": true,
+      "reconnect_client_ok": true,
+      "cold_restart_digest_and_state_parity_ok": true,
+      "screenshots_5_valid_distinct_ok": true,
+      "preview_under_2mib_ok": true,
+      "oracle_day1_tuning_ok": true
+    },
+    "restart_parity": {
+      "ok": true,
+      "pre_world_digest": "43e94a7698228f711467e8761f3add8d",
+      "post_world_digest": "43e94a7698228f711467e8761f3add8d",
+      "digest_match": true,
+      "fields_match": true,
+      "field_checks": [
+        {
+          "field": "hp",
+          "ok": true,
+          "pre": 150.0,
+          "post": 150.0
+        },
+        {
+          "field": "hunger",
+          "ok": true,
+          "pre": 83.4375,
+          "post": 83.4375
+        },
+        {
+          "field": "sanity",
+          "ok": true,
+          "pre": 189.45704650878906,
+          "post": 189.45704650878906
+        },
+        {
+          "field": "day",
+          "ok": true,
+          "pre": 1,
+          "post": 1
+        },
+        {
+          "field": "hands",
+          "ok": true,
+          "pre": {
+            "item": 7,
+            "uses": 75
+          },
+          "post": {
+            "item": 7,
+            "uses": 75
+          }
+        },
+        {
+          "field": "inventory",
+          "ok": true,
+          "pre": [
+            [
+              4,
+              1
+            ],
+            [
+              5,
+              1
+            ]
+          ],
+          "post": [
+            [
+              4,
+              1
+            ],
+            [
+              5,
+              1
+            ]
+          ]
+        },
+        {
+          "field": "campfire",
+          "ok": true,
+          "pre": {
+            "fuel_pct": 9,
+            "lit": true
+          },
+          "post": {
+            "fuel_pct": 9,
+            "lit": true
+          }
+        }
+      ]
+    },
+    "screenshots_summary": {
+      "count": 5,
+      "all_valid": true,
+      "distinct_sha256_count": 5
+    },
+    "preview_bytes": 1500711,
+    "max_preview_bytes": 2097152,
+    "parity_ledger": [
+      {
+        "subsystem": "day1_survival_loop",
+        "scope": "spawn/gather/axe/chop/campfire/night-light/Charlie-safe",
+        "status": "已测(Day-1子集)"
+      },
+      {
+        "subsystem": "day1_vitals_and_tuning",
+        "scope": "oracle-checked Day-1 scalar constants",
+        "status": "已测(Day-1子集)"
+      },
+      {
+        "subsystem": "day1_save_cold_restart_parity",
+        "scope": "RequestSave/SaveAck + atomic save + cold restart + reconnect",
+        "status": "已测(Day-1子集)"
+      },
+      {
+        "subsystem": "combat_and_health",
+        "scope": "Attack periods, weapons, armor, enemies, boss fights",
+        "status": "未测"
+      },
+      {
+        "subsystem": "farming_and_cooking",
+        "scope": "Crockpot recipes, farm plots, moisture/nutrients",
+        "status": "未测"
+      },
+      {
+        "subsystem": "seasons_and_weather",
+        "scope": "Autumn/Winter/Spring/Summer lengths, rain, temperature",
+        "status": "未测"
+      },
+      {
+        "subsystem": "bosses_and_raids",
+        "scope": "Seasonal bosses, hound waves, phase attacks",
+        "status": "未测"
+      },
+      {
+        "subsystem": "caves_and_shards",
+        "scope": "Live cave gameplay & multi-shard player migration",
+        "status": "未测"
+      },
+      {
+        "subsystem": "ai_and_stategraphs",
+        "scope": "Mob brains, pathfinding, full creature stategraphs",
+        "status": "未测"
+      },
+      {
+        "subsystem": "worldgen_full",
+        "scope": "Full vanilla task/room/setpiece/river/ocean worldgen",
+        "status": "未测"
+      },
+      {
+        "subsystem": "tech_trees_and_skins",
+        "scope": "Science/Alchemy prototyping, Blueprint/skins",
+        "status": "未测"
+      }
+    ]
+  }
+}

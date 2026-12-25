@@ -4,7 +4,7 @@
 //! or mandatory Steam DST installation. Passing `--dst-dir` additionally verifies
 //! read-only VFS asset mounting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,18 +15,20 @@ use opendst_net::{
     ClientCommandPacket, ClientReconnect, ClientSessionState, ClientTransport, ClientAoiTracker,
     ClientHello, DeliveryMode, EntityNetSnapshot, InputValidator, LinkImpairmentConfig,
     NetCommandKind, PacketKind, PeerId, QuantizedEntityNetState, ServerReconnectAck,
-    ServerTransport, ServerWelcome, SessionToken, SimulatedNetworkHub, TransportEvent,
-    UdpClientTransport, UdpServerTransport,
+    PlayerHudSnapshot, SaveAck, ServerTransport, ServerWelcome, SessionToken,
+    SimulatedNetworkHub, TransportEvent, UdpClientTransport, UdpServerTransport,
 };
 use opendst_persistence::{
-    capture_snapshot, combined_snapshot_digest, encode_snapshot, load_multi_shard_verified,
-    migrate_v1_to_v2, restore_snapshot, rollback_v2_to_v1_metadata, verify_and_recover_dir,
-    write_multi_shard_atomic, BoundedSnapshotWriter, MultiShardSnapshot,
+    capture_snapshot, combined_snapshot_digest, encode_snapshot, load_day1_save_verified,
+    load_multi_shard_verified, migrate_v1_to_v2, restore_snapshot, rollback_v2_to_v1_metadata,
+    verify_and_recover_dir, write_day1_save_atomic, write_multi_shard_atomic,
+    BoundedSnapshotWriter, MultiShardSnapshot,
     LEGACY_PERSISTENCE_SCHEMA_VERSION, PERSISTENCE_SCHEMA_VERSION,
 };
 use opendst_sim::{
     build_thread_pool, compute_world_digest, ShardManager, ShardTickReport, SimEngine,
-    SimCommand, ThreadBudget, TickOutcome,
+    CraftRecipe, Day1World, SimCommand, SurvivalCommand, ThreadBudget,
+    TickOutcome,
 };
 use opendst_vfs::{DstInstallation, VirtualFs};
 use opendst_world::{
@@ -43,6 +45,24 @@ use serde::Serialize;
     about = "OpenDST v0.4 pure-Rust headless dedicated server"
 )]
 struct Cli {
+    /// Serve the Day-1 survival world over UDP at this address.
+    #[arg(long)]
+    serve: Option<String>,
+    /// Live server scenario.
+    #[arg(long, default_value = "day1_survival")]
+    scenario: Option<String>,
+    /// Directory for Day-1 save and resume data.
+    #[arg(long)]
+    save_dir: Option<PathBuf>,
+    /// Restore the Day-1 world from save-dir before serving.
+    #[arg(long)]
+    resume_day1: bool,
+    /// Scale Day-1 world time while retaining the 30 Hz network tick.
+    #[arg(long, default_value_t = 1.0)]
+    time_scale: f32,
+    /// Stop after the world reaches this simulation tick.
+    #[arg(long)]
+    max_ticks: Option<u64>,
     /// Run a standalone headless boot check and print a deterministic JSON report.
     #[arg(long)]
     check_boot: bool,
@@ -1546,9 +1566,548 @@ fn run_extended_net(cli: &Cli) -> Result<NetVerifyReport, String> {
     run_net_verify(cli, &step_world, &step_with_commands)
 }
 
+const LIVE_TICK_INTERVAL: Duration = Duration::from_nanos(33_333_333);
+const LIVE_PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const LIVE_SESSION_SALT: u64 = 0x4e45_545f_5345_5353;
+
+struct LivePeer {
+    player_slot: u32,
+    validator: InputValidator,
+    tracker: ClientAoiTracker,
+    outbound: BoundedOutboundQueue,
+    last_seen: Instant,
+}
+
+fn live_session_token(seed: u64, player_slot: u32) -> u64 {
+    seed ^ LIVE_SESSION_SALT ^ u64::from(player_slot)
+}
+
+fn new_live_peer(player_slot: u32) -> LivePeer {
+    LivePeer {
+        player_slot,
+        validator: InputValidator::new(64),
+        tracker: ClientAoiTracker::new(AoiConfig {
+            radius: 96.0,
+            max_entities_per_packet: 64,
+            full_resync_interval_ticks: 90,
+        }),
+        outbound: BoundedOutboundQueue::new(8, 16, 10),
+        last_seen: Instant::now(),
+    }
+}
+
+fn day1_save_path(save_dir: &Path) -> PathBuf {
+    save_dir.join("day1_save.odsv")
+}
+
+fn save_day1_world(world: &Day1World, save_dir: &Path) -> Result<[u8; 16], String> {
+    write_day1_save_atomic(day1_save_path(save_dir), world)
+        .map_err(|error| format!("failed to write Day-1 save {}: {error}", day1_save_path(save_dir).display()))
+}
+
+fn load_day1_world(save_dir: &Path) -> Result<Day1World, String> {
+    let path = day1_save_path(save_dir);
+    load_day1_save_verified(&path)
+        .map_err(|error| format!("failed to load verified Day-1 save {}: {error}", path.display()))
+}
+
+fn queue_live_packet(
+    server: &mut dyn ServerTransport,
+    peer_id: PeerId,
+    peer: &mut LivePeer,
+    payload: Vec<u8>,
+    mode: DeliveryMode,
+    tick: u32,
+) -> Result<(), String> {
+    match mode {
+        DeliveryMode::ReliableOrdered => peer
+            .outbound
+            .enqueue_reliable(payload, tick)
+            .map_err(|error| format!("live reliable queue full for peer {peer_id:?} ({} bytes)", error.payload.len()))?,
+        DeliveryMode::Unreliable => peer.outbound.enqueue_snapshot(payload),
+    }
+    while peer
+        .outbound
+        .flush_next(server, peer_id)
+        .map_err(|error| error.to_string())?
+    {}
+    Ok(())
+}
+
+fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSnapshot> {
+    let player = world.players.iter().find(|player| player.player_slot == player_slot)?;
+    let (prompt, target) = world.nearest_prompt(player_slot);
+    let slots = player
+        .slots
+        .map(|slot| (slot.item as u8, slot.count));
+    let (player_x_q16, player_z_q16) = QuantizedEntityNetState::from_world_pos(player.x, player.z);
+    Some(PlayerHudSnapshot {
+        server_tick: world.tick as u32,
+        player_entity_id: player.entity_id,
+        player_x_q16,
+        player_z_q16,
+        health: player.health,
+        max_health: opendst_sim::survival::tuning::WILSON_HEALTH,
+        hunger: player.hunger,
+        max_hunger: opendst_sim::survival::tuning::WILSON_HUNGER,
+        sanity: player.sanity,
+        max_sanity: opendst_sim::survival::tuning::WILSON_SANITY,
+        day_count: world.clock.day,
+        phase: world.clock.phase() as u8,
+        phase_progress_u16: (world.clock.phase_progress() * u16::MAX as f32).round() as u16,
+        charlie_warning: player.charlie_warning,
+        in_light: player.in_light,
+        alive: player.alive,
+        hands_item: player.hands.item as u8,
+        hands_uses: player.hands.uses,
+        craftable_mask: world.craftable_mask(player_slot),
+        prompt_kind: prompt as u8,
+        prompt_target_id: target,
+        slots,
+        world_digest: world.survival_digest(),
+    })
+}
+
+fn day1_entity_candidates(world: &Day1World) -> Vec<EntityNetSnapshot> {
+    world
+        .iter_net_entities()
+        .into_iter()
+        .map(|entity| {
+            let (x_q16, z_q16) = QuantizedEntityNetState::from_world_pos(entity.x, entity.z);
+            EntityNetSnapshot {
+                entity_id: entity.entity_id,
+                x_q16,
+                z_q16,
+                prefab_id: entity.prefab_id,
+                sg_and_facing: entity.sg_and_facing,
+                hp_pct: entity.hp_pct,
+            }
+        })
+        .collect()
+}
+
+fn send_day1_snapshots(
+    server: &mut dyn ServerTransport,
+    peer_id: PeerId,
+    peer: &mut LivePeer,
+    world: &Day1World,
+) -> Result<(), String> {
+    if peer.outbound.take_baseline_invalidated() {
+        peer.tracker.invalidate_baseline();
+    }
+    let tick = world.tick as u32;
+    if let Some(hud) = day1_hud_snapshot(world, peer.player_slot) {
+        let packet = encode_packet(
+            PacketKind::PlayerHudSnapshot,
+            tick as u16,
+            tick,
+            &hud.encode(),
+        )
+        .map_err(|error| error.to_string())?;
+        queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
+    }
+    if let Some(player) = world.players.iter().find(|player| player.player_slot == peer.player_slot) {
+        let self_state = AoiSelfState {
+            x_q16: QuantizedEntityNetState::from_world_pos(player.x, player.z).0,
+            z_q16: QuantizedEntityNetState::from_world_pos(player.x, player.z).1,
+            hp_pct: ((player.health / opendst_sim::survival::tuning::WILSON_HEALTH)
+                .clamp(0.0, 1.0)
+                * 100.0) as u8,
+            hunger_pct: ((player.hunger / opendst_sim::survival::tuning::WILSON_HUNGER)
+                .clamp(0.0, 1.0)
+                * 100.0) as u8,
+            sanity_pct: ((player.sanity / opendst_sim::survival::tuning::WILSON_SANITY)
+                .clamp(0.0, 1.0)
+                * 100.0) as u8,
+            temp_c_i8: 20,
+        };
+        let frames = peer.tracker.build_delta_chunks(
+            tick,
+            peer.validator.sequence_watermark().unwrap_or(0),
+            player.x,
+            player.z,
+            self_state,
+            &day1_entity_candidates(world),
+        );
+        for frame in frames {
+            let packet = encode_packet(
+                PacketKind::AoiEntityDelta,
+                frame.chunk_index as u16,
+                tick,
+                &frame.encode(),
+            )
+            .map_err(|error| error.to_string())?;
+            queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
+        }
+    }
+    Ok(())
+}
+
+fn send_day1_welcome(
+    server: &mut dyn ServerTransport,
+    peer_id: PeerId,
+    peer: &mut LivePeer,
+    world: &Day1World,
+) -> Result<(), String> {
+    let welcome = ServerWelcome {
+        client_id: peer.player_slot.saturating_add(1),
+        player_slot: peer.player_slot,
+        world_seed: world.seed,
+        world_w: 240,
+        world_h: 240,
+    };
+    let packet = encode_packet(
+        PacketKind::ServerWelcome,
+        0,
+        world.tick as u32,
+        &welcome.encode(),
+    )
+    .map_err(|error| error.to_string())?;
+    queue_live_packet(
+        server,
+        peer_id,
+        peer,
+        packet,
+        DeliveryMode::ReliableOrdered,
+        world.tick as u32,
+    )?;
+    send_day1_snapshots(server, peer_id, peer, world)
+}
+
+fn map_day1_command(command: NetCommandKind, player_slot: u32) -> Option<SurvivalCommand> {
+    match command {
+        NetCommandKind::MoveIntent { x, z } => {
+            Some(SurvivalCommand::MoveIntent { player_slot, x, z })
+        }
+        NetCommandKind::SmartAction => Some(SurvivalCommand::SmartAction { player_slot }),
+        NetCommandKind::CraftRecipe { recipe_id: 1 } => Some(SurvivalCommand::CraftRecipe {
+            player_slot,
+            recipe: CraftRecipe::Axe,
+        }),
+        NetCommandKind::CraftRecipe { recipe_id: 2 } => Some(SurvivalCommand::CraftRecipe {
+            player_slot,
+            recipe: CraftRecipe::Campfire,
+        }),
+        NetCommandKind::UseItem { slot } => Some(SurvivalCommand::UseSlot { player_slot, slot }),
+        NetCommandKind::HarvestResource { .. }
+        | NetCommandKind::AttackEntity { .. }
+        | NetCommandKind::ChatPing { .. }
+        | NetCommandKind::CraftRecipe { .. }
+        | NetCommandKind::RequestSave => None,
+    }
+}
+
+fn run_live_day1_server(cli: &Cli) -> Result<(), String> {
+    run_live_day1_server_inner(cli, None)
+}
+
+fn run_live_day1_server_inner(
+    cli: &Cli,
+    ready: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
+) -> Result<(), String> {
+    let address = cli
+        .serve
+        .as_deref()
+        .ok_or_else(|| "live server requires --serve".to_owned())?;
+    let scenario = cli.scenario.as_deref().unwrap_or("day1_survival");
+    if scenario != "day1_survival" {
+        return Err(format!("unsupported live scenario {scenario:?}; expected day1_survival"));
+    }
+    if cli.resume_day1 && cli.save_dir.is_none() {
+        return Err("--resume-day1 requires --save-dir".into());
+    }
+    let world = if cli.resume_day1 {
+        load_day1_world(cli.save_dir.as_deref().expect("checked above"))?
+    } else {
+        Day1World::new_day1_clearing(cli.seed)
+    };
+    let server = UdpServerTransport::bind(address)
+        .map_err(|error| format!("failed to bind UDP server at {address}: {error}"))?;
+    let local_addr = server.local_addr().map_err(|error| error.to_string())?;
+    eprintln!("opendst-server listening on {local_addr}");
+    if let Some(ready) = ready {
+        ready
+            .send(local_addr)
+            .map_err(|error| format!("failed to publish live UDP address: {error}"))?;
+    }
+    run_live_day1_server_transport(cli, server, world)
+}
+
+fn run_live_day1_server_transport(
+    cli: &Cli,
+    mut server: UdpServerTransport,
+    mut world: Day1World,
+) -> Result<(), String> {
+    let mut peers: HashMap<PeerId, LivePeer> = HashMap::new();
+    let mut commands = Vec::new();
+    let mut save_requested_by = Vec::new();
+    let mut next_tick = Instant::now();
+    loop {
+        if cli.max_ticks.is_some_and(|limit| world.tick >= limit) {
+            log::info!("Day-1 live server stopped at tick {}", world.tick);
+            return Ok(());
+        }
+        let events = server.poll_events().map_err(|error| error.to_string())?;
+        let mut disconnect = Vec::new();
+        for event in events {
+            match event {
+                TransportEvent::Disconnected(peer_id) => {
+                    peers.remove(&peer_id);
+                    next_tick = Instant::now() + LIVE_TICK_INTERVAL;
+                }
+                TransportEvent::Connected(_) => {}
+                TransportEvent::Message { peer: peer_id, payload } => {
+                    let decoded = match decode_packet(&payload) {
+                        Ok(decoded) => decoded,
+                        Err(error) => {
+                            log::debug!("discarding malformed UDP packet from {peer_id:?}: {error}");
+                            continue;
+                        }
+                    };
+                    let (header, body) = decoded;
+                    if header.kind == PacketKind::ClientReconnect && !peers.contains_key(&peer_id) {
+                        let Ok(request) = ClientReconnect::decode(body) else {
+                            continue;
+                        };
+                        let slot = world.players.iter().find_map(|player| {
+                            (live_session_token(world.seed, player.player_slot) == request.session_token)
+                                .then_some(player.player_slot)
+                        });
+                        let Some(slot) = slot else { continue };
+                        if peers.values().any(|peer| peer.player_slot == slot) {
+                            continue;
+                        }
+                        let mut peer = new_live_peer(slot);
+                        let ack = ServerReconnectAck {
+                            accepted: true,
+                            session_token: request.session_token,
+                            resume_tick: world.tick as u32,
+                            full_resync_required: true,
+                        };
+                        let packet = encode_packet(
+                            PacketKind::ServerReconnectAck,
+                            header.seq,
+                            world.tick as u32,
+                            &ack.encode(),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        queue_live_packet(
+                            &mut server,
+                            peer_id,
+                            &mut peer,
+                            packet,
+                            DeliveryMode::ReliableOrdered,
+                            world.tick as u32,
+                        )?;
+                        send_day1_snapshots(&mut server, peer_id, &mut peer, &world)?;
+                        peer.last_seen = Instant::now();
+                        let was_empty = peers.is_empty();
+                        peers.insert(peer_id, peer);
+                        if was_empty {
+                            next_tick = Instant::now() + Duration::from_millis(150);
+                        }
+                        continue;
+                    }
+                    if header.kind == PacketKind::ClientHello {
+                        if !peers.contains_key(&peer_id) {
+                            if ClientHello::decode(body).is_err() {
+                                continue;
+                            }
+                            let mut slot = 0u32;
+                            while peers.values().any(|peer| peer.player_slot == slot) {
+                                slot = slot.saturating_add(1);
+                            }
+                            if !world.players.iter().any(|player| player.player_slot == slot) {
+                                world.ensure_player(slot);
+                            }
+                            let mut peer = new_live_peer(slot);
+                            let was_empty = peers.is_empty();
+                            send_day1_welcome(&mut server, peer_id, &mut peer, &world)?;
+                            peers.insert(peer_id, peer);
+                            if was_empty {
+                                next_tick = Instant::now() + Duration::from_millis(150);
+                            }
+                        } else if let Some(peer) = peers.get_mut(&peer_id) {
+                            peer.last_seen = Instant::now();
+                            send_day1_welcome(&mut server, peer_id, peer, &world)?;
+                        }
+                        continue;
+                    }
+                    let Some(peer) = peers.get_mut(&peer_id) else {
+                        continue;
+                    };
+                    peer.last_seen = Instant::now();
+                    peer.outbound.record_received(payload.len());
+                    match header.kind {
+                        PacketKind::Ping => {
+                            let packet = encode_packet(PacketKind::Pong, header.seq, header.tick, body)
+                                .map_err(|error| error.to_string())?;
+                            queue_live_packet(&mut server, peer_id, peer, packet, DeliveryMode::Unreliable, header.tick)?;
+                        }
+                        PacketKind::ClientCommand => {
+                            let Ok(command) = ClientCommandPacket::decode(body) else {
+                                continue;
+                            };
+                            let Ok(validated) = peer.validator.validate(command, world.tick as u32) else {
+                                continue;
+                            };
+                            if matches!(validated.kind, NetCommandKind::RequestSave) {
+                                if !save_requested_by.contains(&peer_id) {
+                                    save_requested_by.push(peer_id);
+                                }
+                            } else {
+                                if let Some(mapped) = map_day1_command(validated.kind, peer.player_slot) {
+                                    commands.push(mapped);
+                                }
+                            }
+                        }
+                        PacketKind::AoiDeltaSnapshot => {
+                            if let Ok(ack) = opendst_net::AoiDeltaSnapshot::decode(body) {
+                                peer.tracker.acknowledge_all_chunks(ack.server_tick);
+                            }
+                        }
+                        PacketKind::ClientReconnect => {
+                            let Ok(request) = ClientReconnect::decode(body) else {
+                                continue;
+                            };
+                            let accepted = request.session_token
+                                == live_session_token(world.seed, peer.player_slot);
+                            let ack = ServerReconnectAck {
+                                accepted,
+                                session_token: live_session_token(world.seed, peer.player_slot),
+                                resume_tick: world.tick as u32,
+                                full_resync_required: true,
+                            };
+                            let packet = encode_packet(
+                                PacketKind::ServerReconnectAck,
+                                header.seq,
+                                world.tick as u32,
+                                &ack.encode(),
+                            )
+                            .map_err(|error| error.to_string())?;
+                            queue_live_packet(
+                                &mut server,
+                                peer_id,
+                                peer,
+                                packet,
+                                DeliveryMode::ReliableOrdered,
+                                world.tick as u32,
+                            )?;
+                            if accepted {
+                                peer.tracker.invalidate_baseline();
+                                send_day1_snapshots(&mut server, peer_id, peer, &world)?;
+                            }
+                        }
+                        PacketKind::Disconnect => disconnect.push(peer_id),
+                        PacketKind::Pong
+                        | PacketKind::ClientInput
+                        | PacketKind::ClientHello
+                        | PacketKind::ServerWelcome
+                        | PacketKind::ServerReconnectAck
+                        | PacketKind::AoiEntityDelta
+                        | PacketKind::PlayerHudSnapshot
+                        | PacketKind::SaveAck => {}
+                    }
+                }
+            }
+        }
+        for (&peer_id, peer) in &peers {
+            if peer.last_seen.elapsed() >= LIVE_PEER_IDLE_TIMEOUT {
+                disconnect.push(peer_id);
+            }
+        }
+        disconnect.sort_unstable();
+        disconnect.dedup();
+        for peer_id in disconnect {
+            peers.remove(&peer_id);
+            save_requested_by.retain(|requested| *requested != peer_id);
+            next_tick = Instant::now() + LIVE_TICK_INTERVAL;
+            let _ = server.disconnect(peer_id);
+        }
+        if peers.is_empty() {
+            next_tick = Instant::now() + LIVE_TICK_INTERVAL;
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let now = Instant::now();
+        if now >= next_tick {
+            let requests = std::mem::take(&mut save_requested_by);
+            world.step_tick(1.0 / 30.0, cli.time_scale, &commands);
+            commands.clear();
+            let save_result = if requests.is_empty() {
+                None
+            } else if let Some(save_dir) = cli.save_dir.as_deref() {
+                Some(save_day1_world(&world, save_dir))
+            } else {
+                Some(Err("server started without --save-dir; refusing to write save into current working directory".to_string()))
+            };
+            let mut failed_peers = Vec::new();
+            for (&peer_id, peer) in &mut peers {
+                if let Err(error) = send_day1_snapshots(&mut server, peer_id, peer, &world) {
+                    log::warn!("dropping peer {peer_id:?} after snapshot send error: {error}");
+                    failed_peers.push(peer_id);
+                }
+            }
+            if let Some(result) = save_result {
+                let (saved_ok, digest) = match result {
+                    Ok(digest) => (true, digest),
+                    Err(error) => {
+                        log::error!("Day-1 save request failed: {error}");
+                        (false, world.survival_digest())
+                    }
+                };
+                let ack = SaveAck {
+                    server_tick: world.tick as u32,
+                    saved_ok,
+                    world_digest: digest,
+                };
+                for peer_id in requests {
+                    if let Some(peer) = peers.get_mut(&peer_id) {
+                        match encode_packet(
+                            PacketKind::SaveAck,
+                            0,
+                            ack.server_tick,
+                            &ack.encode(),
+                        ) {
+                            Ok(packet) => {
+                                if let Err(error) = queue_live_packet(
+                                    &mut server,
+                                    peer_id,
+                                    peer,
+                                    packet,
+                                    DeliveryMode::ReliableOrdered,
+                                    ack.server_tick,
+                                ) {
+                                    log::warn!("dropping peer {peer_id:?} after SaveAck send error: {error}");
+                                    failed_peers.push(peer_id);
+                                }
+                            }
+                            Err(error) => log::error!("SaveAck encode failed: {error}"),
+                        }
+                    }
+                }
+            }
+            for peer_id in failed_peers {
+                peers.remove(&peer_id);
+                let _ = server.disconnect(peer_id);
+            }
+            next_tick = (next_tick + LIVE_TICK_INTERVAL).max(Instant::now());
+        } else {
+            thread::sleep(next_tick.saturating_duration_since(now).min(Duration::from_millis(2)));
+        }
+    }
+}
+
 fn main() {
     env_logger::init();
     let cli = Cli::parse();
+    if cli.serve.is_some() {
+        if let Err(error) = run_live_day1_server(&cli) {
+            eprintln!("opendst-server error: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cli.verify_schema_migration {
         let report = match run_verify_schema_migration(cli.seed) {
             Ok(report) => report,
@@ -1704,5 +2263,138 @@ fn main() {
             eprintln!("opendst-server serialization error: {err}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::mpsc;
+
+    fn test_cli(save_dir: PathBuf) -> Cli {
+        Cli {
+            serve: Some("127.0.0.1:0".into()),
+            scenario: Some("day1_survival".into()),
+            save_dir: Some(save_dir),
+            resume_day1: false,
+            time_scale: 1.0,
+            max_ticks: Some(1),
+            check_boot: false,
+            ticks: 10,
+            threads: 0,
+            dst_dir: None,
+            soak_ticks: None,
+            worlds: 2,
+            seed: 1337,
+            snapshot_dir: None,
+            snapshot_out: None,
+            resume_from: None,
+            verify_corrupt_recovery: false,
+            net_verify: false,
+            mode: NetMode::Host,
+            profile: Profile::Clean,
+            json: false,
+            verify_schema_migration: false,
+        }
+    }
+
+    #[test]
+    fn live_day1_udp_handshake_commands_and_save_roundtrip() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-live-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create live test save directory");
+        let cli = test_cli(save_dir.clone());
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server_thread = thread::spawn(move || run_live_day1_server_inner(&cli, Some(ready_tx)));
+        let address = ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("live server should publish its bound address");
+        let mut client = UdpClientTransport::connect(address).expect("connect live UDP client");
+        let hello = ClientHello { name: "wave2-test".into() };
+        let hello_packet = encode_packet(PacketKind::ClientHello, 1, 0, &hello.encode()).unwrap();
+        client.send(DeliveryMode::ReliableOrdered, &hello_packet).unwrap();
+        let move_intent = ClientCommandPacket {
+            client_seq: 2,
+            client_tick: 0,
+            kind: NetCommandKind::MoveIntent { x: 1.0, z: 0.0 },
+        };
+        let smart = ClientCommandPacket {
+            client_seq: 3,
+            client_tick: 0,
+            kind: NetCommandKind::SmartAction,
+        };
+        let save = ClientCommandPacket {
+            client_seq: 4,
+            client_tick: 0,
+            kind: NetCommandKind::RequestSave,
+        };
+        client
+            .send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientCommand, 2, 0, &move_intent.encode()).unwrap(),
+            )
+            .unwrap();
+        client
+            .send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientCommand, 3, 0, &smart.encode()).unwrap(),
+            )
+            .unwrap();
+        client
+            .send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientCommand, 4, 0, &save.encode()).unwrap(),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_welcome = false;
+        let mut got_hud = false;
+        let mut got_aoi = false;
+        let mut moved_x_q16 = 0;
+        let mut save_ack = None;
+        while Instant::now() < deadline && save_ack.is_none() {
+            for event in client.poll_events().expect("poll live UDP client") {
+                let TransportEvent::Message { payload, .. } = event else { continue };
+                let (header, body) = decode_packet(&payload).expect("decode server packet");
+                match header.kind {
+                    PacketKind::ServerWelcome => {
+                        let welcome = ServerWelcome::decode(body).expect("decode welcome");
+                        assert_eq!(welcome.player_slot, 0);
+                        assert_eq!(welcome.world_w, 240);
+                        assert_eq!(welcome.world_h, 240);
+                        got_welcome = true;
+                    }
+                    PacketKind::PlayerHudSnapshot => {
+                        let hud = PlayerHudSnapshot::decode(body).expect("decode HUD snapshot");
+                        moved_x_q16 = moved_x_q16.max(hud.player_x_q16);
+                        got_hud = true;
+                    }
+                    PacketKind::AoiEntityDelta => {
+                        AoiDeltaFrame::decode(body).expect("decode AOI delta");
+                        got_aoi = true;
+                    }
+                    PacketKind::SaveAck => {
+                        save_ack = Some(SaveAck::decode(body).expect("decode save ack"));
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let ack = save_ack.expect("live server should acknowledge RequestSave");
+        assert!(got_welcome && got_hud && got_aoi);
+        assert!(moved_x_q16 > 0, "MoveIntent should change the authoritative HUD position");
+        assert!(ack.saved_ok);
+        let saved = load_day1_save_verified(save_dir.join("day1_save.odsv")).expect("load saved Day-1 world");
+        assert_eq!(saved.tick as u32, ack.server_tick);
+        assert_eq!(saved.survival_digest(), ack.world_digest);
+        let result = server_thread.join().expect("join live server thread");
+        result.expect("live server should exit cleanly at max tick");
+        fs::remove_dir_all(save_dir).expect("remove live test save directory");
     }
 }

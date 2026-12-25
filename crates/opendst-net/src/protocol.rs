@@ -50,6 +50,8 @@ pub enum PacketKind {
     ClientCommand = 10,
     AoiEntityDelta = 11,
     Disconnect = 12,
+    PlayerHudSnapshot = 13,
+    SaveAck = 14,
 }
 
 impl PacketKind {
@@ -66,6 +68,8 @@ impl PacketKind {
             10 => Ok(Self::ClientCommand),
             11 => Ok(Self::AoiEntityDelta),
             12 => Ok(Self::Disconnect),
+            13 => Ok(Self::PlayerHudSnapshot),
+            14 => Ok(Self::SaveAck),
             other => Err(NetError::UnknownPacketKind(other)),
         }
     }
@@ -194,6 +198,161 @@ impl ServerWelcome {
             ]),
             world_w: u32::from_le_bytes([data[16], data[17], data[18], data[19]]),
             world_h: u32::from_le_bytes([data[20], data[21], data[22], data[23]]),
+        })
+    }
+}
+
+const PLAYER_HUD_SNAPSHOT_SIZE: usize = 116;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerHudSnapshot {
+    pub server_tick: u32,
+    pub player_entity_id: u32,
+    pub player_x_q16: i16,
+    pub player_z_q16: i16,
+    pub health: f32,
+    pub max_health: f32,
+    pub hunger: f32,
+    pub max_hunger: f32,
+    pub sanity: f32,
+    pub max_sanity: f32,
+    pub day_count: u32,
+    pub phase: u8,
+    pub phase_progress_u16: u16,
+    pub charlie_warning: bool,
+    pub in_light: bool,
+    pub alive: bool,
+    pub hands_item: u8,
+    pub hands_uses: u16,
+    pub craftable_mask: u8,
+    pub prompt_kind: u8,
+    pub prompt_target_id: u32,
+    pub slots: [(u8, u16); 15],
+    pub world_digest: [u8; 16],
+}
+
+impl PlayerHudSnapshot {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PLAYER_HUD_SNAPSHOT_SIZE);
+        out.extend_from_slice(&self.server_tick.to_le_bytes());
+        out.extend_from_slice(&self.player_entity_id.to_le_bytes());
+        out.extend_from_slice(&self.player_x_q16.to_le_bytes());
+        out.extend_from_slice(&self.player_z_q16.to_le_bytes());
+        out.extend_from_slice(&self.health.to_le_bytes());
+        out.extend_from_slice(&self.max_health.to_le_bytes());
+        out.extend_from_slice(&self.hunger.to_le_bytes());
+        out.extend_from_slice(&self.max_hunger.to_le_bytes());
+        out.extend_from_slice(&self.sanity.to_le_bytes());
+        out.extend_from_slice(&self.max_sanity.to_le_bytes());
+        out.extend_from_slice(&self.day_count.to_le_bytes());
+        out.push(self.phase);
+        out.extend_from_slice(&self.phase_progress_u16.to_le_bytes());
+        out.push(u8::from(self.charlie_warning));
+        out.push(u8::from(self.in_light));
+        out.push(u8::from(self.alive));
+        out.push(self.hands_item);
+        out.extend_from_slice(&self.hands_uses.to_le_bytes());
+        out.push(self.craftable_mask);
+        out.push(self.prompt_kind);
+        out.extend_from_slice(&self.prompt_target_id.to_le_bytes());
+        for (item_kind, count) in self.slots {
+            out.push(item_kind);
+            out.extend_from_slice(&count.to_le_bytes());
+        }
+        out.extend_from_slice(&self.world_digest);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != PLAYER_HUD_SNAPSHOT_SIZE {
+            return Err(NetError::BadPayload(
+                "invalid PlayerHudSnapshot length".into(),
+            ));
+        }
+        let health = f32::from_le_bytes(data[12..16].try_into().unwrap());
+        let max_health = f32::from_le_bytes(data[16..20].try_into().unwrap());
+        let hunger = f32::from_le_bytes(data[20..24].try_into().unwrap());
+        let max_hunger = f32::from_le_bytes(data[24..28].try_into().unwrap());
+        let sanity = f32::from_le_bytes(data[28..32].try_into().unwrap());
+        let max_sanity = f32::from_le_bytes(data[32..36].try_into().unwrap());
+        if ![health, max_health, hunger, max_hunger, sanity, max_sanity]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Err(NetError::BadPayload(
+                "non-finite PlayerHudSnapshot stat".into(),
+            ));
+        }
+        if data[40] > 2 || data[43..46].iter().any(|flag| *flag > 1) {
+            return Err(NetError::BadPayload(
+                "invalid PlayerHudSnapshot phase or flags".into(),
+            ));
+        }
+
+        let mut slots = [(0, 0); 15];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let offset = 55 + index * 3;
+            *slot = (
+                data[offset],
+                u16::from_le_bytes([data[offset + 1], data[offset + 2]]),
+            );
+        }
+        let mut world_digest = [0; 16];
+        world_digest.copy_from_slice(&data[100..116]);
+        Ok(Self {
+            server_tick: u32::from_le_bytes(data[0..4].try_into().unwrap()),
+            player_entity_id: u32::from_le_bytes(data[4..8].try_into().unwrap()),
+            player_x_q16: i16::from_le_bytes(data[8..10].try_into().unwrap()),
+            player_z_q16: i16::from_le_bytes(data[10..12].try_into().unwrap()),
+            health,
+            max_health,
+            hunger,
+            max_hunger,
+            sanity,
+            max_sanity,
+            day_count: u32::from_le_bytes(data[36..40].try_into().unwrap()),
+            phase: data[40],
+            phase_progress_u16: u16::from_le_bytes([data[41], data[42]]),
+            charlie_warning: data[43] == 1,
+            in_light: data[44] == 1,
+            alive: data[45] == 1,
+            hands_item: data[46],
+            hands_uses: u16::from_le_bytes([data[47], data[48]]),
+            craftable_mask: data[49],
+            prompt_kind: data[50],
+            prompt_target_id: u32::from_le_bytes(data[51..55].try_into().unwrap()),
+            slots,
+            world_digest,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveAck {
+    pub server_tick: u32,
+    pub saved_ok: bool,
+    pub world_digest: [u8; 16],
+}
+
+impl SaveAck {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(21);
+        out.extend_from_slice(&self.server_tick.to_le_bytes());
+        out.push(u8::from(self.saved_ok));
+        out.extend_from_slice(&self.world_digest);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != 21 || data[4] > 1 {
+            return Err(NetError::BadPayload("invalid SaveAck".into()));
+        }
+        let mut world_digest = [0; 16];
+        world_digest.copy_from_slice(&data[5..21]);
+        Ok(Self {
+            server_tick: u32::from_le_bytes(data[0..4].try_into().unwrap()),
+            saved_ok: data[4] == 1,
+            world_digest,
         })
     }
 }

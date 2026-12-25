@@ -1,41 +1,37 @@
 {
   "schema": "opendst.build_audit.v1",
-  "generated_at_utc": "2026-12-25T17:13:21.993628+00:00",
+  "generated_at_utc": "2026-12-25T19:01:58.040863+00:00",
   "repo": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
-  "clean_requested": true,
+  "clean_requested": false,
   "steps": {
-    "cargo_clean": {
-      "rc": 0,
-      "elapsed_s": 100.702
-    },
     "cargo_test_release": {
       "rc": 0,
-      "elapsed_s": 54.976,
-      "passed": 111,
+      "elapsed_s": 7.837,
+      "passed": 126,
       "failed": 0,
       "ignored": 0,
       "warnings": 0
     },
     "cargo_build_win_release": {
       "rc": 0,
-      "elapsed_s": 3.11,
+      "elapsed_s": 4.836,
       "warnings": 0
     },
     "cargo_build_linux_musl": {
       "rc": 0,
-      "elapsed_s": 14.543,
+      "elapsed_s": 3.917,
       "warnings": 0
     },
     "n0_isolation_audit": {
       "rc": 0,
-      "elapsed_s": 0.889,
+      "elapsed_s": 0.89,
       "overall": "PASS",
       "passed": 5,
       "total": 5
     },
     "schema_migration": {
       "rc": 0,
-      "elapsed_s": 0.031,
+      "elapsed_s": 0.046,
       "result": {
         "schema_from": "v1",
         "schema_to": "v2",
@@ -51,7 +47,7 @@
   },
   "summary": {
     "clean_build_ok": true,
-    "cargo_test_passed": 111,
+    "cargo_test_passed": 126,
     "cargo_test_failed": 0,
     "cargo_warnings": 0,
     "isolation_audit_passed": 5,

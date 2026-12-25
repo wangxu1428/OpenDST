@@ -1,4 +1,4 @@
-//! OpenDST v0.2 紧凑 UDP 协议帧（16B `ODST` 帧头 + CRC32 + 12B 量化实体状态，严格 <= 1400B MTU）。
+//! OpenDST compact UDP protocol frames with a CRC32-protected 16-byte header.
 
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
@@ -40,10 +40,11 @@ pub enum NetError {
 pub enum PacketKind {
     ClientHello = 1,
     ServerWelcome = 2,
-    ClientInput = 3,
-    ReliableCmd = 4,
+    ModManifest = 3,
+    ClientInput = 4,
     AoiDeltaSnapshot = 5,
-    Disconnect = 6,
+    Ping = 6,
+    Pong = 7,
 }
 
 impl PacketKind {
@@ -51,12 +52,34 @@ impl PacketKind {
         match v {
             1 => Ok(Self::ClientHello),
             2 => Ok(Self::ServerWelcome),
-            3 => Ok(Self::ClientInput),
-            4 => Ok(Self::ReliableCmd),
+            3 => Ok(Self::ModManifest),
+            4 => Ok(Self::ClientInput),
             5 => Ok(Self::AoiDeltaSnapshot),
-            6 => Ok(Self::Disconnect),
+            6 => Ok(Self::Ping),
+            7 => Ok(Self::Pong),
             other => Err(NetError::UnknownPacketKind(other)),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModEntry {
+    pub workshop_id: String,
+    pub version_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ModListManifest {
+    pub mods: Vec<ModEntry>,
+}
+
+impl ModListManifest {
+    pub fn encode(&self) -> Result<Vec<u8>, NetError> {
+        serde_json::to_vec(self).map_err(|error| NetError::BadPayload(error.to_string()))
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        serde_json::from_slice(data).map_err(|error| NetError::BadPayload(error.to_string()))
     }
 }
 

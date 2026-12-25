@@ -3,14 +3,15 @@ resolver = "2"
 members = [
     "crates/opendst-vfs",
     "crates/opendst-formats",
-    "crates/opendst-sim",
-    "crates/opendst-modcompat",
+    "crates/opendst-engine",
+    "crates/opendst-lua",
     "crates/opendst-net",
-    "crates/opendst-viewer",
+    "crates/opendst-server",
+    "crates/opendst-client",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "LicenseRef-Freeware-Non-Commercial"
 
@@ -32,4 +33,4 @@ pollster = "0.4"
 rayon = "1.10"
 rustc-hash = "2"
 crc32fast = "1.4"
-mlua = { version = "0.10", features = ["lua51", "vendored"] }
+mlua = { version = "0.10", default-features = false }

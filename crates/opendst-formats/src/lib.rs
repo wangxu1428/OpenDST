@@ -22,4 +22,3 @@ pub mod anim;
 pub mod atlas;
 pub mod ktex;
 pub mod save;
-pub mod snapshot;

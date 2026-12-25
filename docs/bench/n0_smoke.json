@@ -1,0 +1,125 @@
+{
+  "tool": "bench_harness.py",
+  "overall": "PASS",
+  "host": {
+    "os": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "cpu_name": "12th Gen Intel(R) Core(TM) i7-12700KF",
+    "logical_cores": 20,
+    "ram_gb": 31.79,
+    "python_version": "3.12.7",
+    "timestamp_utc": "2026-12-25T14:54:04.845977+00:00",
+    "bench_bin": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst-v04\\target\\release\\opendst-bench.exe",
+    "bench_bin_sha256": "432efe7e72a96fc58abfa4945cb4a6fd63fb8a0ea9ee22f617b745853c450ca0"
+  },
+  "config": {
+    "threads": [
+      1,
+      4
+    ],
+    "entities": [
+      2000
+    ],
+    "scenarios": [
+      "dense_zone"
+    ],
+    "rounds": 3,
+    "warmup": 1,
+    "ticks": 20,
+    "seed": 1337
+  },
+  "digest_mismatches": [],
+  "cells": [
+    {
+      "scenario": "dense_zone",
+      "entities": 2000,
+      "ticks": 20,
+      "seed": 1337,
+      "baseline_threads": 1,
+      "execution_order": [
+        [
+          1,
+          4
+        ],
+        [
+          4,
+          1
+        ],
+        [
+          1,
+          4
+        ]
+      ],
+      "thread_results": {
+        "1": {
+          "threads": 1,
+          "raw_samples_ms": [
+            22.696,
+            22.14,
+            22.371
+          ],
+          "stats": {
+            "n": 3,
+            "min_ms": 22.14,
+            "median_ms": 22.371,
+            "mean_ms": 22.40233333333333,
+            "p95_ms": 22.663500000000003,
+            "p99_ms": 22.689500000000002,
+            "max_ms": 22.696,
+            "cv_pct": 1.2468397682208703
+          },
+          "digest_ok": true,
+          "world_digest": "d345c7836dca8f0cae7bda2a9b9b14c0",
+          "slowest_round": 0,
+          "slowest_tick_phases": {
+            "compute_us": 1113,
+            "queue_wait_us": 0,
+            "lock_us": 0,
+            "barrier_us": 11,
+            "serial_commit_us": 87
+          },
+          "speedup_vs_baseline": 1.0
+        },
+        "4": {
+          "threads": 4,
+          "raw_samples_ms": [
+            11.065,
+            9.758,
+            10.812
+          ],
+          "stats": {
+            "n": 3,
+            "min_ms": 9.758,
+            "median_ms": 10.812,
+            "mean_ms": 10.545,
+            "p95_ms": 11.0397,
+            "p99_ms": 11.05994,
+            "max_ms": 11.065,
+            "cv_pct": 6.573750505117087
+          },
+          "digest_ok": true,
+          "world_digest": "d345c7836dca8f0cae7bda2a9b9b14c0",
+          "slowest_round": 0,
+          "slowest_tick_phases": {
+            "compute_us": 557,
+            "queue_wait_us": 0,
+            "lock_us": 0,
+            "barrier_us": 22,
+            "serial_commit_us": 171
+          },
+          "speedup_vs_baseline": 2.069089900110988
+        }
+      },
+      "fastest_config": {
+        "threads": 4,
+        "median_ms": 10.812,
+        "speedup_vs_baseline": 2.069089900110988
+      },
+      "default_config": {
+        "threads": 1,
+        "median_ms": 22.371,
+        "speedup_vs_baseline": 1.0
+      }
+    }
+  ]
+}

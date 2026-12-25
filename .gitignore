@@ -2,6 +2,7 @@
 /saves/
 /tools/bin/
 /tools/*.exe
+.cache/
 *.log
 *.pdb
 .DS_Store

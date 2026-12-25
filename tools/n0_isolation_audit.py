@@ -1,0 +1,1244 @@
+#!/usr/bin/env python3
+"""OpenDST v0.4 N0 isolation, clean-room, binary import, and boot-smoke auditor.
+
+Enforces OpenDST v0.4 §1, §5, §6 (N0) hard gates using Python 3.12 stdlib only:
+  - Gate 1: Cargo.toml & Cargo.lock (and optional `cargo tree`) zero-Lua / zero-workshop.
+  - Gate 2: Source & build-script hygiene (crates/**/*.rs, tools/cargo_run.ps1, tools/*.rs).
+  - Gate 3: License (LicenseRef-Freeware-Non-Commercial, zero permissive-copy text) &
+            Klei binary asset clean-room check.
+  - Gate 4: Pure-Python PE32/PE32+ import table & ELF64 DT_NEEDED/PT_INTERP audit
+            (plus optional read-only rea.cmd check when requested).
+  - Gate 5: Optional headless server `--check-boot --ticks 5` startup smoke.
+
+License: LicenseRef-Freeware-Non-Commercial
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+FORBIDDEN_DEP_TOKENS: Tuple[str, ...] = (
+    "mlua",
+    "rlua",
+    "hlua",
+    "luajit",
+    "lua-src",
+    "opendst-lua",
+    "lua51",
+    "lua52",
+    "lua53",
+    "lua54",
+    "workshop",
+)
+
+FORBIDDEN_SOURCE_TOKENS: Tuple[str, ...] = (
+    "mlua",
+    "luajit",
+    "workshop",
+    "modinfo",
+    "modmanifest",
+    "dirty_hook",
+    "dirtyhooktracker",
+    "lua_hook_mask",
+    "lua_fallback",
+    "discover_workshop_mods",
+    "mount_mod_root",
+    "mounted_mod_roots",
+    "workshopmoddir",
+    "modlistmanifest",
+    "modentry",
+    "packetkind::modmanifest",
+    "luajit_make",
+    "libluajit",
+)
+
+# Constructed dynamically so this script itself never embeds the contiguous target phrase.
+FORBIDDEN_LICENSE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("spdx_or_title_mit", re.compile(r"\b" + "MIT" + r"\s+" + "License" + r"\b", re.IGNORECASE)),
+    (
+        "mit_grant_clause",
+        re.compile(
+            "Permission is hereby granted, " + "free of charge",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+ALLOWED_LICENSE = "LicenseRef-Freeware-Non-Commercial"
+
+FORBIDDEN_ASSET_EXTS: Set[str] = {
+    ".tex",
+    ".ktex",
+    ".fev",
+    ".fsb",
+    ".scml",
+    ".ksh",
+    ".zip",
+    ".bin",
+}
+
+EXCLUDED_DIRS: Set[str] = {".git", "target", ".cache", "__pycache__", "node_modules"}
+EXCLUDED_REL_PREFIXES: Tuple[Tuple[str, ...], ...] = (("tools", "bin"),)
+
+FORBIDDEN_LUA_BIN_RE = re.compile(r"luajit|lua(?:5[0-9._-]*)?(?:[^a-z]|$)", re.IGNORECASE)
+FORBIDDEN_LINUX_GUI_RE = re.compile(
+    r"^(?:libvulkan|libx11|libwayland|libasound|libegl|libgl)(?:[-_.0-9x]|$)",
+    re.IGNORECASE,
+)
+
+ELF_PT_LOAD = 1
+ELF_PT_DYNAMIC = 2
+ELF_PT_INTERP = 3
+ELF_DT_NULL = 0
+ELF_DT_NEEDED = 1
+ELF_DT_STRTAB = 5
+ELF_EM_X86_64 = 62
+
+REA_CMD_PATH = Path(r"D:\agy-plugins\rea\rea.cmd")
+
+
+@dataclass
+class GateResult:
+    gate: str
+    status: str  # "PASS", "FAIL", "SKIPPED"
+    summary: str
+    findings: List[Dict[str, Any]] = field(default_factory=list)
+    details: Dict[str, Any] = field(default_factory=dict)
+
+
+def _norm_rel(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _match_forbidden_dep(text: str) -> List[str]:
+    low = text.lower()
+    hits: List[str] = []
+    for tok in FORBIDDEN_DEP_TOKENS:
+        if tok in low:
+            hits.append(tok)
+    return hits
+
+
+def _iter_dep_tables(doc: Dict[str, Any], prefix: str = "") -> Iterable[Tuple[str, Dict[str, Any]]]:
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        tbl = doc.get(key)
+        if isinstance(tbl, dict):
+            yield f"{prefix}{key}", tbl
+    target = doc.get("target")
+    if isinstance(target, dict):
+        for tname, tdoc in target.items():
+            if isinstance(tdoc, dict):
+                yield from _iter_dep_tables(tdoc, prefix=f"{prefix}target.{tname}.")
+    ws = doc.get("workspace")
+    if isinstance(ws, dict):
+        wdeps = ws.get("dependencies")
+        if isinstance(wdeps, dict):
+            yield f"{prefix}workspace.dependencies", wdeps
+
+
+def _collect_cargo_toml_files(repo: Path) -> List[Path]:
+    files: List[Path] = []
+    root_toml = repo / "Cargo.toml"
+    if root_toml.is_file():
+        files.append(root_toml)
+    crates_dir = repo / "crates"
+    if crates_dir.is_dir():
+        for p in sorted(crates_dir.rglob("Cargo.toml")):
+            if not any(part in EXCLUDED_DIRS for part in p.parts):
+                files.append(p)
+    return files
+
+
+def audit_gate1_cargo(repo: Path, run_cargo_tree: bool = False) -> GateResult:
+    findings: List[Dict[str, Any]] = []
+    toml_files = _collect_cargo_toml_files(repo)
+    scanned_tomls = [_norm_rel(p, repo) for p in toml_files]
+
+    if not toml_files:
+        return GateResult(
+            gate="gate1_cargo_lockfile",
+            status="FAIL",
+            summary="No Cargo.toml found in repository root or crates/",
+            findings=[{"kind": "missing_cargo_toml", "path": "Cargo.toml"}],
+        )
+
+    for toml_path in toml_files:
+        rel = _norm_rel(toml_path, repo)
+        try:
+            doc = tomllib.loads(toml_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            findings.append({"kind": "toml_parse_error", "path": rel, "error": str(exc)})
+            continue
+
+        pkg = doc.get("package")
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+            for tok in _match_forbidden_dep(pkg["name"]):
+                findings.append({"kind": "forbidden_package_name", "path": rel, "name": pkg["name"], "token": tok})
+
+        ws = doc.get("workspace")
+        if isinstance(ws, dict):
+            for member in ws.get("members", []) if isinstance(ws.get("members"), list) else []:
+                if isinstance(member, str):
+                    for tok in _match_forbidden_dep(member):
+                        findings.append({"kind": "forbidden_workspace_member", "path": rel, "member": member, "token": tok})
+
+        features = doc.get("features")
+        if isinstance(features, dict):
+            for fname, fvals in features.items():
+                for tok in _match_forbidden_dep(fname):
+                    findings.append({"kind": "forbidden_feature_name", "path": rel, "feature": fname, "token": tok})
+                if isinstance(fvals, list):
+                    for fv in fvals:
+                        if isinstance(fv, str):
+                            for tok in _match_forbidden_dep(fv):
+                                findings.append({"kind": "forbidden_feature_target", "path": rel, "feature": fname, "value": fv, "token": tok})
+
+        for section, dep_tbl in _iter_dep_tables(doc):
+            for dep_key, dep_spec in dep_tbl.items():
+                for tok in _match_forbidden_dep(dep_key):
+                    findings.append({"kind": "forbidden_dependency", "path": rel, "section": section, "dep": dep_key, "token": tok})
+                if isinstance(dep_spec, dict):
+                    pkg_rename = dep_spec.get("package")
+                    if isinstance(pkg_rename, str):
+                        for tok in _match_forbidden_dep(pkg_rename):
+                            findings.append({"kind": "forbidden_dep_package", "path": rel, "section": section, "dep": dep_key, "package": pkg_rename, "token": tok})
+                    dep_path = dep_spec.get("path")
+                    if isinstance(dep_path, str):
+                        for tok in _match_forbidden_dep(dep_path):
+                            findings.append({"kind": "forbidden_dep_path", "path": rel, "section": section, "dep": dep_key, "dep_path": dep_path, "token": tok})
+                    for feat in dep_spec.get("features", []) if isinstance(dep_spec.get("features"), list) else []:
+                        if isinstance(feat, str):
+                            for tok in _match_forbidden_dep(feat):
+                                findings.append({"kind": "forbidden_dep_feature", "path": rel, "section": section, "dep": dep_key, "feature": feat, "token": tok})
+
+    lock_path = repo / "Cargo.lock"
+    lock_packages = 0
+    if lock_path.is_file():
+        try:
+            lock_doc = tomllib.loads(lock_path.read_text(encoding="utf-8-sig"))
+            pkgs = lock_doc.get("package", [])
+            if isinstance(pkgs, list):
+                lock_packages = len(pkgs)
+                for p in pkgs:
+                    if not isinstance(p, dict):
+                        continue
+                    name = str(p.get("name", ""))
+                    for tok in _match_forbidden_dep(name):
+                        findings.append({"kind": "forbidden_lock_package", "path": "Cargo.lock", "package": name, "version": p.get("version", ""), "token": tok})
+                    for dep in p.get("dependencies", []) if isinstance(p.get("dependencies"), list) else []:
+                        if isinstance(dep, str):
+                            for tok in _match_forbidden_dep(dep):
+                                findings.append({"kind": "forbidden_lock_dependency", "path": "Cargo.lock", "package": name, "dep": dep, "token": tok})
+        except Exception as exc:
+            findings.append({"kind": "lockfile_parse_error", "path": "Cargo.lock", "error": str(exc)})
+    else:
+        lock_packages = 0
+    cargo_tree_info: Dict[str, Any] = {"executed": False}
+    if run_cargo_tree:
+        cargo_run = repo / "tools" / "cargo_run.ps1"
+        if cargo_run.is_file():
+            cmd = ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(cargo_run), "tree", "--workspace", "--all-features"]
+        else:
+            cmd = ["cargo", "tree", "--workspace", "--all-features"]
+        try:
+            proc = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+            cargo_tree_info = {"executed": True, "returncode": proc.returncode, "cmd": cmd}
+            if proc.returncode != 0:
+                findings.append({"kind": "cargo_tree_failed", "returncode": proc.returncode, "stderr": proc.stderr[-1000:]})
+            else:
+                for line_no, line in enumerate(proc.stdout.splitlines(), 1):
+                    for tok in _match_forbidden_dep(line):
+                        findings.append({"kind": "forbidden_cargo_tree_entry", "line": line_no, "text": line.strip(), "token": tok})
+        except Exception as exc:
+            cargo_tree_info = {"executed": True, "error": str(exc)}
+            findings.append({"kind": "cargo_tree_error", "error": str(exc)})
+
+    status = "PASS" if not findings else "FAIL"
+    summary = (
+        f"Clean ({len(scanned_tomls)} Cargo.toml, {lock_packages} Cargo.lock packages)"
+        if status == "PASS"
+        else f"{len(findings)} forbidden/error findings across Cargo metadata"
+    )
+    return GateResult(
+        gate="gate1_cargo_lockfile",
+        status=status,
+        summary=summary,
+        findings=findings,
+        details={
+            "cargo_tomls": scanned_tomls,
+            "lockfile_present": lock_path.is_file(),
+            "lockfile_packages": lock_packages,
+            "cargo_tree": cargo_tree_info,
+        },
+    )
+
+
+def audit_gate2_source_hygiene(repo: Path) -> GateResult:
+    targets: List[Path] = []
+    crates_dir = repo / "crates"
+    if crates_dir.is_dir():
+        for p in sorted(crates_dir.rglob("*.rs")):
+            if not any(part in EXCLUDED_DIRS for part in p.parts):
+                targets.append(p)
+    root_build = repo / "build.rs"
+    if root_build.is_file():
+        targets.append(root_build)
+    tools_dir = repo / "tools"
+    if tools_dir.is_dir():
+        cargo_run = tools_dir / "cargo_run.ps1"
+        if cargo_run.is_file():
+            targets.append(cargo_run)
+        for p in sorted(tools_dir.glob("*.rs")):
+            targets.append(p)
+
+    findings: List[Dict[str, Any]] = []
+    for path in targets:
+        rel = _norm_rel(path, repo)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            findings.append({"kind": "read_error", "path": rel, "error": str(exc)})
+            continue
+        for line_no, line in enumerate(text.splitlines(), 1):
+            low = line.lower()
+            for tok in FORBIDDEN_SOURCE_TOKENS:
+                if tok in low:
+                    findings.append({
+                        "kind": "forbidden_source_token",
+                        "path": rel,
+                        "line": line_no,
+                        "token": tok,
+                        "snippet": line.strip()[:160],
+                    })
+
+    status = "PASS" if not findings else "FAIL"
+    summary = (
+        f"Clean ({len(targets)} source/build files scanned)"
+        if status == "PASS"
+        else f"{len(findings)} forbidden runtime/build tokens found"
+    )
+    return GateResult(
+        gate="gate2_source_hygiene",
+        status=status,
+        summary=summary,
+        findings=findings,
+        details={"files_scanned": len(targets)},
+    )
+
+
+def _is_excluded_rel(rel_parts: Tuple[str, ...]) -> bool:
+    if any(part in EXCLUDED_DIRS for part in rel_parts):
+        return True
+    for prefix in EXCLUDED_REL_PREFIXES:
+        if len(rel_parts) >= len(prefix) and rel_parts[: len(prefix)] == prefix:
+            return True
+    return False
+
+
+def _list_repo_files(repo: Path) -> List[Path]:
+    """Walk ALL non-excluded files in repo (both tracked and untracked)."""
+    files: List[Path] = []
+    for root, dirs, names in os.walk(repo):
+        rel_root = Path(root).resolve().relative_to(repo.resolve()).parts
+        pruned: List[str] = []
+        for d in sorted(dirs):
+            if not _is_excluded_rel(rel_root + (d,)):
+                pruned.append(d)
+        dirs[:] = pruned
+        root_p = Path(root)
+        for name in sorted(names):
+            p = root_p / name
+            if p.is_file():
+                files.append(p)
+    return files
+
+
+def audit_gate3_license_cleanroom(repo: Path) -> GateResult:
+    findings: List[Dict[str, Any]] = []
+    toml_files = _collect_cargo_toml_files(repo)
+
+    root_ws_license: Optional[str] = None
+    root_toml = repo / "Cargo.toml"
+    if root_toml.is_file():
+        try:
+            rdoc = tomllib.loads(root_toml.read_text(encoding="utf-8-sig"))
+            ws = rdoc.get("workspace")
+            if isinstance(ws, dict) and isinstance(ws.get("package"), dict):
+                lic = ws["package"].get("license")
+                if isinstance(lic, str):
+                    root_ws_license = lic
+        except Exception:
+            pass
+
+    for toml_path in toml_files:
+        rel = _norm_rel(toml_path, repo)
+        try:
+            doc = tomllib.loads(toml_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            findings.append({"kind": "toml_parse_error", "path": rel, "error": str(exc)})
+            continue
+        pkg = doc.get("package")
+        if isinstance(pkg, dict):
+            lic = pkg.get("license")
+            if isinstance(lic, str):
+                if lic != ALLOWED_LICENSE:
+                    findings.append({"kind": "invalid_license", "path": rel, "license": lic, "expected": ALLOWED_LICENSE})
+            elif isinstance(lic, dict) and lic.get("workspace") is True:
+                if root_ws_license != ALLOWED_LICENSE:
+                    findings.append({
+                        "kind": "invalid_workspace_license",
+                        "path": rel,
+                        "workspace_license": root_ws_license,
+                        "expected": ALLOWED_LICENSE,
+                    })
+            else:
+                findings.append({"kind": "missing_license", "path": rel, "expected": ALLOWED_LICENSE})
+        elif toml_path == root_toml:
+            if root_ws_license != ALLOWED_LICENSE:
+                findings.append({
+                    "kind": "invalid_or_missing_workspace_license",
+                    "path": rel,
+                    "workspace_license": root_ws_license,
+                    "expected": ALLOWED_LICENSE,
+                })
+
+    repo_files = _list_repo_files(repo)
+    self_path = Path(__file__).resolve()
+    text_scanned = 0
+    for p in repo_files:
+        rel = _norm_rel(p, repo)
+        ext = p.suffix.lower()
+        if ext in FORBIDDEN_ASSET_EXTS:
+            findings.append({"kind": "forbidden_asset_file", "path": rel, "ext": ext, "size": p.stat().st_size})
+            continue
+        if p.resolve() == self_path:
+            continue
+        try:
+            if p.stat().st_size > 4 * 1024 * 1024:
+                continue
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        text_scanned += 1
+        for line_no, line in enumerate(text.splitlines(), 1):
+            for pat_name, pat in FORBIDDEN_LICENSE_PATTERNS:
+                if pat.search(line):
+                    findings.append({
+                        "kind": "forbidden_mit_license_text",
+                        "path": rel,
+                        "line": line_no,
+                        "pattern": pat_name,
+                        "snippet": line.strip()[:160],
+                    })
+
+    status = "PASS" if not findings else "FAIL"
+    summary = (
+        f"Clean ({len(toml_files)} Cargo.toml verified, {text_scanned} text files scanned (tracked+untracked), 0 Klei assets)"
+        if status == "PASS"
+        else f"{len(findings)} license/clean-room violations found"
+    )
+    return GateResult(
+        gate="gate3_license_cleanroom",
+        status=status,
+        summary=summary,
+        findings=findings,
+        details={
+            "cargo_tomls_checked": len(toml_files),
+            "workspace_license": root_ws_license,
+            "files_text_scanned": text_scanned,
+            "repo_files_scanned": len(repo_files),
+        },
+    )
+
+
+def _read_cstr(data: bytes, offset: int) -> str:
+    if offset < 0 or offset >= len(data):
+        return ""
+    end = data.find(b"\x00", offset)
+    if end == -1:
+        end = min(len(data), offset + 512)
+    return data[offset:end].decode("ascii", errors="replace")
+
+
+def parse_pe_imports(path: Path) -> Dict[str, Any]:
+    data = path.read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        raise ValueError("Not a valid PE file (missing MZ header)")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise ValueError("Invalid PE signature")
+
+    coff_off = e_lfanew + 4
+    machine, num_sections, _ts, _sym_ptr, _num_syms, opt_size, _chars = struct.unpack_from("<HHIIIHH", data, coff_off)
+    opt_off = coff_off + 20
+    if opt_off + opt_size > len(data) or opt_size < 2:
+        raise ValueError("Truncated PE optional header")
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x20B:
+        pe_kind = "PE32+"
+        dd_off = opt_off + 112
+        num_rva_off = opt_off + 108
+    elif magic == 0x10B:
+        pe_kind = "PE32"
+        dd_off = opt_off + 96
+        num_rva_off = opt_off + 92
+    else:
+        raise ValueError(f"Unsupported PE optional header magic: {hex(magic)}")
+
+    num_rva = struct.unpack_from("<I", data, num_rva_off)[0] if num_rva_off + 4 <= opt_off + opt_size else 0
+    sections_off = opt_off + opt_size
+    sections: List[Tuple[int, int, int, int]] = []
+    for i in range(num_sections):
+        so = sections_off + i * 40
+        if so + 40 > len(data):
+            break
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, so + 8)
+        sections.append((vaddr, max(vsize, raw_size), raw_ptr, raw_size))
+
+    def rva_to_off(rva: int) -> Optional[int]:
+        if rva == 0:
+            return None
+        for vaddr, span, raw_ptr, raw_size in sections:
+            if vaddr <= rva < vaddr + span:
+                delta = rva - vaddr
+                if delta < raw_size and raw_ptr + delta < len(data):
+                    return raw_ptr + delta
+        if rva < len(data):
+            return rva
+        return None
+
+    imports: List[str] = []
+    if num_rva > 1 and dd_off + 16 <= opt_off + opt_size:
+        imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
+        if imp_rva and imp_size:
+            imp_off = rva_to_off(imp_rva)
+            if imp_off is not None:
+                idx = 0
+                while imp_off + (idx + 1) * 20 <= len(data) and idx < 4096:
+                    orig_ft, _ts, _fwd, name_rva, ft = struct.unpack_from("<IIIII", data, imp_off + idx * 20)
+                    if orig_ft == 0 and name_rva == 0 and ft == 0:
+                        break
+                    name_off = rva_to_off(name_rva)
+                    if name_off is not None:
+                        dll = _read_cstr(data, name_off)
+                        if dll:
+                            imports.append(dll)
+                    idx += 1
+
+    delay_imports: List[str] = []
+    if num_rva > 13 and dd_off + 14 * 8 <= opt_off + opt_size:
+        d_rva, d_size = struct.unpack_from("<II", data, dd_off + 13 * 8)
+        if d_rva and d_size:
+            d_off = rva_to_off(d_rva)
+            if d_off is not None:
+                idx = 0
+                while d_off + (idx + 1) * 32 <= len(data) and idx < 4096:
+                    attrs, dll_name_rva = struct.unpack_from("<II", data, d_off + idx * 32)
+                    if attrs == 0 and dll_name_rva == 0:
+                        break
+                    name_off = rva_to_off(dll_name_rva)
+                    if name_off is not None:
+                        dll = _read_cstr(data, name_off)
+                        if dll:
+                            delay_imports.append(dll)
+                    idx += 1
+
+    return {
+        "format": pe_kind,
+        "machine": hex(machine),
+        "imports": imports,
+        "delay_imports": delay_imports,
+        "size_bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def parse_elf64(path: Path) -> Dict[str, Any]:
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise ValueError("Not a valid ELF binary (missing ELF magic)")
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class != 2:
+        raise ValueError(f"Expected ELF64 (EI_CLASS=2), got {ei_class}")
+    endian = "<" if ei_data == 1 else ">" if ei_data == 2 else None
+    if endian is None:
+        raise ValueError(f"Invalid ELF endianness byte: {ei_data}")
+
+    e_type, e_machine, _e_version, e_entry, e_phoff, _e_shoff, _e_flags, _e_ehsize, e_phentsize, e_phnum = struct.unpack_from(
+        f"{endian}HHIQQQIHHH", data, 16
+    )
+
+    loads: List[Tuple[int, int, int, int]] = []
+    interp: Optional[str] = None
+    dyn_range: Optional[Tuple[int, int]] = None
+
+    for i in range(e_phnum):
+        po = e_phoff + i * e_phentsize
+        if po + 56 > len(data):
+            raise ValueError(f"Truncated ELF64 program header at index {i}")
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from(
+            f"{endian}IIQQQQQQ", data, po
+        )
+        if p_type == ELF_PT_LOAD:
+            loads.append((p_vaddr, p_memsz, p_offset, p_filesz))
+        elif p_type == ELF_PT_INTERP:
+            raw = data[p_offset : p_offset + p_filesz]
+            interp = raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        elif p_type == ELF_PT_DYNAMIC:
+            dyn_range = (p_offset, p_filesz)
+
+    def vaddr_to_off(va: int) -> Optional[int]:
+        for p_vaddr, p_memsz, p_offset, p_filesz in loads:
+            if p_vaddr <= va < p_vaddr + max(p_memsz, p_filesz):
+                delta = va - p_vaddr
+                if delta < p_filesz and p_offset + delta < len(data):
+                    return p_offset + delta
+        if 0 <= va < len(data):
+            return va
+        return None
+
+    needed_offsets: List[int] = []
+    strtab_va: Optional[int] = None
+    if dyn_range is not None:
+        d_off, d_sz = dyn_range
+        if d_off + d_sz > len(data):
+            raise ValueError("Truncated PT_DYNAMIC segment")
+        pos = d_off
+        while pos + 16 <= d_off + d_sz:
+            d_tag, d_val = struct.unpack_from(f"{endian}qQ", data, pos)
+            pos += 16
+            if d_tag == ELF_DT_NULL:
+                break
+            elif d_tag == ELF_DT_NEEDED:
+                needed_offsets.append(d_val)
+            elif d_tag == ELF_DT_STRTAB:
+                strtab_va = d_val
+
+    dt_needed: List[str] = []
+    if needed_offsets and strtab_va is not None:
+        strtab_off = vaddr_to_off(strtab_va)
+        if strtab_off is None:
+            raise ValueError(f"Could not map DT_STRTAB vaddr {hex(strtab_va)} to file offset")
+        for name_idx in needed_offsets:
+            dt_needed.append(_read_cstr(data, strtab_off + name_idx))
+
+    return {
+        "format": "ELF64",
+        "e_type": e_type,
+        "e_machine": e_machine,
+        "is_x86_64": e_machine == ELF_EM_X86_64,
+        "entry": hex(e_entry),
+        "pt_interp": interp,
+        "has_pt_dynamic": dyn_range is not None,
+        "dt_needed": dt_needed,
+        "is_static_musl": interp is None and len(dt_needed) == 0,
+        "size_bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def _optional_rea_check(bin_path: Path) -> Dict[str, Any]:
+    if not REA_CMD_PATH.is_file():
+        return {"available": False}
+    try:
+        proc = subprocess.run(
+            [str(REA_CMD_PATH), "inspect", str(bin_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        return {
+            "available": True,
+            "returncode": proc.returncode,
+            "stdout_head": proc.stdout[:300].strip(),
+            "stderr_head": proc.stderr[:300].strip(),
+        }
+    except Exception as exc:
+        return {"available": True, "error": str(exc)}
+
+
+def audit_gate4_binaries(
+    linux_bin: Optional[Path] = None,
+    linux_bins: Sequence[Path] = (),
+    win_bins: Sequence[Path] = (),
+    use_rea: bool = False,
+    allow_dynamic_linux: bool = False,
+) -> GateResult:
+    all_linux: List[Path] = []
+    if linux_bin is not None:
+        all_linux.append(linux_bin)
+    for lb in linux_bins:
+        if lb not in all_linux:
+            all_linux.append(lb)
+
+    if not all_linux and not win_bins:
+        return GateResult(
+            gate="gate4_binary_imports",
+            status="SKIPPED",
+            summary="No binaries supplied (--linux-bin/--linux-bins / --win-bins)",
+        )
+
+    findings: List[Dict[str, Any]] = []
+    details: Dict[str, Any] = {"windows": {}, "linux": {}}
+
+    for wb in win_bins:
+        key = str(wb)
+        if not wb.is_file():
+            findings.append({"kind": "missing_binary", "target": "windows", "path": key})
+            continue
+        try:
+            info = parse_pe_imports(wb)
+            if use_rea:
+                info["rea"] = _optional_rea_check(wb)
+            details["windows"][key] = info
+            for dll in info["imports"] + info["delay_imports"]:
+                if FORBIDDEN_LUA_BIN_RE.search(dll):
+                    findings.append({"kind": "forbidden_pe_import", "path": key, "dll": dll})
+        except Exception as exc:
+            findings.append({"kind": "pe_parse_error", "path": key, "error": str(exc)})
+
+    for lb in all_linux:
+        key = str(lb)
+        if not lb.is_file():
+            findings.append({"kind": "missing_binary", "target": "linux", "path": key})
+            continue
+        try:
+            info = parse_elf64(lb)
+            if use_rea:
+                info["rea"] = _optional_rea_check(lb)
+            details["linux"][key] = info
+            if not info["is_x86_64"]:
+                findings.append({"kind": "invalid_elf_arch", "path": key, "e_machine": info["e_machine"]})
+            if not allow_dynamic_linux and not info["is_static_musl"]:
+                findings.append({
+                    "kind": "non_static_linux_elf",
+                    "path": key,
+                    "pt_interp": info["pt_interp"],
+                    "dt_needed": info["dt_needed"],
+                })
+            for lib in info["dt_needed"]:
+                if FORBIDDEN_LUA_BIN_RE.search(lib):
+                    findings.append({"kind": "forbidden_elf_lua_lib", "path": key, "lib": lib})
+                if FORBIDDEN_LINUX_GUI_RE.search(lib):
+                    findings.append({"kind": "forbidden_elf_gui_lib", "path": key, "lib": lib})
+        except Exception as exc:
+            findings.append({"kind": "elf_parse_error", "path": key, "error": str(exc)})
+
+    status = "PASS" if not findings else "FAIL"
+    summary = (
+        f"Clean ({len(win_bins)} Windows PE, {len(all_linux)} Linux ELF audited)"
+        if status == "PASS"
+        else f"{len(findings)} binary import/format violations found"
+    )
+    return GateResult(
+        gate="gate4_binary_imports",
+        status=status,
+        summary=summary,
+        findings=findings,
+        details=details,
+    )
+
+
+def audit_gate5_boot_smoke(win_server: Optional[Path] = None, ticks: int = 5) -> GateResult:
+    if win_server is None:
+        return GateResult(
+            gate="gate5_headless_boot_smoke",
+            status="SKIPPED",
+            summary="No server binary supplied (--win-server)",
+        )
+    if not win_server.is_file():
+        return GateResult(
+            gate="gate5_headless_boot_smoke",
+            status="FAIL",
+            summary=f"Server binary not found: {win_server}",
+            findings=[{"kind": "missing_server_bin", "path": str(win_server)}],
+        )
+
+    cmd = [str(win_server), "--check-boot", "--ticks", str(ticks)]
+    findings: List[Dict[str, Any]] = []
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    except Exception as exc:
+        return GateResult(
+            gate="gate5_headless_boot_smoke",
+            status="FAIL",
+            summary=f"Failed to execute server smoke: {exc}",
+            findings=[{"kind": "exec_error", "error": str(exc)}],
+        )
+
+    if proc.returncode != 0:
+        findings.append({"kind": "nonzero_exit", "returncode": proc.returncode, "stderr": proc.stderr[-1000:]})
+
+    parsed_json: Optional[Dict[str, Any]] = None
+    try:
+        obj = json.loads(proc.stdout.strip())
+        if isinstance(obj, dict):
+            parsed_json = obj
+    except Exception:
+        for line in reversed(proc.stdout.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        parsed_json = obj
+                        break
+                except Exception:
+                    pass
+    if parsed_json is None:
+        findings.append({"kind": "invalid_boot_json", "stdout_tail": proc.stdout[-500:]})
+    else:
+        if parsed_json.get("runtime") != "native-rust-v0.4":
+            findings.append({
+                "kind": "unexpected_runtime",
+                "expected": "native-rust-v0.4",
+                "observed": parsed_json.get("runtime"),
+            })
+        if parsed_json.get("ticks_executed") != ticks:
+            findings.append({
+                "kind": "unexpected_ticks_executed",
+                "expected": ticks,
+                "observed": parsed_json.get("ticks_executed"),
+            })
+        shard_count = parsed_json.get("shard_count")
+        if not isinstance(shard_count, int) or shard_count < 2:
+            findings.append({
+                "kind": "insufficient_shard_count",
+                "expected_min": 2,
+                "observed": shard_count,
+            })
+        shards = parsed_json.get("shards")
+        if not isinstance(shards, list) or len(shards) < 2:
+            findings.append({"kind": "missing_shards_array", "observed_len": len(shards) if isinstance(shards, list) else None})
+        else:
+            if isinstance(shard_count, int) and len(shards) != shard_count:
+                findings.append({"kind": "shard_count_mismatch", "shard_count": shard_count, "shards_len": len(shards)})
+            for idx, sh in enumerate(shards):
+                digest = sh.get("digest") if isinstance(sh, dict) else None
+                if not isinstance(digest, str) or not digest.strip():
+                    findings.append({"kind": "empty_shard_digest", "shard_index": idx, "observed": digest})
+
+    for tok in ("lua", "workshop"):
+        if re.search(rf"\b{tok}\b", proc.stderr, re.IGNORECASE):
+            findings.append({"kind": "stderr_forbidden_warning", "token": tok, "stderr": proc.stderr[-500:]})
+
+    status = "PASS" if not findings else "FAIL"
+    return GateResult(
+        gate="gate5_headless_boot_smoke",
+        status=status,
+        summary="Boot smoke passed with clean JSON and stderr" if status == "PASS" else f"{len(findings)} boot smoke issues",
+        findings=findings,
+        details={"cmd": cmd, "returncode": proc.returncode, "boot_json": parsed_json, "stderr": proc.stderr[:500]},
+    )
+
+
+def render_markdown(report: Dict[str, Any]) -> str:
+    lines = [
+        "# OpenDST v0.4 N0 Isolation Audit",
+        "",
+        f"- **Overall**: `{report['overall']}`",
+        f"- **Repo**: `{report['repo']}`",
+        f"- **Timestamp (UTC)**: `{report['timestamp_utc']}`",
+        "",
+        "| Gate | Status | Summary |",
+        "|---|---|---|",
+    ]
+    for g in report["gates"]:
+        lines.append(f"| `{g['gate']}` | **{g['status']}** | {g['summary']} |")
+    any_findings = [g for g in report["gates"] if g["findings"]]
+    if any_findings:
+        lines.extend(["", "## Findings", ""])
+        for g in any_findings:
+            lines.append(f"### `{g['gate']}`")
+            for f in g["findings"][:50]:
+                lines.append(f"- `{json.dumps(f, ensure_ascii=False)}`")
+            if len(g["findings"]) > 50:
+                lines.append(f"- ... ({len(g['findings']) - 50} more findings in JSON output)")
+            lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _build_synthetic_elf64(dt_needed: Sequence[str], pt_interp: Optional[str] = None, e_machine: int = ELF_EM_X86_64) -> bytes:
+    """Build a minimal valid ELF64 binary with optional PT_INTERP and DT_NEEDED entries."""
+    ph_entries: List[Tuple[int, int, int, int, int, int, int, int]] = []
+    header_size = 64
+    ph_size = 56
+    num_ph = 1 + (1 if pt_interp else 0) + (1 if dt_needed else 0)
+    cursor = header_size + ph_size * num_ph
+
+    interp_bytes = (pt_interp.encode("ascii") + b"\x00") if pt_interp else b""
+    interp_off = cursor
+    cursor += len(interp_bytes)
+
+    strtab = b"\x00"
+    needed_offs: List[int] = []
+    for lib in dt_needed:
+        needed_offs.append(len(strtab))
+        strtab += lib.encode("ascii") + b"\x00"
+
+    dyn_entries: List[Tuple[int, int]] = []
+    strtab_off = cursor
+    strtab_va = 0x400000 + strtab_off
+    cursor += len(strtab)
+    if cursor % 8:
+        pad = 8 - (cursor % 8)
+    else:
+        pad = 0
+    cursor += pad
+
+    if dt_needed:
+        for off in needed_offs:
+            dyn_entries.append((ELF_DT_NEEDED, off))
+        dyn_entries.append((ELF_DT_STRTAB, strtab_va))
+        dyn_entries.append((ELF_DT_NULL, 0))
+    dyn_bytes = b"".join(struct.pack("<qQ", t, v) for t, v in dyn_entries)
+    dyn_off = cursor
+    total_size = cursor + len(dyn_bytes)
+
+    ph_entries.append((ELF_PT_LOAD, 5, 0, 0x400000, 0x400000, total_size, total_size, 0x1000))
+    if pt_interp:
+        ph_entries.append((ELF_PT_INTERP, 4, interp_off, 0x400000 + interp_off, 0x400000 + interp_off, len(interp_bytes), len(interp_bytes), 1))
+    if dt_needed:
+        ph_entries.append((ELF_PT_DYNAMIC, 6, dyn_off, 0x400000 + dyn_off, 0x400000 + dyn_off, len(dyn_bytes), len(dyn_bytes), 8))
+
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        2,  # ET_EXEC
+        e_machine,
+        1,
+        0x400000,
+        header_size,
+        0,
+        0,
+        header_size,
+        ph_size,
+        len(ph_entries),
+        0,
+        0,
+        0,
+    )
+    phdrs = b"".join(struct.pack("<IIQQQQQQ", *e) for e in ph_entries)
+    buf = ehdr + phdrs + interp_bytes + strtab + (b"\x00" * pad) + dyn_bytes
+    assert len(buf) == total_size
+    return buf
+
+
+def _build_synthetic_pe32plus(dlls: Sequence[str]) -> bytes:
+    """Build a minimal valid PE32+ file with an import directory listing `dlls`."""
+    dos = bytearray(0x80)
+    dos[:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+
+    pe_sig = b"PE\x00\x00"
+    opt_size = 240
+    coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, opt_size, 0x0022)
+    opt = bytearray(opt_size)
+    struct.pack_into("<H", opt, 0, 0x20B)  # PE32+
+    struct.pack_into("<I", opt, 108, 16)  # NumberOfRvaAndSizes
+
+    sec_rva = 0x1000
+    sec_raw = 0x200
+    # Build import descriptors + DLL names
+    desc_table_size = (len(dlls) + 1) * 20
+    name_cursor = sec_rva + desc_table_size
+    descs = bytearray()
+    names = bytearray()
+    for dll in dlls:
+        descs += struct.pack("<IIIII", 0, 0, 0, name_cursor, 0)
+        enc = dll.encode("ascii") + b"\x00"
+        names += enc
+        name_cursor += len(enc)
+    descs += b"\x00" * 20
+    rdata = bytes(descs + names)
+
+    struct.pack_into("<II", opt, 112 + 8, sec_rva, desc_table_size)
+    sec_hdr = struct.pack("<8sIIIIIIHHI", b".rdata\x00\x00", len(rdata), sec_rva, len(rdata), sec_raw, 0, 0, 0, 0, 0x40000040)
+
+    head = bytes(dos) + pe_sig + coff + bytes(opt) + sec_hdr
+    assert len(head) <= sec_raw
+    return head + b"\x00" * (sec_raw - len(head)) + rdata
+
+
+def _write_clean_fixture(root: Path) -> None:
+    (root / "crates" / "opendst-world" / "src").mkdir(parents=True)
+    (root / "tools").mkdir(parents=True)
+    (root / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/opendst-world"]\nresolver = "2"\n\n'
+        f'[workspace.package]\nversion = "0.4.0"\nlicense = "{ALLOWED_LICENSE}"\n',
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-world" / "Cargo.toml").write_text(
+        '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n',
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-world" / "src" / "lib.rs").write_text(
+        "pub fn tick(n: u64) -> u64 { n + 1 }\n",
+        encoding="utf-8",
+    )
+    (root / "Cargo.lock").write_text(
+        'version = 3\n\n[[package]]\nname = "opendst-world"\nversion = "0.4.0"\n',
+        encoding="utf-8",
+    )
+    (root / "tools" / "cargo_run.ps1").write_text(
+        'Write-Output "native build"\n',
+        encoding="utf-8",
+    )
+    (root / "README.md").write_text("# Clean Native Fixture\n", encoding="utf-8")
+
+
+def run_self_test() -> int:
+    print("[self-test] Running n0_isolation_audit.py positive & negative regression suite...")
+    failures: List[str] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        if ok:
+            print(f"  PASS: {name}")
+        else:
+            msg = f"  FAIL: {name}" + (f" ({detail})" if detail else "")
+            print(msg)
+            failures.append(msg)
+
+    with tempfile.TemporaryDirectory(prefix="n0_audit_test_") as td:
+        base = Path(td)
+
+        # Clean positive case (including clean static ELF64 & clean PE32+)
+        clean = base / "clean"
+        _write_clean_fixture(clean)
+        clean_elf = base / "clean_server.elf"
+        clean_elf.write_bytes(_build_synthetic_elf64([], pt_interp=None))
+        clean_pe = base / "clean_server.exe"
+        clean_pe.write_bytes(_build_synthetic_pe32plus(["KERNEL32.dll", "WS2_32.dll"]))
+        g1 = audit_gate1_cargo(clean)
+        g2 = audit_gate2_source_hygiene(clean)
+        g3 = audit_gate3_license_cleanroom(clean)
+        g4 = audit_gate4_binaries(linux_bin=clean_elf, win_bins=[clean_pe])
+        check("clean_gate1_pass", g1.status == "PASS", g1.summary)
+        check("clean_gate2_pass", g2.status == "PASS", g2.summary)
+        check("clean_gate3_pass", g3.status == "PASS", g3.summary)
+        check("clean_gate4_pass", g4.status == "PASS", g4.summary)
+
+        # Negative (a): mlua in Cargo.lock
+        neg_a = base / "neg_mlua_lock"
+        _write_clean_fixture(neg_a)
+        (neg_a / "Cargo.lock").write_text(
+            'version = 3\n\n[[package]]\nname = "mlua"\nversion = "0.9.9"\n',
+            encoding="utf-8",
+        )
+        r = audit_gate1_cargo(neg_a)
+        check("neg_a_mlua_in_lock_fails", r.status == "FAIL" and any(f.get("token") == "mlua" for f in r.findings), r.summary)
+
+        # Negative (b): DirtyHookTracker in .rs file
+        neg_b = base / "neg_dirty_hook"
+        _write_clean_fixture(neg_b)
+        (neg_b / "crates" / "opendst-world" / "src" / "lib.rs").write_text(
+            "pub struct DirtyHookTracker;\n",
+            encoding="utf-8",
+        )
+        r = audit_gate2_source_hygiene(neg_b)
+        check("neg_b_dirty_hook_fails", r.status == "FAIL" and any(f.get("token") == "dirtyhooktracker" for f in r.findings), r.summary)
+
+        # Negative (b2): lowercase modinfo/workshop token in .rs file
+        neg_b2 = base / "neg_modinfo_lower"
+        _write_clean_fixture(neg_b2)
+        (neg_b2 / "crates" / "opendst-world" / "src" / "lib.rs").write_text(
+            "pub const FILE: &str = \"modinfo.lua\";\n",
+            encoding="utf-8",
+        )
+        r = audit_gate2_source_hygiene(neg_b2)
+        check("neg_b2_modinfo_case_insensitive_fails", r.status == "FAIL" and any(f.get("token") == "modinfo" for f in r.findings), r.summary)
+
+        # Negative (a2): lua54 in Cargo.lock
+        neg_a2 = base / "neg_lua54_lock"
+        _write_clean_fixture(neg_a2)
+        (neg_a2 / "Cargo.lock").write_text(
+            'version = 3\n\n[[package]]\nname = "lua54-sys"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        r = audit_gate1_cargo(neg_a2)
+        check("neg_a2_lua54_in_lock_fails", r.status == "FAIL" and any(f.get("token") == "lua54" for f in r.findings), r.summary)
+
+        # Negative (c): forbidden permissive license text
+        neg_c = base / "neg_mit"
+        _write_clean_fixture(neg_c)
+        (neg_c / "README.md").write_text(
+            "This file uses the " + "MIT" + " " + "License" + ".\n" + "Permission is hereby granted, " + "free of charge.\n",
+            encoding="utf-8",
+        )
+        r = audit_gate3_license_cleanroom(neg_c)
+        check("neg_c_mit_text_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_mit_license_text" for f in r.findings), r.summary)
+
+        # Negative (c2): UNTRACKED .rs file in a real git repo containing MIT text
+        neg_c2 = base / "neg_mit_untracked"
+        _write_clean_fixture(neg_c2)
+        subprocess.run(["git", "init", "-q"], cwd=str(neg_c2), check=False)
+        subprocess.run(["git", "add", "Cargo.toml", "Cargo.lock", "README.md"], cwd=str(neg_c2), check=False)
+        (neg_c2 / "crates" / "opendst-world" / "src" / "untracked.rs").write_text(
+            "// " + "MIT" + " " + "License\n",
+            encoding="utf-8",
+        )
+        r = audit_gate3_license_cleanroom(neg_c2)
+        check(
+            "neg_c2_untracked_mit_fails",
+            r.status == "FAIL" and any(f.get("kind") == "forbidden_mit_license_text" and f.get("path", "").endswith("untracked.rs") for f in r.findings),
+            r.summary,
+        )
+
+        # Negative (d): fake .tex asset
+        neg_d = base / "neg_tex"
+        _write_clean_fixture(neg_d)
+        (neg_d / "assets").mkdir()
+        (neg_d / "assets" / "wilson.tex").write_bytes(b"KTEXfake")
+        r = audit_gate3_license_cleanroom(neg_d)
+        check("neg_d_tex_asset_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_asset_file" for f in r.findings), r.summary)
+
+        # Negative (e): fake ELF with liblua5.1.so in DT_NEEDED
+        bad_elf_lua = base / "bad_lua.elf"
+        bad_elf_lua.write_bytes(_build_synthetic_elf64(["libc.so.6", "liblua5.1.so"], pt_interp="/lib64/ld-linux-x86-64.so.2"))
+        r = audit_gate4_binaries(linux_bin=bad_elf_lua)
+        check("neg_e_elf_liblua_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_elf_lua_lib" for f in r.findings), r.summary)
+
+        # Negative (f): fake ELF with libvulkan.so.1 in DT_NEEDED
+        bad_elf_gpu = base / "bad_gpu.elf"
+        bad_elf_gpu.write_bytes(_build_synthetic_elf64(["libc.so.6", "libvulkan.so.1"], pt_interp="/lib64/ld-linux-x86-64.so.2"))
+        r = audit_gate4_binaries(linux_bin=bad_elf_gpu)
+        check("neg_f_elf_vulkan_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_elf_gui_lib" for f in r.findings), r.summary)
+
+        # Negative (f2): dynamic ELF64 fails when allow_dynamic_linux=False (default)
+        dyn_clean_elf = base / "dyn_clean.elf"
+        dyn_clean_elf.write_bytes(_build_synthetic_elf64(["libc.so.6"], pt_interp="/lib64/ld-linux-x86-64.so.2"))
+        r = audit_gate4_binaries(linux_bins=[dyn_clean_elf])
+        check("neg_f2_dynamic_elf_rejected", r.status == "FAIL" and any(f.get("kind") == "non_static_linux_elf" for f in r.findings), r.summary)
+
+        # Negative (g): fake PE32+ with lua51.dll
+        bad_pe = base / "bad_lua.exe"
+        bad_pe.write_bytes(_build_synthetic_pe32plus(["KERNEL32.dll", "lua51.dll"]))
+        r = audit_gate4_binaries(win_bins=[bad_pe])
+        check("neg_g_pe_lua51_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_pe_import" for f in r.findings), r.summary)
+
+        # Negative (h): missing license field in crate Cargo.toml
+        neg_h = base / "neg_no_license"
+        _write_clean_fixture(neg_h)
+        (neg_h / "crates" / "opendst-world" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-world"\nversion = "0.4.0"\n',
+            encoding="utf-8",
+        )
+        r = audit_gate3_license_cleanroom(neg_h)
+        check("neg_h_missing_license_fails", r.status == "FAIL" and any(f.get("kind") == "missing_license" for f in r.findings), r.summary)
+
+    if failures:
+        print(f"[self-test] FAILED ({len(failures)} failures)")
+        return 1
+    print("[self-test] ALL CHECKS PASSED (16/16)")
+    return 0
+
+
+def _flatten_paths(values: Optional[Sequence[str]]) -> List[Path]:
+    if not values:
+        return []
+    out: List[Path] = []
+    for item in values:
+        for part in item.split(","):
+            s = part.strip()
+            if s:
+                out.append(Path(s))
+    return out
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="OpenDST v0.4 N0 isolation and clean-room auditor")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root to audit")
+    parser.add_argument("--out-json", type=Path, default=None, help="Write structured JSON report to path")
+    parser.add_argument("--out-md", type=Path, default=None, help="Write Markdown report to path")
+    parser.add_argument("--linux-bin", nargs="*", default=None, help="Linux ELF64 binary/binaries (space or comma separated)")
+    parser.add_argument("--linux-bins", nargs="*", default=None, help="Alias for --linux-bin (space or comma separated)")
+    parser.add_argument("--win-bins", nargs="*", default=None, help="Windows PE binaries (space or comma separated)")
+    parser.add_argument("--win-server", type=Path, default=None, help="Windows opendst-server.exe for Gate 5 boot smoke")
+    parser.add_argument("--boot-ticks", type=int, default=5, help="Tick count for Gate 5 boot smoke (default: 5)")
+    parser.add_argument("--allow-dynamic-linux", action="store_true", help="Allow dynamically linked Linux ELF64 (default requires static musl)")
+    parser.add_argument("--allow-skipped", action="store_true", help="Allow SKIPPED gates to report overall PASS (default reports INCOMPLETE, exit 2)")
+    parser.add_argument("--run-cargo-tree", action="store_true", help="Run cargo tree --workspace --all-features for Gate 1")
+    parser.add_argument("--use-rea", action="store_true", help="Run optional D:\\agy-plugins\\rea\\rea.cmd check on binaries")
+    parser.add_argument("--self-test", action="store_true", help="Run positive and negative regression self-tests")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    repo = args.repo.resolve()
+    win_bins = _flatten_paths(args.win_bins)
+    linux_bins = _flatten_paths(args.linux_bin) + _flatten_paths(args.linux_bins)
+    gates = [
+        audit_gate1_cargo(repo, run_cargo_tree=args.run_cargo_tree),
+        audit_gate2_source_hygiene(repo),
+        audit_gate3_license_cleanroom(repo),
+        audit_gate4_binaries(
+            linux_bins=linux_bins,
+            win_bins=win_bins,
+            use_rea=args.use_rea,
+            allow_dynamic_linux=args.allow_dynamic_linux,
+        ),
+        audit_gate5_boot_smoke(win_server=args.win_server, ticks=args.boot_ticks),
+    ]
+    if any(g.status == "FAIL" for g in gates):
+        overall = "FAIL"
+        exit_code = 1
+    elif not args.allow_skipped and any(g.status == "SKIPPED" for g in gates):
+        overall = "INCOMPLETE"
+        exit_code = 2
+    else:
+        overall = "PASS"
+        exit_code = 0
+    report: Dict[str, Any] = {
+        "tool": "n0_isolation_audit.py",
+        "overall": overall,
+        "repo": str(repo),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "gates": [asdict(g) for g in gates],
+    }
+
+    if args.out_json:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if args.out_md:
+        args.out_md.parent.mkdir(parents=True, exist_ok=True)
+        args.out_md.write_text(render_markdown(report), encoding="utf-8")
+
+    print(f"N0 Isolation Audit: {overall} ({repo})")
+    for g in gates:
+        print(f"  [{g.status}] {g.gate}: {g.summary}")
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

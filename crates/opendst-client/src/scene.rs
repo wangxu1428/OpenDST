@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use opendst_formats::save::{WorldEntityRecord, WorldMapData};
-use opendst_engine::spatial::SpatialGrid2D;
+use opendst_world::spatial::SpatialGrid2D;
 use opendst_vfs::VirtualFs;
 
 use crate::camera::DstCamera;

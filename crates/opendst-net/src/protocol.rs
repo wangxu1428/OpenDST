@@ -40,7 +40,7 @@ pub enum NetError {
 pub enum PacketKind {
     ClientHello = 1,
     ServerWelcome = 2,
-    ModManifest = 3,
+    // 3 is intentionally unassigned/reserved in OpenDST v0.4.
     ClientInput = 4,
     AoiDeltaSnapshot = 5,
     Ping = 6,
@@ -52,34 +52,12 @@ impl PacketKind {
         match v {
             1 => Ok(Self::ClientHello),
             2 => Ok(Self::ServerWelcome),
-            3 => Ok(Self::ModManifest),
             4 => Ok(Self::ClientInput),
             5 => Ok(Self::AoiDeltaSnapshot),
             6 => Ok(Self::Ping),
             7 => Ok(Self::Pong),
             other => Err(NetError::UnknownPacketKind(other)),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModEntry {
-    pub workshop_id: String,
-    pub version_hash: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ModListManifest {
-    pub mods: Vec<ModEntry>,
-}
-
-impl ModListManifest {
-    pub fn encode(&self) -> Result<Vec<u8>, NetError> {
-        serde_json::to_vec(self).map_err(|error| NetError::BadPayload(error.to_string()))
-    }
-
-    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
-        serde_json::from_slice(data).map_err(|error| NetError::BadPayload(error.to_string()))
     }
 }
 

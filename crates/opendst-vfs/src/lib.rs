@@ -23,18 +23,18 @@ pub enum VfsError {
 pub struct DstInstallation {
     pub root: PathBuf,
     pub data_dir: PathBuf,
-    pub mods_dir: PathBuf,
 }
 
 impl DstInstallation {
     pub fn from_root(root: impl Into<PathBuf>) -> Result<Self, VfsError> {
         let root = root.into();
-        if !root.join("data/databundles/scripts.zip").is_file() {
+        if !root.join("data/databundles/images.zip").is_file()
+            || !root.join("data/databundles/anim_dynamic.zip").is_file()
+        {
             return Err(VfsError::InstallationNotFound);
         }
         Ok(Self {
             data_dir: root.join("data"),
-            mods_dir: root.join("mods"),
             root,
         })
     }
@@ -93,13 +93,12 @@ struct EntrySource {
 pub struct VirtualFs {
     install: DstInstallation,
     entries: HashMap<String, Vec<EntrySource>>,
-    mod_roots: Vec<PathBuf>,
 }
 
 impl VirtualFs {
     pub fn open(install: DstInstallation) -> Result<Self, VfsError> {
         let mut entries: HashMap<String, Vec<EntrySource>> = HashMap::new();
-        for bundle in ["scripts", "images", "anim_dynamic", "shaders", "fonts"] {
+        for bundle in ["images", "anim_dynamic", "shaders", "fonts"] {
             let archive = install.data_dir.join(format!("databundles/{bundle}.zip"));
             if archive.is_file() {
                 index_archive(&archive, &mut entries)?;
@@ -114,33 +113,11 @@ impl VirtualFs {
                 }
             }
         }
-        Ok(Self { install, entries, mod_roots: Vec::new() })
+        Ok(Self { install, entries })
     }
 
-    /// 挂载创意工坊或本地 Mod 目录为只读覆盖源，使 Mod 的 `anim/*.zip` 与 `images/*` 透明可读。
-    pub fn mount_mod_root(&mut self, mod_path: &Path) -> Result<(), VfsError> {
-        if !mod_path.is_dir() {
-            return Err(VfsError::NotFound(mod_path.display().to_string()));
-        }
-        let canonical = fs::canonicalize(mod_path).unwrap_or_else(|_| mod_path.to_path_buf());
-        if !self.mod_roots.iter().any(|p| p == &canonical) {
-            self.mod_roots.push(canonical.clone());
-        }
-        let anim_dir = canonical.join("anim");
-        if anim_dir.is_dir() {
-            for path in walk_files(&anim_dir)? {
-                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
-                    let rel = path.strip_prefix(&canonical).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                    let slot = self.entries.entry(rel.to_ascii_lowercase()).or_default();
-                    slot.insert(0, EntrySource { archive: path, name: String::new() });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn mounted_mod_roots(&self) -> &[PathBuf] {
-        &self.mod_roots
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn install(&self) -> &DstInstallation { &self.install }
@@ -149,18 +126,6 @@ impl VirtualFs {
         let norm = normalize(rel_path);
         if !is_safe_relative(&norm) {
             return Err(VfsError::NotFound(rel_path.to_owned()));
-        }
-        // 优先查找最新挂载的 Mod 覆盖层（后挂载优先）
-        for mod_root in self.mod_roots.iter().rev() {
-            let candidate = mod_root.join(&norm);
-            if candidate.is_file() {
-                return fs::read(candidate).map_err(VfsError::Io);
-            }
-            if let Some(found) = find_case_insensitive(mod_root, &norm) {
-                if found.is_file() {
-                    return fs::read(found).map_err(VfsError::Io);
-                }
-            }
         }
         let disk = self.install.data_dir.join(&norm);
         if disk.is_file() { return fs::read(disk).map_err(VfsError::Io); }
@@ -178,18 +143,6 @@ impl VirtualFs {
     }
 
     pub fn exists(&self, rel_path: &str) -> bool { self.read_file(rel_path).is_ok() }
-
-    pub fn read_script(&self, script_rel: &str) -> Result<String, VfsError> {
-        let mut path = normalize(script_rel);
-        if !path.to_ascii_lowercase().starts_with("scripts/") { path = format!("scripts/{path}"); }
-        if Path::new(&path).extension().is_none() { path.push_str(".lua"); }
-        let bytes = self.read_file(&path)?;
-        String::from_utf8(bytes).map_err(|e| VfsError::Zip(e.to_string()))
-    }
-
-    pub fn list_scripts(&self) -> Vec<String> {
-        sorted_entries(&self.entries, |s| s.name.to_ascii_lowercase().starts_with("scripts/") && !s.name.ends_with('/'))
-    }
 
     pub fn read_anim_zip(&self, anim_name: &str) -> Result<Vec<u8>, VfsError> {
         let mut norm = normalize(anim_name);
@@ -302,77 +255,6 @@ fn find_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(current)
 }
 
-fn sorted_entries(entries: &HashMap<String, Vec<EntrySource>>, pred: impl Fn(&EntrySource) -> bool) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    for sources in entries.values() { for source in sources { if pred(source) { names.insert(source.name.clone()); } } }
-    names.into_iter().collect()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkshopModDir {
-    pub workshop_id: String,
-    pub path: PathBuf,
-}
-
-/// 扫描 `<dst_root>/mods/workshop-*` 与所有 Steam 库 `steamapps/workshop/content/322330/*`（去重按 ID 排序）。
-pub fn discover_workshop_mods(install: &DstInstallation) -> Vec<WorkshopModDir> {
-    let mut by_id: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
-    let mut register_dir = |id: String, path: PathBuf| {
-        if path.is_dir() && path.join("modinfo.lua").is_file() {
-            by_id.entry(id).or_insert(path);
-        }
-    };
-
-    if install.mods_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&install.mods_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if let Some(id) = name.strip_prefix("workshop-") {
-                    if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
-                        register_dir(id.to_owned(), entry.path());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut lib_roots = steam_libraries();
-    // 从 install.root (…/steamapps/common/Don't Starve Together) 反推所属 Steam 库根目录
-    if let Some(steam_lib) = install.root.parent().and_then(Path::parent).and_then(Path::parent) {
-        let p = steam_lib.to_path_buf();
-        if !lib_roots.iter().any(|x| x == &p) {
-            lib_roots.push(p);
-        }
-    }
-    for extra in [
-        PathBuf::from(r"D:\steam"),
-        PathBuf::from(r"C:\Program Files (x86)\Steam"),
-        PathBuf::from(r"D:\SteamLibrary"),
-        PathBuf::from(r"E:\SteamLibrary"),
-    ] {
-        if extra.is_dir() && !lib_roots.iter().any(|x| x == &extra) {
-            lib_roots.push(extra);
-        }
-    }
-
-    for lib in lib_roots {
-        let content_dir = lib.join("steamapps/workshop/content/322330");
-        if let Ok(entries) = fs::read_dir(content_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
-                    register_dir(name, entry.path());
-                }
-            }
-        }
-    }
-
-    by_id
-        .into_iter()
-        .map(|(workshop_id, path)| WorkshopModDir { workshop_id, path })
-        .collect()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveClusterInfo {
     pub name: String,
@@ -443,17 +325,25 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    fn make_mock_install(root: &Path, image_files: &[(&str, &[u8])], anim_files: &[(&str, &[u8])]) {
+        make_zip(&root.join("data/databundles/images.zip"), image_files);
+        make_zip(&root.join("data/databundles/anim_dynamic.zip"), anim_files);
+    }
+
     #[test]
     fn normalize_paths_and_read_mock_sources() {
         let root = temp_root("norm");
-        make_zip(&root.join("data/databundles/scripts.zip"), &[("scripts/constants.lua", b"return true"), ("scripts/map/forest_map.lua", b"return {}")]);
+        make_mock_install(
+            &root,
+            &[("levels/tiles/grass.tex", b"KTEXmock")],
+            &[("anim/dynamic/evergreen_new.zip", b"dynamic anim")],
+        );
         fs::write(root.join("data/scattered.txt"), b"disk").unwrap();
         let vfs = VirtualFs::open(DstInstallation::from_root(&root).unwrap()).unwrap();
         assert_eq!(vfs.read_file("./\\scattered.txt").unwrap(), b"disk");
-        assert_eq!(vfs.read_script("constants.lua").unwrap(), "return true");
-        assert_eq!(vfs.read_script("map/forest_map").unwrap(), "return {}");
-        assert!(vfs.exists("scripts/constants.lua"));
-        assert_eq!(vfs.list_scripts().len(), 2);
+        assert_eq!(vfs.read_file("levels/tiles/grass.tex").unwrap(), b"KTEXmock");
+        assert!(vfs.exists("levels/tiles/grass.tex"));
+        assert_eq!(vfs.list_tile_textures(), vec!["levels/tiles/grass.tex"]);
         assert!(matches!(vfs.read_file("../outside.txt"), Err(VfsError::NotFound(_))));
         let _ = fs::remove_dir_all(root);
     }
@@ -463,8 +353,11 @@ mod tests {
         let root = temp_root("anim");
         fs::create_dir_all(root.join("data/anim")).unwrap();
         fs::write(root.join("data/anim/wilson.zip"), b"loose anim").unwrap();
-        make_zip(&root.join("data/databundles/scripts.zip"), &[]);
-        make_zip(&root.join("data/databundles/anim_dynamic.zip"), &[("anim/dynamic/evergreen_new.zip", b"dynamic anim")]);
+        make_mock_install(
+            &root,
+            &[],
+            &[("anim/dynamic/evergreen_new.zip", b"dynamic anim")],
+        );
         let vfs = VirtualFs::open(DstInstallation::from_root(&root).unwrap()).unwrap();
         assert_eq!(vfs.read_anim_zip("wilson").unwrap(), b"loose anim");
         assert_eq!(vfs.read_anim_zip("anim/dynamic/evergreen_new.zip").unwrap(), b"dynamic anim");
@@ -473,31 +366,29 @@ mod tests {
     }
 
     #[test]
-    fn mounts_mod_root_override_and_discovers_workshop_mods() {
-        let root = temp_root("modmount");
-        let mod_dir = root.join("my_mod");
-        fs::create_dir_all(mod_dir.join("anim")).unwrap();
-        fs::write(mod_dir.join("anim/custom_item.zip"), b"mod zip").unwrap();
-        fs::write(mod_dir.join("modinfo.lua"), b"name = 'Test'").unwrap();
-        make_zip(&root.join("data/databundles/scripts.zip"), &[]);
-        let mut vfs = VirtualFs::open(DstInstallation::from_root(&root).unwrap()).unwrap();
-        vfs.mount_mod_root(&mod_dir).unwrap();
-        assert_eq!(vfs.read_anim_zip("custom_item").unwrap(), b"mod zip");
-        assert_eq!(vfs.mounted_mod_roots().len(), 1);
+    fn rejects_incomplete_install_without_asset_bundles() {
+        let root = temp_root("incomplete");
+        make_zip(&root.join("data/databundles/images.zip"), &[]);
+        assert!(matches!(
+            DstInstallation::from_root(&root),
+            Err(VfsError::InstallationNotFound)
+        ));
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn local_dst_integration_when_installed() {
         let expected = PathBuf::from(r"D:\steam\steamapps\common\Don't Starve Together");
-        if !expected.join("data/databundles/scripts.zip").is_file() { eprintln!("本机正版 DST 未安装，集成验证跳过"); return; }
+        if !expected.join("data/databundles/images.zip").is_file()
+            || !expected.join("data/databundles/anim_dynamic.zip").is_file()
+        {
+            eprintln!("本机正版 DST 未安装，集成验证跳过");
+            return;
+        }
         let install = DstInstallation::discover().expect("应发现本机正版 DST");
         assert_eq!(install.root, expected);
-        let ws_mods = discover_workshop_mods(&install);
-        eprintln!("本地发现创意工坊 Mod 数量: {}", ws_mods.len());
         let vfs = VirtualFs::open(install).unwrap();
-        assert!(vfs.list_scripts().len() >= 4000);
-        assert!(!vfs.read_script("constants.lua").unwrap().is_empty());
+        assert!(vfs.entry_count() > 0);
         assert!(!vfs.read_anim_zip("wilson").unwrap().is_empty());
         assert!(!vfs.read_anim_zip("firepit.zip").unwrap().is_empty());
         assert!(!vfs.read_anim_zip("evergreen_new").unwrap().is_empty());
@@ -506,6 +397,13 @@ mod tests {
         assert_eq!(&vfs.read_file("levels/tiles/grass.tex").unwrap()[..4], b"KTEX");
         let saves = discover_local_saves();
         assert!(saves.iter().any(|s| s.master_save.is_some()), "应发现至少一个含主世界存档的 Cluster");
-        eprintln!("实测统计: scripts={}, tiles={}, saves={}, master_saves={}", vfs.list_scripts().len(), tiles.len(), saves.len(), saves.iter().filter(|s| s.master_save.is_some()).count());
+        eprintln!(
+            "实测统计: entries={}, anims={}, tiles={}, saves={}, master_saves={}",
+            vfs.entry_count(),
+            vfs.list_anim_zips().len(),
+            tiles.len(),
+            saves.len(),
+            saves.iter().filter(|s| s.master_save.is_some()).count()
+        );
     }
 }

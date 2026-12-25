@@ -1,0 +1,656 @@
+{
+  "version": "0.3.0-m1",
+  "overall": "PASS",
+  "passed_gates": 8,
+  "total_gates": 8,
+  "total_elapsed_sec": 200.93,
+  "gates": [
+    {
+      "name": "Gate 1: Clean-Room, Non-Commercial & Tags Audit",
+      "status": "PASS",
+      "scanned_files": 73,
+      "archive_tag_present": true,
+      "m0_tag_present": true,
+      "issues": []
+    },
+    {
+      "name": "Gate 2: 7-Crate Workspace Release Tests",
+      "status": "PASS",
+      "exit_code": 0,
+      "elapsed_sec": 58.75,
+      "passed": 75,
+      "failed": 0,
+      "workspace_warnings": 0,
+      "warning_summaries": [],
+      "tail": [
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "",
+        "   Doc-tests opendst_net",
+        "",
+        "running 0 tests",
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "",
+        "   Doc-tests opendst_vfs",
+        "",
+        "running 0 tests",
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        ""
+      ]
+    },
+    {
+      "name": "Gate 3: LuaJIT 2.1 GC64 vs Lua 5.1 Parity & Server Zero-GPU/Win32 Audit",
+      "status": "PASS",
+      "exit_code": 0,
+      "elapsed_sec": 95.06,
+      "lua_parity_passed": true,
+      "server_tree_passed": true,
+      "server_source_passed": true,
+      "parse_error": null,
+      "details": {
+        "mode": "live",
+        "repo_root": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "passed": true,
+        "server_source_audit": {
+          "passed": true,
+          "server_src_present": true,
+          "server_files_scanned": 1,
+          "manifest_violations": {},
+          "source_violations": []
+        },
+        "lua_parity": {
+          "passed": true,
+          "luajit": {
+            "engine_kind": "LuaJit21",
+            "lua_version": "Lua 5.1",
+            "jit_version": "LuaJIT 2.1.ROLLING",
+            "gc64": true,
+            "world_tiles_count": 79,
+            "tuning_entries_count": 5434,
+            "class_loaded": true,
+            "loaded_scripts": [
+              "scripts/class.lua",
+              "scripts/util.lua",
+              "scripts/techtree.lua",
+              "scripts/prefabskins.lua",
+              "scripts/clothing.lua",
+              "scripts/beefalo_clothing.lua",
+              "scripts/misc_items.lua",
+              "scripts/emote_items.lua",
+              "scripts/idleanimations_items.lua",
+              "scripts/item_blacklist.lua",
+              "scripts/entitlementlookups.lua",
+              "scripts/constants.lua",
+              "scripts/tilemanager.lua",
+              "scripts/worldtiledefs.lua",
+              "scripts/prefabs/trap_fumarole_util.lua",
+              "scripts/tiledefs.lua",
+              "scripts/tuning.lua"
+            ]
+          },
+          "lua51": {
+            "engine_kind": "Lua51",
+            "lua_version": "Lua 5.1",
+            "jit_version": null,
+            "gc64": false,
+            "world_tiles_count": 79,
+            "tuning_entries_count": 5434,
+            "class_loaded": true,
+            "loaded_scripts": [
+              "scripts/class.lua",
+              "scripts/util.lua",
+              "scripts/techtree.lua",
+              "scripts/prefabskins.lua",
+              "scripts/clothing.lua",
+              "scripts/beefalo_clothing.lua",
+              "scripts/misc_items.lua",
+              "scripts/emote_items.lua",
+              "scripts/idleanimations_items.lua",
+              "scripts/item_blacklist.lua",
+              "scripts/entitlementlookups.lua",
+              "scripts/constants.lua",
+              "scripts/tilemanager.lua",
+              "scripts/worldtiledefs.lua",
+              "scripts/prefabs/trap_fumarole_util.lua",
+              "scripts/tiledefs.lua",
+              "scripts/tuning.lua"
+            ]
+          },
+          "field_diffs": {},
+          "errors": [],
+          "luajit_exit_code": 0,
+          "lua51_exit_code": 0
+        },
+        "server_tree_audit": {
+          "passed": true,
+          "total_crates": 75,
+          "violations": [],
+          "transitive_windows_shims_info": [
+            "anstyle-wincon",
+            "windows-sys"
+          ],
+          "exit_code": 0
+        }
+      },
+      "stderr_tail": []
+    },
+    {
+      "name": "Gate 4: Build & Run opendst-server --check-boot (--release)",
+      "status": "PASS",
+      "build_exit_code": 0,
+      "build_elapsed_sec": 0.38,
+      "binary_bytes": 8734208,
+      "run_exit_code": 0,
+      "run_elapsed_sec": 5.48,
+      "errors": [],
+      "boot_report": {
+        "dst_root": "D:\\steam\\steamapps\\common\\Don't Starve Together",
+        "shard_count": 2,
+        "ticks_executed": 5,
+        "shards": [
+          {
+            "world_id": 0,
+            "shard_kind": "Master",
+            "name": "Master",
+            "official_core": {
+              "engine_kind": "LuaJit21",
+              "lua_version": "Lua 5.1",
+              "jit_version": "LuaJIT 2.1.ROLLING",
+              "gc64": true,
+              "world_tiles_count": 79,
+              "tuning_entries_count": 5434,
+              "class_loaded": true,
+              "loaded_scripts": [
+                "scripts/class.lua",
+                "scripts/util.lua",
+                "scripts/techtree.lua",
+                "scripts/prefabskins.lua",
+                "scripts/clothing.lua",
+                "scripts/beefalo_clothing.lua",
+                "scripts/misc_items.lua",
+                "scripts/emote_items.lua",
+                "scripts/idleanimations_items.lua",
+                "scripts/item_blacklist.lua",
+                "scripts/entitlementlookups.lua",
+                "scripts/constants.lua",
+                "scripts/tilemanager.lua",
+                "scripts/worldtiledefs.lua",
+                "scripts/prefabs/trap_fumarole_util.lua",
+                "scripts/tiledefs.lua",
+                "scripts/tuning.lua"
+              ]
+            },
+            "last_tick": {
+              "world_id": 0,
+              "shard_kind": "Master",
+              "tick": 5,
+              "alive_entities": 0,
+              "elapsed_us": 0
+            }
+          },
+          {
+            "world_id": 1,
+            "shard_kind": "Caves",
+            "name": "Caves",
+            "official_core": {
+              "engine_kind": "LuaJit21",
+              "lua_version": "Lua 5.1",
+              "jit_version": "LuaJIT 2.1.ROLLING",
+              "gc64": true,
+              "world_tiles_count": 79,
+              "tuning_entries_count": 5434,
+              "class_loaded": true,
+              "loaded_scripts": [
+                "scripts/class.lua",
+                "scripts/util.lua",
+                "scripts/techtree.lua",
+                "scripts/prefabskins.lua",
+                "scripts/clothing.lua",
+                "scripts/beefalo_clothing.lua",
+                "scripts/misc_items.lua",
+                "scripts/emote_items.lua",
+                "scripts/idleanimations_items.lua",
+                "scripts/item_blacklist.lua",
+                "scripts/entitlementlookups.lua",
+                "scripts/constants.lua",
+                "scripts/tilemanager.lua",
+                "scripts/worldtiledefs.lua",
+                "scripts/prefabs/trap_fumarole_util.lua",
+                "scripts/tiledefs.lua",
+                "scripts/tuning.lua"
+              ]
+            },
+            "last_tick": {
+              "world_id": 1,
+              "shard_kind": "Caves",
+              "tick": 5,
+              "alive_entities": 0,
+              "elapsed_us": 0
+            }
+          }
+        ]
+      },
+      "stderr_tail": []
+    },
+    {
+      "name": "Gate 5: Build opendst-client (--release) & Real Steam Save Screenshot",
+      "status": "PASS",
+      "build_exit_code": 0,
+      "build_elapsed_sec": 6.11,
+      "binary_bytes": 20814336,
+      "run_exit_code": 0,
+      "run_elapsed_sec": 0.78,
+      "screenshot_path": "docs/screenshots/m0_real_save_day.png",
+      "png": {
+        "exists": true,
+        "valid_png": true,
+        "bytes": 1616089,
+        "width": 1280,
+        "height": 720,
+        "bit_depth": 8,
+        "color_type": 6,
+        "unique_sample_bytes": 169,
+        "non_blank": true
+      },
+      "run_tail": [
+        "[OpenDST] 已加载真实 Steam DST 存档 C:\\Users\\Administrator\\Documents/Klei/DoNotStarveTogether\\1333988256\\Cluster_7\\Master/save/session\\2D3A401A794ADD8B\\0000001869 (425x425, 20794 实体, 聚焦 (-38.0, -210.0))",
+        "{\"adapter\":\"NVIDIA GeForce RTX 4060 (Vulkan)\",\"draw_calls\":72,\"gpu_frame_ms\":2.299999952316284,\"height\":720,\"mode\":\"screenshot\",\"output\":\"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\docs\\\\screenshots\\\\m0_real_save_day.png\",\"total_entities\":20794,\"triangles\":370474,\"visible_entities\":114,\"width\":1280,\"world\":\"CLUSTER_7\"}"
+      ]
+    },
+    {
+      "name": "Gate 6: Dev Tooling Smoke (audit_scripts_api 42/42+56/56, boot_trace, worldgen_diff)",
+      "status": "PASS",
+      "audit_exit_code": 0,
+      "audit_elapsed_sec": 3.83,
+      "api_coverage_path": "docs/api_coverage_m1.json",
+      "entity_coverage": {
+        "unique_in_scripts": 42,
+        "implemented_count": 42,
+        "missing_count": 0,
+        "coverage_pct": 100.0
+      },
+      "worldsim_coverage": {
+        "unique_in_scripts": 56,
+        "implemented_count": 56,
+        "missing_count": 0,
+        "coverage_pct": 100.0
+      },
+      "overall_summary": {
+        "total_unique_symbols": 609,
+        "total_implemented": 132,
+        "total_missing": 477,
+        "coverage_pct": 21.67
+      },
+      "boot_trace_exit_code": 0,
+      "boot_trace_elapsed_sec": 0.17,
+      "worldgen_diff_self_test_exit_code": 0,
+      "worldgen_diff_self_test_elapsed_sec": 2.28,
+      "errors": [],
+      "audit_tail": [
+        "    [OK] WaveComponent                    calls=3     files=3    rust=crates/opendst-engine/src/components.rs:21, crates/opendst-engine/src/components.rs:119",
+        "    [OK] Image                            calls=2     files=1    rust=crates/opendst-engine/src/components.rs:27, crates/opendst-engine/src/components.rs:125",
+        "    [OK] ImageWidget                      calls=2     files=2    rust=crates/opendst-engine/src/components.rs:23, crates/opendst-engine/src/components.rs:121",
+        "    [OK] PhysicsWaker                     calls=2     files=2    rust=crates/opendst-engine/src/components.rs:26, crates/opendst-engine/src/components.rs:124",
+        "    [OK] TextEditWidget                   calls=2     files=2    rust=crates/opendst-engine/src/components.rs:25, crates/opendst-engine/src/components.rs:123",
+        "    [OK] UITransform                      calls=2     files=2    rust=crates/opendst-engine/src/components.rs:24, crates/opendst-engine/src/components.rs:122",
+        "    [OK] AccountManager                   calls=1     files=1    rust=crates/opendst-engine/src/components.rs:46, crates/opendst-engine/src/components.rs:144",
+        "    [OK] EnvelopeManager                  calls=1     files=1    rust=crates/opendst-engine/src/components.rs:30, crates/opendst-engine/src/components.rs:128",
+        "    [OK] FontManager                      calls=1     files=1    rust=crates/opendst-engine/src/components.rs:32, crates/opendst-engine/src/components.rs:130",
+        "  Extra in Rust (not matched in scripts.zip): NetworkProxy, WorldMap"
+      ],
+      "boot_trace_tail": [
+        "    \"missing_method\",",
+        "    \"missing_field_call\",",
+        "    \"missing_global\",",
+        "    \"missing_module\"",
+        "  ],",
+        "  \"scripts_zip_verified\": true,",
+        "  \"sample_receiver_inferred\": \"WorldSim\",",
+        "  \"sample_context_lines\": 11,",
+        "  \"sample_next_binding_hint\": \"Implement Lua method `WorldSim:SetPointsBarrenOrReservedTile()` in crates/opendst-lua\"",
+        "}"
+      ],
+      "worldgen_diff_tail": [
+        "  [OK  ] land_ratio                   : land=23.3%, ocean=76.7%, impass=0.0% (expected land 10%-65%)",
+        "  [FAIL] ocean_presence               : ocean=76.7%, ocean_types=1 (OCEAN_ROUGH)",
+        "  [FAIL] coastline_topology           : complexity=1.00 (min 2.2), largest_land_share=100.0%, components=1",
+        "  [FAIL] anti_pie_chart_and_coherence : local_coherence=14.4% (min 65%), significant_biome_patches=0 (min 12)",
+        "  [OK  ] biome_diversity              : core_biomes=7/6+ (DECIDUOUS, DESERT_DIRT, FOREST, GRASS, MARSH, ROCKY, SAVANNA), top_biome_share=14.5% (<65%)",
+        "  [FAIL] dst_landmarks                : missing/low: spawn_or_portal(0<1), pigking(0<1), wormhole(0<1), basic_flora(0<50), world_setpieces(0<2)",
+        "  [FAIL] entity_sanity                : entities=3000 (min 2000), distinct_prefabs=1 (min 25)",
+        "  [OK  ] entity_spatial_spread        : bbox_coverage=(58.8%, 58.8%) of world span (min 35%)",
+        "",
+        "SELF-TEST SUMMARY: ALL PASSED (6 cases)"
+      ]
+    },
+    {
+      "name": "Gate 7: M1 Real WorldGen (Forest + Caves) & Anti-Knockoff Diff",
+      "status": "PASS",
+      "generate_exit_code": 0,
+      "generate_elapsed_sec": 24.07,
+      "generate_report": {
+        "dst_root": "D:\\steam\\steamapps\\common\\Don't Starve Together",
+        "seed": 123456,
+        "worlds": [
+          {
+            "preset": "forest",
+            "width": 425,
+            "height": 425,
+            "entity_count": 17028,
+            "distinct_prefabs": 220,
+            "session_identifier": "20D32C7F9BA5AD5F",
+            "elapsed_ms": 23867,
+            "save_path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\saves\\m1_verify\\m1_forest.lua"
+          },
+          {
+            "preset": "cave",
+            "width": 425,
+            "height": 425,
+            "entity_count": 13083,
+            "distinct_prefabs": 167,
+            "session_identifier": "8D95B275C3BE4EB3",
+            "elapsed_ms": 23687,
+            "save_path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\saves\\m1_verify\\m1_cave.lua"
+          }
+        ]
+      },
+      "diffs": {
+        "forest": {
+          "exit_code": 0,
+          "elapsed_sec": 0.96,
+          "passed": true,
+          "dimensions": {
+            "width": 425,
+            "height": 425,
+            "tile_scale": 4.0
+          },
+          "ratios": {
+            "land": 0.27956262975778545,
+            "ocean": 0.6633079584775087,
+            "impassable": 0.05712941176470588
+          },
+          "topology": {
+            "land_tiles": 50496,
+            "land_components": 5,
+            "top_components": [
+              47082,
+              3101,
+              204,
+              108,
+              1
+            ],
+            "largest_component_share": 0.9323906844106464,
+            "coast_edges": 4114,
+            "coastline_complexity": 4.5769461991400515,
+            "biome_coherence": 0.9190680749987366,
+            "significant_biome_patches": 197
+          },
+          "core_biomes_count": 12,
+          "core_biomes": [
+            "DECIDUOUS",
+            "DESERT_DIRT",
+            "DIRT",
+            "FOREST",
+            "GRASS",
+            "MARSH",
+            "METEOR",
+            "MONKEY_GROUND",
+            "PEBBLEBEACH",
+            "ROAD",
+            "ROCKY",
+            "SAVANNA"
+          ],
+          "entity_total": 17028,
+          "distinct_prefabs": 220,
+          "comparison": {
+            "reference_source": "C:\\Users\\Administrator\\Documents\\Klei\\DoNotStarveTogether\\1333988256\\Cluster_7\\Master\\save\\session\\2D3A401A794ADD8B\\0000001869",
+            "land_biome_cosine_similarity": 0.9046,
+            "land_biome_total_variation_distance": 0.2434,
+            "core_biome_jaccard": 1.0,
+            "coastline_complexity_ratio": 0.737,
+            "entity_count_ratio": 0.819
+          },
+          "checks": [
+            {
+              "name": "dimensions",
+              "passed": true,
+              "detail": "425x425 (180625 tiles; min 128x128)"
+            },
+            {
+              "name": "vrsn_header",
+              "passed": true,
+              "detail": "valid Klei VRSN tile blob header"
+            },
+            {
+              "name": "land_ratio",
+              "passed": true,
+              "detail": "land=28.0%, ocean=66.3%, impass=5.7% (expected land 10%-65%)"
+            },
+            {
+              "name": "ocean_presence",
+              "passed": true,
+              "detail": "ocean=66.3%, ocean_types=7 (OCEAN_BRINEPOOL, OCEAN_COASTAL, OCEAN_COASTAL_SHORE, OCEAN_HAZARDOUS, OCEAN_ROUGH, OCEAN_SWELL)"
+            },
+            {
+              "name": "coastline_topology",
+              "passed": true,
+              "detail": "complexity=4.58 (min 2.2), largest_land_share=93.2%, components=5"
+            },
+            {
+              "name": "anti_pie_chart_and_coherence",
+              "passed": true,
+              "detail": "local_coherence=91.9% (min 65%), significant_biome_patches=197 (min 12)"
+            },
+            {
+              "name": "biome_diversity",
+              "passed": true,
+              "detail": "core_biomes=12/6+ (DECIDUOUS, DESERT_DIRT, DIRT, FOREST, GRASS, MARSH, METEOR, MONKEY_GROUND, PEBBLEBEACH, ROAD, ROCKY, SAVANNA), top_biome_share=40.5% (<65%)"
+            },
+            {
+              "name": "dst_landmarks",
+              "passed": true,
+              "detail": "all required landmark groups present"
+            },
+            {
+              "name": "entity_sanity",
+              "passed": true,
+              "detail": "entities=17028 (min 2000), distinct_prefabs=220 (min 25)"
+            },
+            {
+              "name": "entity_spatial_spread",
+              "passed": true,
+              "detail": "bbox_coverage=(98.0%, 97.8%) of world span (min 35%)"
+            }
+          ],
+          "stderr_tail": []
+        },
+        "cave": {
+          "exit_code": 0,
+          "elapsed_sec": 0.73,
+          "passed": true,
+          "dimensions": {
+            "width": 425,
+            "height": 425,
+            "tile_scale": 4.0
+          },
+          "ratios": {
+            "land": 0.32616193771626295,
+            "ocean": 0.0,
+            "impassable": 0.673838062283737
+          },
+          "topology": {
+            "land_tiles": 58913,
+            "land_components": 26,
+            "top_components": [
+              57348,
+              335,
+              245,
+              214,
+              151
+            ],
+            "largest_component_share": 0.9734354047493762,
+            "coast_edges": 18080,
+            "coastline_complexity": 18.622280564524377,
+            "biome_coherence": 0.9401485485264648,
+            "significant_biome_patches": 200
+          },
+          "core_biomes_count": 15,
+          "core_biomes": [
+            "ARCHIVE",
+            "BRICK",
+            "CAVE",
+            "FUNGUS",
+            "FUNGUSGREEN",
+            "FUNGUSMOON",
+            "FUNGUSRED",
+            "MARSH",
+            "MUD",
+            "ROCKY",
+            "SINKHOLE",
+            "TILES",
+            "TRIM",
+            "UNDERROCK",
+            "VENT"
+          ],
+          "entity_total": 13083,
+          "distinct_prefabs": 167,
+          "comparison": {
+            "reference_source": "C:\\Users\\Administrator\\Documents\\Klei\\DoNotStarveTogether\\1333988256\\Cluster_7\\Caves\\save\\session\\1936632EF24F39DB\\0000001869",
+            "land_biome_cosine_similarity": 0.8961,
+            "land_biome_total_variation_distance": 0.237,
+            "core_biome_jaccard": 1.0,
+            "coastline_complexity_ratio": 1.109,
+            "entity_count_ratio": 0.82
+          },
+          "checks": [
+            {
+              "name": "dimensions",
+              "passed": true,
+              "detail": "425x425 (180625 tiles; min 128x128)"
+            },
+            {
+              "name": "vrsn_header",
+              "passed": true,
+              "detail": "valid Klei VRSN tile blob header"
+            },
+            {
+              "name": "land_ratio",
+              "passed": true,
+              "detail": "land=32.6%, ocean=0.0%, impass=67.4% (expected land 10%-65%)"
+            },
+            {
+              "name": "cave_void_envelope",
+              "passed": true,
+              "detail": "impassable_void=67.4% (expected >=35% for Caves)"
+            },
+            {
+              "name": "coastline_topology",
+              "passed": true,
+              "detail": "complexity=18.62 (min 3.5), largest_land_share=97.3%, components=26"
+            },
+            {
+              "name": "anti_pie_chart_and_coherence",
+              "passed": true,
+              "detail": "local_coherence=94.0% (min 65%), significant_biome_patches=200 (min 12)"
+            },
+            {
+              "name": "biome_diversity",
+              "passed": true,
+              "detail": "core_biomes=15/6+ (ARCHIVE, BRICK, CAVE, FUNGUS, FUNGUSGREEN, FUNGUSMOON, FUNGUSRED, MARSH, MUD, ROCKY, SINKHOLE, TILES, TRIM, UNDERROCK, VENT), top_biome_share=19.3% (<65%)"
+            },
+            {
+              "name": "dst_landmarks",
+              "passed": true,
+              "detail": "all required landmark groups present"
+            },
+            {
+              "name": "entity_sanity",
+              "passed": true,
+              "detail": "entities=13083 (min 2000), distinct_prefabs=167 (min 25)"
+            },
+            {
+              "name": "entity_spatial_spread",
+              "passed": true,
+              "detail": "bbox_coverage=(85.0%, 78.4%) of world span (min 35%)"
+            }
+          ],
+          "stderr_tail": []
+        }
+      },
+      "errors": [],
+      "stderr_tail": []
+    },
+    {
+      "name": "Gate 8: M1 Real Generated World Vulkan Screenshots",
+      "status": "PASS",
+      "renders": {
+        "forest_overview": {
+          "exit_code": 0,
+          "elapsed_sec": 0.78,
+          "save_path": "saves/m1_verify/m1_forest.lua",
+          "screenshot_path": "docs/screenshots/m1_generated_forest_overview.png",
+          "png": {
+            "exists": true,
+            "valid_png": true,
+            "bytes": 1580463,
+            "width": 1280,
+            "height": 720,
+            "bit_depth": 8,
+            "color_type": 6,
+            "unique_sample_bytes": 147,
+            "non_blank": true
+          },
+          "run_tail": [
+            "[OpenDST] 已加载真实 Steam DST 存档 C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\saves\\m1_verify\\m1_forest.lua (425x425, 17028 实体, 聚焦 (-273.5, -481.3))",
+            "{\"adapter\":\"NVIDIA GeForce RTX 4060 (Vulkan)\",\"draw_calls\":520,\"gpu_frame_ms\":8.399999618530273,\"height\":720,\"mode\":\"screenshot\",\"output\":\"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\docs\\\\screenshots\\\\m1_generated_forest_overview.png\",\"total_entities\":17028,\"triangles\":749408,\"visible_entities\":1800,\"width\":1280,\"world\":\"SAVE_M1_FOREST\"}"
+          ]
+        },
+        "forest_portal": {
+          "exit_code": 0,
+          "elapsed_sec": 0.67,
+          "save_path": "saves/m1_verify/m1_forest.lua",
+          "screenshot_path": "docs/screenshots/m1_generated_forest_portal.png",
+          "png": {
+            "exists": true,
+            "valid_png": true,
+            "bytes": 1885970,
+            "width": 1280,
+            "height": 720,
+            "bit_depth": 8,
+            "color_type": 6,
+            "unique_sample_bytes": 237,
+            "non_blank": true
+          },
+          "run_tail": [
+            "[OpenDST] 已加载真实 Steam DST 存档 C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\saves\\m1_verify\\m1_forest.lua (425x425, 17028 实体, 聚焦 (-273.5, -481.3))",
+            "{\"adapter\":\"NVIDIA GeForce RTX 4060 (Vulkan)\",\"draw_calls\":101,\"gpu_frame_ms\":2.7300000190734863,\"height\":720,\"mode\":\"screenshot\",\"output\":\"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\docs\\\\screenshots\\\\m1_generated_forest_portal.png\",\"total_entities\":17028,\"triangles\":400850,\"visible_entities\":198,\"width\":1280,\"world\":\"SAVE_M1_FOREST\"}"
+          ]
+        },
+        "cave_overview": {
+          "exit_code": 0,
+          "elapsed_sec": 0.67,
+          "save_path": "saves/m1_verify/m1_cave.lua",
+          "screenshot_path": "docs/screenshots/m1_generated_cave_overview.png",
+          "png": {
+            "exists": true,
+            "valid_png": true,
+            "bytes": 1311166,
+            "width": 1280,
+            "height": 720,
+            "bit_depth": 8,
+            "color_type": 6,
+            "unique_sample_bytes": 84,
+            "non_blank": true
+          },
+          "run_tail": [
+            "[OpenDST] 已加载真实 Steam DST 存档 C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\saves\\m1_verify\\m1_cave.lua (425x425, 13083 实体, 聚焦 (355.9, 476.0))",
+            "{\"adapter\":\"NVIDIA GeForce RTX 4060 (Vulkan)\",\"draw_calls\":48,\"gpu_frame_ms\":22.690000534057617,\"height\":720,\"mode\":\"screenshot\",\"output\":\"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\docs\\\\screenshots\\\\m1_generated_cave_overview.png\",\"total_entities\":13083,\"triangles\":387808,\"visible_entities\":101,\"width\":1280,\"world\":\"SAVE_M1_CAVE\"}"
+          ]
+        }
+      },
+      "errors": []
+    }
+  ]
+}

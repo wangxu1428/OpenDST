@@ -36,6 +36,24 @@ GLOBAL_TARGETS: Tuple[str, ...] = (
 
 ALL_TARGETS: Tuple[str, ...] = GLOBAL_TARGETS + ("Entity",)
 
+# Targets for which local variable aliases (`local sim = ... WorldSim ...`,
+# `world = world or WorldSim`) and cross-file function-parameter passing
+# (`Ocean_SetWorldForOceanGen(WorldSim)`, etc.) are resolved statically.
+ALIAS_TRACKED_TARGETS: Tuple[str, ...] = ("WorldSim",)
+
+# Builtin/utility calls that pass a global by value without aliasing its methods.
+ALIAS_CALL_IGNORE: Set[str] = {
+    "global",
+    "print",
+    "assert",
+    "type",
+    "tostring",
+    "rawget",
+    "rawset",
+    "pcall",
+    "xpcall",
+}
+
 # Strip Lua comments (--[[...]] and --...) while preserving strings and exact newline count.
 LUA_TOKEN_RE = re.compile(
     r"(--\[(=*)\[[\s\S]*?\]\2\])"
@@ -212,11 +230,52 @@ def scan_rust_implementations(repo_root: Path) -> Dict[str, Dict[str, List[str]]
         + r')"\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)'
     )
     userdata_impl_re = re.compile(
-        r"impl(?:\s*<[^>]*>)?\s+(?:[A-Za-z0-9_:]+::)?UserData\s+for\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+        r"impl(?:\s*<[^>]*>)?\s+(?:[A-Za-z0-9_:]+::)?UserData\s+for\s+([A-Za-z_][A-Za-z0-9_]*)[^{]*\{"
+    )
+    userdata_helper_re = re.compile(
+        r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*[^{]*UserData(?:Methods|Registry)\s*<\s*([A-Za-z0-9_:<>]+)\s*>[^{]*\{"
     )
     userdata_method_re = re.compile(
         r'\.\s*add_(?:async_)?(?:method|function)(?:_mut)?\s*\(\s*"([A-Za-z_][A-Za-z0-9_]*)"'
     )
+
+    def _extract_brace_block(src: str, open_pos: int) -> Tuple[str, int]:
+        depth = 0
+        pos = open_pos
+        while pos < len(src):
+            ch = src[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    pos += 1
+                    break
+            pos += 1
+        return src[open_pos:pos], pos
+
+    def _match_target_name(ident: str) -> Optional[str]:
+        norm = ident.lower().replace("_", "")
+        for g in GLOBAL_TARGETS:
+            if g.lower() in norm:
+                return g
+        if "entity" in norm:
+            return "Entity"
+        return None
+
+    def _record_userdata_methods(block: str, base_offset: int, target: str, code: str, rel: str) -> None:
+        for mm in userdata_method_re.finditer(block):
+            mname = mm.group(1)
+            ln = _line_number_at(code, base_offset + mm.start(1))
+            loc = f"{rel}:{ln}"
+            if target == "Entity":
+                if mname.startswith("Add") and len(mname) > 3:
+                    comp = mname[3:]
+                    if loc not in implemented["Entity"][comp]:
+                        implemented["Entity"][comp].append(loc)
+            else:
+                if loc not in implemented[target][mname]:
+                    implemented[target][mname].append(loc)
 
     for rs_path in rust_files:
         try:
@@ -263,48 +322,95 @@ def scan_rust_implementations(repo_root: Path) -> Dict[str, Dict[str, List[str]]
                     if loc not in implemented[g][method]:
                         implemented[g][method].append(loc)
 
-        # 3. mlua UserData method registrations (`impl UserData for WorldSim { ... add_method("X", ...) }`)
+        # 3. mlua UserData method registrations (`impl UserData for WorldSim { ... add_method("X", ...) }`,
+        # helper functions taking `UserDataMethods<WorldSim...>`, or dedicated `<target>.rs` modules).
         for um in userdata_impl_re.finditer(code):
-            struct_name = um.group(1)
-            matched_target: Optional[str] = None
-            for g in GLOBAL_TARGETS:
-                if g.lower() in struct_name.lower():
-                    matched_target = g
-                    break
-            if matched_target is None and "entity" in struct_name.lower():
-                matched_target = "Entity"
+            matched_target = _match_target_name(um.group(1))
             if matched_target is None:
                 continue
-
-            # Extract balanced brace block for impl UserData
             brace_pos = um.end() - 1
-            depth = 0
-            end_pos = brace_pos
-            while end_pos < len(code):
-                ch = code[end_pos]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        end_pos += 1
-                        break
-                end_pos += 1
-            block = code[brace_pos:end_pos]
-            for mm in userdata_method_re.finditer(block):
-                mname = mm.group(1)
-                ln = _line_number_at(code, brace_pos + mm.start(1))
-                loc = f"{rel}:{ln}"
-                if matched_target == "Entity":
-                    if mname.startswith("Add") and len(mname) > 3:
-                        comp = mname[3:]
-                        if loc not in implemented["Entity"][comp]:
-                            implemented["Entity"][comp].append(loc)
-                else:
-                    if loc not in implemented[matched_target][mname]:
-                        implemented[matched_target][mname].append(loc)
+            block, _ = _extract_brace_block(code, brace_pos)
+            _record_userdata_methods(block, brace_pos, matched_target, code, rel)
+
+        for hm in userdata_helper_re.finditer(code):
+            matched_target = _match_target_name(hm.group(1))
+            if matched_target is None:
+                continue
+            brace_pos = hm.end() - 1
+            block, _ = _extract_brace_block(code, brace_pos)
+            _record_userdata_methods(block, brace_pos, matched_target, code, rel)
+
+        stem_norm = rs_path.stem.lower().replace("_", "")
+        for g in GLOBAL_TARGETS:
+            if stem_norm == g.lower():
+                _record_userdata_methods(code, 0, g, code, rel)
+                break
 
     return {t: dict(m) for t, m in implemented.items()}
+
+
+def _resolve_global_aliases(
+    cleaned_files: Dict[str, str],
+    target: str,
+) -> Dict[str, Set[str]]:
+    """Resolve local variable aliases and cross-file parameter aliases for a Lua global.
+
+    Handles patterns used across DST worldgen scripts:
+      - `local sim = USE_SAVEBUFFER and (WorldSim or TheSim) or nil` (dumper.lua)
+      - `world = world or WorldSim` (object_layout.lua)
+      - `Ocean_SetWorldForOceanGen(WorldSim)` -> `function Ocean_SetWorldForOceanGen(w) world = w end`
+      - `MonkeyIsland_GenerateDocks(WorldSim, ...)`, `BunchSpawnerRun(WorldSim)`, `AncientArchivePass(..., WorldSim)`
+    """
+    fn_arg_indices: Dict[str, Set[int]] = collections.defaultdict(set)
+    call_re = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()\n]*\b{re.escape(target)}\b[^()\n]*)\)")
+    direct_alias_re = re.compile(
+        rf"(?:^|[;\n])\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^\n;]*\b{re.escape(target)}\b(?![\s]*[:.])"
+    )
+
+    for text in cleaned_files.values():
+        if target not in text:
+            continue
+        for m in call_re.finditer(text):
+            fn = m.group(1)
+            if fn in ALIAS_CALL_IGNORE:
+                continue
+            args = [a.strip() for a in m.group(2).split(",")]
+            for idx, arg in enumerate(args):
+                if arg == target:
+                    fn_arg_indices[fn].add(idx)
+
+    file_aliases: Dict[str, Set[str]] = {}
+    for entry, text in cleaned_files.items():
+        aliases: Set[str] = set()
+        if target in text:
+            for m in direct_alias_re.finditer(text):
+                alias = m.group(1)
+                if alias != target:
+                    aliases.add(alias)
+        for fn, idxs in fn_arg_indices.items():
+            if fn not in text:
+                continue
+            fdef = re.search(
+                rf"\bfunction\s+(?:[A-Za-z0-9_.:]+[.:])?{re.escape(fn)}\s*\(([^)]*)\)",
+                text,
+            )
+            if not fdef:
+                continue
+            params = [p.strip() for p in fdef.group(1).split(",")]
+            for idx in idxs:
+                if idx < len(params) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", params[idx]):
+                    param = params[idx]
+                    aliases.add(param)
+                    # Track single-hop assignment `module_var = param` (e.g. `world = w` in ocean_gen.lua).
+                    for hm in re.finditer(
+                        rf"(?:^|[;\n])\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*{re.escape(param)}\s*(?:$|[;\n])",
+                        text,
+                    ):
+                        aliases.add(hm.group(1))
+        aliases.discard(target)
+        if aliases:
+            file_aliases[entry] = aliases
+    return file_aliases
 
 
 def scan_scripts_zip(
@@ -318,6 +424,7 @@ def scan_scripts_zip(
     """
     global_targets = [t for t in targets if t in GLOBAL_TARGETS]
     scan_entity = "Entity" in targets
+    alias_targets = [t for t in global_targets if t in ALIAS_TRACKED_TARGETS]
 
     global_patterns: Dict[str, re.Pattern[str]] = {
         g: re.compile(rf"\b{g}\s*[:.]\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|[\"'{{])")
@@ -332,19 +439,25 @@ def scan_scripts_zip(
         t: collections.defaultdict(list) for t in targets
     }
 
-    lua_file_count = 0
+    cleaned_files: Dict[str, str] = {}
     with zipfile.ZipFile(scripts_zip, "r") as zf:
         lua_entries = [n for n in zf.namelist() if n.lower().endswith(".lua")]
         lua_file_count = len(lua_entries)
         for entry in lua_entries:
             raw = zf.read(entry).decode("utf-8", errors="replace")
-            cleaned = strip_lua_comments_preserve_lines(raw)
+            cleaned_files[entry] = strip_lua_comments_preserve_lines(raw)
 
-            # Fast pre-filter before running regexes per target
-            for g, pat in global_patterns.items():
-                if g not in cleaned:
-                    continue
+    resolved_aliases: Dict[str, Dict[str, Set[str]]] = {
+        g: _resolve_global_aliases(cleaned_files, g) for g in alias_targets
+    }
+
+    for entry, cleaned in cleaned_files.items():
+        # Fast pre-filter before running regexes per target
+        for g, pat in global_patterns.items():
+            matched_offsets: Set[int] = set()
+            if g in cleaned:
                 for m in pat.finditer(cleaned):
+                    matched_offsets.add(m.start())
                     sym = m.group(1)
                     counts[g][sym] += 1
                     file_sets[g][sym].add(entry)
@@ -354,22 +467,51 @@ def scan_scripts_zip(
                         if loc not in samples[g][sym]:
                             samples[g][sym].append(loc)
 
-            if scan_entity and ":Add" in cleaned:
-                alias_names = {
-                    am.group(1)
-                    for am in ENTITY_ALIAS_RE.finditer(cleaned)
-                    if am.group(1) not in ("entity", "Entity")
-                }
-                alias_pat: Optional[re.Pattern[str]] = None
-                if alias_names:
-                    joined = "|".join(re.escape(a) for a in sorted(alias_names))
-                    alias_pat = re.compile(
-                        rf"\b(?:{joined})\s*:\s*Add([A-Z][A-Za-z0-9_]*)\s*\("
-                    )
+            aliases = resolved_aliases.get(g, {}).get(entry)
+            if aliases:
+                joined = "|".join(re.escape(a) for a in sorted(aliases))
+                alias_pat = re.compile(rf"\b(?:{joined})\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+                for m in alias_pat.finditer(cleaned):
+                    if m.start() in matched_offsets:
+                        continue
+                    sym = m.group(1)
+                    counts[g][sym] += 1
+                    file_sets[g][sym].add(entry)
+                    if len(samples[g][sym]) < max_samples:
+                        ln = _line_number_at(cleaned, m.start())
+                        loc = f"{entry}:{ln}"
+                        if loc not in samples[g][sym]:
+                            samples[g][sym].append(loc)
 
-                matched_offsets: Set[int] = set()
-                for m in ENTITY_ADD_RE.finditer(cleaned):
-                    matched_offsets.add(m.start())
+        if scan_entity and ":Add" in cleaned:
+            alias_names = {
+                am.group(1)
+                for am in ENTITY_ALIAS_RE.finditer(cleaned)
+                if am.group(1) not in ("entity", "Entity")
+            }
+            alias_pat_ent: Optional[re.Pattern[str]] = None
+            if alias_names:
+                joined = "|".join(re.escape(a) for a in sorted(alias_names))
+                alias_pat_ent = re.compile(
+                    rf"\b(?:{joined})\s*:\s*Add([A-Z][A-Za-z0-9_]*)\s*\("
+                )
+
+            matched_offsets_ent: Set[int] = set()
+            for m in ENTITY_ADD_RE.finditer(cleaned):
+                matched_offsets_ent.add(m.start())
+                comp = m.group(1)
+                counts["Entity"][comp] += 1
+                file_sets["Entity"][comp].add(entry)
+                if len(samples["Entity"][comp]) < max_samples:
+                    ln = _line_number_at(cleaned, m.start())
+                    loc = f"{entry}:{ln}"
+                    if loc not in samples["Entity"][comp]:
+                        samples["Entity"][comp].append(loc)
+
+            if alias_pat_ent is not None:
+                for m in alias_pat_ent.finditer(cleaned):
+                    if m.start() in matched_offsets_ent:
+                        continue
                     comp = m.group(1)
                     counts["Entity"][comp] += 1
                     file_sets["Entity"][comp].add(entry)
@@ -378,19 +520,6 @@ def scan_scripts_zip(
                         loc = f"{entry}:{ln}"
                         if loc not in samples["Entity"][comp]:
                             samples["Entity"][comp].append(loc)
-
-                if alias_pat is not None:
-                    for m in alias_pat.finditer(cleaned):
-                        if m.start() in matched_offsets:
-                            continue
-                        comp = m.group(1)
-                        counts["Entity"][comp] += 1
-                        file_sets["Entity"][comp].add(entry)
-                        if len(samples["Entity"][comp]) < max_samples:
-                            ln = _line_number_at(cleaned, m.start())
-                            loc = f"{entry}:{ln}"
-                            if loc not in samples["Entity"][comp]:
-                                samples["Entity"][comp].append(loc)
 
     results: Dict[str, Dict[str, Dict[str, object]]] = {}
     for t in targets:

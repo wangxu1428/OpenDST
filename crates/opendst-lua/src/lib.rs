@@ -4,10 +4,17 @@
 //! handle with zero process-global statics, enabling concurrent multi-world
 //! simulations (e.g. Forest + Caves) inside a single host process.
 
+pub mod worldgen_env;
+pub mod worldsim;
+
+pub use worldgen_env::{WorldGenConfig, WorldGenOutput, WorldGenPreset};
+pub use worldsim::{install_worldsim, WorldSimHandle};
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use mlua::{Function, Lua, MultiValue, Table, Value};
+use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -94,7 +101,12 @@ impl LuaRuntime {
     /// Creates a fresh isolated Lua VM bound to `provider` and installs minimal
     /// DST engine globals, VFS `package.loaders`, and `kleiloadlua`.
     pub fn new(provider: Arc<dyn ScriptProvider>) -> Result<Self, LuaError> {
-        let lua = Lua::new();
+        // DST core scripts (`stacktrace.lua`, `strict.lua`, `dumper.lua`,
+        // `debugtools.lua`) require Lua's standard `debug` library (`debug.getinfo`,
+        // `debug.getlocal`, `debug.getupvalue`, `debug.traceback`). Open
+        // `StdLib::ALL_SAFE | StdLib::DEBUG` (without `ffi`).
+        let lua =
+            unsafe { Lua::unsafe_new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::default()) };
         let loaded_scripts = Arc::new(Mutex::new(Vec::new()));
         let engine_kind = compiled_engine_kind();
 
@@ -116,6 +128,20 @@ impl LuaRuntime {
     /// Exposes the underlying per-world `mlua::Lua` state.
     pub fn lua(&self) -> &Lua {
         &self.lua
+    }
+
+    /// Configures this isolated Lua state with all pre-boot globals expected by
+    /// official DST `scripts/worldgen_main.lua` (`GEN_PARAMETERS`, `GEN_MODDATA`,
+    /// `SEED`, `BRANCH`, `TileGroupManager`, `perlin`, `kleiregistermods`, etc.).
+    pub fn prepare_worldgen(&self, config: &WorldGenConfig) -> Result<(), LuaError> {
+        worldgen_env::install_worldgen_globals(&self.lua, config)
+    }
+
+    /// Runs official unmodified DST `scripts/worldgen_main.lua` end-to-end
+    /// inside this isolated Lua VM with a fresh 56-method `WorldSim` userdata
+    /// instance and returns the decoded [`WorldGenOutput`].
+    pub fn generate_world(&self, config: &WorldGenConfig) -> Result<WorldGenOutput, LuaError> {
+        worldsim::run_worldgen_main(&self.lua, config, |path| self.exec_script(path))
     }
 
     /// Loads and executes a single script path through this runtime's [`ScriptProvider`].
@@ -341,7 +367,125 @@ fn install_engine_globals(
     globals.set("MODS_ENABLED", false)?;
     globals.set("CHEATS_ENABLED", false)?;
     globals.set("DEBUG_MODE", false)?;
+    globals.set("MODS_ROOT", "../mods/")?;
+    globals.set("IS_STEAM_DECK", false)?;
+    globals.set("RUN_GLOBAL_INIT", false)?;
     globals.set("FRAMES", 1.0_f64 / 30.0_f64)?;
+
+    // Writable metatable.__index table required by `scripts/tilegroups.lua`.
+    worldgen_env::install_tile_group_manager(lua)?;
+
+    // Global 3D Perlin noise [0.0, 1.0] (`scripts/map/ocean_gen.lua`, weather).
+    globals.set(
+        "perlin",
+        lua.create_function(|_, (x, y, z): (f64, f64, Option<f64>)| {
+            Ok(worldgen_env::perlin_3d(x, y, z.unwrap_or(0.0)))
+        })?,
+    )?;
+    globals.set(
+        "kleiregistermods",
+        lua.create_function(|_, _mods: Value| Ok(()))?,
+    )?;
+    globals.set(
+        "getrealtime",
+        lua.create_function(|_, ()| {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            Ok(secs)
+        })?,
+    )?;
+    globals.set(
+        "walltime",
+        lua.create_function(|_, ()| {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            Ok(secs)
+        })?,
+    )?;
+
+    // Klei C++ UTF-8 string helpers wired onto `string.utf8*` by `scripts/util.lua:1570`.
+    globals.set(
+        "utf8char",
+        lua.create_function(|_, args: MultiValue| {
+            let mut out = String::new();
+            for val in args {
+                let cp = match val {
+                    Value::Integer(i) if i >= 0 => i as u32,
+                    Value::Number(n) if n.is_finite() && n >= 0.0 => n as u32,
+                    _ => continue,
+                };
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+    globals.set(
+        "utf8strlen",
+        lua.create_function(|_, s: String| Ok(s.chars().count() as i64))?,
+    )?;
+    globals.set(
+        "utf8substr",
+        lua.create_function(|_, (s, start, end): (String, i64, Option<i64>)| {
+            let chars: Vec<char> = s.chars().collect();
+            let len = chars.len() as i64;
+            if len == 0 {
+                return Ok(String::new());
+            }
+            let norm = |idx: i64| -> i64 {
+                if idx < 0 {
+                    len + idx + 1
+                } else {
+                    idx
+                }
+            };
+            let s_idx = norm(start).max(1);
+            let e_idx = norm(end.unwrap_or(len)).min(len);
+            if s_idx > e_idx || s_idx > len || e_idx < 1 {
+                return Ok(String::new());
+            }
+            let slice = &chars[(s_idx - 1) as usize..=(e_idx - 1) as usize];
+            Ok(slice.iter().collect::<String>())
+        })?,
+    )?;
+    globals.set(
+        "utf8strtoupper",
+        lua.create_function(|_, s: String| Ok(s.to_uppercase()))?,
+    )?;
+    globals.set(
+        "utf8strtolower",
+        lua.create_function(|_, s: String| Ok(s.to_lowercase()))?,
+    )?;
+
+    // Klei C++ varargs packing helpers (`debugprint.lua:39`, `scheduler.lua:53`).
+    globals.set(
+        "toarray",
+        lua.create_function(|lua, args: MultiValue| {
+            let tbl = lua.create_table_with_capacity(args.len(), 0)?;
+            for (idx, val) in args.into_iter().enumerate() {
+                tbl.raw_set((idx + 1) as i64, val)?;
+            }
+            Ok(tbl)
+        })?,
+    )?;
+    globals.set(
+        "toarrayornil",
+        lua.create_function(|lua, args: MultiValue| -> mlua::Result<Value> {
+            if args.is_empty() {
+                return Ok(Value::Nil);
+            }
+            let tbl = lua.create_table_with_capacity(args.len(), 0)?;
+            for (idx, val) in args.into_iter().enumerate() {
+                tbl.raw_set((idx + 1) as i64, val)?;
+            }
+            Ok(Value::Table(tbl))
+        })?,
+    )?;
 
     // Platform predicate helpers used at top-level by constants.lua / util.lua.
     globals.set("IsConsole", lua.create_function(|_, ()| Ok(false))?)?;
@@ -420,25 +564,38 @@ fn install_engine_globals(
         )?;
     }
 
-    // kleiloadlua(filename) -> chunk function on success, error string on failure.
+    // kleiloadlua(filename, [manifest, original_filename])
+    // Exact Klei C++ semantics (`worldgen_main.lua:43`, `mods.lua:555`):
+    //   - missing file        -> nil
+    //   - compile success     -> Lua chunk function
+    //   - Lua syntax error    -> error string
     {
         let prov = Arc::clone(&provider);
         let loaded = Arc::clone(&loaded_scripts);
         globals.set(
             "kleiloadlua",
-            lua.create_function(move |lua, path: String| -> mlua::Result<Value> {
-                let canonical = normalize_script_path(&path);
-                match prov.read_script(&canonical) {
-                    Ok(src) => {
-                        let clean = strip_utf8_bom(&src);
-                        let chunk_name = format!("@{canonical}");
-                        match lua.load(clean).set_name(&chunk_name).into_function() {
-                            Ok(func) => {
-                                record_loaded(&loaded, &canonical);
-                                Ok(Value::Function(func))
-                            }
-                            Err(err) => Ok(Value::String(lua.create_string(err.to_string())?)),
-                        }
+            lua.create_function(move |lua, args: MultiValue| -> mlua::Result<Value> {
+                let raw = match args.front() {
+                    Some(Value::String(s)) => s.to_str()?.to_string(),
+                    _ => return Ok(Value::Nil),
+                };
+                if raw.is_empty() {
+                    return Ok(Value::Nil);
+                }
+                let canonical = normalize_script_path(&raw);
+                let (resolved_path, src) = match prov.read_script(&canonical) {
+                    Ok(src) => (canonical, src),
+                    Err(_) => match prov.read_script(&raw) {
+                        Ok(src) => (raw, src),
+                        Err(_) => return Ok(Value::Nil),
+                    },
+                };
+                let clean = strip_utf8_bom(&src);
+                let chunk_name = format!("@{resolved_path}");
+                match lua.load(clean).set_name(&chunk_name).into_function() {
+                    Ok(func) => {
+                        record_loaded(&loaded, &resolved_path);
+                        Ok(Value::Function(func))
                     }
                     Err(err) => Ok(Value::String(lua.create_string(err.to_string())?)),
                 }
@@ -490,6 +647,84 @@ fn install_engine_globals(
         the_sim.set(
             "LoadPrefabs",
             lua.create_function(|_, _args: MultiValue| Ok(()))?,
+        )?;
+        the_sim.set(
+            "UnloadPrefabs",
+            lua.create_function(|_, _args: MultiValue| Ok(()))?,
+        )?;
+        the_sim.set(
+            "GetModDirectoryNames",
+            lua.create_function(|lua, _self: Value| lua.create_table())?,
+        )?;
+        the_sim.set(
+            "GetUsersName",
+            lua.create_function(|_, _self: Value| Ok(""))?,
+        )?;
+        the_sim.set(
+            "LuaPrint",
+            lua.create_function(|_, _args: MultiValue| Ok(()))?,
+        )?;
+        the_sim.set(
+            "GetPersistentString",
+            lua.create_function(|_, args: MultiValue| {
+                // Method signature: TheSim:GetPersistentString(file, callback)
+                if let Some(Value::Function(cb)) = args.get(2) {
+                    let _: Value = cb.call((false, ""))?;
+                }
+                Ok(())
+            })?,
+        )?;
+        the_sim.set(
+            "CanDownloadWorkshopMods",
+            lua.create_function(|_, _self: Value| Ok(false))?,
+        )?;
+        the_sim.set(
+            "ShouldWarnModsLoaded",
+            lua.create_function(|_, _self: Value| Ok(false))?,
+        )?;
+        the_sim.set(
+            "AtlasContains",
+            lua.create_function(|_, _args: MultiValue| Ok(false))?,
+        )?;
+        the_sim.set(
+            "WorldPointInPoly",
+            lua.create_function(|_, (_self, px, pz, poly): (Value, f64, f64, Value)| {
+                let Value::Table(poly_tbl) = poly else {
+                    return Ok(false);
+                };
+                let mut verts: Vec<(f64, f64)> = Vec::new();
+                for pair in poly_tbl.sequence_values::<Value>() {
+                    if let Ok(Value::Table(pt)) = pair {
+                        if let (Ok(x), Ok(y)) = (pt.get::<f64>(1), pt.get::<f64>(2)) {
+                            verts.push((x, y));
+                        }
+                    }
+                }
+                if verts.len() < 3 {
+                    return Ok(false);
+                }
+                let mut inside = false;
+                let mut j = verts.len() - 1;
+                for i in 0..verts.len() {
+                    let (xi, yi) = verts[i];
+                    let (xj, yj) = verts[j];
+                    let intersects = ((yi > pz) != (yj > pz))
+                        && (px < (xj - xi) * (pz - yi) / (yj - yi) + xi);
+                    if intersects {
+                        inside = !inside;
+                    }
+                    j = i;
+                }
+                Ok(inside)
+            })?,
+        )?;
+        the_sim.set(
+            "ForceAbort",
+            lua.create_function(|_, _self: Value| -> mlua::Result<()> {
+                Err(mlua::Error::RuntimeError(
+                    "TheSim:ForceAbort called".to_string(),
+                ))
+            })?,
         )?;
         the_sim.set(
             "SetMemoryTracking",
@@ -558,6 +793,26 @@ fn install_engine_globals(
         the_net.set(
             "GetSessionIdentifier",
             lua.create_function(|_, _self: Value| Ok("opendst"))?,
+        )?;
+        the_net.set(
+            "GetServerModNames",
+            lua.create_function(|lua, _self: Value| lua.create_table())?,
+        )?;
+        the_net.set(
+            "BeginServerModSetup",
+            lua.create_function(|_, _args: MultiValue| Ok(()))?,
+        )?;
+        the_net.set(
+            "DownloadServerMods",
+            lua.create_function(|_, _args: MultiValue| Ok(()))?,
+        )?;
+        the_net.set(
+            "ServerModSetup",
+            lua.create_function(|_, _args: MultiValue| Ok(()))?,
+        )?;
+        the_net.set(
+            "ServerModCollectionSetup",
+            lua.create_function(|_, _args: MultiValue| Ok(()))?,
         )?;
         globals.set("TheNet", the_net)?;
     }
@@ -742,20 +997,35 @@ mod tests {
 
     #[test]
     fn kleiloadlua_and_error_handling() {
-        let rt = LuaRuntime::new(mock_provider()).expect("runtime");
+        let provider = Arc::new(MemoryProvider::new(&[
+            ("scripts/helper.lua", "return { extra_tile = 42 }"),
+            ("scripts/syntax_err.lua", "function broken( return end"),
+        ]));
+        let rt = LuaRuntime::new(provider).expect("runtime");
+
+        // 1..3 arg call on valid file -> compiled function.
         let ok_val: i64 = rt
             .lua()
-            .load("local fn = kleiloadlua('helper'); assert(type(fn) == 'function'); return fn().extra_tile")
+            .load("local fn = kleiloadlua('helper', nil, 'scripts/helper.lua'); assert(type(fn) == 'function'); return fn().extra_tile")
             .eval()
             .expect("kleiloadlua success");
         assert_eq!(ok_val, 42);
 
-        let err_type: String = rt
+        // Missing file -> nil (Klei C++ contract required by worldgen_main.lua & mods.lua).
+        let missing_type: String = rt
             .lua()
-            .load("local res = kleiloadlua('does_not_exist'); return type(res)")
+            .load("local res = kleiloadlua('does_not_exist', nil, 'scripts/does_not_exist.lua'); return type(res)")
             .eval()
             .expect("kleiloadlua missing");
-        assert_eq!(err_type, "string");
+        assert_eq!(missing_type, "nil");
+
+        // Existing file with Lua syntax error -> error string.
+        let syntax_err_type: String = rt
+            .lua()
+            .load("local res = kleiloadlua('syntax_err'); return type(res)")
+            .eval()
+            .expect("kleiloadlua syntax error");
+        assert_eq!(syntax_err_type, "string");
     }
 
     #[test]

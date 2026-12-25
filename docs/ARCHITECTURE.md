@@ -1,9 +1,9 @@
 # OpenDST v0.3 架构白皮书（LuaJIT 2.1 × Rust SoA 双轨透明加速）
 
-> **项目：** OpenDST v0.3（当前里程碑：M0）  
+> **项目：** OpenDST v0.3（当前里程碑：M1，8/8 门禁全绿）  
 > **维护方：** Hakimi Tech Lab / wangxu1428  
 > **许可证：** Freeware Non-Commercial / All Rights Reserved（全仓禁 MIT、禁商用）  
-> **历史归档：** v0.2 独立原型已封存于 Git 标签 `archive/v0.2-prototype`
+> **历史归档：** v0.2 独立原型已封存于 Git 标签 `archive/v0.2-prototype`（M0 基线：`v0.3-m0`）
 
 ---
 
@@ -54,8 +54,8 @@ flowchart TD
 
 | 里程碑 | 核心目标 | 验收标准（诚实、可复现） |
 | :--- | :--- | :--- |
-| **M0（当前）** | 架构净化、LuaJIT 2.1 GC64 工具链打通、7-Crate 干净工作区、`Master+Caves` 官方核心脚本同进程启动、真实存档 Vulkan 渲染、自动化脚本 API 审计与报错定位工具 | 6/6 门禁全绿（`tools/verify_opendst.py`）：净室与非商用检查、7-Crate Release 零警告测试、LuaJIT/Lua5.1 同口径校验 + Server 零 GPU/Win32 检查、`opendst-server --check-boot` 双分片 JSON 验收、真实存档 1280×720 PNG、`Entity` 42/42 覆盖审计 |
-| **M1** | `WorldSim` / `TheSim` / `TheShard` 原生绑定补齐 | 运行官方 `worldgen_main.lua` 生成真实地形与实体布局 |
+| **M0** | 架构净化、LuaJIT 2.1 GC64 工具链打通、7-Crate 干净工作区、`Master+Caves` 官方核心脚本同进程启动、真实存档 Vulkan 渲染、自动化脚本 API 审计与报错定位工具 | 已完成（`v0.3-m0`，6/6 门禁，`Entity` 42/42） |
+| **M1（当前）** | 纯 Rust `WorldSim` 核心（`opendst-engine/src/worldsim.rs`）+ `mlua::UserData` 56/56 绑定（`opendst-lua/src/worldsim.rs`）+ `VRSN` 字节级编解码（`opendst-formats/src/save.rs`）+ `opendst-server --generate-world` + `worldgen_diff.py` 质量对比 | 8/8 门禁全绿（`docs/verify_report_m1.json`）：75/75 Release 测试 0 警告、`Entity` 42/42、`WorldSim` 56/56、Forest `17,028` ents (`cos=0.9046`, `J=1.0000`) & Caves `13,083` ents (`cos=0.8961`, `J=1.0000`)、3 张 Vulkan 1280×720 实景截图 |
 | **M2** | 官方 `main.lua` 引导、Prefab 工厂与 `Entity` 原生组件实例桥接 | 真实官方世界在无头专服中稳定 Tick |
 | **M3** | `DirtyHookTracker` 驱动的 Rust SoA 透明快路径与 Mod 钩子降级验证 | 启用真实工坊 Mod 零崩溃且未挂钩实体走 Rust 快路径 |
 | **M4** | `opendst-server` ↔ `opendst-client` 实时联机与 Master/Caves 跨层迁移 | 真实网络同步状态并在 Vulkan 客户端实时呈现 |

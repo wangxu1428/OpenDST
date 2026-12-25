@@ -1,7 +1,12 @@
 use crate::FormatError;
 use base64::Engine;
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+
+/// Klei DST VRSN v1 binary grid header: `"VRSN\0"` followed by `1u32` little-endian (9 bytes).
+/// Base64-encoded DST tile streams (`tiles`, `tiledata`, `nav`, `nodeidtilemap`) start with `"VlJTTgABAAAA"`.
+pub const KLEI_VRSN_HEADER: [u8; 9] = *b"VRSN\x00\x01\x00\x00\x00";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldEntityRecord {
@@ -57,18 +62,114 @@ impl WorldMapData {
     }
 }
 
-/// Parse a DST `map/tiles` VRSN stream (either raw binary or real Klei Lua save text with `tiles="VlJTTg..."`).
+/// Encode a row-major `width x height` tile grid into Klei's raw binary `VRSN` v1 tile blob
+/// (`"VRSN\0"` + `1u32` LE header followed by `width * height` little-endian `u16` tile IDs).
+pub fn encode_vrsn_tiles_bytes(width: u32, height: u32, tiles: &[u16]) -> Result<Vec<u8>, FormatError> {
+    if width == 0 || height == 0 {
+        return Err(FormatError::Invalid("VRSN tile dimensions must be nonzero".into()));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| FormatError::Invalid("VRSN tile dimensions overflow".into()))?;
+    if tiles.len() != expected {
+        return Err(FormatError::Invalid(format!(
+            "VRSN tile slice has {} entries, expected {expected} ({width}x{height})",
+            tiles.len()
+        )));
+    }
+    let payload_bytes = expected
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(KLEI_VRSN_HEADER.len()))
+        .ok_or_else(|| FormatError::Invalid("VRSN tile byte length overflow".into()))?;
+    let mut raw = Vec::with_capacity(payload_bytes);
+    raw.extend_from_slice(&KLEI_VRSN_HEADER);
+    for &tile in tiles {
+        raw.extend_from_slice(&tile.to_le_bytes());
+    }
+    Ok(raw)
+}
+
+/// Encode a row-major `width x height` tile grid into Klei's exact `VRSN` base64 string
+/// (the exact inverse of [`decode_vrsn_tiles`], suitable for `WorldSim:GetEncodedMap()` and DST saves).
+pub fn encode_vrsn_tiles(width: u32, height: u32, tiles: &[u16]) -> Result<String, FormatError> {
+    let raw = encode_vrsn_tiles_bytes(width, height, tiles)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(raw))
+}
+
+/// Decode Klei's `VRSN` base64 tile string (or headerless `u16` LE base64 grid) into row-major `u16` tile IDs.
+pub fn decode_vrsn_tiles(encoded: &str, width: u32, height: u32) -> Result<Vec<u16>, FormatError> {
+    if width == 0 || height == 0 {
+        return Err(FormatError::Invalid("textual VRSN dimensions must be nonzero".into()));
+    }
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| FormatError::Invalid("textual VRSN dimensions overflow".into()))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|error| FormatError::Invalid(format!("invalid textual VRSN base64: {error}")))?;
+    let expected = count
+        .checked_mul(2)
+        .ok_or_else(|| FormatError::Invalid("textual VRSN tile count overflow".into()))?;
+    if bytes.len() == expected + 9 && &bytes[..4] == b"VRSN" {
+        Ok(bytes[9..]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect())
+    } else if bytes.len() == expected {
+        Ok(bytes
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect())
+    } else if bytes.len() > expected + 9 && &bytes[..4] == b"VRSN" && (bytes.len() - 9) % count == 0 {
+        let stride = (bytes.len() - 9) / count;
+        if stride < 2 {
+            return Err(FormatError::Invalid(format!("invalid VRSN tile stride {stride}")));
+        }
+        let mut tiles = Vec::with_capacity(count);
+        for chunk in bytes[9..].chunks_exact(stride) {
+            tiles.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(tiles)
+    } else {
+        Err(FormatError::Invalid(format!(
+            "textual VRSN decoded {} bytes, expected {expected} or {}",
+            bytes.len(),
+            expected + 9
+        )))
+    }
+}
+
+/// Alias for [`parse_dst_save_bytes`] accepting Klei Lua saves, raw binary `VRSN` streams,
+/// or `dnh_blueprint_v1` JSON exports.
+pub fn parse_save_bytes(data: &[u8]) -> Result<WorldMapData, FormatError> {
+    parse_dst_save_bytes(data)
+}
+
+/// Parse a DST save or exported world map: real Klei Lua save text (`tiles="VlJTTg..."`),
+/// `dnh_blueprint_v1` JSON, or raw binary `VRSN` tile stream.
 pub fn parse_dst_save_bytes(data: &[u8]) -> Result<WorldMapData, FormatError> {
+    if let Ok(text) = std::str::from_utf8(data) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') && trimmed.contains("\"dnh_blueprint_v1\"") {
+            return parse_dnhmap_json(trimmed, "");
+        }
+    }
     if let Some(map) = parse_textual_vrsn(data)? {
         return Ok(map);
     }
     if data.len() < 9 || &data[..4] != b"VRSN" {
         return Err(FormatError::Invalid("missing VRSN save header".into()));
     }
+    let is_klei_vrsn_v1 = data[4] == 0
+        && u32::from_le_bytes(data[5..9].try_into().expect("VRSN version")) <= 2;
     let header_word = u32::from_le_bytes(data[4..8].try_into().expect("VRSN header width"));
     let header_flag = data[8];
 
-    let packed_dimensions = packed_dimensions(header_word, data.len().saturating_sub(9));
+    let packed_dimensions = if is_klei_vrsn_v1 {
+        None
+    } else {
+        packed_dimensions(header_word, data.len().saturating_sub(9))
+    };
     let marker_offset = metadata_marker(data, 9);
     let available_count = marker_offset
         .map(|offset| offset.saturating_sub(9) / 2)
@@ -82,7 +183,7 @@ pub fn parse_dst_save_bytes(data: &[u8]) -> Result<WorldMapData, FormatError> {
         } else {
             (available_count, 9 + available_count * 2, None)
         }
-    } else if header_word > 16 && (header_word as usize) <= available_count {
+    } else if !is_klei_vrsn_v1 && header_word > 16 && (header_word as usize) <= available_count {
         let count = header_word as usize;
         let end = 9 + count * 2;
         if marker_offset.map_or(true, |marker| end <= marker) { (count, end, None) } else { (available_count, 9 + available_count * 2, None) }
@@ -105,9 +206,9 @@ pub fn parse_dst_save_bytes(data: &[u8]) -> Result<WorldMapData, FormatError> {
         dimensions
     } else if let Some(side) = integer_sqrt(tile_count) {
         (side as u32, side as u32)
-    } else if header_flag > 1 && (tile_count as u32) % header_flag as u32 == 0 {
+    } else if !is_klei_vrsn_v1 && header_flag > 1 && (tile_count as u32) % header_flag as u32 == 0 {
         (header_flag as u32, tile_count as u32 / header_flag as u32)
-    } else if header_word > 1 && (tile_count as u32) % header_word == 0 {
+    } else if !is_klei_vrsn_v1 && header_word > 1 && (tile_count as u32) % header_word == 0 {
         (header_word, tile_count as u32 / header_word)
     } else {
         // Old VRSN streams are square. Keeping a one-row fallback lets callers
@@ -150,34 +251,244 @@ fn parse_textual_vrsn(data: &[u8]) -> Result<Option<WorldMapData>, FormatError> 
     let (Some(width), Some(height), Some(encoded)) = (width, height, encoded) else { return Ok(None); };
     let width = u32::try_from(width).map_err(|_| FormatError::Invalid("textual VRSN width out of range".into()))?;
     let height = u32::try_from(height).map_err(|_| FormatError::Invalid("textual VRSN height out of range".into()))?;
-    if width == 0 || height == 0 { return Err(FormatError::Invalid("textual VRSN dimensions must be nonzero".into())); }
-    let count = (width as usize).checked_mul(height as usize).ok_or_else(|| FormatError::Invalid("textual VRSN dimensions overflow".into()))?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).map_err(|error| FormatError::Invalid(format!("invalid textual VRSN base64: {error}")))?;
-    let expected = count.checked_mul(2).ok_or_else(|| FormatError::Invalid("textual VRSN tile count overflow".into()))?;
-    let tile_slice = if bytes.len() == expected + 9 && &bytes[..4] == b"VRSN" {
-        &bytes[9..]
-    } else if bytes.len() == expected {
-        &bytes[..]
-    } else if bytes.len() > expected && &bytes[..4] == b"VRSN" && (bytes.len() - 9) % count == 0 {
-        let stride = (bytes.len() - 9) / count;
-        let mut tiles = Vec::with_capacity(count);
-        for chunk in bytes[9..].chunks_exact(stride) {
-            tiles.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-        }
-        let tile_id_to_name = parse_world_tile_map(text);
-        let seed = parse_seed(text);
-        let entities = parse_lua_entities(text);
-        let world_name = parse_lua_string_field(text, "world_name").unwrap_or_else(|| "world".into());
-        return Ok(Some(WorldMapData { width, height, tile_scale: 4.0, tiles, tile_id_to_name, entities, seed, world_name }));
-    } else {
-        return Err(FormatError::Invalid(format!("textual VRSN decoded {} bytes, expected {expected} or {}", bytes.len(), expected + 9)));
-    };
-    let tiles = tile_slice.chunks_exact(2).map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]])).collect();
+    let tiles = decode_vrsn_tiles(&encoded, width, height)?;
+    let tile_scale = parse_lua_number_field(map_scope, "tile_scale")
+        .or_else(|| parse_lua_number_field(text, "tile_scale"))
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(4.0);
     let tile_id_to_name = parse_world_tile_map(text);
     let seed = parse_seed(text);
     let entities = parse_lua_entities(text);
-    let world_name = parse_lua_string_field(text, "world_name").unwrap_or_else(|| "world".into());
-    Ok(Some(WorldMapData { width, height, tile_scale: 4.0, tiles, tile_id_to_name, entities, seed, world_name }))
+    let world_name = parse_lua_string_field(map_scope, "world_name")
+        .or_else(|| lua_assignment_table(text, "meta_fn").and_then(|m| parse_lua_string_field(&m, "world_name")))
+        .or_else(|| lua_assignment_table(text, "meta").and_then(|m| parse_lua_string_field(&m, "world_name")))
+        .or_else(|| parse_lua_string_field(text, "world_name"))
+        .unwrap_or_else(|| "world".into());
+    Ok(Some(WorldMapData { width, height, tile_scale, tiles, tile_id_to_name, entities, seed, world_name }))
+}
+
+/// Serialize a [`WorldMapData`] into a genuine Klei DST Lua save string (`VRSN` base64 tiles,
+/// `world_tile_map`, `meta_fn`, `map_fn`, and `ents_<prefab>_fn` tables).
+///
+/// The resulting text is valid Lua 5.1 / LuaJIT and loads directly through
+/// `opendst-client --save <path>` and [`parse_dst_save_bytes`] without any client hacks.
+pub fn serialize_world_map_as_lua_save(map: &WorldMapData) -> Result<String, FormatError> {
+    validate_world_map(map)?;
+    let encoded_tiles = encode_vrsn_tiles(map.width, map.height, &map.tiles)?;
+
+    let has_ocean = map.tiles.iter().any(|id| {
+        map.tile_id_to_name
+            .get(id)
+            .map_or(false, |name| name.starts_with("OCEAN_"))
+    });
+
+    // Deterministic tile map sorted by tile ID.
+    let mut tile_map_entries: Vec<(u16, &str)> = map
+        .tile_id_to_name
+        .iter()
+        .map(|(&id, name)| (id, name.as_str()))
+        .collect();
+    tile_map_entries.sort_by_key(|(id, _)| *id);
+
+    // Group entities deterministically by prefab name (Klei save layout).
+    let mut grouped_ents: BTreeMap<&str, Vec<&WorldEntityRecord>> = BTreeMap::new();
+    for entity in &map.entities {
+        if entity.prefab.is_empty()
+            || entity.prefab.contains('"')
+            || entity.prefab.contains('\n')
+            || entity.prefab.contains('\r')
+            || entity.prefab.contains("_fn")
+        {
+            return Err(FormatError::Invalid(format!(
+                "invalid entity prefab name for Lua save export: {:?}",
+                entity.prefab
+            )));
+        }
+        grouped_ents.entry(entity.prefab.as_str()).or_default().push(entity);
+    }
+
+    let mut out = String::with_capacity(encoded_tiles.len() + map.entities.len() * 32 + 1024);
+    out.push_str("local savedata = {}\n");
+    out.push_str("local tablefunctions = {}\n");
+    out.push_str("savedata[\"ents\"] = {}\n");
+
+    out.push_str("tablefunctions[\"meta_fn\"] = function()\nreturn {");
+    let mut meta_first = true;
+    if let Some(seed) = map.seed {
+        let _ = write!(out, "seed={seed}");
+        meta_first = false;
+    }
+    if !meta_first {
+        out.push(',');
+    }
+    out.push_str("world_name=");
+    push_lua_quoted(&mut out, &map.world_name);
+    out.push_str(",saveversion=5.142}\nend\n");
+    out.push_str("savedata[\"meta\"] = tablefunctions[\"meta_fn\"]()\n");
+
+    out.push_str("tablefunctions[\"map_fn\"] = function()\nreturn {");
+    let _ = write!(out, "width={},height={}", map.width, map.height);
+    if (map.tile_scale - 4.0).abs() > f32::EPSILON {
+        let _ = write!(out, ",tile_scale={}", map.tile_scale);
+    }
+    out.push_str(",world_name=");
+    push_lua_quoted(&mut out, &map.world_name);
+    let _ = write!(out, ",has_ocean={}", if has_ocean { "true" } else { "false" });
+    out.push_str(",tiles=\"");
+    out.push_str(&encoded_tiles);
+    out.push_str("\",world_tile_map={");
+    for (idx, (id, name)) in tile_map_entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        if is_valid_lua_identifier(name) {
+            let _ = write!(out, "{name}={id}");
+        } else {
+            out.push('[');
+            push_lua_quoted(&mut out, name);
+            let _ = write!(out, "]={id}");
+        }
+    }
+    out.push_str("}}\nend\n");
+    out.push_str("savedata[\"map\"] = tablefunctions[\"map_fn\"]()\n");
+
+    for (prefab, records) in grouped_ents {
+        let _ = writeln!(out, "tablefunctions[\"ents_{prefab}_fn\"] = function()");
+        out.push_str("return {");
+        for (idx, rec) in records.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            if rec.y == 0.0 {
+                let _ = write!(out, "{{x={},z={}}}", rec.x, rec.z);
+            } else {
+                let _ = write!(out, "{{x={},y={},z={}}}", rec.x, rec.y, rec.z);
+            }
+        }
+        out.push_str("}\nend\n");
+        let _ = writeln!(
+            out,
+            "savedata[\"ents\"][\"{prefab}\"] = tablefunctions[\"ents_{prefab}_fn\"]()"
+        );
+    }
+    out.push_str("return savedata\n");
+    Ok(out)
+}
+
+/// Serialize a [`WorldMapData`] into a compact `dnh_blueprint_v1` JSON string (`rle-row-major-v1`).
+///
+/// Round-trips losslessly through [`parse_dnhmap_json`] and [`parse_save_bytes`].
+pub fn serialize_world_map_as_dnhmap_json(map: &WorldMapData) -> Result<String, FormatError> {
+    validate_world_map(map)?;
+
+    // Row-major RLE compression: [[tile_id, run_len], ...]
+    let mut runs: Vec<Value> = Vec::new();
+    let mut iter = map.tiles.iter().copied();
+    if let Some(mut cur_tile) = iter.next() {
+        let mut cur_len: usize = 1;
+        for tile in iter {
+            if tile == cur_tile {
+                cur_len += 1;
+            } else {
+                runs.push(json!([cur_tile, cur_len]));
+                cur_tile = tile;
+                cur_len = 1;
+            }
+        }
+        runs.push(json!([cur_tile, cur_len]));
+    }
+
+    let mut tile_names_sorted: Vec<(u16, &str)> = map
+        .tile_id_to_name
+        .iter()
+        .map(|(&id, name)| (id, name.as_str()))
+        .collect();
+    tile_names_sorted.sort_by_key(|(id, _)| *id);
+    let mut tile_id_map = Map::with_capacity(tile_names_sorted.len());
+    for (id, name) in tile_names_sorted {
+        tile_id_map.insert(id.to_string(), Value::String(name.to_owned()));
+    }
+
+    let mut entities_json = Vec::with_capacity(map.entities.len());
+    for rec in &map.entities {
+        let mut obj = Map::with_capacity(4);
+        obj.insert("prefab".into(), Value::String(rec.prefab.clone()));
+        obj.insert("x".into(), json!(rec.x));
+        if rec.y != 0.0 {
+            obj.insert("y".into(), json!(rec.y));
+        }
+        obj.insert("z".into(), json!(rec.z));
+        entities_json.push(Value::Object(obj));
+    }
+
+    let mut root = Map::new();
+    root.insert("format".into(), Value::String("dnh_blueprint_v1".into()));
+    root.insert("encoding".into(), Value::String("rle-row-major-v1".into()));
+    root.insert("world_name".into(), Value::String(map.world_name.clone()));
+    if let Some(seed) = map.seed {
+        root.insert("seed".into(), json!(seed));
+    }
+    root.insert("width".into(), json!(map.width));
+    root.insert("height".into(), json!(map.height));
+    root.insert("tile_scale".into(), json!(map.tile_scale));
+    root.insert("tile_id_to_name".into(), Value::Object(tile_id_map));
+    root.insert("tiles".into(), Value::Array(runs));
+    root.insert("entities".into(), Value::Array(entities_json));
+
+    Ok(serde_json::to_string(&Value::Object(root))?)
+}
+
+fn validate_world_map(map: &WorldMapData) -> Result<(), FormatError> {
+    if map.width == 0 || map.height == 0 {
+        return Err(FormatError::Invalid("world map dimensions must be nonzero".into()));
+    }
+    let expected = (map.width as usize)
+        .checked_mul(map.height as usize)
+        .ok_or_else(|| FormatError::Invalid("world map dimensions overflow".into()))?;
+    if map.tiles.len() != expected {
+        return Err(FormatError::Invalid(format!(
+            "world map has {} tiles, expected {expected} ({}x{})",
+            map.tiles.len(),
+            map.width,
+            map.height
+        )));
+    }
+    if !map.tile_scale.is_finite() || map.tile_scale <= 0.0 {
+        return Err(FormatError::Invalid("world map tile_scale must be finite and positive".into()));
+    }
+    for rec in &map.entities {
+        if !rec.x.is_finite() || !rec.y.is_finite() || !rec.z.is_finite() {
+            return Err(FormatError::Invalid(format!(
+                "world map entity {:?} has non-finite coordinates",
+                rec.prefab
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_lua_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false; };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn push_lua_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
 }
 
 /// Parse a DNH 2.0 `dnh_blueprint_v1` JSON map.
@@ -272,8 +583,14 @@ fn parse_world_tile_map(text: &str) -> HashMap<u16, String> {
 }
 
 fn parse_seed(text: &str) -> Option<u64> {
-    if let Some(meta) = lua_assignment_table(text, "meta") {
-        if let Some(value) = parse_top_level_field(&meta, "seed") { if let Ok(seed) = parse_integer(&value) { return Some(seed); } }
+    for key in ["meta_fn", "meta"] {
+        if let Some(meta) = lua_assignment_table(text, key) {
+            if let Some(value) = parse_top_level_field(&meta, "seed") {
+                if let Ok(seed) = parse_integer(&value) {
+                    return Some(seed);
+                }
+            }
+        }
     }
     parse_lua_number_field(text, "seed").and_then(|value| parse_integer(&value).ok())
 }
@@ -335,22 +652,48 @@ fn lua_assignment_table(text: &str, key: &str) -> Option<String> {
     let mut cursor = 0usize;
     while let Some(relative) = text[cursor..].find(key) {
         let start = cursor + relative;
+        let after = start + key.len();
         if is_identifier_boundary(text, start, key.len()) {
-            if let Some((open, close)) = lua_table_after_equals(text, start + key.len()) {
+            if let Some((open, close)) = lua_table_after_equals(text, after) {
                 return Some(text[open + 1..close - 1].to_owned());
             }
         }
-        cursor = start + key.len();
+        cursor = after;
     }
     None
 }
 
 fn lua_table_after_equals(text: &str, after_key: usize) -> Option<(usize, usize)> {
     let tail = text.get(after_key..)?;
-    let equal = tail.find('=')? + after_key;
-    let open = text[equal + 1..].find('{')? + equal + 1;
+    let rel_eq = tail.find('=')?;
+    // Ensure nothing other than closing quotes/brackets/whitespace sits between the key and `=`.
+    if !tail[..rel_eq]
+        .chars()
+        .all(|ch| ch.is_ascii_whitespace() || matches!(ch, '"' | '\'' | ']'))
+    {
+        return None;
+    }
+    let equal = after_key + rel_eq;
+    let after_eq = text.get(equal + 1..)?;
+    let rel_open = after_eq.find('{')?;
+    let between = after_eq[..rel_open].trim();
+    // Accept direct `= {` or Klei's `= function() return {` wrapper, rejecting call sites like
+    // `savedata["meta"] = tablefunctions["meta_fn"]()` that would otherwise jump to an unrelated table.
+    let valid_between = between.is_empty() || is_lua_function_return_prefix(between);
+    if !valid_between {
+        return None;
+    }
+    let open = equal + 1 + rel_open;
     let close = matching_delimiter(text, open, '{', '}')?;
     Some((open, close + 1))
+}
+
+fn is_lua_function_return_prefix(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("function") else { return false; };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix('(') else { return false; };
+    let Some(close_paren) = rest.find(')') else { return false; };
+    rest[close_paren + 1..].trim() == "return"
 }
 
 fn matching_delimiter(text: &str, open: usize, left: char, right: char) -> Option<usize> {
@@ -429,18 +772,64 @@ fn parse_top_level_field(body: &str, key: &str) -> Option<String> {
 
 fn scan_scalar_end(text: &str) -> usize {
     let mut quote = None;
+    let mut escaped = false;
     for (index, ch) in text.char_indices() {
         if let Some(active) = quote {
-            if ch == active { quote = None; }
-        } else if ch == '\'' || ch == '"' { quote = Some(ch); }
-        else if ch == ',' || ch == '}' || ch == '\n' { return index; }
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch == ',' || ch == '}' || ch == '\n' {
+            return index;
+        }
     }
     text.len()
 }
 
 fn parse_lua_number_field(text: &str, key: &str) -> Option<String> { parse_top_level_field(text, key) }
 fn parse_lua_string_field(text: &str, key: &str) -> Option<String> {
-    parse_top_level_field(text, key).map(|value| value.trim_matches(|ch| ch == '"' || ch == '\'').to_owned())
+    let raw = parse_top_level_field(text, key)?;
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        Some(unescape_lua_string(&trimmed[1..trimmed.len() - 1]))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn unescape_lua_string(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn parse_integer(text: &str) -> Result<u64, ()> {
@@ -767,5 +1156,184 @@ mod tests {
         values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         values.truncate(limit);
         values
+    }
+
+    #[test]
+    fn vrsn_tiles_encode_decode_lossless_round_trip() {
+        // Test boundary u16 values, real DST tile IDs (IMPASSABLE=1, GRASS=6, FOREST=7, OCEAN_COASTAL=201, MONKEY_DOCK=263, INVALID=65535)
+        let width = 17u32;
+        let height = 13u32;
+        let mut tiles = Vec::with_capacity((width * height) as usize);
+        let palette = [0u16, 1, 2, 5, 6, 7, 8, 13, 17, 30, 31, 42, 43, 201, 203, 204, 257, 263, 65535];
+        for i in 0..(width * height) as usize {
+            tiles.push(palette[i % palette.len()]);
+        }
+
+        let encoded = encode_vrsn_tiles(width, height, &tiles).unwrap();
+        assert!(encoded.starts_with("VlJTTgABAAAA"), "must match Klei VRSN v1 base64 header, got {}", &encoded[..16.min(encoded.len())]);
+
+        let raw = base64::engine::general_purpose::STANDARD.decode(&encoded).unwrap();
+        assert_eq!(&raw[..9], &KLEI_VRSN_HEADER);
+        assert_eq!(raw.len(), 9 + tiles.len() * 2);
+
+        let decoded = decode_vrsn_tiles(&encoded, width, height).unwrap();
+        assert_eq!(decoded, tiles);
+    }
+
+    #[test]
+    fn vrsn_encode_and_decode_validate_inputs() {
+        assert!(matches!(encode_vrsn_tiles(0, 4, &[]), Err(FormatError::Invalid(_))));
+        assert!(matches!(encode_vrsn_tiles(2, 2, &[1, 2, 3]), Err(FormatError::Invalid(_))));
+        assert!(matches!(decode_vrsn_tiles("not@@valid", 2, 2), Err(FormatError::Invalid(_))));
+        let valid_2x2 = encode_vrsn_tiles(2, 2, &[1, 6, 7, 201]).unwrap();
+        assert!(matches!(decode_vrsn_tiles(&valid_2x2, 3, 2), Err(FormatError::Invalid(_))));
+    }
+
+    #[test]
+    fn raw_klei_vrsn_v1_binary_round_trip_beyond_256_tiles() {
+        let width = 32u32;
+        let height = 32u32;
+        let tiles: Vec<u16> = (0..(width * height) as usize)
+            .map(|i| match i % 5 { 0 => 1, 1 => 6, 2 => 7, 3 => 201, _ => 204 })
+            .collect();
+        let raw = encode_vrsn_tiles_bytes(width, height, &tiles).unwrap();
+        let map = parse_save_bytes(&raw).unwrap();
+        assert_eq!((map.width, map.height), (width, height));
+        assert_eq!(map.tiles, tiles);
+    }
+
+    #[test]
+    fn lua_save_world_map_lossless_round_trip() {
+        let mut tile_id_to_name = HashMap::new();
+        tile_id_to_name.insert(1, "IMPASSABLE".to_string());
+        tile_id_to_name.insert(6, "GRASS".to_string());
+        tile_id_to_name.insert(7, "FOREST".to_string());
+        tile_id_to_name.insert(201, "OCEAN_COASTAL".to_string());
+        tile_id_to_name.insert(300, "CUSTOM-TILE".to_string());
+
+        let tiles = vec![
+            201, 201, 201, 201,
+            201, 6,   7,   201,
+            201, 7,   300, 1,
+        ];
+        let mut entities = vec![
+            WorldEntityRecord { prefab: "multiplayer_portal".into(), x: -2.0, y: 0.0, z: 1.5 },
+            WorldEntityRecord { prefab: "evergreen".into(), x: 12.25, y: 0.0, z: -8.75 },
+            WorldEntityRecord { prefab: "evergreen".into(), x: -16.5, y: 0.25, z: 4.125 },
+            WorldEntityRecord { prefab: "pigking".into(), x: 40.0, y: 0.0, z: -22.5 },
+        ];
+        let original = WorldMapData {
+            width: 4,
+            height: 3,
+            tile_scale: 4.0,
+            tiles,
+            tile_id_to_name,
+            entities: entities.clone(),
+            seed: Some(1695828080),
+            world_name: "Forest \"M1\"".to_string(),
+        };
+
+        let lua_text = serialize_world_map_as_lua_save(&original).unwrap();
+        assert!(lua_text.contains("tiles=\"VlJTTgABAAAA"));
+        assert!(lua_text.contains("has_ocean=true"));
+        assert!(lua_text.contains("return savedata"));
+
+        let mut parsed = parse_save_bytes(lua_text.as_bytes()).unwrap();
+        assert_eq!(parsed.width, original.width);
+        assert_eq!(parsed.height, original.height);
+        assert_eq!(parsed.tile_scale, original.tile_scale);
+        assert_eq!(parsed.tiles, original.tiles);
+        assert_eq!(parsed.tile_id_to_name, original.tile_id_to_name);
+        assert_eq!(parsed.seed, original.seed);
+        assert_eq!(parsed.world_name, original.world_name);
+
+        let key = |e: &WorldEntityRecord| (e.prefab.clone(), e.x.to_bits(), e.y.to_bits(), e.z.to_bits());
+        entities.sort_by_key(key);
+        parsed.entities.sort_by_key(key);
+        assert_eq!(parsed.entities, entities);
+    }
+
+    #[test]
+    fn dnhmap_json_world_map_lossless_round_trip_and_save_dispatch() {
+        let mut tile_id_to_name = HashMap::new();
+        tile_id_to_name.insert(1, "IMPASSABLE".to_string());
+        tile_id_to_name.insert(15, "SINKHOLE".to_string());
+        tile_id_to_name.insert(17, "MUD".to_string());
+
+        let original = WorldMapData {
+            width: 5,
+            height: 2,
+            tile_scale: 4.0,
+            tiles: vec![1, 1, 15, 15, 17, 17, 17, 15, 1, 1],
+            tile_id_to_name,
+            entities: vec![
+                WorldEntityRecord { prefab: "cave_exit".into(), x: 0.0, y: 0.0, z: 0.0 },
+                WorldEntityRecord { prefab: "mushtree_tall".into(), x: -8.5, y: 0.5, z: 12.25 },
+            ],
+            seed: Some(987654321),
+            world_name: "caves_m1".to_string(),
+        };
+
+        let json_text = serialize_world_map_as_dnhmap_json(&original).unwrap();
+        let via_dnh = parse_dnhmap_json(&json_text, "").unwrap();
+        assert_eq!(via_dnh, original);
+
+        // Also verifies `opendst-client --save <file.json>` path via `parse_dst_save_bytes` / `parse_save_bytes`!
+        let via_save = parse_save_bytes(json_text.as_bytes()).unwrap();
+        assert_eq!(via_save, original);
+    }
+
+    #[test]
+    fn meta_fn_seed_survives_call_before_definition() {
+        let tiles_b64 = encode_vrsn_tiles(2, 2, &[6, 6, 7, 201]).unwrap();
+        let save = format!(
+            "local savedata = {{}}\n\
+             local tablefunctions = {{}}\n\
+             savedata[\"meta\"] = tablefunctions[\"meta_fn\"]()\n\
+             tablefunctions[\"meta_fn\"] = function()\nreturn {{seed=1695828080,world_name=\"forest\"}}\nend\n\
+             tablefunctions[\"map_fn\"] = function()\nreturn {{width=2,height=2,tiles=\"{tiles_b64}\",world_tile_map={{GRASS=6,FOREST=7,OCEAN_COASTAL=201}}}}\nend\n"
+        );
+        let parsed = parse_save_bytes(save.as_bytes()).unwrap();
+        assert_eq!(parsed.seed, Some(1695828080));
+        assert_eq!(parsed.world_name, "forest");
+        assert_eq!(parsed.tiles, vec![6, 6, 7, 201]);
+    }
+
+    #[test]
+    fn optional_real_save_vrsn_reencode_byte_exact() {
+        let Some(path) = find_local_cluster_1_save() else { return; };
+        let Ok(bytes) = std::fs::read(&path) else { return; };
+        let Ok(text) = std::str::from_utf8(&bytes) else { return; };
+        let map_scope = lua_assignment_table(text, "map_fn");
+        let Some(original_b64) = map_scope
+            .as_deref()
+            .and_then(|s| parse_lua_string_field(s, "tiles"))
+            .or_else(|| parse_lua_string_field(text, "tiles"))
+        else {
+            return;
+        };
+        let map = parse_save_bytes(&bytes).unwrap();
+        let reencoded = encode_vrsn_tiles(map.width, map.height, &map.tiles).unwrap();
+        assert_eq!(reencoded, original_b64.trim(), "encode_vrsn_tiles must match Klei's real save tiles base64 byte-for-byte");
+        assert!(map.seed.is_some(), "real Klei save meta_fn seed must be parsed");
+    }
+
+    #[test]
+    fn optional_real_save_full_lua_and_dnh_export_round_trip() {
+        let Some(path) = find_local_cluster_1_save() else { return; };
+        let Ok(bytes) = std::fs::read(&path) else { return; };
+        let Ok(original) = parse_save_bytes(&bytes) else { return; };
+
+        let lua_export = serialize_world_map_as_lua_save(&original).unwrap();
+        let via_lua = parse_save_bytes(lua_export.as_bytes()).unwrap();
+        assert_eq!((via_lua.width, via_lua.height), (original.width, original.height));
+        assert_eq!(via_lua.tiles, original.tiles);
+        assert_eq!(via_lua.tile_id_to_name, original.tile_id_to_name);
+        assert_eq!(via_lua.seed, original.seed);
+        assert_eq!(via_lua.entities.len(), original.entities.len());
+
+        let dnh_export = serialize_world_map_as_dnhmap_json(&original).unwrap();
+        let via_dnh = parse_save_bytes(dnh_export.as_bytes()).unwrap();
+        assert_eq!(via_dnh, original);
     }
 }

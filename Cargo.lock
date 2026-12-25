@@ -1469,6 +1469,7 @@ dependencies = [
 name = "opendst-engine"
 version = "0.3.0"
 dependencies = [
+ "opendst-formats",
  "rayon",
  "rustc-hash 2.1.5",
  "serde",
@@ -1489,6 +1490,8 @@ name = "opendst-lua"
 version = "0.3.0"
 dependencies = [
  "mlua",
+ "opendst-engine",
+ "opendst-formats",
  "opendst-vfs",
  "serde",
  "serde_json",

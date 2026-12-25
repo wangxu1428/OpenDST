@@ -11,6 +11,8 @@ lua51 = ["mlua/lua51", "mlua/vendored"]
 
 [dependencies]
 opendst-vfs = { path = "../opendst-vfs" }
+opendst-formats = { path = "../opendst-formats" }
+opendst-engine = { path = "../opendst-engine" }
 mlua.workspace = true
 thiserror.workspace = true
 serde.workspace = true

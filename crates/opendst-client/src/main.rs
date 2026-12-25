@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
-use opendst_client::camera::DstCamera;
+use opendst_client::camera::{fixed_camera_path, DstCamera};
 use opendst_client::renderer::WgpuRenderer;
 use opendst_client::scene::WorldScene;
+use opendst_client::timing::{percentile_summary, PresentationClock, WORLD_SIM_HZ};
 use opendst_client::types::{CameraMode, HudStats, TimeOfDay};
 use opendst_formats::save::parse_dst_save_bytes;
 use opendst_vfs::{discover_local_saves, DstInstallation, SaveClusterInfo, VirtualFs};
@@ -93,6 +94,21 @@ struct Args {
     /// 实时窗口是否开启垂直同步（默认关闭以解锁高帧率）
     #[arg(long)]
     vsync: bool,
+    /// Benchmark with a deterministic camera orbit and pan path
+    #[arg(long)]
+    fixed_camera_path: bool,
+    /// Save a real Vulkan PNG at fixed-path frame 0
+    #[arg(long)]
+    screenshot_start: Option<PathBuf>,
+    /// Save a real Vulkan PNG at the fixed-path midpoint
+    #[arg(long)]
+    screenshot_mid: Option<PathBuf>,
+    /// Save a real Vulkan PNG at the final fixed-path frame
+    #[arg(long)]
+    screenshot_end: Option<PathBuf>,
+    /// Print the structured benchmark JSON summary
+    #[arg(long)]
+    json: bool,
 }
 
 fn cluster_label(cluster: &SaveClusterInfo) -> String {
@@ -255,10 +271,11 @@ fn run_screenshot(
 
     let t0 = Instant::now();
     let (_warm_rgba, dc, tris) = renderer.render_headless_rgba(&pkt, &hud_pre)?;
-    let frame_ms = (t0.elapsed().as_secs_f32() * 1000.0).max(0.05);
+    let frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    let measured_fps = if frame_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 };
     let hud = HudStats {
-        fps: (1000.0 / frame_ms).min(9999.0),
-        p1_low_fps: (1000.0 / (frame_ms * 1.15)).min(9999.0),
+        fps: measured_fps,
+        p1_low_fps: measured_fps,
         frame_ms,
         visible_entities: pkt.visible_entities,
         total_entities: pkt.total_entities,
@@ -303,22 +320,29 @@ fn run_bench(
 
     let aspect = args.width as f32 / args.height.max(1) as f32;
     let time_of_day: TimeOfDay = args.time.into();
-
-    let pkt0 = scene.build_frame_packet(&camera, aspect, time_of_day, DEFAULT_ANIM_TIME_SEC, mode);
+    let initial_camera = if args.fixed_camera_path {
+        let mut path_camera = fixed_camera_path(0.0);
+        path_camera.target_x += scene.default_focus.0;
+        path_camera.target_z += scene.default_focus.1;
+        path_camera
+    } else {
+        camera.clone()
+    };
+    let pkt0 = scene.build_frame_packet(&initial_camera, aspect, time_of_day, DEFAULT_ANIM_TIME_SEC, mode);
     let uploads = scene.drain_pending_sprite_textures();
     if !uploads.is_empty() {
         renderer.upload_sprite_textures(&uploads);
     }
     let hud = HudStats {
-        fps: 240.0,
-        p1_low_fps: 200.0,
-        frame_ms: 4.0,
+        fps: 0.0,
+        p1_low_fps: 0.0,
+        frame_ms: 0.0,
         visible_entities: pkt0.visible_entities,
         total_entities: pkt0.total_entities,
         draw_calls: 0,
         triangles: 0,
-        heading_deg: camera.heading_deg,
-        zoom: camera.distance,
+        heading_deg: initial_camera.heading_deg,
+        zoom: initial_camera.distance,
         time_of_day,
         world_label: scene.world_label.clone(),
     };
@@ -326,18 +350,65 @@ fn run_bench(
         let _ = renderer.render_headless_no_readback(&pkt0, &hud)?;
     }
 
-    let mut frame_ms_list = Vec::with_capacity(frames);
+    renderer.configure_benchmark_timestamps(frames);
+    let timestamp_capacity = renderer.benchmark_timestamp_capacity();
+    let mut gpu_times = Vec::with_capacity(frames);
+    let mut cpu_submit_ms = Vec::with_capacity(frames);
+    let mut fence_completion_ms = Vec::with_capacity(frames);
+    let mut input_latency_ms = Vec::with_capacity(frames);
+    let mut screenshots = Vec::with_capacity(3);
+    let mut interpolation_frames = 0usize;
+    let mut new_world_frames = 0usize;
+    let mut repeated_present_frames = 0usize;
     let mut last_dc = 0;
     let mut last_tris = 0;
     let mut last_vis = 0;
     let total_start = Instant::now();
+    let mut previous_frame_started: Option<Instant> = None;
+    let mut previous_world_time: Option<f64> = None;
+    let mut previous_camera: Option<DstCamera> = None;
+    let mut clock = PresentationClock::default();
+    let midpoint = frames / 2;
     for i in 0..frames {
-        let t = Instant::now();
+        if timestamp_capacity > 0 && i > 0 && i % timestamp_capacity == 0 {
+            gpu_times.extend(renderer.read_benchmark_gpu_times_ms(timestamp_capacity)?);
+            renderer.configure_benchmark_timestamps(frames - i);
+        }
+        let input_started = Instant::now();
+        let measured_frame_ms = previous_frame_started
+            .map(|previous| input_started.duration_since(previous).as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
+        if let Some(previous) = previous_frame_started {
+            clock.advance_wall_time(input_started.duration_since(previous).as_secs_f64());
+        }
+        previous_frame_started = Some(input_started);
+        let t = if frames <= 1 { 0.0 } else { i as f32 / (frames - 1) as f32 };
+        let frame_camera = if args.fixed_camera_path {
+            let mut path_camera = fixed_camera_path(t);
+            path_camera.target_x += scene.default_focus.0;
+            path_camera.target_z += scene.default_focus.1;
+            path_camera
+        } else {
+            camera.clone()
+        };
+        let world_time = clock.presentation_time_seconds();
+        let camera_changed = previous_camera.as_ref().is_none_or(|previous| {
+            previous.target_x != frame_camera.target_x
+                || previous.target_z != frame_camera.target_z
+                || previous.heading_deg != frame_camera.heading_deg
+                || previous.pitch_deg != frame_camera.pitch_deg
+                || previous.distance != frame_camera.distance
+        });
+        let world_time_changed = previous_world_time.is_none_or(|previous| world_time > previous);
+        let is_new_world_frame = camera_changed || world_time_changed;
+        previous_camera = Some(frame_camera.clone());
+        previous_world_time = Some(world_time);
+        let anim_time = DEFAULT_ANIM_TIME_SEC + world_time as f32;
         let pkt = scene.build_frame_packet(
-            &camera,
+            &frame_camera,
             aspect,
             time_of_day,
-            DEFAULT_ANIM_TIME_SEC + (i as f32) * (1.0 / 60.0),
+            anim_time,
             mode,
         );
         let uploads = scene.drain_pending_sprite_textures();
@@ -345,48 +416,125 @@ fn run_bench(
             renderer.upload_sprite_textures(&uploads);
         }
         last_vis = pkt.visible_entities;
+        let measured_frame_hz = if measured_frame_ms > 0.0 { 1000.0 / measured_frame_ms } else { 0.0 };
         let hud_i = HudStats {
-            fps: 240.0,
-            p1_low_fps: 200.0,
-            frame_ms: 1.0,
+            fps: measured_frame_hz,
+            p1_low_fps: measured_frame_hz,
+            frame_ms: measured_frame_ms,
             visible_entities: last_vis,
             total_entities: pkt.total_entities,
             draw_calls: last_dc,
             triangles: last_tris,
-            heading_deg: camera.heading_deg,
-            zoom: camera.distance,
+            heading_deg: frame_camera.heading_deg,
+            zoom: frame_camera.distance,
             time_of_day,
             world_label: scene.world_label.clone(),
         };
-        let (dc, tris) = renderer.render_headless_no_readback(&pkt, &hud_i)?;
+        let take_start = args.screenshot_start.as_ref().filter(|_| i == 0);
+        let take_mid = args.screenshot_mid.as_ref().filter(|_| i == midpoint);
+        let take_end = args.screenshot_end.as_ref().filter(|_| i + 1 == frames);
+        let capture_pixels = take_start.is_some() || take_mid.is_some() || take_end.is_some();
+        let (rgba, dc, tris, cpu_ms, fence_ms, latency_ms) = renderer.render_headless_bench(
+            &pkt,
+            &hud_i,
+            i,
+            capture_pixels,
+            input_started,
+        )?;
+        for path in [take_start, take_mid, take_end].into_iter().flatten() {
+            screenshots.push((path.clone(), rgba.clone()));
+        }
         last_dc = dc;
         last_tris = tris;
-        frame_ms_list.push(t.elapsed().as_secs_f64() * 1000.0);
+        cpu_submit_ms.push(cpu_ms);
+        fence_completion_ms.push(fence_ms);
+        input_latency_ms.push(latency_ms);
+        if clock.interpolation_alpha() > 0.0 {
+            interpolation_frames += 1;
+        }
+        if is_new_world_frame {
+            new_world_frames += 1;
+        } else {
+            repeated_present_frames += 1;
+        }
     }
-    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
-    frame_ms_list.sort_by(|a, b| a.total_cmp(b));
-    let avg_ms = total_ms / frames.max(1) as f64;
-    let avg_fps = 1000.0 / avg_ms.max(0.001);
-    let p99_ms = frame_ms_list[((frames * 99) / 100).min(frames.saturating_sub(1))];
-    let p1_low_fps = 1000.0 / p99_ms.max(0.001);
+    let total_seconds = total_start.elapsed().as_secs_f64();
+    let frames_completed = cpu_submit_ms.len();
+    let measured_hz = if total_seconds > 0.0 { frames_completed as f64 / total_seconds } else { 0.0 };
+    let new_world_frame_hz = if total_seconds > 0.0 { new_world_frames as f64 / total_seconds } else { 0.0 };
+    let cpu_percentiles = percentile_summary(&cpu_submit_ms);
+    if timestamp_capacity > 0 {
+        let remainder = frames_completed % timestamp_capacity;
+        let final_batch_frames = if remainder == 0 { timestamp_capacity } else { remainder };
+        gpu_times.extend(renderer.read_benchmark_gpu_times_ms(final_batch_frames)?);
+    }
+    let gpu_samples = if gpu_times.len() == frames_completed { &gpu_times } else { &fence_completion_ms };
+    let gpu_percentiles = percentile_summary(gpu_samples);
+    let input_latency_average = if input_latency_ms.is_empty() {
+        0.0
+    } else {
+        input_latency_ms.iter().sum::<f64>() / input_latency_ms.len() as f64
+    };
+    let path_string = |path: &Option<PathBuf>| {
+        path.as_ref().map(|p| p.to_string_lossy().replace('\\', "/"))
+    };
+    for (path, rgba) in screenshots {
+        save_rgba_png(rgba, args.width, args.height, &path)?;
+    }
 
-    let report = serde_json::json!({
-        "mode": "benchmark",
-        "adapter": renderer.adapter_name(),
-        "world": scene.world_label,
-        "frames": frames,
-        "width": args.width,
-        "height": args.height,
-        "avg_fps": (avg_fps * 100.0).round() / 100.0,
-        "p1_low_fps": (p1_low_fps * 100.0).round() / 100.0,
-        "avg_frame_ms": (avg_ms * 1000.0).round() / 1000.0,
-        "p99_frame_ms": (p99_ms * 1000.0).round() / 1000.0,
-        "visible_entities": last_vis,
-        "total_entities": scene.total_entity_count(),
-        "draw_calls": last_dc,
-        "triangles": last_tris,
-    });
-    println!("{report}");
+    let report = if args.fixed_camera_path {
+        serde_json::json!({
+            "fixed_camera_path": true,
+            "resolution": format!("{}x{}", args.width, args.height),
+            "entity_count": scene.total_entity_count(),
+            "renderer": renderer.adapter_name(),
+            "gpu_timing_method": renderer.gpu_timing_method(),
+            "frames_completed": frames_completed,
+            "world_sim_hz": WORLD_SIM_HZ,
+            "new_world_frame_hz": new_world_frame_hz,
+            "present_hz": measured_hz,
+            "interpolation_frames": interpolation_frames,
+            "repeated_present_frames": repeated_present_frames,
+            "input_latency_ms": input_latency_average,
+            "vram_peak_mb": renderer.vram_peak_mb(),
+            "cpu_submit_ms": {
+                "p50": cpu_percentiles.p50,
+                "p95": cpu_percentiles.p95,
+                "p99": cpu_percentiles.p99,
+                "max": cpu_percentiles.max
+            },
+            "gpu_pass_ms": {
+                "p50": gpu_percentiles.p50,
+                "p95": gpu_percentiles.p95,
+                "p99": gpu_percentiles.p99,
+                "max": gpu_percentiles.max
+            },
+            "screenshots": {
+                "start": path_string(&args.screenshot_start),
+                "mid": path_string(&args.screenshot_mid),
+                "end": path_string(&args.screenshot_end)
+            }
+        })
+    } else {
+        serde_json::json!({
+            "mode": "benchmark",
+            "adapter": renderer.adapter_name(),
+            "world": scene.world_label,
+            "frames": frames,
+            "width": args.width,
+            "height": args.height,
+            "avg_fps": measured_hz,
+            "visible_entities": last_vis,
+            "total_entities": scene.total_entity_count(),
+            "draw_calls": last_dc,
+            "triangles": last_tris,
+        })
+    };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|e| format!("JSON encoding failed: {e}"))?);
+    } else {
+        println!("{report}");
+    }
     Ok(())
 }
 
@@ -399,7 +547,7 @@ struct InteractiveApp {
     width: u32,
     height: u32,
     paused: bool,
-    anim_time: f32,
+    sim_clock: PresentationClock,
     last_frame: Instant,
     frame_times_ms: VecDeque<f32>,
     last_draw_calls: usize,
@@ -482,10 +630,11 @@ impl ApplicationHandler for InteractiveApp {
             }
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
-                let dt = (now - self.last_frame).as_secs_f32().clamp(0.0001, 0.1);
+                let wall_dt = now.duration_since(self.last_frame).as_secs_f64();
+                let dt = (wall_dt as f32).clamp(0.0001, 0.1);
                 self.last_frame = now;
                 if !self.paused {
-                    self.anim_time += dt;
+                    self.sim_clock.advance_wall_time(wall_dt);
                 }
 
                 let pan_speed = self.camera.distance * 0.85 * dt;
@@ -517,7 +666,7 @@ impl ApplicationHandler for InteractiveApp {
                         &self.camera,
                         aspect,
                         self.time_of_day,
-                        self.anim_time,
+                        DEFAULT_ANIM_TIME_SEC + self.sim_clock.presentation_time_seconds() as f32,
                         self.mode,
                     );
                     let uploads = self.scene.drain_pending_sprite_textures();
@@ -554,6 +703,17 @@ impl ApplicationHandler for InteractiveApp {
 fn main() {
     env_logger::init();
     let args = Args::parse();
+    let has_fixed_screenshots = args.screenshot_start.is_some()
+        || args.screenshot_mid.is_some()
+        || args.screenshot_end.is_some();
+    if args.fixed_camera_path && args.bench_frames.is_none_or(|frames| frames == 0) {
+        eprintln!("[OpenDST] --fixed-camera-path requires --bench-frames greater than zero");
+        std::process::exit(2);
+    }
+    if has_fixed_screenshots && (!args.fixed_camera_path || args.bench_frames.unwrap_or(0) == 0) {
+        eprintln!("[OpenDST] --screenshot-start/mid/end require a non-empty fixed-path benchmark");
+        std::process::exit(2);
+    }
 
     let install = match args.dst_dir {
         Some(ref root) => DstInstallation::from_root(root),
@@ -605,7 +765,7 @@ fn main() {
         width: args.width,
         height: args.height,
         paused: false,
-        anim_time: DEFAULT_ANIM_TIME_SEC,
+        sim_clock: PresentationClock::default(),
         last_frame: Instant::now(),
         frame_times_ms: VecDeque::with_capacity(256),
         last_draw_calls: 0,

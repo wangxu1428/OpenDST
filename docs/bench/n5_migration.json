@@ -1,0 +1,11 @@
+{
+  "schema_from": "v1",
+  "schema_to": "v2",
+  "migration_ok": true,
+  "rollback_ok": true,
+  "pre_migration_digest": "2ec68beef6eb5feca34137e3193c183e",
+  "migrated_v2_digest": "323791c49ae3afec7fba171fc624da76",
+  "post_rollback_digest": "2ec68beef6eb5feca34137e3193c183e",
+  "v1_encoded_bytes": 3950,
+  "v2_encoded_bytes": 7732
+}

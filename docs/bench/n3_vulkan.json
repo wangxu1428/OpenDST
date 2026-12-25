@@ -1,0 +1,127 @@
+{
+  "schema": "opendst.n3_vulkan.v1",
+  "generated_at_utc": "2026-12-25T16:30:34.357154+00:00",
+  "host": {
+    "os": "Windows",
+    "release": "10",
+    "machine": "AMD64",
+    "cpu_count": 20,
+    "python": "3.12.7"
+  },
+  "config": {
+    "client_bin": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+    "target_frames": 10000,
+    "fixed_camera_path": true,
+    "max_preview_bytes": 2097152
+  },
+  "scene": {
+    "resolution": "1280x720",
+    "entity_count": 20794,
+    "renderer": "NVIDIA GeForce RTX 4060 (Vulkan)"
+  },
+  "metrics": {
+    "frames_completed": 10000,
+    "world_sim_hz": 30.0,
+    "new_world_frame_hz": 585.1670327403355,
+    "present_hz": 585.1670327403355,
+    "interpolation_frames": 9999,
+    "repeated_present_frames": 0,
+    "input_latency_ms": 1.6410644499999878,
+    "vram_peak_mb": 233.84242248535156,
+    "cpu_submit_ms": {
+      "max": 42.529900000000005,
+      "p50": 0.6679,
+      "p95": 1.4054,
+      "p99": 1.8839
+    },
+    "gpu_pass_ms": {
+      "max": 3.110912,
+      "p50": 0.454656,
+      "p95": 1.28512,
+      "p99": 1.9445759999999999
+    }
+  },
+  "screenshots": {
+    "start": {
+      "valid": true,
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\n3_start.png",
+      "size_bytes": 1609830,
+      "sha256": "c3a89d96010bb78420e9c3d7069e4e367ce75dd76445b4d47fd122a003659be1",
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6
+    },
+    "mid": {
+      "valid": true,
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\n3_mid.png",
+      "size_bytes": 1532259,
+      "sha256": "15e0d15148ade9294288334fab69607e8f2f4d74c730679a1f47887fc3153ab4",
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6
+    },
+    "end": {
+      "valid": true,
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\n3_end.png",
+      "size_bytes": 1587270,
+      "sha256": "bf48513b7ae2d5a6ed8931e17c6380823a5557d257fe883a7546bbf3a57088f1",
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6
+    }
+  },
+  "preview": {
+    "ok": true,
+    "method": "pillow",
+    "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_N3_preview.png",
+    "size_bytes": 2093433,
+    "width": 2888,
+    "height": 540
+  },
+  "evaluation": {
+    "verdict": "PASS",
+    "vanilla_parity": "未测",
+    "candidate_160hz_new_world_frame": {
+      "verdict": "PASS",
+      "measured_hz": 585.1670327403355,
+      "target_hz": 160.0
+    },
+    "candidate_240hz_present": {
+      "verdict": "PASS",
+      "measured_hz": 585.1670327403355,
+      "measured_frame_ms": 1.709,
+      "target_hz": 240.0,
+      "target_frame_ms_max": 4.17
+    },
+    "checks": {
+      "bench_frames": {
+        "pass": true,
+        "detail": "completed=10000, required>=10000, fixed_camera=True"
+      },
+      "independent_metrics": {
+        "pass": true,
+        "detail": "sim_hz=30.0, new_world_frame_hz=585.1670327403355, present_hz=585.1670327403355, latency_ms=1.6410644499999878, vram_mb=233.84242248535156"
+      },
+      "cpu_submit_timing": {
+        "pass": true,
+        "detail": "p50=0.668, p95=1.405, p99=1.884, max=42.530"
+      },
+      "gpu_pass_timing": {
+        "pass": true,
+        "detail": "p50=0.455, p95=1.285, p99=1.945, max=3.111"
+      },
+      "screenshots_3x_png": {
+        "pass": true,
+        "detail": "start, mid, end valid PNGs"
+      },
+      "preview_png_size": {
+        "pass": true,
+        "detail": "method=pillow, size=2093433B (max=2097152B), valid=True"
+      }
+    },
+    "failures": []
+  }
+}

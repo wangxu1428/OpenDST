@@ -140,6 +140,12 @@ pub struct WorldState {
     pub native_masks: Vec<u64>,
     pub health: Vec<f32>,
     pub resource_charges: Vec<u16>,
+    /// 0 = awake, 1 = sleeping.
+    pub sleeping: Vec<u8>,
+    /// Tick at which a sleeping entity must wake; `u64::MAX` means no timed wake.
+    pub wake_tick: Vec<u64>,
+    /// Number of resource charges harvested by this entity.
+    pub harvest_count: Vec<u32>,
     prefab_interner: PrefabInterner,
     free_slots: Vec<u32>,
     alive_count: usize,
@@ -169,6 +175,9 @@ impl WorldState {
             native_masks: Vec::with_capacity(capacity),
             health: Vec::with_capacity(capacity),
             resource_charges: Vec::with_capacity(capacity),
+            sleeping: Vec::with_capacity(capacity),
+            wake_tick: Vec::with_capacity(capacity),
+            harvest_count: Vec::with_capacity(capacity),
             prefab_interner: PrefabInterner::new(),
             free_slots: Vec::new(),
             alive_count: 0,
@@ -219,6 +228,13 @@ impl WorldState {
             }
         }
         count
+    }
+
+    /// Number of living entities that are currently awake.
+    pub fn active_count(&self) -> usize {
+        (0..self.alive.len())
+            .filter(|&i| self.alive[i] != 0 && self.sleeping[i] == 0)
+            .count()
     }
 
     #[inline]
@@ -292,6 +308,9 @@ impl WorldState {
             self.native_masks.push(0);
             self.health.push(0.0);
             self.resource_charges.push(0);
+            self.sleeping.push(0);
+            self.wake_tick.push(u64::MAX);
+            self.harvest_count.push(0);
             idx
         };
 
@@ -306,9 +325,41 @@ impl WorldState {
         self.native_masks[slot] = native_mask.raw();
         self.health[slot] = health;
         self.resource_charges[slot] = resource_charges;
+        self.sleeping[slot] = 0;
+        self.wake_tick[slot] = u64::MAX;
+        self.harvest_count[slot] = 0;
         self.alive_count += 1;
         self.spatial_grid.mark_static_dirty();
         EntityId::new(slot as u32, gen)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_entity_sleeping(
+        &mut self,
+        prefab: &str,
+        x: f32,
+        z: f32,
+        vx: f32,
+        vz: f32,
+        native_mask: NativeComponentMask,
+        dynamic: bool,
+        health: f32,
+        resource_charges: u16,
+        wake_tick: u64,
+    ) -> EntityId {
+        let entity = self.spawn_entity_full(
+            prefab,
+            x,
+            z,
+            vx,
+            vz,
+            native_mask,
+            dynamic,
+            health,
+            resource_charges,
+        );
+        self.set_sleeping(entity, true, wake_tick);
+        entity
     }
 
     /// Restore an entity at an explicit `(index, generation)` slot (used by persistence recovery).
@@ -326,6 +377,9 @@ impl WorldState {
         dynamic: bool,
         health: f32,
         resource_charges: u16,
+        sleeping: bool,
+        wake_tick: u64,
+        harvest_count: u32,
     ) {
         let slot = index as usize;
         if slot >= self.alive.len() {
@@ -341,6 +395,9 @@ impl WorldState {
             self.native_masks.resize(new_len, 0);
             self.health.resize(new_len, 0.0);
             self.resource_charges.resize(new_len, 0);
+            self.sleeping.resize(new_len, 0);
+            self.wake_tick.resize(new_len, u64::MAX);
+            self.harvest_count.resize(new_len, 0);
         }
         let prefab_id = self.prefab_interner.intern(prefab);
         if self.alive[slot] == 0 {
@@ -357,6 +414,9 @@ impl WorldState {
         self.native_masks[slot] = native_mask;
         self.health[slot] = health;
         self.resource_charges[slot] = resource_charges;
+        self.sleeping[slot] = u8::from(sleeping);
+        self.wake_tick[slot] = if sleeping { wake_tick } else { u64::MAX };
+        self.harvest_count[slot] = harvest_count;
         self.spatial_grid.mark_static_dirty();
     }
 
@@ -382,6 +442,9 @@ impl WorldState {
         self.native_masks[slot] = 0;
         self.health[slot] = 0.0;
         self.resource_charges[slot] = 0;
+        self.sleeping[slot] = 0;
+        self.wake_tick[slot] = u64::MAX;
+        self.harvest_count[slot] = 0;
         self.generations[slot] = self.generations[slot].wrapping_add(1).max(1);
         self.alive_count -= 1;
         self.free_slots.push(slot as u32);
@@ -436,6 +499,34 @@ impl WorldState {
         };
         self.resource_charges[slot] = charges;
         true
+    }
+
+    /// Set sleep state and, while sleeping, the mandatory wake tick.
+    /// Returns true only when the entity exists and its sleep state changed.
+    pub fn set_sleeping(&mut self, entity_id: EntityId, sleeping: bool, wake_tick: u64) -> bool {
+        let Some(slot) = self.resolve_slot(entity_id) else {
+            return false;
+        };
+        let next_sleeping = u8::from(sleeping);
+        let changed = self.sleeping[slot] != next_sleeping;
+        self.sleeping[slot] = next_sleeping;
+        self.wake_tick[slot] = if sleeping { wake_tick } else { u64::MAX };
+        changed
+    }
+
+    pub fn is_sleeping(&self, entity_id: EntityId) -> Option<bool> {
+        let slot = self.resolve_slot(entity_id)?;
+        Some(self.sleeping[slot] != 0)
+    }
+
+    pub fn wake_tick(&self, entity_id: EntityId) -> Option<u64> {
+        let slot = self.resolve_slot(entity_id)?;
+        Some(self.wake_tick[slot])
+    }
+
+    pub fn harvest_count(&self, entity_id: EntityId) -> Option<u32> {
+        let slot = self.resolve_slot(entity_id)?;
+        Some(self.harvest_count[slot])
     }
 
     pub fn position(&self, entity_id: EntityId) -> Option<(f32, f32)> {
@@ -572,6 +663,31 @@ mod tests {
         assert_eq!(world.resource_charges(second), Some(3));
         assert_eq!(world.is_dynamic(second), Some(true));
         assert_eq!(world.alive_count(), 1);
+    }
+
+    #[test]
+    fn sleep_wake_and_harvest_columns_follow_entity_lifecycle() {
+        let mut world = WorldState::new(WorldId(5), test_config());
+        let mask = NativeComponentMask::from_kind(NativeComponentKind::Transform);
+        let sleeping = world.spawn_entity_sleeping(
+            "rabbit", 2.0, 3.0, 1.0, 0.0, mask, true, 25.0, 0, 9,
+        );
+        assert_eq!(world.is_sleeping(sleeping), Some(true));
+        assert_eq!(world.wake_tick(sleeping), Some(9));
+        assert_eq!(world.harvest_count(sleeping), Some(0));
+        assert_eq!(world.active_count(), 0);
+        assert!(world.set_sleeping(sleeping, false, 0));
+        assert_eq!(world.wake_tick(sleeping), Some(u64::MAX));
+        assert_eq!(world.active_count(), 1);
+
+        let slot = world.resolve_slot(sleeping).unwrap();
+        world.harvest_count[slot] = 4;
+        assert!(world.despawn_entity(sleeping));
+        let reused = world.spawn_entity("hare", 0.0, 0.0, mask);
+        assert_eq!(reused.index(), sleeping.index());
+        assert_eq!(world.is_sleeping(reused), Some(false));
+        assert_eq!(world.wake_tick(reused), Some(u64::MAX));
+        assert_eq!(world.harvest_count(reused), Some(0));
     }
 
     #[test]

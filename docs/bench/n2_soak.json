@@ -1,0 +1,109 @@
+{
+  "schema": "opendst.n2_soak.v1",
+  "generated_at_utc": "2026-12-25T16:43:50.674524+00:00",
+  "host": {
+    "os": "Windows",
+    "release": "10",
+    "machine": "AMD64",
+    "cpu_count": 20,
+    "python": "3.12.7"
+  },
+  "config": {
+    "binary": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+    "soak_ticks": 100000,
+    "split_tick": 50000,
+    "threads": 4,
+    "worlds": 2,
+    "seed": 1337,
+    "deadline_miss_max_pct": 1.0,
+    "rss_slope_max_mb_per_10k": 5.0
+  },
+  "baseline": {
+    "ticks_executed": 100000,
+    "world_digest": "c3e47757c6c6954c1bb47cba7b1b71a2",
+    "shards": {
+      "master": "9d21f145a7bb2ccc476f9eddc525e4c4",
+      "caves": "03dfd92015b184c4b306097fc45b59af"
+    },
+    "elapsed_s": 2.883,
+    "deadline_miss_rate_pct": 0.0
+  },
+  "restart": {
+    "snapshot_created": true,
+    "snapshot_file_count": 8,
+    "part1_ticks": 50000,
+    "part1_digest": "ccca6820b21ee3b45143cb048436749d",
+    "part2_ticks": 50000,
+    "world_digest": "c3e47757c6c6954c1bb47cba7b1b71a2",
+    "shards": {
+      "master": "9d21f145a7bb2ccc476f9eddc525e4c4",
+      "caves": "03dfd92015b184c4b306097fc45b59af"
+    },
+    "elapsed_part1_s": 1.446,
+    "elapsed_part2_s": 1.425
+  },
+  "corrupt_recovery": {
+    "corrupted_file": "snapshot_latest.tmp",
+    "corrupted_rejected": true,
+    "last_good_preserved": true,
+    "pre_corrupt_digest": "ccca6820b21ee3b45143cb048436749d",
+    "recovered_digest": "ccca6820b21ee3b45143cb048436749d",
+    "elapsed_s": 0.034,
+    "error": null
+  },
+  "rss": {
+    "source": "harness_polled",
+    "sample_count": 47,
+    "start_mb": 1.629,
+    "mid_mb": 10.355,
+    "end_mb": 15.492,
+    "peak_mb": 15.492,
+    "slope_mb_per_10k": 1.3863
+  },
+  "sleep_wake": {
+    "expected_timers": 200,
+    "expired_timers": 200,
+    "missed_expiries": 0
+  },
+  "multi_world": {
+    "worlds": 2,
+    "slowest_world_id": "master",
+    "slowest_world_timeout_ms": 0.675,
+    "deadline_miss_rate_pct": 0.0
+  },
+  "evaluation": {
+    "verdict": "PASS",
+    "vanilla_parity": "未测",
+    "checks": {
+      "soak_length": {
+        "pass": true,
+        "detail": "configured=100000, baseline_executed=100000, required>=100000"
+      },
+      "restart_digest_parity": {
+        "pass": true,
+        "detail": "snapshot_created=True, baseline=c3e47757c6c6954c1bb47cba7b1b71a2, restart=c3e47757c6c6954c1bb47cba7b1b71a2, shards_match=True"
+      },
+      "corrupt_write_recovery": {
+        "pass": true,
+        "detail": "corrupted_rejected=True, last_good_preserved=True, pre=ccca6820b21ee3b45143cb048436749d, recovered=ccca6820b21ee3b45143cb048436749d"
+      },
+      "rss_stability": {
+        "pass": true,
+        "detail": "start=1.629MB, end=15.492MB, peak=15.492MB, slope=1.3863MB/10k (max=5.0)"
+      },
+      "deadline_miss_rate": {
+        "pass": true,
+        "detail": "miss_rate_pct=0.0 (required < 1.0%)"
+      },
+      "sleep_wake_expiry": {
+        "pass": true,
+        "detail": "expected=200, expired=200, missed=0"
+      },
+      "multi_world_contention": {
+        "pass": true,
+        "detail": "worlds=2, slowest_world=master, slowest_timeout_ms=0.675, miss_rate_pct=0.0"
+      }
+    },
+    "failures": []
+  }
+}

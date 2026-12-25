@@ -6,9 +6,13 @@ pub mod scheduler;
 pub mod shard;
 pub mod sim;
 
-pub use digest::{compute_world_digest, DigestHasher, WorldDigest};
+pub use digest::{compute_legacy_world_digest, compute_world_digest, DigestHasher, WorldDigest};
 pub use scheduler::{
-    build_thread_pool, SimCommand, SimError, ThreadBudget, TickOutcome, TickPhaseTimings,
+    build_thread_pool, SimCommand, SimError, SimIntent, ThreadBudget, TickOutcome,
+    TickPhaseTimings,
 };
 pub use shard::{ShardManager, ShardTickReport, ShardTransferEvent};
-pub use sim::{SimEngine, PARALLEL_ENTITY_THRESHOLD, SIM_CHUNK_SIZE, SIM_WORLD_BOUND};
+pub use sim::{
+    integrate_batch_chunked8, integrate_batch_scalar, SimEngine, PARALLEL_ENTITY_THRESHOLD,
+    SIM_CHUNK_SIZE, SIM_WORLD_BOUND,
+};

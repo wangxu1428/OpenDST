@@ -1,0 +1,9 @@
+{
+  "clean_build_ok": true,
+  "isolation_audit_passed": 5,
+  "isolation_audit_total": 5,
+  "isolation_audit_overall": "PASS",
+  "cargo_test_passed": 111,
+  "cargo_test_failed": 0,
+  "cargo_warnings": 0
+}

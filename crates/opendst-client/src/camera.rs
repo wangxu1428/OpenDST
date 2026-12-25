@@ -57,9 +57,47 @@ impl DstCamera {
     pub fn visible_radius(&self) -> f32 { (self.distance * 2.15 / self.pitch_deg.to_radians().cos().abs().max(0.2)).clamp(24.0, 720.0) }
 }
 
+/// Returns the camera state at a normalized point along the fixed showcase path.
+/// Values outside `0.0..=1.0` are clamped; non-finite values use the start state.
+pub fn fixed_camera_path(t: f32) -> DstCamera {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let arc = std::f32::consts::TAU * t;
+    let lift = (std::f32::consts::PI * t).sin();
+    let heading_deg = 35.0 + 290.0 * t;
+    let distance = 30.0 + 6.0 * lift;
+    DstCamera {
+        target_x: 14.0 * arc.sin(),
+        target_z: 8.0 * lift,
+        heading_deg,
+        target_heading_deg: heading_deg,
+        pitch_deg: 32.0 + 8.0 * lift,
+        distance,
+        target_distance: distance,
+        fov_y_deg: 34.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn camera_values(camera: &DstCamera) -> [f32; 8] {
+        [camera.target_x, camera.target_z, camera.heading_deg, camera.target_heading_deg, camera.pitch_deg, camera.distance, camera.target_distance, camera.fov_y_deg]
+    }
     #[test] fn right_is_horizontal_and_unit_after_rotation() { let mut c = DstCamera::new(0.0,0.0); for h in [0.0,45.0,90.0,225.0] { c.set_heading_immediate(h); let r=c.camera_right(); assert!((r.length()-1.0).abs()<1e-5); assert_eq!(r.y,0.0); let f=Vec3::new(-h.to_radians().sin(),0.0,-h.to_radians().cos()); assert!(r.dot(f).abs()<1e-5); } }
     #[test] fn projection_finite_and_zoom_clamped() { let mut c=DstCamera::new(0.0,0.0); assert!(c.view_proj(16.0/9.0).to_cols_array().iter().all(|v|v.is_finite())); c.zoom_by(0.001); assert_eq!(c.target_distance,8.0); c.zoom_by(1000.0); assert_eq!(c.target_distance,260.0); }
+    #[test] fn fixed_camera_path_is_repeatable() {
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let first = camera_values(&fixed_camera_path(t));
+            let second = camera_values(&fixed_camera_path(t));
+            assert_eq!(first, second);
+        }
+    }
+    #[test] fn fixed_camera_path_has_distinct_start_middle_and_end() {
+        let start = camera_values(&fixed_camera_path(0.0));
+        let middle = camera_values(&fixed_camera_path(0.5));
+        let end = camera_values(&fixed_camera_path(1.0));
+        assert_ne!(start, middle);
+        assert_ne!(middle, end);
+        assert_ne!(start, end);
+    }
 }

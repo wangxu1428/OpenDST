@@ -4,3 +4,4 @@ pub mod catalog;
 pub mod scene;
 pub mod hud;
 pub mod renderer;
+pub mod timing;

@@ -2,6 +2,10 @@
 
 pub mod protocol;
 pub mod transport;
+pub mod session;
+pub mod aoi;
+pub mod queue;
+pub mod impairment;
 
 pub use protocol::{
     decode_packet, encode_packet, AoiDeltaSnapshot, ClientHello, ClientInput, NetError,
@@ -13,6 +17,14 @@ pub use transport::{
     ClientTransport, DeliveryMode, PeerId, ServerTransport, TransportError, TransportEvent,
     UdpClientTransport, UdpServerTransport,
 };
+pub use session::{
+    ClientCommandPacket, ClientReconnect, ClientSessionState, CommandRejectReason,
+    InputValidationStats, InputValidator, NetCommandKind, ServerReconnectAck, SessionToken,
+    ValidatedClientCommand, ValidatedCommandQueue,
+};
+pub use aoi::{AoiConfig, AoiDeltaFrame, AoiMetrics, AoiSelfState, ClientAoiTracker, EntityNetSnapshot};
+pub use queue::{BoundedOutboundQueue, OutboundKind, OutboundMessage, QueuePushError};
+pub use impairment::{LinkImpairmentConfig, SimulatedClientTransport, SimulatedNetworkHub};
 
 pub fn net_protocol_version() -> u16 {
     PROTO_VERSION as u16
@@ -22,6 +34,20 @@ pub fn net_protocol_version() -> u16 {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn malformed_packet_fuzz_never_panics() {
+        for size in 0..=MAX_UDP_PACKET + 16 {
+            let bytes: Vec<u8> = (0..size)
+                .map(|index| (index as u8).wrapping_mul(37).wrapping_add(size as u8))
+                .collect();
+            let _ = decode_packet(&bytes);
+            let _ = ClientReconnect::decode(&bytes);
+            let _ = ServerReconnectAck::decode(&bytes);
+            let _ = ClientCommandPacket::decode(&bytes);
+            let _ = AoiDeltaFrame::decode(&bytes);
+        }
+    }
 
     #[test]
     fn protocol_roundtrip_and_crc_tamper_rejected() {

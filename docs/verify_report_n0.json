@@ -1,8 +1,8 @@
 {
   "tool": "n0_isolation_audit.py",
   "overall": "PASS",
-  "repo": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst-v04",
-  "timestamp_utc": "2026-12-25T14:54:46.134678+00:00",
+  "repo": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+  "timestamp_utc": "2026-12-25T17:16:16.202872+00:00",
   "gates": [
     {
       "gate": "gate1_cargo_lockfile",
@@ -32,7 +32,7 @@
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst-v04\\tools\\cargo_run.ps1",
+            "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\cargo_run.ps1",
             "tree",
             "--workspace",
             "--all-features"
@@ -43,22 +43,22 @@
     {
       "gate": "gate2_source_hygiene",
       "status": "PASS",
-      "summary": "Clean (38 source/build files scanned)",
+      "summary": "Clean (43 source/build files scanned)",
       "findings": [],
       "details": {
-        "files_scanned": 38
+        "files_scanned": 43
       }
     },
     {
       "gate": "gate3_license_cleanroom",
       "status": "PASS",
-      "summary": "Clean (10 Cargo.toml verified, 75 text files scanned (tracked+untracked), 0 Klei assets)",
+      "summary": "Clean (10 Cargo.toml verified, 110 text files scanned (tracked+untracked), 0 Klei assets)",
       "findings": [],
       "details": {
         "cargo_tomls_checked": 10,
         "workspace_license": "LicenseRef-Freeware-Non-Commercial",
-        "files_text_scanned": 75,
-        "repo_files_scanned": 87
+        "files_text_scanned": 110,
+        "repo_files_scanned": 126
       }
     },
     {
@@ -83,8 +83,8 @@
               "ntdll.dll"
             ],
             "delay_imports": [],
-            "size_bytes": 6646784,
-            "sha256": "e59d8b4537bdfe750fed599ba37ebd45def580c1e0cb653e28835457126f7484"
+            "size_bytes": 7840768,
+            "sha256": "521fdfee450773dfbb942698f1fadf0640996114acef35ab1ca4d22615973952"
           },
           "target\\release\\opendst-client.exe": {
             "format": "PE32+",
@@ -116,8 +116,8 @@
               "oleaut32.dll"
             ],
             "delay_imports": [],
-            "size_bytes": 20631552,
-            "sha256": "a0197ce90248452bed0ea1561b89a7bca141007a913743e24f732054107f1464"
+            "size_bytes": 20701184,
+            "sha256": "ee2a8113112135679ff675d7b2f7e487c806d71de95547dc65d05937e2ff47b6"
           },
           "target\\release\\opendst-bench.exe": {
             "format": "PE32+",
@@ -134,8 +134,8 @@
               "ntdll.dll"
             ],
             "delay_imports": [],
-            "size_bytes": 3831296,
-            "sha256": "432efe7e72a96fc58abfa4945cb4a6fd63fb8a0ea9ee22f617b745853c450ca0"
+            "size_bytes": 3972096,
+            "sha256": "eafa90396c4cbc70d7f2a16ad01d42577d22a4e8229d055723dcf4b5add42016"
           }
         },
         "linux": {
@@ -144,26 +144,26 @@
             "e_type": 3,
             "e_machine": 62,
             "is_x86_64": true,
-            "entry": "0x8add0",
+            "entry": "0xb4ec0",
             "pt_interp": null,
             "has_pt_dynamic": true,
             "dt_needed": [],
             "is_static_musl": true,
-            "size_bytes": 3300920,
-            "sha256": "f8733f584a0583eecff6de86c147cd9dcd2f69a205c23a6976bd095c677e6681"
+            "size_bytes": 4442032,
+            "sha256": "911bd1a88d258ec17bbdafe58c1e6db3c63f8d2adb58dec656217c70dfdb31c6"
           },
           "target\\x86_64-unknown-linux-musl\\release\\opendst-bench": {
             "format": "ELF64",
             "e_type": 3,
             "e_machine": 62,
             "is_x86_64": true,
-            "entry": "0x46c00",
+            "entry": "0x4b180",
             "pt_interp": null,
             "has_pt_dynamic": true,
             "dt_needed": [],
             "is_static_musl": true,
-            "size_bytes": 1625728,
-            "sha256": "cc37b2ae33d9cf7dbee2cdac23351d89a9c1faf948b7557269b1914be5f1051c"
+            "size_bytes": 1773256,
+            "sha256": "d789559cfed06b4f5764475da99f94b8bb523889678840a7c0f83b1f01c7f323"
           }
         }
       }
@@ -188,7 +188,7 @@
           "ticks_executed": 5,
           "shard_count": 2,
           "net_protocol_version": 1,
-          "persistence_schema_version": 1,
+          "persistence_schema_version": 2,
           "vfs": null,
           "shards": [
             {
@@ -196,7 +196,7 @@
               "shard_kind": "Master",
               "name": "master",
               "alive_entities": 256,
-              "digest": "28672a9535237e84273e8a33647ad76f",
+              "digest": "56ef592832c711a47ef1498a9bd9d6df",
               "last_tick": {
                 "world_id": 0,
                 "shard_kind": "Master",
@@ -205,16 +205,16 @@
                 "dynamic_entities": 86,
                 "event_count": 19,
                 "timings": {
-                  "compute_us": 3,
+                  "compute_us": 30,
                   "queue_wait_us": 0,
                   "lock_us": 0,
-                  "barrier_us": 1,
-                  "serial_commit_us": 11,
-                  "total_us": 17
+                  "barrier_us": 2,
+                  "serial_commit_us": 14,
+                  "total_us": 48
                 },
                 "digest": {
-                  "lo": 2827849569368987503,
-                  "hi": 2911342504448327300
+                  "lo": 9147173177835247327,
+                  "hi": 6264323635881120164
                 }
               }
             },
@@ -223,7 +223,7 @@
               "shard_kind": "Caves",
               "name": "caves",
               "alive_entities": 128,
-              "digest": "cba237cd44857c746e8e504e200bbfc5",
+              "digest": "41f8bb65514213f416af3039ed9cbe97",
               "last_tick": {
                 "world_id": 1,
                 "shard_kind": "Caves",
@@ -232,16 +232,16 @@
                 "dynamic_entities": 43,
                 "event_count": 8,
                 "timings": {
-                  "compute_us": 2,
+                  "compute_us": 11,
                   "queue_wait_us": 0,
                   "lock_us": 0,
-                  "barrier_us": 1,
-                  "serial_commit_us": 11,
-                  "total_us": 17
+                  "barrier_us": 2,
+                  "serial_commit_us": 14,
+                  "total_us": 31
                 },
                 "digest": {
-                  "lo": 7966393087340298181,
-                  "hi": 14673351890683919476
+                  "lo": 1634578215116521111,
+                  "hi": 4753755450518934516
                 }
               }
             }

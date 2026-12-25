@@ -1,0 +1,72 @@
+{
+  "schema": "opendst.build_audit.v1",
+  "generated_at_utc": "2026-12-25T17:13:21.993628+00:00",
+  "repo": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+  "clean_requested": true,
+  "steps": {
+    "cargo_clean": {
+      "rc": 0,
+      "elapsed_s": 100.702
+    },
+    "cargo_test_release": {
+      "rc": 0,
+      "elapsed_s": 54.976,
+      "passed": 111,
+      "failed": 0,
+      "ignored": 0,
+      "warnings": 0
+    },
+    "cargo_build_win_release": {
+      "rc": 0,
+      "elapsed_s": 3.11,
+      "warnings": 0
+    },
+    "cargo_build_linux_musl": {
+      "rc": 0,
+      "elapsed_s": 14.543,
+      "warnings": 0
+    },
+    "n0_isolation_audit": {
+      "rc": 0,
+      "elapsed_s": 0.889,
+      "overall": "PASS",
+      "passed": 5,
+      "total": 5
+    },
+    "schema_migration": {
+      "rc": 0,
+      "elapsed_s": 0.031,
+      "result": {
+        "schema_from": "v1",
+        "schema_to": "v2",
+        "migration_ok": true,
+        "rollback_ok": true,
+        "pre_migration_digest": "2ec68beef6eb5feca34137e3193c183e",
+        "migrated_v2_digest": "323791c49ae3afec7fba171fc624da76",
+        "post_rollback_digest": "2ec68beef6eb5feca34137e3193c183e",
+        "v1_encoded_bytes": 3950,
+        "v2_encoded_bytes": 7732
+      }
+    }
+  },
+  "summary": {
+    "clean_build_ok": true,
+    "cargo_test_passed": 111,
+    "cargo_test_failed": 0,
+    "cargo_warnings": 0,
+    "isolation_audit_passed": 5,
+    "isolation_audit_total": 5,
+    "isolation_audit_overall": "PASS",
+    "schema_migration": {
+      "schema_from": "v1",
+      "schema_to": "v2",
+      "migration_ok": true,
+      "rollback_ok": true,
+      "pre_migration_digest": "2ec68beef6eb5feca34137e3193c183e",
+      "migrated_v2_digest": "323791c49ae3afec7fba171fc624da76",
+      "post_rollback_digest": "2ec68beef6eb5feca34137e3193c183e",
+      "v1_encoded_bytes": 3950,
+      "v2_encoded_bytes": 7732
+    }
+  }
+}

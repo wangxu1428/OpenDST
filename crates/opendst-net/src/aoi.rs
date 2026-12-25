@@ -419,6 +419,18 @@ impl ClientAoiTracker {
         true
     }
 
+    /// Commits a pending multi-chunk snapshot once the client confirms every chunk arrived.
+    pub fn acknowledge_all_chunks(&mut self, server_tick: u32) -> bool {
+        let Some(pending) = self.pending.remove(&server_tick) else {
+            if self.baseline_tick != Some(server_tick) {
+                self.invalidate_baseline();
+            }
+            return false;
+        };
+        self.commit_baseline(server_tick, pending.entities);
+        true
+    }
+
     fn commit_baseline(
         &mut self,
         server_tick: u32,

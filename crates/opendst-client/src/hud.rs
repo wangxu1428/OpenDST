@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 
-use crate::types::HudStats;
+use crate::types::{GameplayHudState, HudStats};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -100,13 +100,119 @@ fn push_text(out: &mut Vec<HudVertex>, text: &str, x: f32, y: f32, scale: f32, v
     }
 }
 
+fn push_panel(out: &mut Vec<HudVertex>, x: f32, y: f32, w: f32, h: f32, vw: f32, vh: f32) {
+    push_rect(out, x, y, w, h, vw, vh, [0.035, 0.045, 0.06, 0.88]);
+    let edge = [0.72, 0.66, 0.48, 0.8];
+    push_rect(out, x, y, w, 1.5, vw, vh, edge);
+    push_rect(out, x, y + h - 1.5, w, 1.5, vw, vh, edge);
+    push_rect(out, x, y, 1.5, h, vw, vh, edge);
+    push_rect(out, x + w - 1.5, y, 1.5, h, vw, vh, edge);
+}
+
+fn item_code(item: u8) -> &'static str {
+    match item {
+        1 => "TWG",
+        2 => "GRS",
+        3 => "FLT",
+        4 => "LOG",
+        5 => "BRY",
+        6 => "PNC",
+        7 => "AXE",
+        _ => "---",
+    }
+}
+
+fn phase_name(phase: u8) -> &'static str {
+    match phase {
+        1 => "DUSK",
+        2 => "NIGHT",
+        _ => "DAY",
+    }
+}
+
+fn push_bar(out: &mut Vec<HudVertex>, label: &str, value: f32, max: f32, x: f32, y: f32, w: f32, vw: f32, vh: f32, color: [f32; 4]) {
+    let safe_max = max.max(0.001);
+    let frac = (value / safe_max).clamp(0.0, 1.0);
+    push_text(out, &format!("{label} {:03.0}/{:03.0}", value.max(0.0), max.max(0.0)), x, y, 1.45, vw, vh, [0.94, 0.95, 0.97, 1.0]);
+    push_rect(out, x, y + 13.0, w, 7.0, vw, vh, [0.14, 0.16, 0.18, 1.0]);
+    push_rect(out, x, y + 13.0, w * frac, 7.0, vw, vh, color);
+    let _ = safe_max;
+}
+
+fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, vh: f32) {
+    let panel_w = 246.0;
+    let panel_x = (vw - panel_w - 14.0).max(14.0);
+    push_panel(out, panel_x, 14.0, panel_w, 142.0, vw, vh);
+    push_text(out, "SURVIVAL", panel_x + 12.0, 24.0, 1.8, vw, vh, [0.98, 0.84, 0.48, 1.0]);
+    let bx = panel_x + 12.0;
+    push_bar(out, "HP", gp.hp, gp.max_hp, bx, 48.0, 214.0, vw, vh, [0.85, 0.20, 0.18, 1.0]);
+    push_bar(out, "HUNGER", gp.hunger, gp.max_hunger, bx, 74.0, 214.0, vw, vh, [0.90, 0.60, 0.16, 1.0]);
+    push_bar(out, "SANITY", gp.sanity, gp.max_sanity, bx, 100.0, 214.0, vw, vh, [0.36, 0.55, 0.94, 1.0]);
+    push_text(out, &format!("DAY {} [{}]", gp.day_count, phase_name(gp.phase)), bx, 130.0, 1.45, vw, vh, [0.94, 0.88, 0.66, 1.0]);
+    push_rect(out, bx + 104.0, 132.0, 108.0, 6.0, vw, vh, [0.12, 0.13, 0.14, 1.0]);
+    push_rect(out, bx + 104.0, 132.0, 108.0 * gp.phase_progress.clamp(0.0, 1.0), 6.0, vw, vh, [0.98, 0.72, 0.30, 1.0]);
+
+    push_panel(out, 14.0, 112.0, 276.0, 83.0, vw, vh);
+    push_text(out, "CRAFT", 26.0, 122.0, 1.8, vw, vh, [0.98, 0.84, 0.48, 1.0]);
+    let axe = if gp.craftable_mask & 1 != 0 { [0.40, 0.96, 0.56, 1.0] } else { [0.72, 0.75, 0.76, 0.9] };
+    let fire = if gp.craftable_mask & 2 != 0 { [0.40, 0.96, 0.56, 1.0] } else { [0.72, 0.75, 0.76, 0.9] };
+    push_text(out, "[Z] AXE (1 TWG+1 FLT)", 26.0, 147.0, 1.45, vw, vh, axe);
+    push_text(out, "[X] CAMPFIRE (3 GRS+2 LOG)", 26.0, 169.0, 1.25, vw, vh, fire);
+
+    let slot_w = 47.0;
+    let gap = 4.0;
+    let hands_w = 104.0;
+    let total_w = 15.0 * slot_w + 14.0 * gap + gap + hands_w;
+    let start_x = ((vw - total_w) * 0.5).max(8.0);
+    let y = vh - 72.0;
+    for (index, (kind, count)) in gp.slots.iter().copied().enumerate() {
+        let x = start_x + index as f32 * (slot_w + gap);
+        push_panel(out, x, y, slot_w, 56.0, vw, vh);
+        push_text(out, &format!("{}", index + 1), x + 4.0, y + 5.0, 1.0, vw, vh, [0.72, 0.76, 0.82, 1.0]);
+        if kind != 0 {
+            push_text(out, item_code(kind), x + 5.0, y + 23.0, 1.25, vw, vh, [0.96, 0.91, 0.75, 1.0]);
+            push_text(out, &format!("{}", count), x + 29.0, y + 39.0, 1.0, vw, vh, [0.90, 0.94, 0.98, 1.0]);
+        }
+    }
+    let hands_x = start_x + 15.0 * (slot_w + gap);
+    push_panel(out, hands_x, y, hands_w, 56.0, vw, vh);
+    push_text(out, &format!("HANDS: {}", item_code(gp.hands_item)), hands_x + 7.0, y + 11.0, 1.35, vw, vh, [0.98, 0.84, 0.48, 1.0]);
+    push_text(out, &format!("USES {}", gp.hands_uses), hands_x + 7.0, y + 34.0, 1.35, vw, vh, [0.91, 0.93, 0.97, 1.0]);
+
+    let prompt = match gp.prompt_kind {
+        1 => "[SPACE] PICK SAPLING",
+        2 => "[SPACE] PICK GRASS",
+        3 => "[SPACE] PICK BERRIES",
+        4 => "[SPACE] PICKUP ITEM",
+        5 => "[SPACE] CHOP EVERGREEN",
+        6 => "[NEED AXE TO CHOP]",
+        7 => "[SPACE] REFUEL CAMPFIRE",
+        _ => "",
+    };
+    if !prompt.is_empty() {
+        let width = prompt.len() as f32 * 9.0 + 28.0;
+        let x = ((vw - width) * 0.5).max(10.0);
+        let py = vh - 110.0;
+        push_panel(out, x, py, width, 27.0, vw, vh);
+        push_text(out, prompt, x + 14.0, py + 9.0, 1.45, vw, vh, [0.98, 0.94, 0.78, 1.0]);
+    }
+    if gp.charlie_warning {
+        let warning = "CHARLIE IN THE DARK!";
+        let width = warning.len() as f32 * 12.0 + 30.0;
+        let x = ((vw - width) * 0.5).max(10.0);
+        push_panel(out, x, 176.0, width, 37.0, vw, vh);
+        push_text(out, warning, x + 15.0, 190.0, 2.0, vw, vh, [1.0, 0.12, 0.10, 1.0]);
+    }
+}
+
 pub fn build_hud_vertices(stats: &HudStats, viewport_w: u32, viewport_h: u32) -> Vec<HudVertex> {
     let vw = viewport_w.max(1) as f32;
     let vh = viewport_h.max(1) as f32;
     let mut out = Vec::with_capacity(4096);
 
     let safe_label: String = stats.world_label.chars().map(|c| if c.is_ascii() { c } else { '_' }).take(28).collect();
-    let line1 = format!("OPENDST V0.4 ENGINE | {}", safe_label);
+    let engine_ver = if stats.gameplay.is_some() { "V0.5" } else { "V0.4" };
+    let line1 = format!("OPENDST {} ENGINE | {}", engine_ver, safe_label);
     let line2 = format!(
         "FPS: {:5.1} (1%LOW: {:5.1}) | {:4.2}MS | DC: {} | TRIS: {:.1}K",
         stats.fps,
@@ -144,6 +250,9 @@ pub fn build_hud_vertices(stats: &HudStats, viewport_w: u32, viewport_h: u32) ->
     push_text(&mut out, &line1, bx + pad_x, by + pad_y, scale, vw, vh, [0.98, 0.84, 0.48, 1.0]);
     push_text(&mut out, &line2, bx + pad_x, by + pad_y + 19.0, scale, vw, vh, [0.58, 0.96, 0.78, 1.0]);
     push_text(&mut out, &line3, bx + pad_x, by + pad_y + 38.0, scale, vw, vh, [0.84, 0.89, 0.96, 0.95]);
+    if let Some(gameplay) = &stats.gameplay {
+        push_gameplay_hud(&mut out, gameplay, vw, vh);
+    }
     out
 }
 
@@ -166,6 +275,7 @@ mod tests {
             zoom: 24.0,
             time_of_day: TimeOfDay::Day,
             world_label: "CLUSTER_1".into(),
+            gameplay: None,
         };
         let verts = build_hud_vertices(&stats, 1280, 720);
         assert!(!verts.is_empty());

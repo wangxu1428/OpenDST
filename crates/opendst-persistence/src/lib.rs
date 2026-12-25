@@ -14,7 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crc32fast::Hasher;
-use opendst_sim::{compute_legacy_world_digest, compute_world_digest, DigestHasher, WorldDigest};
+use opendst_sim::{
+    compute_legacy_world_digest, compute_world_digest, Day1World, DigestHasher, WorldDigest,
+};
 use opendst_world::{NetVarKind, NetVarValue, WorldConfig, WorldId, WorldState, WorldTime};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -23,6 +25,12 @@ pub const SNAPSHOT_MAGIC: [u8; 4] = *b"ODSS";
 pub const PERSISTENCE_SCHEMA_VERSION: u32 = 2;
 pub const LEGACY_PERSISTENCE_SCHEMA_VERSION: u32 = 1;
 pub const SNAPSHOT_HEADER_SIZE: usize = 24;
+/// Magic bytes for the Day-1 survival save format.
+pub const SURVIVAL_MAGIC: [u8; 4] = *b"ODSV";
+/// Current Day-1 survival save schema.
+pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 3;
+/// `magic + schema + tick + digest + payload length + CRC32`.
+pub const SURVIVAL_HEADER_SIZE: usize = 40;
 
 #[derive(Debug, Error)]
 pub enum PersistenceError {
@@ -53,6 +61,8 @@ pub enum PersistenceError {
     WorkerStopped,
     #[error("snapshot tick mismatch: header={header}, payload={payload}")]
     TickMismatch { header: u64, payload: u64 },
+    #[error("survival save digest mismatch")]
+    SurvivalDigestMismatch { got: [u8; 16], expected: [u8; 16] },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,6 +488,137 @@ fn crc32_of(payload: &[u8]) -> u32 {
     let mut hasher = Hasher::new();
     hasher.update(payload);
     hasher.finalize()
+}
+
+fn encode_day1_save(world: &Day1World) -> Result<(Vec<u8>, [u8; 16]), PersistenceError> {
+    let payload =
+        serde_json::to_vec(world).map_err(|error| PersistenceError::Codec(error.to_string()))?;
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| PersistenceError::Codec("payload > 4GiB".into()))?;
+    let digest = world.survival_digest();
+    let crc32 = crc32_of(&payload);
+    let mut bytes = Vec::with_capacity(SURVIVAL_HEADER_SIZE + payload.len());
+    bytes.extend_from_slice(&SURVIVAL_MAGIC);
+    bytes.extend_from_slice(&SURVIVAL_PERSISTENCE_SCHEMA_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&world.tick.to_le_bytes());
+    bytes.extend_from_slice(&digest);
+    bytes.extend_from_slice(&payload_len.to_le_bytes());
+    bytes.extend_from_slice(&crc32.to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    Ok((bytes, digest))
+}
+
+fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), PersistenceError> {
+    if bytes.len() < SURVIVAL_HEADER_SIZE {
+        return Err(PersistenceError::Truncated(bytes.len()));
+    }
+    if bytes[..4] != SURVIVAL_MAGIC {
+        return Err(PersistenceError::BadMagic);
+    }
+    let schema_version = u32::from_le_bytes(bytes[4..8].try_into().expect("fixed header range"));
+    if schema_version != SURVIVAL_PERSISTENCE_SCHEMA_VERSION {
+        return Err(PersistenceError::UnsupportedSchema {
+            got: schema_version,
+            expected: SURVIVAL_PERSISTENCE_SCHEMA_VERSION,
+        });
+    }
+    let header_tick = u64::from_le_bytes(bytes[8..16].try_into().expect("fixed header range"));
+    let expected_digest: [u8; 16] = bytes[16..32].try_into().expect("fixed header range");
+    let payload_len = u32::from_le_bytes(bytes[32..36].try_into().expect("fixed header range"));
+    let expected_crc = u32::from_le_bytes(bytes[36..40].try_into().expect("fixed header range"));
+    let payload = &bytes[SURVIVAL_HEADER_SIZE..];
+    if payload.len() != payload_len as usize {
+        return Err(PersistenceError::LengthMismatch {
+            header: payload_len as usize,
+            actual: payload.len(),
+        });
+    }
+    let got_crc = crc32_of(payload);
+    if got_crc != expected_crc {
+        return Err(PersistenceError::CrcMismatch {
+            got: got_crc,
+            want: expected_crc,
+        });
+    }
+    let world: Day1World = serde_json::from_slice(payload)
+        .map_err(|error| PersistenceError::Codec(error.to_string()))?;
+    let got_digest = world.survival_digest();
+    if got_digest != expected_digest {
+        return Err(PersistenceError::SurvivalDigestMismatch {
+            got: got_digest,
+            expected: expected_digest,
+        });
+    }
+    if world.tick != header_tick {
+        return Err(PersistenceError::TickMismatch {
+            header: header_tick,
+            payload: world.tick,
+        });
+    }
+    Ok((world, got_digest))
+}
+
+fn survival_backup_path(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("survival.save");
+    path.with_file_name(format!("{name}.bak"))
+}
+
+/// Persist a complete Day-1 survival world and return its verified payload digest.
+pub fn write_day1_save_atomic(
+    path: impl AsRef<Path>,
+    world: &Day1World,
+) -> Result<[u8; 16], PersistenceError> {
+    let path = path.as_ref();
+    let (bytes, digest) = encode_day1_save(world)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    if path.is_file() {
+        if let Ok(existing) = fs::read(path) {
+            if decode_day1_save_verified(&existing).is_ok() {
+                atomic_copy(path, &survival_backup_path(path))?;
+            }
+        }
+    }
+    atomic_write_bytes(path, &bytes)?;
+    Ok(digest)
+}
+
+/// Load and verify a Day-1 save, returning `(world, used_backup)` if `.bak` fallback was required.
+pub fn load_day1_save_verified_with_status(
+    path: impl AsRef<Path>,
+) -> Result<(Day1World, bool), PersistenceError> {
+    let path = path.as_ref();
+    let primary_result = fs::read(path)
+        .map_err(PersistenceError::from)
+        .and_then(|bytes| decode_day1_save_verified(&bytes).map(|(world, _)| world));
+    match primary_result {
+        Ok(world) => Ok((world, false)),
+        Err(primary_error) => {
+            let backup = survival_backup_path(path);
+            match fs::read(&backup) {
+                Ok(bytes) => match decode_day1_save_verified(&bytes) {
+                    Ok((world, _)) => {
+                        eprintln!(
+                            "opendst-persistence warning: primary Day-1 save {} failed ({primary_error}); recovered from backup {}",
+                            path.display(),
+                            backup.display()
+                        );
+                        Ok((world, true))
+                    }
+                    Err(_) => Err(primary_error),
+                },
+                Err(_) => Err(primary_error),
+            }
+        }
+    }
+}
+
+/// Load and verify a Day-1 save, falling back to its `.bak` copy on any primary error.
+pub fn load_day1_save_verified(path: impl AsRef<Path>) -> Result<Day1World, PersistenceError> {
+    load_day1_save_verified_with_status(path).map(|(world, _)| world)
 }
 
 pub fn encode_snapshot(snapshot: &WorldSnapshot) -> Result<(SnapshotHeader, Vec<u8>), PersistenceError> {
@@ -1113,6 +1254,89 @@ mod tests {
         engine.step_tick(&mut world, 1.0 / 30.0, &[], &pool, 10.0, 1);
         assert!(world.is_alive(a));
         world
+    }
+
+    fn day1_test_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("opendst-v05-day1-{name}-{}.odsv", std::process::id()))
+    }
+
+    fn remove_day1_test_files(path: &Path) {
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(survival_backup_path(path));
+    }
+
+    #[test]
+    fn day1_save_roundtrip_preserves_world_and_digest() {
+        let path = day1_test_path("roundtrip");
+        remove_day1_test_files(&path);
+        let mut world = Day1World::new_day1_clearing(0x51A7);
+        world.tick = 37;
+        let expected_digest = world.survival_digest();
+
+        let digest = write_day1_save_atomic(&path, &world).unwrap();
+        assert_eq!(digest, expected_digest);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], &SURVIVAL_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        );
+        assert_eq!(load_day1_save_verified(&path).unwrap(), world);
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn day1_save_recovers_from_corrupt_primary_using_backup() {
+        let path = day1_test_path("fallback");
+        remove_day1_test_files(&path);
+        let previous = Day1World::new_day1_clearing(101);
+        let current = Day1World::new_day1_clearing(202);
+        write_day1_save_atomic(&path, &previous).unwrap();
+        write_day1_save_atomic(&path, &current).unwrap();
+        assert!(survival_backup_path(&path).is_file());
+
+        fs::write(&path, b"corrupt primary save").unwrap();
+        assert_eq!(load_day1_save_verified(&path).unwrap(), previous);
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn day1_save_rejects_truncated_primary_without_backup() {
+        let path = day1_test_path("truncated");
+        remove_day1_test_files(&path);
+        fs::write(&path, &SURVIVAL_MAGIC[..2]).unwrap();
+        assert!(matches!(
+            load_day1_save_verified(&path),
+            Err(PersistenceError::Truncated(2))
+        ));
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn day1_save_verifies_digest_tick_and_schema_header_fields() {
+        let world = Day1World::new_day1_clearing(0xD157);
+        let (bytes, _) = encode_day1_save(&world).unwrap();
+
+        let mut bad_digest = bytes.clone();
+        bad_digest[16] ^= 0x80;
+        assert!(matches!(
+            decode_day1_save_verified(&bad_digest),
+            Err(PersistenceError::SurvivalDigestMismatch { .. })
+        ));
+
+        let mut bad_tick = bytes.clone();
+        bad_tick[8] ^= 1;
+        assert!(matches!(
+            decode_day1_save_verified(&bad_tick),
+            Err(PersistenceError::TickMismatch { .. })
+        ));
+
+        let mut bad_schema = bytes;
+        bad_schema[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(matches!(
+            decode_day1_save_verified(&bad_schema),
+            Err(PersistenceError::UnsupportedSchema { .. })
+        ));
     }
 
     #[test]

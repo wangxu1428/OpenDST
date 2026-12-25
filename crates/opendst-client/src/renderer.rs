@@ -1330,6 +1330,7 @@ mod tests {
             zoom: 14.0,
             time_of_day: TimeOfDay::Day,
             world_label: "GPU_SMOKE".into(),
+            gameplay: None,
         };
         let (rgba, dc, tris) = r.render_headless_rgba(&packet, &hud).expect("render headless frame");
         assert_eq!(rgba.len(), 640 * 360 * 4);

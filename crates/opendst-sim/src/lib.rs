@@ -5,6 +5,7 @@ pub mod digest;
 pub mod scheduler;
 pub mod shard;
 pub mod sim;
+pub mod survival;
 
 pub use digest::{compute_legacy_world_digest, compute_world_digest, DigestHasher, WorldDigest};
 pub use scheduler::{
@@ -15,4 +16,9 @@ pub use shard::{ShardManager, ShardTickReport, ShardTransferEvent};
 pub use sim::{
     integrate_batch_chunked8, integrate_batch_scalar, SimEngine, PARALLEL_ENTITY_THRESHOLD,
     SIM_CHUNK_SIZE, SIM_WORLD_BOUND,
+};
+pub use survival::{
+    pack_sg_facing, CraftRecipe, Day1World, DayPhase, EntityAnimState, InventorySlot, ItemKind,
+    PlayerSurvivalState, PromptKind, SurvivalCommand, SurvivalEntity, SurvivalEntityKind,
+    SurvivalNetEntity, WorldClock,
 };

@@ -74,6 +74,9 @@ pub enum NetCommandKind {
     AttackEntity { target_raw: u64 },
     UseItem { slot: u8 },
     ChatPing { code: u16 },
+    SmartAction,
+    CraftRecipe { recipe_id: u8 },
+    RequestSave,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +114,12 @@ impl ClientCommandPacket {
                 out.push(4);
                 out.extend_from_slice(&code.to_le_bytes());
             }
+            NetCommandKind::SmartAction => out.push(5),
+            NetCommandKind::CraftRecipe { recipe_id } => {
+                out.push(6);
+                out.push(recipe_id);
+            }
+            NetCommandKind::RequestSave => out.push(7),
         }
         out
     }
@@ -137,7 +146,14 @@ impl ClientCommandPacket {
             4 if data.len() == 11 => NetCommandKind::ChatPing {
                 code: u16::from_le_bytes(data[9..11].try_into().unwrap()),
             },
-            0..=4 => return Err(NetError::BadPayload("invalid ClientCommandPacket length".into())),
+            5 if data.len() == 9 => NetCommandKind::SmartAction,
+            6 if data.len() == 10 => NetCommandKind::CraftRecipe { recipe_id: data[9] },
+            7 if data.len() == 9 => NetCommandKind::RequestSave,
+            0..=7 => {
+                return Err(NetError::BadPayload(
+                    "invalid ClientCommandPacket length".into(),
+                ))
+            }
             _ => return Err(NetError::BadPayload("unknown ClientCommand kind".into())),
         };
         Ok(Self {
@@ -333,6 +349,8 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
         NetCommandKind::AttackEntity { target_raw } => *target_raw != 0,
         NetCommandKind::UseItem { slot } => *slot < 16,
         NetCommandKind::ChatPing { .. } => true,
+        NetCommandKind::SmartAction | NetCommandKind::RequestSave => true,
+        NetCommandKind::CraftRecipe { recipe_id } => *recipe_id == 1 || *recipe_id == 2,
     }
 }
 
@@ -413,6 +431,38 @@ mod tests {
             Err(CommandRejectReason::DuplicateOrReplayed)
         );
         assert_eq!(validator.stats().accepted_commands, 3);
+    }
+
+    #[test]
+    fn day_one_commands_roundtrip_and_validate_recipe_ids() {
+        let commands = [
+            NetCommandKind::SmartAction,
+            NetCommandKind::CraftRecipe { recipe_id: 1 },
+            NetCommandKind::CraftRecipe { recipe_id: 2 },
+            NetCommandKind::RequestSave,
+        ];
+        let mut validator = InputValidator::new(8);
+        for (index, kind) in commands.into_iter().enumerate() {
+            let packet = ClientCommandPacket {
+                client_seq: index as u32 + 1,
+                client_tick: 12,
+                kind,
+            };
+            assert_eq!(ClientCommandPacket::decode(&packet.encode()).unwrap(), packet);
+            assert!(validator.validate(packet, 12).is_ok());
+        }
+
+        for (index, recipe_id) in [0, 99].into_iter().enumerate() {
+            let invalid = ClientCommandPacket {
+                client_seq: index as u32 + 5,
+                client_tick: 12,
+                kind: NetCommandKind::CraftRecipe { recipe_id },
+            };
+            assert_eq!(
+                validator.validate(invalid, 12),
+                Err(CommandRejectReason::InvalidBounds)
+            );
+        }
     }
 
     #[test]

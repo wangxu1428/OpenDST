@@ -1,12 +1,14 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use opendst_client::camera::{fixed_camera_path, DstCamera};
 use opendst_client::renderer::WgpuRenderer;
 use opendst_client::scene::WorldScene;
+use opendst_client::network::{gameplay_hud, phase_time, spawn_host_server, NetworkClient};
 use opendst_client::timing::{percentile_summary, PresentationClock, WORLD_SIM_HZ};
 use opendst_client::types::{CameraMode, HudStats, TimeOfDay};
 use opendst_formats::save::parse_dst_save_bytes;
@@ -18,7 +20,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const WINDOW_TITLE: &str = "OpenDST v0.4 Client (Vulkan Real-Asset Engine)";
+const WINDOW_TITLE: &str = "OpenDST v0.5 Playable Vulkan Client";
 const DEFAULT_ANIM_TIME_SEC: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -109,6 +111,24 @@ struct Args {
     /// Print the structured benchmark JSON summary
     #[arg(long)]
     json: bool,
+    /// Connect the interactive window to a live OpenDST UDP server
+    #[arg(long)]
+    connect: Option<String>,
+    /// Start an in-process authoritative Day-1 UDP server and play immediately
+    #[arg(long)]
+    host_play: bool,
+    /// Run the real UDP and Vulkan Day-1 playthrough driver
+    #[arg(long)]
+    play_day1_e2e: bool,
+    /// Verify restored live state after a cold server restart
+    #[arg(long)]
+    play_day1_reconnect_check: bool,
+    /// Output directory for Day-1 E2E PNG captures
+    #[arg(long)]
+    screenshots_dir: Option<PathBuf>,
+    /// Output PNG path for the reconnect check
+    #[arg(long)]
+    screenshot_out: Option<PathBuf>,
 }
 
 fn cluster_label(cluster: &SaveClusterInfo) -> String {
@@ -264,6 +284,7 @@ fn run_screenshot(
         zoom: camera.distance,
         time_of_day,
         world_label: scene.world_label.clone(),
+        gameplay: None,
     };
     for _ in 0..5 {
         let _ = renderer.render_headless_no_readback(&pkt, &hud_pre)?;
@@ -285,6 +306,7 @@ fn run_screenshot(
         zoom: camera.distance,
         time_of_day,
         world_label: scene.world_label.clone(),
+        gameplay: None,
     };
     let (rgba, final_dc, final_tris) = renderer.render_headless_rgba(&pkt, &hud)?;
     save_rgba_png(rgba, args.width, args.height, out_png)?;
@@ -345,6 +367,7 @@ fn run_bench(
         zoom: initial_camera.distance,
         time_of_day,
         world_label: scene.world_label.clone(),
+        gameplay: None,
     };
     for _ in 0..8 {
         let _ = renderer.render_headless_no_readback(&pkt0, &hud)?;
@@ -429,6 +452,7 @@ fn run_bench(
             zoom: frame_camera.distance,
             time_of_day,
             world_label: scene.world_label.clone(),
+            gameplay: None,
         };
         let take_start = args.screenshot_start.as_ref().filter(|_| i == 0);
         let take_mid = args.screenshot_mid.as_ref().filter(|_| i == midpoint);
@@ -553,6 +577,9 @@ struct InteractiveApp {
     last_draw_calls: usize,
     last_triangles: usize,
     keys_held: [bool; 4], // W, S, A, D
+    network: Option<NetworkClient>,
+    last_move_sent: Instant,
+    _host_server: Option<JoinHandle<()>>,
     window: Option<Arc<Window>>,
     renderer: Option<WgpuRenderer>,
 }
@@ -613,7 +640,56 @@ impl ApplicationHandler for InteractiveApp {
                         KeyCode::KeyQ if pressed => self.camera.rotate_step(-45.0),
                         KeyCode::KeyE if pressed => self.camera.rotate_step(45.0),
                         KeyCode::KeyT if pressed => self.time_of_day = self.time_of_day.next(),
-                        KeyCode::Space if pressed => self.paused = !self.paused,
+                        KeyCode::Space if pressed => {
+                            if let Some(network) = &mut self.network {
+                                if let Err(error) = network.send_command(opendst_net::NetCommandKind::SmartAction) {
+                                    eprintln!("[OpenDST] SmartAction send failed: {error}");
+                                }
+                            } else {
+                                self.paused = !self.paused;
+                            }
+                        }
+                        KeyCode::KeyZ if pressed => {
+                            if let Some(network) = &mut self.network {
+                                if let Err(error) = network.send_command(opendst_net::NetCommandKind::CraftRecipe { recipe_id: 1 }) {
+                                    eprintln!("[OpenDST] CraftRecipe(Axe) send failed: {error}");
+                                }
+                            }
+                        }
+                        KeyCode::KeyX if pressed => {
+                            if let Some(network) = &mut self.network {
+                                if let Err(error) = network.send_command(opendst_net::NetCommandKind::CraftRecipe { recipe_id: 2 }) {
+                                    eprintln!("[OpenDST] CraftRecipe(Campfire) send failed: {error}");
+                                }
+                            }
+                        }
+                        KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 | KeyCode::Digit5
+                        | KeyCode::Digit6 | KeyCode::Digit7 | KeyCode::Digit8 | KeyCode::Digit9 if pressed => {
+                            if let Some(network) = &mut self.network {
+                                let slot = match code {
+                                    KeyCode::Digit1 => 0,
+                                    KeyCode::Digit2 => 1,
+                                    KeyCode::Digit3 => 2,
+                                    KeyCode::Digit4 => 3,
+                                    KeyCode::Digit5 => 4,
+                                    KeyCode::Digit6 => 5,
+                                    KeyCode::Digit7 => 6,
+                                    KeyCode::Digit8 => 7,
+                                    KeyCode::Digit9 => 8,
+                                    _ => 0,
+                                };
+                                if let Err(error) = network.send_command(opendst_net::NetCommandKind::UseItem { slot }) {
+                                    eprintln!("[OpenDST] UseItem({slot}) send failed: {error}");
+                                }
+                            }
+                        }
+                        KeyCode::F5 if pressed => {
+                            if let Some(network) = &mut self.network {
+                                if let Err(error) = network.send_command(opendst_net::NetCommandKind::RequestSave) {
+                                    eprintln!("[OpenDST] RequestSave send failed: {error}");
+                                }
+                            }
+                        }
                         KeyCode::KeyM if pressed => {
                             self.mode = match self.mode {
                                 CameraMode::Base => CameraMode::Overview,
@@ -637,11 +713,47 @@ impl ApplicationHandler for InteractiveApp {
                     self.sim_clock.advance_wall_time(wall_dt);
                 }
 
-                let pan_speed = self.camera.distance * 0.85 * dt;
-                let fwd = (self.keys_held[0] as i32 - self.keys_held[1] as i32) as f32 * pan_speed;
-                let right = (self.keys_held[3] as i32 - self.keys_held[2] as i32) as f32 * pan_speed;
-                if fwd != 0.0 || right != 0.0 {
-                    self.camera.pan_screen(right, fwd);
+                if let Some(network) = &mut self.network {
+                    if let Err(error) = network.pump() {
+                        eprintln!("[OpenDST] UDP receive failed: {error}");
+                    }
+                    if let Some(ack) = network.last_save_ack.take() {
+                        if ack.saved_ok {
+                            eprintln!("[OpenDST] Save succeeded at tick {}", ack.server_tick);
+                        } else {
+                            eprintln!("[OpenDST] Save rejected by server at tick {}", ack.server_tick);
+                        }
+                    }
+                    if self.last_move_sent.elapsed() >= Duration::from_millis(33) {
+                        let screen_right = (self.keys_held[3] as i32 - self.keys_held[2] as i32) as f32;
+                        let screen_forward = (self.keys_held[0] as i32 - self.keys_held[1] as i32) as f32;
+                        let right = self.camera.camera_right();
+                        let heading = self.camera.heading_deg.to_radians();
+                        let fwd_x = -heading.sin();
+                        let fwd_z = -heading.cos();
+                        let wx = right.x * screen_right + fwd_x * screen_forward;
+                        let wz = right.z * screen_right + fwd_z * screen_forward;
+                        let len = (wx * wx + wz * wz).sqrt().max(1.0);
+                        if let Err(error) = network.send_command(opendst_net::NetCommandKind::MoveIntent { x: wx / len, z: wz / len }) {
+                            eprintln!("[OpenDST] MoveIntent send failed: {error}");
+                        }
+                        self.last_move_sent = Instant::now();
+                    }
+                    if let Some(hud) = &network.last_hud {
+                        self.time_of_day = phase_time(hud.phase);
+                        let (px, pz) = opendst_net::QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+                        let blend = 1.0 - (-8.0 * dt).exp();
+                        self.camera.target_x += (px - self.camera.target_x) * blend;
+                        self.camera.target_z += (pz - self.camera.target_z) * blend;
+                        self.scene.sync_from_net_entities(&network.client_replica);
+                    }
+                } else {
+                    let pan_speed = self.camera.distance * 0.85 * dt;
+                    let fwd = (self.keys_held[0] as i32 - self.keys_held[1] as i32) as f32 * pan_speed;
+                    let right = (self.keys_held[3] as i32 - self.keys_held[2] as i32) as f32 * pan_speed;
+                    if fwd != 0.0 || right != 0.0 {
+                        self.camera.pan_screen(right, fwd);
+                    }
                 }
                 self.camera.update(dt);
 
@@ -673,6 +785,7 @@ impl ApplicationHandler for InteractiveApp {
                     if !uploads.is_empty() {
                         r.upload_sprite_textures(&uploads);
                     }
+                    let gameplay = self.network.as_ref().and_then(|network| network.last_hud.as_ref().map(gameplay_hud));
                     let hud = HudStats {
                         fps: 1000.0 / avg_ms.max(0.1),
                         p1_low_fps: 1000.0 / p99_ms.max(0.1),
@@ -685,6 +798,7 @@ impl ApplicationHandler for InteractiveApp {
                         zoom: self.camera.distance,
                         time_of_day: self.time_of_day,
                         world_label: self.scene.world_label.clone(),
+                        gameplay,
                     };
                     if let Ok((dc, tris)) = r.render_to_surface(&pkt, &hud) {
                         self.last_draw_calls = dc;
@@ -715,27 +829,94 @@ fn main() {
         std::process::exit(2);
     }
 
-    let install = match args.dst_dir {
-        Some(ref root) => DstInstallation::from_root(root),
-        None => DstInstallation::discover(),
+    if args.play_day1_e2e && args.play_day1_reconnect_check {
+        eprintln!("[OpenDST] choose one Day-1 driver mode");
+        std::process::exit(2);
     }
-    .unwrap_or_else(|e| {
-        eprintln!("[OpenDST] 无法定位本地正版饥荒联机版目录: {e}");
-        eprintln!(
-            "请确保已安装正版 Don't Starve Together，或通过 --dst-dir / OPENDST_DST_ROOT 指定路径。"
-        );
+    if (args.play_day1_e2e || args.play_day1_reconnect_check) && args.connect.is_none() {
+        eprintln!("[OpenDST] Day-1 driver modes require --connect <ADDR>");
         std::process::exit(2);
-    });
-
-    let vfs = Arc::new(VirtualFs::open(install).unwrap_or_else(|e| {
-        eprintln!("[OpenDST] 打开只读 VFS 失败: {e}");
+    }
+    if args.play_day1_e2e && args.screenshots_dir.is_none() {
+        eprintln!("[OpenDST] --play-day1-e2e requires --screenshots-dir <PATH>");
         std::process::exit(2);
-    }));
+    }
+    if args.play_day1_reconnect_check && args.screenshot_out.is_none() {
+        eprintln!("[OpenDST] --play-day1-reconnect-check requires --screenshot-out <PATH>");
+        std::process::exit(2);
+    }
+    if args.host_play && args.connect.is_some() {
+        eprintln!("[OpenDST] --host-play and --connect are mutually exclusive");
+        std::process::exit(2);
+    }
+    if args.host_play && (args.play_day1_e2e || args.play_day1_reconnect_check) {
+        eprintln!("[OpenDST] --host-play is interactive and cannot be combined with a Day-1 driver");
+        std::process::exit(2);
+    }
 
-    let (scene, mode) = load_scene(vfs, &args).unwrap_or_else(|e| {
-        eprintln!("[OpenDST] 场景加载失败: {e}");
-        std::process::exit(3);
-    });
+    if args.play_day1_e2e {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_day1_e2e(address, args.screenshots_dir.as_deref().unwrap()) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] Day-1 E2E failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_day1_reconnect_check {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_day1_reconnect_check(address, args.screenshot_out.as_deref().unwrap()) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] Day-1 reconnect check failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+
+    let legacy_render = args.screenshot.is_some() || args.bench_frames.is_some();
+    let networked_window = !legacy_render && (args.host_play || args.connect.is_some());
+    let mut host_server = None;
+    let mut network = None;
+    let (scene, mode) = if networked_window {
+        let address = if args.host_play {
+            let (address, server) = spawn_host_server(1337).unwrap_or_else(|error| {
+                eprintln!("[OpenDST] host-play server failed: {error}");
+                std::process::exit(3);
+            });
+            host_server = Some(server);
+            address.to_string()
+        } else {
+            args.connect.clone().unwrap_or_default()
+        };
+        network = Some(NetworkClient::connect(&address, "opendst-client", Duration::from_secs(20)).unwrap_or_else(|error| {
+            eprintln!("[OpenDST] UDP connect failed: {error}");
+            std::process::exit(3);
+        }));
+        let scene = WorldScene::build_day1_ground_scene(args.dst_dir.as_deref());
+        (scene, CameraMode::Base)
+    } else {
+        let install = match args.dst_dir {
+            Some(ref root) => DstInstallation::from_root(root),
+            None => DstInstallation::discover(),
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("[OpenDST] 无法定位本地正版饥荒联机版目录: {e}");
+            eprintln!("请确保已安装 Steam DST，或通过 --dst-dir 指定资源目录。 ");
+            std::process::exit(2);
+        });
+        let vfs = Arc::new(VirtualFs::open(install).unwrap_or_else(|e| {
+            eprintln!("[OpenDST] 打开只读 VFS 失败: {e}");
+            std::process::exit(2);
+        }));
+        load_scene(vfs, &args).unwrap_or_else(|e| {
+            eprintln!("[OpenDST] 场景加载失败: {e}");
+            std::process::exit(3);
+        })
+    };
     let camera = init_camera(&scene, mode);
 
     if let Some(ref out_png) = args.screenshot {
@@ -771,6 +952,9 @@ fn main() {
         last_draw_calls: 0,
         last_triangles: 0,
         keys_held: [false; 4],
+        network,
+        last_move_sent: Instant::now() - Duration::from_millis(33),
+        _host_server: host_server,
         window: None,
         renderer: None,
     };

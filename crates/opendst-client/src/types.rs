@@ -129,6 +129,27 @@ pub struct HudStats {
     pub zoom: f32,
     pub time_of_day: TimeOfDay,
     pub world_label: String,
+    pub gameplay: Option<GameplayHudState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GameplayHudState {
+    pub hp: f32,
+    pub max_hp: f32,
+    pub hunger: f32,
+    pub max_hunger: f32,
+    pub sanity: f32,
+    pub max_sanity: f32,
+    pub day_count: u32,
+    pub phase: u8,
+    pub phase_progress: f32,
+    pub in_light: bool,
+    pub charlie_warning: bool,
+    pub hands_item: u8,
+    pub hands_uses: u16,
+    pub craftable_mask: u8,
+    pub prompt_kind: u8,
+    pub slots: [(u8, u16); 15],
 }
 
 /// 每帧由 Scene 构建、交给 wgpu Renderer 绘制的完整只读数据包

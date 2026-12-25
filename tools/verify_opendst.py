@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenDST v0.3 M0 Six-Gate Verification & Clean-Room Audit Script (pure Python 3 stdlib)."""
+"""OpenDST v0.3 M1 Eight-Gate Verification & Clean-Room Audit Script (pure Python 3 stdlib)."""
 
 from __future__ import annotations
 
@@ -21,9 +21,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CARGO_RUN = REPO_ROOT / "tools" / "cargo_run.ps1"
 SERVER_EXE = REPO_ROOT / "target" / "release" / "opendst-server.exe"
 CLIENT_EXE = REPO_ROOT / "target" / "release" / "opendst-client.exe"
-SCREENSHOT_PATH = REPO_ROOT / "docs" / "screenshots" / "m0_real_save_day.png"
-API_COVERAGE_PATH = REPO_ROOT / "docs" / "api_coverage_m0.json"
-REPORT_PATH = REPO_ROOT / "docs" / "verify_report_m0.json"
+SCREENSHOT_M0_PATH = REPO_ROOT / "docs" / "screenshots" / "m0_real_save_day.png"
+SCREENSHOT_M1_FOREST_OVERVIEW = REPO_ROOT / "docs" / "screenshots" / "m1_generated_forest_overview.png"
+SCREENSHOT_M1_FOREST_PORTAL = REPO_ROOT / "docs" / "screenshots" / "m1_generated_forest_portal.png"
+SCREENSHOT_M1_CAVE_OVERVIEW = REPO_ROOT / "docs" / "screenshots" / "m1_generated_cave_overview.png"
+API_COVERAGE_PATH = REPO_ROOT / "docs" / "api_coverage_m1.json"
+REPORT_PATH = REPO_ROOT / "docs" / "verify_report_m1.json"
+M1_VERIFY_DIR = REPO_ROOT / "saves" / "m1_verify"
 
 FORBIDDEN_EXTS = {".tex", ".ktex", ".fev", ".fsb", ".scml", ".bin", ".ksh"}
 FORBIDDEN_NAMES = {
@@ -106,7 +110,6 @@ def inspect_png(path: Path) -> dict[str, Any]:
     if idat_chunks and width > 0 and height > 0:
         try:
             decompressed = zlib.decompress(b"".join(idat_chunks))
-            # Sample stride across raw image buffer to confirm rich non-uniform image content
             step = max(1, len(decompressed) // 8192)
             sample = decompressed[::step]
             unique_sample_bytes = len(set(sample))
@@ -125,6 +128,21 @@ def inspect_png(path: Path) -> dict[str, Any]:
         "unique_sample_bytes": unique_sample_bytes,
         "non_blank": non_blank,
     }
+
+
+def _discover_steam_reference_saves() -> tuple[Path | None, Path | None]:
+    """Find best local Steam DST Master and Caves save files (preferring Cluster_7)."""
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+    try:
+        import worldgen_diff  # type: ignore[import-not-found]
+
+        saves = worldgen_diff.discover_local_steam_saves()
+        master = Path(saves["Master"][0]) if saves.get("Master") else None
+        caves = Path(saves["Caves"][0]) if saves.get("Caves") else None
+        return master, caves
+    finally:
+        if str(REPO_ROOT / "tools") in sys.path:
+            sys.path.remove(str(REPO_ROOT / "tools"))
 
 
 def gate1_clean_room() -> dict[str, Any]:
@@ -164,16 +182,21 @@ def gate1_clean_room() -> dict[str, Any]:
         if "Non-Commercial" not in lic and "All Rights Reserved" not in lic:
             issues.append("LICENSE missing Non-Commercial / All Rights Reserved clause")
 
-    rc_tag, out_tag, _ = run_cmd(["git", "tag", "-l", "archive/v0.2-prototype"], timeout=30)
-    archive_tag_present = rc_tag == 0 and "archive/v0.2-prototype" in out_tag.splitlines()
+    rc_tag, out_tag, _ = run_cmd(["git", "tag", "-l"], timeout=30)
+    tags = set(out_tag.splitlines()) if rc_tag == 0 else set()
+    archive_tag_present = "archive/v0.2-prototype" in tags
+    m0_tag_present = "v0.3-m0" in tags
     if not archive_tag_present:
         issues.append("Missing git tag archive/v0.2-prototype")
+    if not m0_tag_present:
+        issues.append("Missing git tag v0.3-m0")
 
     return {
-        "name": "Gate 1: Clean-Room & Non-Commercial Audit",
+        "name": "Gate 1: Clean-Room, Non-Commercial & Tags Audit",
         "status": "PASS" if not issues else "FAIL",
         "scanned_files": scanned,
         "archive_tag_present": archive_tag_present,
+        "m0_tag_present": m0_tag_present,
         "issues": issues,
     }
 
@@ -190,7 +213,7 @@ def gate2_workspace_tests() -> dict[str, Any]:
             "--workspace",
             "--release",
         ],
-        timeout=600,
+        timeout=900,
     )
     passed = sum(int(m.group(1)) for m in re.finditer(r"test result: ok\. (\d+) passed;", out))
     failed = sum(int(m.group(1)) for m in re.finditer(r"(\d+) failed;", out))
@@ -363,9 +386,9 @@ def gate5_client_real_save_screenshot() -> dict[str, Any]:
             "build_tail": out_build.splitlines()[-15:],
         }
 
-    SCREENSHOT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if SCREENSHOT_PATH.exists():
-        SCREENSHOT_PATH.unlink()
+    SCREENSHOT_M0_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if SCREENSHOT_M0_PATH.exists():
+        SCREENSHOT_M0_PATH.unlink()
 
     rc_run, out_run, sec_run = run_cmd(
         [
@@ -379,11 +402,11 @@ def gate5_client_real_save_screenshot() -> dict[str, Any]:
             "--height",
             "720",
             "--screenshot",
-            str(SCREENSHOT_PATH),
+            str(SCREENSHOT_M0_PATH),
         ],
         timeout=180,
     )
-    png_info = inspect_png(SCREENSHOT_PATH)
+    png_info = inspect_png(SCREENSHOT_M0_PATH)
     ok = (
         rc_run == 0
         and png_info.get("valid_png") is True
@@ -399,7 +422,7 @@ def gate5_client_real_save_screenshot() -> dict[str, Any]:
         "binary_bytes": binary_bytes,
         "run_exit_code": rc_run,
         "run_elapsed_sec": round(sec_run, 2),
-        "screenshot_path": str(SCREENSHOT_PATH.relative_to(REPO_ROOT).as_posix()),
+        "screenshot_path": str(SCREENSHOT_M0_PATH.relative_to(REPO_ROOT).as_posix()),
         "png": png_info,
         "run_tail": out_run.splitlines()[-10:],
     }
@@ -419,12 +442,13 @@ def gate6_dev_tooling_smoke() -> dict[str, Any]:
         timeout=120,
     )
     entity_info: dict[str, Any] = {}
+    worldsim_info: dict[str, Any] = {}
     summary: dict[str, Any] = {}
     audit_errors: list[str] = []
     if rc_audit != 0:
         audit_errors.append(f"audit_scripts_api.py exited {rc_audit}")
     elif not API_COVERAGE_PATH.is_file():
-        audit_errors.append("missing docs/api_coverage_m0.json")
+        audit_errors.append("missing docs/api_coverage_m1.json")
     else:
         data = json.loads(API_COVERAGE_PATH.read_text(encoding="utf-8"))
         summary = data.get("summary", {})
@@ -439,6 +463,17 @@ def gate6_dev_tooling_smoke() -> dict[str, Any]:
             audit_errors.append(
                 f"Expected Entity 42/42, got {entity_info['implemented_count']}/{entity_info['unique_in_scripts']}"
             )
+        ws = data.get("targets", {}).get("WorldSim", {})
+        worldsim_info = {
+            "unique_in_scripts": ws.get("unique_in_scripts", 0),
+            "implemented_count": ws.get("implemented_count", 0),
+            "missing_count": ws.get("missing_count", -1),
+            "coverage_pct": ws.get("coverage_pct", 0.0),
+        }
+        if worldsim_info["unique_in_scripts"] != 56 or worldsim_info["implemented_count"] != 56:
+            audit_errors.append(
+                f"Expected WorldSim 56/56, got {worldsim_info['implemented_count']}/{worldsim_info['unique_in_scripts']}"
+            )
 
     rc_trace, out_trace, sec_trace = run_cmd(
         [sys.executable, str(REPO_ROOT / "tools" / "boot_trace.py"), "--self-test"],
@@ -447,19 +482,217 @@ def gate6_dev_tooling_smoke() -> dict[str, Any]:
     if rc_trace != 0:
         audit_errors.append(f"boot_trace.py --self-test exited {rc_trace}")
 
+    rc_wdiff, out_wdiff, sec_wdiff = run_cmd(
+        [sys.executable, str(REPO_ROOT / "tools" / "worldgen_diff.py"), "--self-test"],
+        timeout=120,
+    )
+    if rc_wdiff != 0:
+        audit_errors.append(f"worldgen_diff.py --self-test exited {rc_wdiff}")
+
     return {
-        "name": "Gate 6: Dev Tooling Smoke (audit_scripts_api + boot_trace)",
+        "name": "Gate 6: Dev Tooling Smoke (audit_scripts_api 42/42+56/56, boot_trace, worldgen_diff)",
         "status": "PASS" if not audit_errors else "FAIL",
         "audit_exit_code": rc_audit,
         "audit_elapsed_sec": round(sec_audit, 2),
         "api_coverage_path": str(API_COVERAGE_PATH.relative_to(REPO_ROOT).as_posix()),
         "entity_coverage": entity_info,
+        "worldsim_coverage": worldsim_info,
         "overall_summary": summary,
         "boot_trace_exit_code": rc_trace,
         "boot_trace_elapsed_sec": round(sec_trace, 2),
+        "worldgen_diff_self_test_exit_code": rc_wdiff,
+        "worldgen_diff_self_test_elapsed_sec": round(sec_wdiff, 2),
         "errors": audit_errors,
         "audit_tail": out_audit.splitlines()[-10:],
         "boot_trace_tail": out_trace.splitlines()[-10:],
+        "worldgen_diff_tail": out_wdiff.splitlines()[-10:],
+    }
+
+
+def gate7_m1_real_worldgen() -> dict[str, Any]:
+    errors: list[str] = []
+    if not SERVER_EXE.is_file():
+        return {
+            "name": "Gate 7: M1 Real WorldGen (Forest + Caves) & Anti-Knockoff Diff",
+            "status": "FAIL",
+            "errors": [f"missing {SERVER_EXE}"],
+        }
+
+    M1_VERIFY_DIR.mkdir(parents=True, exist_ok=True)
+    forest_save = M1_VERIFY_DIR / "m1_forest.lua"
+    cave_save = M1_VERIFY_DIR / "m1_cave.lua"
+    for p in (forest_save, cave_save):
+        if p.exists():
+            p.unlink()
+
+    rc_gen, stdout_gen, stderr_gen, sec_gen = run_cmd_split(
+        [
+            str(SERVER_EXE),
+            "--generate-world",
+            "both",
+            "--seed",
+            "123456",
+            "--out-dir",
+            str(M1_VERIFY_DIR),
+        ],
+        timeout=300,
+    )
+    gen_report: dict[str, Any] | None = None
+    if rc_gen != 0:
+        errors.append(f"opendst-server --generate-world exited {rc_gen}")
+    else:
+        try:
+            gen_report = json.loads(stdout_gen)
+        except json.JSONDecodeError as exc:
+            errors.append(f"invalid --generate-world JSON: {exc}")
+
+    ref_master, ref_caves = _discover_steam_reference_saves()
+    diffs: dict[str, Any] = {}
+    for mode, save_path, ref_path in (
+        ("forest", forest_save, ref_master),
+        ("cave", cave_save, ref_caves),
+    ):
+        if not save_path.is_file():
+            errors.append(f"missing generated save {save_path}")
+            continue
+        cmd = [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "worldgen_diff.py"),
+            "--mode",
+            mode,
+            "--json",
+        ]
+        if ref_path is not None and ref_path.is_file():
+            cmd.extend(["--compare-save", str(ref_path)])
+        else:
+            errors.append(f"missing local Steam DST reference save for {mode}")
+        cmd.append(str(save_path))
+
+        rc_d, stdout_d, stderr_d, sec_d = run_cmd_split(cmd, timeout=120)
+        try:
+            diff_json = json.loads(stdout_d)
+        except json.JSONDecodeError as exc:
+            errors.append(f"{mode}: invalid worldgen_diff JSON: {exc}")
+            continue
+
+        ent_total = int(diff_json.get("entities", {}).get("total", 0))
+        cmp_info = diff_json.get("comparison") or {}
+        cos_sim = float(cmp_info.get("land_biome_cosine_similarity", 0.0))
+        jaccard = float(cmp_info.get("core_biome_jaccard", 0.0))
+
+        diffs[mode] = {
+            "exit_code": rc_d,
+            "elapsed_sec": round(sec_d, 2),
+            "passed": bool(diff_json.get("passed")),
+            "dimensions": diff_json.get("dimensions"),
+            "ratios": diff_json.get("ratios"),
+            "topology": diff_json.get("topology"),
+            "core_biomes_count": len(diff_json.get("biomes", {}).get("core_present", [])),
+            "core_biomes": diff_json.get("biomes", {}).get("core_present", []),
+            "entity_total": ent_total,
+            "distinct_prefabs": int(diff_json.get("entities", {}).get("distinct_prefabs", 0)),
+            "comparison": {
+                "reference_source": cmp_info.get("reference_source"),
+                "land_biome_cosine_similarity": cos_sim,
+                "land_biome_total_variation_distance": cmp_info.get("land_biome_total_variation_distance"),
+                "core_biome_jaccard": jaccard,
+                "coastline_complexity_ratio": cmp_info.get("coastline_complexity_ratio"),
+                "entity_count_ratio": cmp_info.get("entity_count_ratio"),
+            },
+            "checks": diff_json.get("checks", []),
+            "stderr_tail": stderr_d.splitlines()[-5:] if stderr_d else [],
+        }
+
+        if rc_d != 0 or not diff_json.get("passed"):
+            errors.append(f"{mode}: worldgen_diff failed")
+        if ent_total < 5000:
+            errors.append(f"{mode}: entity_total={ent_total} < 5000")
+        if ref_path is not None:
+            if cos_sim < 0.80:
+                errors.append(f"{mode}: land_biome_cosine_similarity={cos_sim:.4f} < 0.80")
+            if jaccard < 0.90:
+                errors.append(f"{mode}: core_biome_jaccard={jaccard:.4f} < 0.90")
+
+    return {
+        "name": "Gate 7: M1 Real WorldGen (Forest + Caves) & Anti-Knockoff Diff",
+        "status": "PASS" if not errors else "FAIL",
+        "generate_exit_code": rc_gen,
+        "generate_elapsed_sec": round(sec_gen, 2),
+        "generate_report": gen_report,
+        "diffs": diffs,
+        "errors": errors,
+        "stderr_tail": stderr_gen.splitlines()[-10:] if stderr_gen else [],
+    }
+
+
+def gate8_m1_generated_screenshots() -> dict[str, Any]:
+    errors: list[str] = []
+    if not CLIENT_EXE.is_file():
+        return {
+            "name": "Gate 8: M1 Real Generated World Vulkan Screenshots",
+            "status": "FAIL",
+            "errors": [f"missing {CLIENT_EXE}"],
+        }
+
+    forest_save = M1_VERIFY_DIR / "m1_forest.lua"
+    cave_save = M1_VERIFY_DIR / "m1_cave.lua"
+    specs = [
+        ("forest_overview", forest_save, "overview", SCREENSHOT_M1_FOREST_OVERVIEW),
+        ("forest_portal", forest_save, "base", SCREENSHOT_M1_FOREST_PORTAL),
+        ("cave_overview", cave_save, "overview", SCREENSHOT_M1_CAVE_OVERVIEW),
+    ]
+
+    renders: dict[str, Any] = {}
+    for key, save_path, cam_mode, out_path in specs:
+        if not save_path.is_file():
+            errors.append(f"{key}: missing save {save_path}")
+            continue
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.exists():
+            out_path.unlink()
+
+        rc_run, out_run, sec_run = run_cmd(
+            [
+                str(CLIENT_EXE),
+                "--save",
+                str(save_path),
+                "--camera-mode",
+                cam_mode,
+                "--time",
+                "day",
+                "--width",
+                "1280",
+                "--height",
+                "720",
+                "--screenshot",
+                str(out_path),
+            ],
+            timeout=180,
+        )
+        png_info = inspect_png(out_path)
+        ok = (
+            rc_run == 0
+            and png_info.get("valid_png") is True
+            and png_info.get("width") == 1280
+            and png_info.get("height") == 720
+            and png_info.get("non_blank") is True
+        )
+        if not ok:
+            errors.append(f"{key}: render failed (rc={rc_run}, png={png_info})")
+        renders[key] = {
+            "exit_code": rc_run,
+            "elapsed_sec": round(sec_run, 2),
+            "save_path": str(save_path.relative_to(REPO_ROOT).as_posix()),
+            "screenshot_path": str(out_path.relative_to(REPO_ROOT).as_posix()),
+            "png": png_info,
+            "run_tail": out_run.splitlines()[-6:],
+        }
+
+    return {
+        "name": "Gate 8: M1 Real Generated World Vulkan Screenshots",
+        "status": "PASS" if not errors and len(renders) == 3 else "FAIL",
+        "renders": renders,
+        "errors": errors,
     }
 
 
@@ -472,11 +705,13 @@ def main() -> int:
         gate4_server_check_boot(),
         gate5_client_real_save_screenshot(),
         gate6_dev_tooling_smoke(),
+        gate7_m1_real_worldgen(),
+        gate8_m1_generated_screenshots(),
     ]
     passed_gates = sum(1 for g in gates if g["status"] == "PASS")
     overall = "PASS" if passed_gates == len(gates) else "FAIL"
     report = {
-        "version": "0.3.0-m0",
+        "version": "0.3.0-m1",
         "overall": overall,
         "passed_gates": passed_gates,
         "total_gates": len(gates),
@@ -486,7 +721,7 @@ def main() -> int:
     REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    print(f"=== OpenDST v0.3 M0 Verification: {overall} ({passed_gates}/{len(gates)} gates) ===")
+    print(f"=== OpenDST v0.3 M1 Verification: {overall} ({passed_gates}/{len(gates)} gates) ===")
     for g in gates:
         print(f"  [{g['status']}] {g['name']}")
     print(f"Report written to: {REPORT_PATH.relative_to(REPO_ROOT).as_posix()}")

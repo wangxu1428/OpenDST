@@ -1,74 +1,71 @@
-# OpenDST v0.2 架构白皮书（真·全栈 Rust 百倍重写 + 零驻留开销工坊 Mod 兼容）
+# OpenDST v0.3 架构白皮书（LuaJIT 2.1 × Rust SoA 双轨透明加速）
 
-> **项目：** OpenDST v0.2  
+> **项目：** OpenDST v0.3（当前里程碑：M0）  
 > **维护方：** Hakimi Tech Lab / wangxu1428  
 > **许可证：** Freeware Non-Commercial / All Rights Reserved（全仓禁 MIT、禁商用）  
-> **核心定位：** **100% 纯 Rust 多线程 SoA/ECS 从头重写《饥荒联机版》底层引擎与全套核心玩法逻辑（每帧 `0.00 ms` 原版 Lua 参与）**；运行时只读挂载玩家本机正版 Steam DST 资产与 `scripts.zip` 静态数据表；外挂零驻留开销的创意工坊 Mod 尝试性兼容沙盒（`opendst-modcompat`）。
+> **历史归档：** v0.2 独立原型已封存于 Git 标签 `archive/v0.2-prototype`
 
 ---
 
-## 1. 为什么 v0.2 彻底告别「小打小闹」？
+## 1. 架构转向：为什么 v0.3 选择“双轨透明加速”而非山寨重写？
 
-M1（v0.1）证明了我们能以纯 Rust 解码正版 Klei 资产、读取真实存档并达到 921 FPS Vulkan 渲染，但若继续让官方 4,119 个单线程 Lua 5.1 脚本留在每帧主循环里，受阿姆达尔定律限制，服务端模拟永远无法突破 5×～15× 天花板。
+v0.2 验证了纯 Rust 解码正版资产、Vulkan 渲染与 SoA/空间网格的数据局部性价值，但也暴露了“手工复刻玩法逻辑”的根本上限：无法与官方 4,119 个持续更新的 Lua 脚本及数千个 Steam 创意工坊 Mod 保持语义一致。
 
-**OpenDST v0.2 采用 Hyperion 式主干重写 + 零开销 Mod Shim 双轨架构：**
+**OpenDST v0.3 回归正统引擎级路线：**
 
-1. **原版玩法 100% Rust 多线程 SoA/ECS (`opendst-sim`)**：移动碰撞、状态机、三维与温湿度、查理黑暗袭击、腐烂/生长/燃料/燃烧、砍挖采造、烹饪锅矩阵、AI 寻路与战斗、四季天灾与 Boss 机制全部编译为原生 Rust 代码，由 `rayon` 多核并行驱动，**零 GC 停顿、每帧 0 原版 Lua 执行**。
-2. **官方 `scripts.zip` 仅在启动期读取一次（~20 ms）**：只读抽取官方 `5,434` 项 `TUNING` 平衡数值与 `79` 种 `WORLD_TILES` 到强类型 Rust 结构后立即销毁临时 Lua 状态。仓库零 Klei 版权资产或数值拷贝。
-3. **创意工坊 Mod 按 `lua_hook_mask: u64` 三级兼容 (`opendst-modcompat`)**：
-   - **Tier-A（零运行时损耗）**：`TUNING` / `AddRecipe` / `AddRecipe2` / `AddIngredientValues` / `AddPrefabPostInit` 属性修改，直接在启动/生成阶段写入 Rust ECS 字段，运行时 **0 Lua 调用**。
-   - **Tier-B（离散事件桥接）**：注册了 `ListenForEvent` 的实体在 `EcsWorld::lua_hook_mask[slot]` 打位标记；全图 99.9% 未挂钩实体永不跨界，仅在匹配事件发生时才微秒级进入 Lua 5.1 沙盒。
-   - **Tier-C（安全隔离）**：强扒 Klei 私有 `debug.setupvalue` 的黑魔法 Mod 被捕获分类并安全跳过，绝不崩服。
-4. **纯 Rust 权威 UDP 多人同步 (`opendst-net`)**：16B 帧头 + CRC32 校验 + 半径 `64.0 wu` AOI 量化增量快照（12B/实体，严格 `< 1,400 B` MTU）+ 客户端预测回滚，目标单服承载 **100 名实时 UDP 玩家 + 50,000 活跃实体稳定 `>= 60 TPS`**。
+1. **官方脚本是一等公民（`opendst-lua`）**：以每世界隔离的 `LuaRuntime`（默认 **LuaJIT 2.1 GC64**，保留 **Lua 5.1** 特性开关做确定性对照）直接执行玩家本机正版 Steam DST `scripts.zip`，绝不复制官方脚本进仓，绝不在进程内使用全局静态世界状态。
+2. **Rust SoA 透明快路径 + 脏标记自动回退（`opendst-engine`）**：
+   - `WorldInstance` 以 SoA 连续内存管理实体位置、存活标志、`NativeComponentMask(u64)`（覆盖官方 `scripts.zip` 全部 42/42 `Entity:Add*()` 原生组件）与 `FlatSpatialGrid`。
+   - `DirtyHookTracker` 在全局组件、Prefab 级与单实体槽位三个粒度维护脏位图：`can_use_rust_fast_path(slot, component_bit)` 为 `true` 时直接走 Rust SoA 快路径；一旦任意 Mod 挂钩或覆写了目标组件/Prefab/实体，即无缝回退 LuaJIT 执行，兼顾性能与 100% 语义保真。
+3. **单进程多世界并行（`ShardManager`）**：将原生 DST 割裂的 `Master` + `Caves` 双进程合入同一无头服务端进程，每个分片拥有独立 `WorldInstance` 与独立 `LuaRuntime`，通过 `rayon` 并行步进，并通过零拷贝内存队列（`enqueue_transfer` / `drain_transfers_for`）完成跨层传输。
+4. **跨平台无头专服与可插拔传输层（`opendst-server` + `opendst-net`）**：专服 crate 严格零 GPU / 窗口 / Win32 UI 依赖，可在 Linux/Windows 无头环境一致编译；网络层抽象 `ServerTransport` / `ClientTransport` 边界，当前内置纯 stdlib `UdpServerTransport` / `UdpClientTransport` 与 16B `ODST` CRC32 帧头 + `ModListManifest`，未来可解耦接入外部协议桥接器。
+5. **纯正版资产 Vulkan 客户端（`opendst-client`）**：剥离 v0.2 所有伪玩法/程序化 Voronoi 代码，保留 `wgpu v24` 2.5D 渲染器、Klei KTEX/Atlas/BILD/ANIM/VRSN 真实存档加载器与最小化性能 HUD。
 
 ---
 
-## 2. 六 Crate 模块架构与单向依赖
+## 2. 七 Crate 模块架构与依赖边界
 
 ```mermaid
 flowchart TD
-    Steam["本机正版 DST<br/>data/ + scripts.zip"]
-    WS["Steam Workshop<br/>content/322330/* (101 Mods)"]
+    Steam["本机正版 Steam DST<br/>data/ + scripts.zip + saves"]
 
-    VFS["opendst-vfs<br/>只读多源 VFS + 存档与工坊发现"]
-    FMT["opendst-formats<br/>KTEX / Atlas / BILD v6 / ANIM v4 / VRSN / ODSTSNAP"]
-    SIM["opendst-sim<br/>rayon 多线程 SoA ECS / FlatSpatialGrid / 世界生成 / 烹饪 / Boss"]
-    MOD["opendst-modcompat<br/>Tier-A/B/C 工坊沙盒 + lua_hook_mask 事件桥"]
-    NET["opendst-net<br/>权威 UDP 服务器 / AOI 增量快照 / 客户端预测"]
-    VIEW["opendst-viewer<br/>wgpu v24 Vulkan 渲染 / 可玩生存 HUD / winit 交互窗口"]
+    VFS["opendst-vfs<br/>只读多源 VFS + 存档/工坊发现"]
+    FMT["opendst-formats<br/>KTEX / Atlas / BILD / ANIM / VRSN"]
+    ENG["opendst-engine<br/>WorldInstance / ShardManager(rayon) / Spatial / DirtyHookTracker / 44 NativeComponents"]
+    LUA["opendst-lua<br/>每世界隔离 LuaJIT 2.1 GC64 / Lua 5.1 运行时"]
+    NET["opendst-net<br/>Transport 抽象 + UDP + 16B ODST CRC32 + ModListManifest"]
+    SRV["opendst-server (跨平台无头)<br/>Master+Caves 同进程启动器 (零 GPU/Win32)"]
+    CLI["opendst-client (Vulkan 2.5D)<br/>wgpu v24 + winit 0.30 真实资产渲染与存档查看器"]
 
     Steam --> VFS
-    WS --> VFS
-    VFS --> FMT
-    VFS --> SIM
-    VFS --> MOD
-    FMT --> SIM
-    FMT --> VIEW
-    SIM --> MOD
-    SIM --> NET
-    MOD --> NET
-    SIM --> VIEW
-    MOD --> VIEW
-    NET --> VIEW
+    VFS --> LUA
+    VFS --> SRV
+    VFS --> CLI
+    FMT --> CLI
+    ENG --> SRV
+    ENG --> CLI
+    LUA --> SRV
+    NET --> SRV
 ```
 
 ---
 
-## 3. 五阶段交付总纲（Phases 1 → 5）
+## 3. 演进路线（M0 → M5）
 
-| 阶段 | 核心交付 | 硬验收门禁 |
+| 里程碑 | 核心目标 | 验收标准（诚实、可复现） |
 | :--- | :--- | :--- |
-| **Phase 1** | `FlatSpatialGrid`（无锁 CSR 并行查询）、`OfficialTuning`（启动期一次性抽取）、`EcsWorld`（SoA + `lua_hook_mask`）、`rayon` 多线程生存 Tick 系统 | 与本机官方 `dontstarve_dedicated_server_nullrenderer_x64.exe` 交替 A/B 同口径压测，实测模拟吞吐 **`>= 100×`** |
-| **Phase 2** | 玩家移动/采集/砍挖/建造/装备/进食/战斗/查理黑夜、纯 Rust `.odst` 快照存读档、`opendst-viewer --play` 生存 HUD 与状态机动画 | 600-tick 无头自动生存闭环全通 + `F5/F9` 无损存读档 + 实时 Vulkan 渲染 |
-| **Phase 3** | `opendst-modcompat`（`modinfo.lua`、`modmain.lua`、`TUNING`/`AddRecipe2`/`AddIngredientValues`/`AddPrefabPostInit`/`ListenForEvent`） | 全量审计本机 **101 个真实 Steam 工坊 Mod**：`0` Rust panic、启 Mod 后 5 万实体 Tick 开销 **`< 5%`** |
-| **Phase 4** | Voronoi 7 群系程序化世界生成、4 槽烹饪锅优先级求解器、16 段昼夜 + 四季温湿度/雨雪/野火、巨鹿与龙蝇多阶段 AOE Boss | 确定性世界生成、全食谱优先级矩阵、四季冻伤/过热与 Boss 拆家战斗测试全绿 |
-| **Phase 5** | `opendst-net`（`ODST` 16B UDP 帧 + CRC32 + AOI `12B/entity` 量化增量 + 客户端预测回滚） | 真实回环 OS Socket **100 玩家 + 50,000 活跃实体**压测：`100/100` 握手、`avg_tick_ms <= 16.6 ms`（`>= 60 TPS`）、带宽 `<= 45 KB/s/人` |
+| **M0（当前）** | 架构净化、LuaJIT 2.1 GC64 工具链打通、7-Crate 干净工作区、`Master+Caves` 官方核心脚本同进程启动、真实存档 Vulkan 渲染、自动化脚本 API 审计与报错定位工具 | 6/6 门禁全绿（`tools/verify_opendst.py`）：净室与非商用检查、7-Crate Release 零警告测试、LuaJIT/Lua5.1 同口径校验 + Server 零 GPU/Win32 检查、`opendst-server --check-boot` 双分片 JSON 验收、真实存档 1280×720 PNG、`Entity` 42/42 覆盖审计 |
+| **M1** | `WorldSim` / `TheSim` / `TheShard` 原生绑定补齐 | 运行官方 `worldgen_main.lua` 生成真实地形与实体布局 |
+| **M2** | 官方 `main.lua` 引导、Prefab 工厂与 `Entity` 原生组件实例桥接 | 真实官方世界在无头专服中稳定 Tick |
+| **M3** | `DirtyHookTracker` 驱动的 Rust SoA 透明快路径与 Mod 钩子降级验证 | 启用真实工坊 Mod 零崩溃且未挂钩实体走 Rust 快路径 |
+| **M4** | `opendst-server` ↔ `opendst-client` 实时联机与 Master/Caves 跨层迁移 | 真实网络同步状态并在 Vulkan 客户端实时呈现 |
+| **M5** | 真实官方脚本同口径性能基准与跨平台发布打磨 | 同官方专服执行完全一致脚本下的真实吞吐实测报告 |
 
 ---
 
 ## 4. 净室合规与安全红线
 
-1. 仓库内严禁包含任何 Klei `.tex` / `.ktex` / `.bin` / `.fev` / `.fsb` / `.scml` / `.ksh` / `scripts.zip` 文件或官方源码拷贝。
-2. `TheInventory:CheckOwnership` 恒返 `false`，不伪造官方皮肤所有权或 Steam/Klei 联网鉴权。
-3. 严禁修改 Steam 正版安装目录或用户生产存档；官方专服压测使用完全隔离的临时存储根目录并在 `finally` 中彻底清理临时 junction 与进程树。
-4. 全仓许可证统一 `LicenseRef-Freeware-Non-Commercial`（Freeware Non-Commercial / All Rights Reserved）。
+1. 仓库内严禁携带任何 Klei `.tex` / `.ktex` / `.bin` / `.fev` / `.fsb` / `.scml` / `.ksh` / `scripts.zip` 文件或官方源码拷贝。
+2. `TheInventory:CheckOwnership` 恒返 `false`，不伪造官方皮肤所有权，不实现 Klei 官服鉴权。
+3. 严禁修改玩家 Steam 正版安装目录或生产存档。
+4. 全仓许可证统一 `LicenseRef-Freeware-Non-Commercial`（Freeware Non-Commercial / All Rights Reserved），严禁 MIT。

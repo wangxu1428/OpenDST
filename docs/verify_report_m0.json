@@ -1,0 +1,308 @@
+{
+  "version": "0.3.0-m0",
+  "overall": "PASS",
+  "passed_gates": 6,
+  "total_gates": 6,
+  "total_elapsed_sec": 23.89,
+  "gates": [
+    {
+      "name": "Gate 1: Clean-Room & Non-Commercial Audit",
+      "status": "PASS",
+      "scanned_files": 68,
+      "archive_tag_present": true,
+      "issues": []
+    },
+    {
+      "name": "Gate 2: 7-Crate Workspace Release Tests",
+      "status": "PASS",
+      "exit_code": 0,
+      "elapsed_sec": 5.57,
+      "passed": 47,
+      "failed": 0,
+      "workspace_warnings": 0,
+      "warning_summaries": [],
+      "tail": [
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "",
+        "   Doc-tests opendst_net",
+        "",
+        "running 0 tests",
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        "",
+        "   Doc-tests opendst_vfs",
+        "",
+        "running 0 tests",
+        "",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+        ""
+      ]
+    },
+    {
+      "name": "Gate 3: LuaJIT 2.1 GC64 vs Lua 5.1 Parity & Server Zero-GPU/Win32 Audit",
+      "status": "PASS",
+      "exit_code": 0,
+      "elapsed_sec": 7.07,
+      "lua_parity_passed": true,
+      "server_tree_passed": true,
+      "server_source_passed": true,
+      "parse_error": null,
+      "details": {
+        "mode": "live",
+        "repo_root": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "passed": true,
+        "server_source_audit": {
+          "passed": true,
+          "server_src_present": true,
+          "server_files_scanned": 1,
+          "manifest_violations": {},
+          "source_violations": []
+        },
+        "lua_parity": {
+          "passed": true,
+          "luajit": {
+            "engine_kind": "LuaJit21",
+            "lua_version": "Lua 5.1",
+            "jit_version": "LuaJIT 2.1.ROLLING",
+            "gc64": true,
+            "world_tiles_count": 79,
+            "tuning_entries_count": 5434,
+            "class_loaded": true,
+            "loaded_scripts": [
+              "scripts/class.lua",
+              "scripts/util.lua",
+              "scripts/techtree.lua",
+              "scripts/prefabskins.lua",
+              "scripts/clothing.lua",
+              "scripts/beefalo_clothing.lua",
+              "scripts/misc_items.lua",
+              "scripts/emote_items.lua",
+              "scripts/idleanimations_items.lua",
+              "scripts/item_blacklist.lua",
+              "scripts/entitlementlookups.lua",
+              "scripts/constants.lua",
+              "scripts/tilemanager.lua",
+              "scripts/worldtiledefs.lua",
+              "scripts/prefabs/trap_fumarole_util.lua",
+              "scripts/tiledefs.lua",
+              "scripts/tuning.lua"
+            ]
+          },
+          "lua51": {
+            "engine_kind": "Lua51",
+            "lua_version": "Lua 5.1",
+            "jit_version": null,
+            "gc64": false,
+            "world_tiles_count": 79,
+            "tuning_entries_count": 5434,
+            "class_loaded": true,
+            "loaded_scripts": [
+              "scripts/class.lua",
+              "scripts/util.lua",
+              "scripts/techtree.lua",
+              "scripts/prefabskins.lua",
+              "scripts/clothing.lua",
+              "scripts/beefalo_clothing.lua",
+              "scripts/misc_items.lua",
+              "scripts/emote_items.lua",
+              "scripts/idleanimations_items.lua",
+              "scripts/item_blacklist.lua",
+              "scripts/entitlementlookups.lua",
+              "scripts/constants.lua",
+              "scripts/tilemanager.lua",
+              "scripts/worldtiledefs.lua",
+              "scripts/prefabs/trap_fumarole_util.lua",
+              "scripts/tiledefs.lua",
+              "scripts/tuning.lua"
+            ]
+          },
+          "field_diffs": {},
+          "errors": [],
+          "luajit_exit_code": 0,
+          "lua51_exit_code": 0
+        },
+        "server_tree_audit": {
+          "passed": true,
+          "total_crates": 73,
+          "violations": [],
+          "transitive_windows_shims_info": [
+            "anstyle-wincon",
+            "windows-sys"
+          ],
+          "exit_code": 0
+        }
+      },
+      "stderr_tail": []
+    },
+    {
+      "name": "Gate 4: Build & Run opendst-server --check-boot (--release)",
+      "status": "PASS",
+      "build_exit_code": 0,
+      "build_elapsed_sec": 0.36,
+      "binary_bytes": 7064064,
+      "run_exit_code": 0,
+      "run_elapsed_sec": 5.66,
+      "errors": [],
+      "boot_report": {
+        "dst_root": "D:\\steam\\steamapps\\common\\Don't Starve Together",
+        "shard_count": 2,
+        "ticks_executed": 5,
+        "shards": [
+          {
+            "world_id": 0,
+            "shard_kind": "Master",
+            "name": "Master",
+            "official_core": {
+              "engine_kind": "LuaJit21",
+              "lua_version": "Lua 5.1",
+              "jit_version": "LuaJIT 2.1.ROLLING",
+              "gc64": true,
+              "world_tiles_count": 79,
+              "tuning_entries_count": 5434,
+              "class_loaded": true,
+              "loaded_scripts": [
+                "scripts/class.lua",
+                "scripts/util.lua",
+                "scripts/techtree.lua",
+                "scripts/prefabskins.lua",
+                "scripts/clothing.lua",
+                "scripts/beefalo_clothing.lua",
+                "scripts/misc_items.lua",
+                "scripts/emote_items.lua",
+                "scripts/idleanimations_items.lua",
+                "scripts/item_blacklist.lua",
+                "scripts/entitlementlookups.lua",
+                "scripts/constants.lua",
+                "scripts/tilemanager.lua",
+                "scripts/worldtiledefs.lua",
+                "scripts/prefabs/trap_fumarole_util.lua",
+                "scripts/tiledefs.lua",
+                "scripts/tuning.lua"
+              ]
+            },
+            "last_tick": {
+              "world_id": 0,
+              "shard_kind": "Master",
+              "tick": 5,
+              "alive_entities": 0,
+              "elapsed_us": 0
+            }
+          },
+          {
+            "world_id": 1,
+            "shard_kind": "Caves",
+            "name": "Caves",
+            "official_core": {
+              "engine_kind": "LuaJit21",
+              "lua_version": "Lua 5.1",
+              "jit_version": "LuaJIT 2.1.ROLLING",
+              "gc64": true,
+              "world_tiles_count": 79,
+              "tuning_entries_count": 5434,
+              "class_loaded": true,
+              "loaded_scripts": [
+                "scripts/class.lua",
+                "scripts/util.lua",
+                "scripts/techtree.lua",
+                "scripts/prefabskins.lua",
+                "scripts/clothing.lua",
+                "scripts/beefalo_clothing.lua",
+                "scripts/misc_items.lua",
+                "scripts/emote_items.lua",
+                "scripts/idleanimations_items.lua",
+                "scripts/item_blacklist.lua",
+                "scripts/entitlementlookups.lua",
+                "scripts/constants.lua",
+                "scripts/tilemanager.lua",
+                "scripts/worldtiledefs.lua",
+                "scripts/prefabs/trap_fumarole_util.lua",
+                "scripts/tiledefs.lua",
+                "scripts/tuning.lua"
+              ]
+            },
+            "last_tick": {
+              "world_id": 1,
+              "shard_kind": "Caves",
+              "tick": 5,
+              "alive_entities": 0,
+              "elapsed_us": 0
+            }
+          }
+        ]
+      },
+      "stderr_tail": []
+    },
+    {
+      "name": "Gate 5: Build opendst-client (--release) & Real Steam Save Screenshot",
+      "status": "PASS",
+      "build_exit_code": 0,
+      "build_elapsed_sec": 0.43,
+      "binary_bytes": 20307456,
+      "run_exit_code": 0,
+      "run_elapsed_sec": 0.74,
+      "screenshot_path": "docs/screenshots/m0_real_save_day.png",
+      "png": {
+        "exists": true,
+        "valid_png": true,
+        "bytes": 1616128,
+        "width": 1280,
+        "height": 720,
+        "bit_depth": 8,
+        "color_type": 6,
+        "unique_sample_bytes": 169,
+        "non_blank": true
+      },
+      "run_tail": [
+        "[OpenDST] 已加载真实 Steam DST 存档 C:\\Users\\Administrator\\Documents/Klei/DoNotStarveTogether\\1333988256\\Cluster_7\\Master/save/session\\2D3A401A794ADD8B\\0000001869 (425x425, 20794 实体, 聚焦 (-38.0, -210.0))",
+        "{\"adapter\":\"NVIDIA GeForce RTX 4060 (Vulkan)\",\"draw_calls\":72,\"gpu_frame_ms\":2.4100000858306885,\"height\":720,\"mode\":\"screenshot\",\"output\":\"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\docs\\\\screenshots\\\\m0_real_save_day.png\",\"total_entities\":20794,\"triangles\":370454,\"visible_entities\":114,\"width\":1280,\"world\":\"CLUSTER_7\"}"
+      ]
+    },
+    {
+      "name": "Gate 6: Dev Tooling Smoke (audit_scripts_api + boot_trace)",
+      "status": "PASS",
+      "audit_exit_code": 0,
+      "audit_elapsed_sec": 3.81,
+      "api_coverage_path": "docs/api_coverage_m0.json",
+      "entity_coverage": {
+        "unique_in_scripts": 42,
+        "implemented_count": 42,
+        "missing_count": 0,
+        "coverage_pct": 100.0
+      },
+      "overall_summary": {
+        "total_unique_symbols": 601,
+        "total_implemented": 61,
+        "total_missing": 540,
+        "coverage_pct": 10.15
+      },
+      "boot_trace_exit_code": 0,
+      "boot_trace_elapsed_sec": 0.17,
+      "errors": [],
+      "audit_tail": [
+        "    [OK] WaveComponent                    calls=3     files=3    rust=crates/opendst-engine/src/components.rs:21, crates/opendst-engine/src/components.rs:119",
+        "    [OK] Image                            calls=2     files=1    rust=crates/opendst-engine/src/components.rs:27, crates/opendst-engine/src/components.rs:125",
+        "    [OK] ImageWidget                      calls=2     files=2    rust=crates/opendst-engine/src/components.rs:23, crates/opendst-engine/src/components.rs:121",
+        "    [OK] PhysicsWaker                     calls=2     files=2    rust=crates/opendst-engine/src/components.rs:26, crates/opendst-engine/src/components.rs:124",
+        "    [OK] TextEditWidget                   calls=2     files=2    rust=crates/opendst-engine/src/components.rs:25, crates/opendst-engine/src/components.rs:123",
+        "    [OK] UITransform                      calls=2     files=2    rust=crates/opendst-engine/src/components.rs:24, crates/opendst-engine/src/components.rs:122",
+        "    [OK] AccountManager                   calls=1     files=1    rust=crates/opendst-engine/src/components.rs:46, crates/opendst-engine/src/components.rs:144",
+        "    [OK] EnvelopeManager                  calls=1     files=1    rust=crates/opendst-engine/src/components.rs:30, crates/opendst-engine/src/components.rs:128",
+        "    [OK] FontManager                      calls=1     files=1    rust=crates/opendst-engine/src/components.rs:32, crates/opendst-engine/src/components.rs:130",
+        "  Extra in Rust (not matched in scripts.zip): NetworkProxy, WorldMap"
+      ],
+      "boot_trace_tail": [
+        "    \"missing_method\",",
+        "    \"missing_field_call\",",
+        "    \"missing_global\",",
+        "    \"missing_module\"",
+        "  ],",
+        "  \"scripts_zip_verified\": true,",
+        "  \"sample_receiver_inferred\": \"WorldSim\",",
+        "  \"sample_context_lines\": 11,",
+        "  \"sample_next_binding_hint\": \"Implement Lua method `WorldSim:SetPointsBarrenOrReservedTile()` in crates/opendst-lua\"",
+        "}"
+      ]
+    }
+  ]
+}

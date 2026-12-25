@@ -1446,69 +1446,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "opendst-formats"
-version = "0.2.0"
-dependencies = [
- "base64",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
- "zip",
-]
-
-[[package]]
-name = "opendst-modcompat"
-version = "0.2.0"
-dependencies = [
- "mlua",
- "opendst-formats",
- "opendst-sim",
- "opendst-vfs",
- "rustc-hash 2.1.5",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "opendst-net"
-version = "0.2.0"
-dependencies = [
- "crc32fast",
- "opendst-sim",
- "rustc-hash 2.1.5",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
-]
-
-[[package]]
-name = "opendst-sim"
-version = "0.2.0"
-dependencies = [
- "mlua",
- "opendst-formats",
- "opendst-vfs",
- "rayon",
- "rustc-hash 2.1.5",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
- "zip",
-]
-
-[[package]]
-name = "opendst-vfs"
-version = "0.2.0"
-dependencies = [
- "serde",
- "thiserror 2.0.24",
- "zip",
-]
-
-[[package]]
-name = "opendst-viewer"
-version = "0.2.0"
+name = "opendst-client"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "clap",
@@ -1516,16 +1455,78 @@ dependencies = [
  "glam",
  "image",
  "log",
+ "opendst-engine",
  "opendst-formats",
- "opendst-modcompat",
- "opendst-net",
- "opendst-sim",
  "opendst-vfs",
  "pollster",
  "serde",
  "serde_json",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "opendst-engine"
+version = "0.3.0"
+dependencies = [
+ "rayon",
+ "rustc-hash 2.1.5",
+ "serde",
+]
+
+[[package]]
+name = "opendst-formats"
+version = "0.3.0"
+dependencies = [
+ "base64",
+ "serde_json",
+ "thiserror 2.0.24",
+ "zip",
+]
+
+[[package]]
+name = "opendst-lua"
+version = "0.3.0"
+dependencies = [
+ "mlua",
+ "opendst-vfs",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "opendst-net"
+version = "0.3.0"
+dependencies = [
+ "crc32fast",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "opendst-server"
+version = "0.3.0"
+dependencies = [
+ "clap",
+ "env_logger",
+ "log",
+ "opendst-engine",
+ "opendst-lua",
+ "opendst-net",
+ "opendst-vfs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "opendst-vfs"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.24",
+ "zip",
 ]
 
 [[package]]

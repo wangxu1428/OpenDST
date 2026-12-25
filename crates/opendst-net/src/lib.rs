@@ -1,17 +1,18 @@
-//! OpenDST v0.2 纯 Rust 权威 UDP 多人同步与 AOI 增量快照网络层。
+//! OpenDST protocol and platform-neutral transport abstractions.
 
-pub mod client;
 pub mod protocol;
-pub mod server;
+pub mod transport;
 
-pub use client::PredictedNetClient;
 pub use protocol::{
-    decode_packet, encode_packet, AoiDeltaSnapshot, ClientHello, ClientInput, NetError,
-    PacketHeader, PacketKind, QuantizedEntityNetState, ServerWelcome, FLAG_ATTACK,
-    FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE, MAX_AOI_ENTITIES_PER_SNAPSHOT, MAX_UDP_PACKET,
-    PROTO_MAGIC, PROTO_VERSION,
+    decode_packet, encode_packet, AoiDeltaSnapshot, ClientHello, ClientInput, ModEntry,
+    ModListManifest, NetError, PacketHeader, PacketKind, QuantizedEntityNetState, ServerWelcome,
+    ENTITY_NET_SIZE, FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE,
+    MAX_AOI_ENTITIES_PER_SNAPSHOT, MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION,
 };
-pub use server::{run_100_players_50k_entities_udp_bench, AuthoritativeNetServer, NetBenchReport};
+pub use transport::{
+    ClientTransport, DeliveryMode, PeerId, ServerTransport, TransportError, TransportEvent,
+    UdpClientTransport, UdpServerTransport,
+};
 
 pub fn net_protocol_version() -> u16 {
     PROTO_VERSION as u16
@@ -20,14 +21,11 @@ pub fn net_protocol_version() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendst_sim::ecs::EcsWorld;
-    use opendst_sim::tuning::OfficialTuning;
-    use std::path::Path;
     use std::time::{Duration, Instant};
 
     #[test]
     fn protocol_roundtrip_and_crc_tamper_rejected() {
-        let snap = AoiDeltaSnapshot {
+        let snapshot = AoiDeltaSnapshot {
             server_tick: 42,
             last_acked_input_tick: 40,
             self_x_q16: 160,
@@ -45,72 +43,111 @@ mod tests {
                 hp_pct: 100,
             }],
         };
-        let payload = snap.encode();
-        let mut pkt = encode_packet(PacketKind::AoiDeltaSnapshot, 12, 42, &payload).unwrap();
-        let (hdr, body) = decode_packet(&pkt).unwrap();
-        assert_eq!(hdr.kind, PacketKind::AoiDeltaSnapshot);
-        assert_eq!(hdr.seq, 12);
-        assert_eq!(AoiDeltaSnapshot::decode(body).unwrap(), snap);
+        let payload = snapshot.encode();
+        let mut packet = encode_packet(PacketKind::AoiDeltaSnapshot, 12, 42, &payload).unwrap();
+        let (header, body) = decode_packet(&packet).unwrap();
+        assert_eq!(header.kind, PacketKind::AoiDeltaSnapshot);
+        assert_eq!(header.seq, 12);
+        assert_eq!(AoiDeltaSnapshot::decode(body).unwrap(), snapshot);
 
-        // 篡改 1 bit 必须触发 CRC 拒绝
-        let last = pkt.len() - 1;
-        pkt[last] ^= 0x01;
-        assert!(matches!(decode_packet(&pkt), Err(NetError::CrcMismatch { .. })));
+        let last = packet.len() - 1;
+        packet[last] ^= 1;
+        assert!(matches!(
+            decode_packet(&packet),
+            Err(NetError::CrcMismatch { .. })
+        ));
     }
 
     #[test]
-    fn client_prediction_and_reconciliation_over_udp() {
-        let mut world = EcsWorld::new(OfficialTuning::default_cleanroom());
-        world.spawn_prefab("evergreen", 12.0, 0.0);
-        let mut server = AuthoritativeNetServer::bind("127.0.0.1:0", world).unwrap();
-        let addr = server.local_addr().unwrap();
-        let mut client = PredictedNetClient::connect(addr, "Wilson").unwrap();
+    fn mod_list_manifest_encode_decode_and_packet_roundtrip() {
+        let manifest = ModListManifest {
+            mods: vec![ModEntry {
+                workshop_id: "123456789".into(),
+                version_hash: 0x1234_5678_9abc_def0,
+            }],
+        };
+        let encoded = manifest.encode().unwrap();
+        assert_eq!(ModListManifest::decode(&encoded).unwrap(), manifest);
 
-        let t0 = Instant::now();
-        while !client.is_connected() && t0.elapsed() < Duration::from_secs(2) {
-            server.drain_packets();
-            let _ = client.poll_welcome();
-            std::thread::sleep(Duration::from_millis(2));
+        let packet = encode_packet(PacketKind::ModManifest, 3, 9, &encoded).unwrap();
+        let (header, payload) = decode_packet(&packet).unwrap();
+        assert_eq!(header.kind, PacketKind::ModManifest);
+        assert_eq!(ModListManifest::decode(payload).unwrap(), manifest);
+    }
+
+    #[test]
+    fn ping_pong_packet_roundtrip() {
+        let timestamp = 0x1234_5678_9abc_def0u64;
+        let payload = timestamp.to_le_bytes();
+        for kind in [PacketKind::Ping, PacketKind::Pong] {
+            let packet = encode_packet(kind, 4, 11, &payload).unwrap();
+            let (header, body) = decode_packet(&packet).unwrap();
+            assert_eq!(header.kind, kind);
+            assert_eq!(body, timestamp.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn udp_transport_loopback_send_recv() {
+        let mut server = UdpServerTransport::bind("127.0.0.1:0").unwrap();
+        let mut client = UdpClientTransport::connect(server.local_addr().unwrap()).unwrap();
+        let connected = client.poll_events().unwrap();
+        assert!(connected.contains(&TransportEvent::Connected(PeerId(0))));
         assert!(client.is_connected());
 
-        // 先收 1 帧拿到服务端权威出生坐标，再验证向右移动后的预测与对账位移为正
-        let _ = server.step_and_broadcast(1.0 / 30.0);
-        let _ = client.poll_snapshots();
-        let (start_x, _) = client.predicted_pos();
+        let client_packet = encode_packet(PacketKind::ClientHello, 1, 0, b"Ada").unwrap();
+        client
+            .send(DeliveryMode::ReliableOrdered, &client_packet)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (peer, received) = loop {
+            let events = server.poll_events().unwrap();
+            let message = events.iter().find_map(|event| match event {
+                TransportEvent::Message { peer, payload } => Some((*peer, payload.clone())),
+                _ => None,
+            });
+            if let Some((peer, payload)) = message {
+                assert!(events.contains(&TransportEvent::Connected(peer)));
+                break (peer, payload);
+            }
+            assert!(Instant::now() < deadline, "server did not receive UDP packet");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(server.peer_count(), 1);
+        assert_eq!(decode_packet(&received).unwrap().0.kind, PacketKind::ClientHello);
 
-        for _ in 0..10 {
-            client.send_input(127, 0, 0, 0).unwrap();
-            let _ = server.step_and_broadcast(1.0 / 30.0);
-            let _ = client.poll_snapshots();
+        let server_packet = encode_packet(PacketKind::ServerWelcome, 2, 1, b"welcome").unwrap();
+        server
+            .send(peer, DeliveryMode::Unreliable, &server_packet)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let events = client.poll_events().unwrap();
+            if let Some(payload) = events.iter().find_map(|event| match event {
+                TransportEvent::Message {
+                    peer: PeerId(0),
+                    payload,
+                } => Some(payload),
+                _ => None,
+            }) {
+                assert_eq!(decode_packet(payload).unwrap().0.kind, PacketKind::ServerWelcome);
+                break;
+            }
+            assert!(Instant::now() < deadline, "client did not receive UDP packet");
+            std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(client.snapshots_received() >= 5);
-        assert_eq!(client.crc_errors(), 0);
-        let (px, _) = client.predicted_pos();
-        assert!(
-            px > start_x + 0.5,
-            "expected positive delta x after moving right (start={start_x}, now={px})"
-        );
-    }
 
-    #[test]
-    fn bench_100_players_50k_entities_udp() {
-        let report = run_100_players_50k_entities_udp_bench(60).unwrap();
-        let json = serde_json::to_string_pretty(&report).unwrap();
-        println!("NET_BENCH_JSON: {}", serde_json::to_string(&report).unwrap());
-        // 同步写入仓库 docs/net_100p_50k_report.json 供 8 门禁校验
-        let report_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/net_100p_50k_report.json");
-        let _ = std::fs::write(&report_path, json);
-        assert_eq!(report.players_connected, 100);
-        assert_eq!(report.players_synced, 100);
-        assert_eq!(report.crc_errors, 0);
-        assert!(report.max_datagram_bytes <= MAX_UDP_PACKET);
-        assert!(
-            report.equivalent_tps >= 60.0,
-            "expected >= 60 TPS for 100p + 50k ents, got {:.2} TPS ({:.3} ms/tick)",
-            report.equivalent_tps,
-            report.avg_tick_ms
+        server.disconnect(peer).unwrap();
+        assert_eq!(server.peer_count(), 0);
+        assert_eq!(
+            server.poll_events().unwrap(),
+            vec![TransportEvent::Disconnected(peer)]
+        );
+        client.disconnect().unwrap();
+        assert!(!client.is_connected());
+        assert_eq!(
+            client.poll_events().unwrap(),
+            vec![TransportEvent::Disconnected(PeerId(0))]
         );
     }
 }

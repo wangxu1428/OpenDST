@@ -1,0 +1,16 @@
+[package]
+name = "opendst-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+opendst-vfs = { path = "../opendst-vfs" }
+opendst-engine = { path = "../opendst-engine" }
+opendst-lua = { path = "../opendst-lua" }
+opendst-net = { path = "../opendst-net" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true

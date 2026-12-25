@@ -14,6 +14,7 @@ pub struct PrefabSpec {
     pub extra_build_zip: Option<&'static str>,
     pub anim_zip: &'static str,
     pub clip: &'static str,
+    pub symbol_override: Option<(&'static str, &'static str)>,
     pub preferred_facing: u8,
     pub scale: f32,
     pub light: Option<(f32, [f32; 3], f32)>,
@@ -27,6 +28,7 @@ macro_rules! spec {
             extra_build_zip: None,
             anim_zip: $anim,
             clip: $clip,
+            symbol_override: None,
             preferred_facing: 0x04,
             scale: $scale,
             light: None,
@@ -34,10 +36,33 @@ macro_rules! spec {
     };
 }
 
+macro_rules! food_spec {
+    ($key:literal, $symbol:literal) => {
+        PrefabSpec {
+            key: $key,
+            build_zip: "cook_pot_food.zip",
+            extra_build_zip: None,
+            anim_zip: "cook_pot_food.zip",
+            clip: "idle",
+            symbol_override: Some(("swap_food", $symbol)),
+            preferred_facing: 0xFF,
+            scale: 0.8,
+            light: None,
+        }
+    };
+}
+
 pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
     Some(match key {
+        // Playable characters (v0.1 + v1.0)
         "wilson" => spec!("wilson", "wilson.zip", "player_idles.zip", "idle_loop", 1.0),
         "wilson_run" => spec!("wilson_run", "wilson.zip", "player_basic.zip", "run_loop", 1.0),
+        "willow" => spec!("willow", "willow.zip", "player_idles.zip", "idle_loop", 1.0),
+        "wolfgang" => spec!("wolfgang", "wolfgang.zip", "player_idles.zip", "idle_loop", 1.0),
+        "wendy" => spec!("wendy", "wendy.zip", "player_idles.zip", "idle_loop", 1.0),
+        "wx78" => spec!("wx78", "wx78.zip", "player_idles.zip", "idle_loop", 1.0),
+        "wickerbottom" => spec!("wickerbottom", "wickerbottom.zip", "player_idles.zip", "idle_loop", 1.0),
+        // Flora, boulders & terrain structures
         "evergreen" => spec!("evergreen", "evergreen_new.zip", "evergreen_tall_old.zip", "sway1_loop_tall", 1.08),
         "evergreen_sparse" => spec!("evergreen_sparse", "evergreen_new.zip", "evergreen_short_normal.zip", "sway1_loop_short", 0.95),
         "deciduoustree" => PrefabSpec {
@@ -46,6 +71,7 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
             extra_build_zip: Some("tree_leaf_green_build.zip"),
             anim_zip: "tree_leaf_short.zip",
             clip: "sway1_loop_short",
+            symbol_override: None,
             preferred_facing: 0xFF,
             scale: 1.0,
             light: None,
@@ -66,6 +92,7 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
             extra_build_zip: None,
             anim_zip: "firepit.zip",
             clip: "idle",
+            symbol_override: None,
             preferred_facing: 0xFF,
             scale: 1.0,
             light: Some((15.0, [1.0, 0.62, 0.24], 1.75)),
@@ -76,6 +103,7 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
             extra_build_zip: None,
             anim_zip: "campfire.zip",
             clip: "idle",
+            symbol_override: None,
             preferred_facing: 0xFF,
             scale: 1.0,
             light: Some((12.0, [1.0, 0.56, 0.20], 1.5)),
@@ -90,6 +118,10 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
         "tent" => spec!("tent", "tent.zip", "tent.zip", "idle", 1.0),
         "researchlab" => spec!("researchlab", "researchlab.zip", "researchlab.zip", "idle", 1.0),
         "researchlab2" => spec!("researchlab2", "researchlab2.zip", "researchlab2.zip", "idle", 1.0),
+        "researchlab4" => spec!("researchlab4", "researchlab4.zip", "researchlab4.zip", "idle", 1.0),
+        "treasurechest" => spec!("treasurechest", "treasure_chest.zip", "treasure_chest.zip", "closed", 1.0),
+        "slow_farmplot" | "farm_plot" | "fast_farmplot" => spec!("slow_farmplot", "farmplot.zip", "farmplot.zip", "full", 1.0),
+        "resurrectionstone" => spec!("resurrectionstone", "resurrection_stone.zip", "resurrection_stone.zip", "idle_activate", 1.05),
         "multiplayer_portal" | "multiplayer_portal_moonrock" => spec!("multiplayer_portal", "portal_stone.zip", "portal_stone.zip", "idle_loop", 1.05),
         "wormhole" => spec!("wormhole", "teleporter_worm_build.zip", "teleporter_worm.zip", "idle_loop", 1.0),
         "moonglass" | "moonglass_rock" | "moon_altar_rock_glass" => PrefabSpec {
@@ -98,6 +130,7 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
             extra_build_zip: None,
             anim_zip: "moonglass_rock.zip",
             clip: "full",
+            symbol_override: None,
             preferred_facing: 0xFF,
             scale: 1.0,
             light: Some((6.5, [0.45, 0.78, 1.0], 0.65)),
@@ -110,53 +143,128 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
             extra_build_zip: None,
             anim_zip: "fireflies.zip",
             clip: "swarm_loop",
+            symbol_override: None,
             preferred_facing: 0xFF,
             scale: 0.85,
             light: Some((5.5, [0.95, 0.92, 0.45], 0.85)),
         },
-        // Portable resources use their official item animation/build zip names.
+        // Caves & subterranean structures (v0.9)
+        "cave_entrance" => spec!("cave_entrance", "cave_entrance.zip", "cave_entrance.zip", "open", 1.1),
+        "cave_exit" => PrefabSpec {
+            key: "cave_exit",
+            build_zip: "cave_exit.zip",
+            extra_build_zip: None,
+            anim_zip: "cave_exit.zip",
+            clip: "open",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 1.1,
+            light: Some((9.0, [0.78, 0.88, 1.0], 0.9)),
+        },
+        "stalagmite" => spec!("stalagmite", "rock_stalagmite.zip", "rock_stalagmite.zip", "full", 1.05),
+        "mushtree_tall" => PrefabSpec {
+            key: "mushtree_tall",
+            build_zip: "mushroom_tree_tall.zip",
+            extra_build_zip: None,
+            anim_zip: "mushroom_tree_tall.zip",
+            clip: "idle_loop",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 1.1,
+            light: Some((7.5, [0.45, 0.68, 1.0], 0.75)),
+        },
+        // Portable resources & food items (verified Steam DST asset names)
         "log" => spec!("log", "log.zip", "log.zip", "idle", 0.8),
         "twigs" => spec!("twigs", "twigs.zip", "twigs.zip", "idle", 0.8),
         "cutgrass" => spec!("cutgrass", "cutgrass.zip", "cutgrass.zip", "idle", 0.8),
         "flint" => spec!("flint", "flint.zip", "flint.zip", "idle", 0.8),
-        "rocks" => spec!("rocks", "rocks.zip", "rocks.zip", "idle", 0.8),
+        "rocks" => spec!("rocks", "rocks.zip", "rocks.zip", "f1", 0.8),
         "goldnugget" => spec!("goldnugget", "gold_nugget.zip", "gold_nugget.zip", "idle", 0.8),
         "berries" => spec!("berries", "berries.zip", "berries.zip", "idle", 0.8),
+        "berries_cooked" => spec!("berries_cooked", "berries.zip", "berries.zip", "cooked", 0.8),
+        "carrot" => spec!("carrot", "carrot.zip", "carrot.zip", "idle", 0.8),
+        "corn" => spec!("corn", "corn.zip", "corn.zip", "idle", 0.8),
+        "dragonfruit" => spec!("dragonfruit", "dragonfruit.zip", "dragonfruit.zip", "idle", 0.8),
         "pinecone" => spec!("pinecone", "pinecone.zip", "pinecone.zip", "idle", 0.75),
-        "meat" => spec!("meat", "meat.zip", "meat.zip", "idle", 0.8),
-        "cookedmeat" => spec!("cookedmeat", "cooked_meat.zip", "cooked_meat.zip", "idle", 0.8),
-        "monstermeat" => spec!("monstermeat", "monstermeat.zip", "monstermeat.zip", "idle", 0.8),
-        "meatballs" => spec!("meatballs", "meatballs.zip", "meatballs.zip", "idle", 0.8),
+        "meat" => spec!("meat", "meat.zip", "meat.zip", "raw", 0.8),
+        "cookedmeat" => spec!("cookedmeat", "meat.zip", "meat.zip", "cooked", 0.8),
+        "monstermeat" => spec!("monstermeat", "meat_monster.zip", "meat_monster.zip", "idle", 0.8),
+        "cookedmonstermeat" => spec!("cookedmonstermeat", "meat_monster.zip", "meat_monster.zip", "cooked", 0.8),
+        // Crock Pot prepared foods share cook_pot_food.zip and override swap_food symbol.
+        "meatballs" => food_spec!("meatballs", "meatballs"),
+        "meaty_stew" | "bonestew" => food_spec!("meaty_stew", "bonestew"),
+        "ratatouille" => food_spec!("ratatouille", "ratatouille"),
+        "fistful_of_jam" | "jammypreserves" => food_spec!("fistful_of_jam", "jammypreserves"),
+        "monsterlasagna" => food_spec!("monsterlasagna", "monsterlasagna"),
+        "wetgoop" => food_spec!("wetgoop", "wetgoop"),
         "spoiled_food" => spec!("spoiled_food", "spoiled_food.zip", "spoiled_food.zip", "idle", 0.8),
         "ash" => spec!("ash", "ash.zip", "ash.zip", "idle", 0.8),
         "charcoal" => spec!("charcoal", "charcoal.zip", "charcoal.zip", "idle", 0.8),
         "rope" => spec!("rope", "rope.zip", "rope.zip", "idle", 0.8),
         "boards" => spec!("boards", "boards.zip", "boards.zip", "idle", 0.8),
         "cutstone" => spec!("cutstone", "cutstone.zip", "cutstone.zip", "idle", 0.8),
-        // Tool/armor prefabs retain their game asset names (logsuit is armorwood in DST).
+        "spidergland" => spec!("spidergland", "spider_gland.zip", "spider_gland.zip", "idle", 0.8),
+        "silk" => spec!("silk", "silk.zip", "silk.zip", "idle", 0.8),
+        "deerclops_eyeball" => spec!("deerclops_eyeball", "deerclops_eyeball.zip", "deerclops_eyeball.zip", "idle", 0.85),
+        "reviver" | "telltaleheart" => spec!("reviver", "bloodpump.zip", "bloodpump.zip", "idle", 0.85),
+        "lightbulb" => PrefabSpec {
+            key: "lightbulb",
+            build_zip: "bulb.zip",
+            extra_build_zip: None,
+            anim_zip: "bulb.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.8,
+            light: Some((5.0, [0.85, 0.95, 0.65], 0.65)),
+        },
+        // Tools, armor, clothing & survival gear
         "axe" => spec!("axe", "axe.zip", "axe.zip", "idle", 0.9),
         "pickaxe" => spec!("pickaxe", "pickaxe.zip", "pickaxe.zip", "idle", 0.9),
         "torch" => PrefabSpec {
             key: "torch",
-            build_zip: "torch.zip",
+            build_zip: "swap_torch.zip",
             extra_build_zip: None,
             anim_zip: "torch.zip",
             clip: "idle",
+            symbol_override: None,
             preferred_facing: 0xFF,
             scale: 0.9,
             light: Some((7.0, [1.0, 0.70, 0.28], 0.8)),
         },
-        "spear" => spec!("spear", "spear.zip", "spear.zip", "idle", 0.9),
-        "logsuit" => spec!("logsuit", "armor_wood.zip", "armor_wood.zip", "idle", 0.9),
-        "footballhat" => spec!("footballhat", "footballhat.zip", "footballhat.zip", "idle", 0.9),
-        // Creatures use their official build/basic animation bank zip names.
+        "lantern" => PrefabSpec {
+            key: "lantern",
+            build_zip: "lantern.zip",
+            extra_build_zip: None,
+            anim_zip: "lantern.zip",
+            clip: "idle_on",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.9,
+            light: Some((11.0, [0.95, 0.90, 0.62], 1.35)),
+        },
+        "spear" => spec!("spear", "swap_spear.zip", "spear.zip", "idle", 0.9),
+        "armorwood" | "logsuit" => spec!("armorwood", "armor_wood.zip", "armor_wood.zip", "anim", 0.9),
+        "armorgrass" => spec!("armorgrass", "armor_grass.zip", "armor_grass.zip", "anim", 0.9),
+        "footballhat" => spec!("footballhat", "hat_football.zip", "hat_football.zip", "anim", 0.9),
+        "winterhat" => spec!("winterhat", "hat_winter.zip", "hat_winter.zip", "anim", 0.9),
+        "beefalohat" => spec!("beefalohat", "hat_beefalo.zip", "hat_beefalo.zip", "anim", 0.9),
+        "umbrella" => spec!("umbrella", "umbrella.zip", "umbrella.zip", "idle", 0.9),
+        "heatrock" => spec!("heatrock", "heat_rock.zip", "heat_rock.zip", "3", 0.85),
+        "backpack" => spec!("backpack", "swap_backpack.zip", "backpack.zip", "anim", 0.95),
+        // Creatures & bosses
         "spider" => spec!("spider", "spider_build.zip", "ds_spider_basic.zip", "idle", 1.0),
         "deerclops" => spec!("deerclops", "deerclops_build.zip", "deerclops_basic.zip", "idle_loop", 1.25),
-        "dragonfly" => spec!("dragonfly", "dragonfly_build.zip", "dragonfly_basic.zip", "idle_loop", 1.25),
-        "hound" => spec!("hound", "hound.zip", "hound_basic.zip", "idle_loop", 1.0),
-        "tentacle" => spec!("tentacle", "tentacle.zip", "tentacle.zip", "idle_loop", 1.0),
-        "rabbit" => spec!("rabbit", "rabbit_build.zip", "ds_rabbit_basic.zip", "idle_loop", 0.75),
+        "bearger" => spec!("bearger", "bearger_build.zip", "bearger_basic.zip", "idle_loop", 1.25),
+        "dragonfly" => spec!("dragonfly", "dragonfly_build.zip", "dragonfly_basic.zip", "idle", 1.25),
+        "hound" => spec!("hound", "hound.zip", "hound_basic.zip", "idle", 1.0),
+        "firehound" => spec!("firehound", "hound_red_ocean.zip", "hound_basic.zip", "idle", 1.0),
+        "icehound" => spec!("icehound", "hound_ice_ocean.zip", "hound_basic.zip", "idle", 1.0),
+        "tentacle" => spec!("tentacle", "tentacle.zip", "tentacle.zip", "idle", 1.0),
+        "rabbit" => spec!("rabbit", "rabbit_build.zip", "ds_rabbit_basic.zip", "idle", 0.75),
         "rabbithole" => spec!("rabbithole", "rabbit_hole.zip", "rabbit_hole.zip", "idle", 0.95),
+        "bat" => spec!("bat", "bat_basic.zip", "bat_basic.zip", "fly_loop", 0.95),
+        "worm" => spec!("worm", "worm.zip", "worm.zip", "idle_loop", 1.0),
         _ => return None,
     })
 }
@@ -476,11 +584,16 @@ impl SpriteLibrary {
             }
         }
 
+        let symbol_overrides: Vec<(u32, String)> = spec
+            .symbol_override
+            .map(|(from, to)| vec![(anim::klei_hash(from), to.to_string())])
+            .unwrap_or_default();
+
         let mut frames = Vec::with_capacity(clip.frames.len());
         let mut max_h = 80.0f32;
         let mut max_w = 40.0f32;
         for fidx in 0..clip.frames.len() {
-            let verts = anim::evaluate_frame(clip, fidx, &build, &[]);
+            let verts = anim::evaluate_frame(clip, fidx, &build, &symbol_overrides);
             if fidx == 0 {
                 for v in &verts {
                     if v.y > max_h {
@@ -542,6 +655,188 @@ fn fallback_cached_entry(spec: PrefabSpec) -> CachedPrefabAnim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opendst_vfs::DstInstallation;
+
+    const V06_TO_V10_KEYS: &[&str] = &[
+        // v0.6
+        "armorwood",
+        "logsuit",
+        "armorgrass",
+        "spidergland",
+        "silk",
+        "berries_cooked",
+        "cookedmonstermeat",
+        "meaty_stew",
+        "bonestew",
+        "ratatouille",
+        "fistful_of_jam",
+        "jammypreserves",
+        "monsterlasagna",
+        "wetgoop",
+        "cookpot",
+        "researchlab",
+        "firepit",
+        "rock1",
+        "rock2",
+        "charcoal",
+        // v0.7
+        "winterhat",
+        "beefalohat",
+        "umbrella",
+        "heatrock",
+        "backpack",
+        "treasurechest",
+        "slow_farmplot",
+        "farm_plot",
+        "fast_farmplot",
+        "carrot",
+        "corn",
+        "dragonfruit",
+        // v0.8
+        "bearger",
+        "firehound",
+        "icehound",
+        "deerclops_eyeball",
+        "reviver",
+        "telltaleheart",
+        "resurrectionstone",
+        // v0.9
+        "cave_entrance",
+        "cave_exit",
+        "lantern",
+        "lightbulb",
+        "bat",
+        "worm",
+        "stalagmite",
+        "mushtree_tall",
+        // v1.0
+        "willow",
+        "wolfgang",
+        "wendy",
+        "wx78",
+        "wickerbottom",
+        "researchlab4",
+    ];
+
+    const ALL_CATALOG_KEYS: &[&str] = &[
+        // Core & v0.1-v0.5
+        "wilson",
+        "wilson_run",
+        "evergreen",
+        "evergreen_sparse",
+        "deciduoustree",
+        "twiggytree",
+        "grass",
+        "sapling",
+        "berrybush",
+        "berrybush2",
+        "berrybush_juicy",
+        "flower",
+        "flower_evil",
+        "rock1",
+        "rock2",
+        "rock_flintless",
+        "rock_moon",
+        "firepit",
+        "campfire",
+        "campfire_fire",
+        "pigman",
+        "pighouse",
+        "beefalo",
+        "cookpot",
+        "icebox",
+        "chester",
+        "tent",
+        "researchlab",
+        "researchlab2",
+        "multiplayer_portal",
+        "multiplayer_portal_moonrock",
+        "wormhole",
+        "moonglass",
+        "moonglass_rock",
+        "moon_altar_rock_glass",
+        "spiderden",
+        "beehive",
+        "fireflies",
+        "log",
+        "twigs",
+        "cutgrass",
+        "flint",
+        "rocks",
+        "goldnugget",
+        "berries",
+        "pinecone",
+        "meat",
+        "cookedmeat",
+        "monstermeat",
+        "meatballs",
+        "spoiled_food",
+        "ash",
+        "charcoal",
+        "rope",
+        "boards",
+        "cutstone",
+        "axe",
+        "pickaxe",
+        "torch",
+        "spear",
+        "footballhat",
+        "spider",
+        "deerclops",
+        "dragonfly",
+        "hound",
+        "tentacle",
+        "rabbit",
+        "rabbithole",
+        // v0.6-v1.0
+        "armorwood",
+        "logsuit",
+        "armorgrass",
+        "spidergland",
+        "silk",
+        "berries_cooked",
+        "cookedmonstermeat",
+        "meaty_stew",
+        "bonestew",
+        "ratatouille",
+        "fistful_of_jam",
+        "jammypreserves",
+        "monsterlasagna",
+        "wetgoop",
+        "winterhat",
+        "beefalohat",
+        "umbrella",
+        "heatrock",
+        "backpack",
+        "treasurechest",
+        "slow_farmplot",
+        "farm_plot",
+        "fast_farmplot",
+        "carrot",
+        "corn",
+        "dragonfruit",
+        "bearger",
+        "firehound",
+        "icehound",
+        "deerclops_eyeball",
+        "reviver",
+        "telltaleheart",
+        "resurrectionstone",
+        "cave_entrance",
+        "cave_exit",
+        "lantern",
+        "lightbulb",
+        "bat",
+        "worm",
+        "stalagmite",
+        "mushtree_tall",
+        "willow",
+        "wolfgang",
+        "wendy",
+        "wx78",
+        "wickerbottom",
+        "researchlab4",
+    ];
 
     #[test]
     fn biomes_and_ocean_alpha() {
@@ -555,6 +850,98 @@ mod tests {
     fn top_prefabs_have_known_mappings() {
         for k in ["wilson", "wilson_run", "evergreen", "firepit", "pigman", "beefalo", "campfire_fire", "rabbithole"] {
             assert!(prefab_spec(k).is_some(), "{k}");
+        }
+    }
+
+    #[test]
+    fn all_v06_to_v10_prefabs_resolve() {
+        for &key in V06_TO_V10_KEYS {
+            let spec = prefab_spec(key).unwrap_or_else(|| panic!("missing PrefabSpec for `{key}`"));
+            assert!(!spec.build_zip.is_empty(), "{key}: empty build_zip");
+            assert!(!spec.anim_zip.is_empty(), "{key}: empty anim_zip");
+            assert!(!spec.clip.is_empty(), "{key}: empty clip");
+        }
+    }
+
+    #[test]
+    fn all_catalog_specs_exist_and_parse_in_local_steam_dst() {
+        let Ok(install) = DstInstallation::discover() else {
+            eprintln!("skipping Steam DST catalog verification: local DST installation not found");
+            return;
+        };
+        let vfs = Arc::new(VirtualFs::open(install).expect("open VirtualFs for local Steam DST"));
+        let mut parsed_zips: HashMap<&'static str, LoadedAnimZip> = HashMap::new();
+        let mut library = SpriteLibrary::new(Arc::clone(&vfs));
+
+        for &key in ALL_CATALOG_KEYS {
+            let spec = prefab_spec(key).unwrap_or_else(|| panic!("missing PrefabSpec for `{key}`"));
+
+            // 1. Verify build_zip, optional extra_build_zip, and anim_zip physically exist in VFS and parse cleanly.
+            for zip_name in [Some(spec.build_zip), spec.extra_build_zip, Some(spec.anim_zip)]
+                .into_iter()
+                .flatten()
+            {
+                if !parsed_zips.contains_key(zip_name) {
+                    let bytes = vfs
+                        .read_anim_zip(zip_name)
+                        .unwrap_or_else(|err| panic!("prefab `{key}` missing `{zip_name}` in Steam DST VFS: {err}"));
+                    let loaded = anim::load_anim_zip(&bytes)
+                        .unwrap_or_else(|err| panic!("prefab `{key}` failed to parse `{zip_name}`: {err}"));
+                    parsed_zips.insert(zip_name, loaded);
+                }
+            }
+
+            let build_loaded = &parsed_zips[spec.build_zip];
+            assert!(
+                build_loaded.build.is_some(),
+                "prefab `{key}` build_zip `{}` has no build.bin",
+                spec.build_zip
+            );
+            assert!(
+                !build_loaded.textures.is_empty(),
+                "prefab `{key}` build_zip `{}` has no decoded atlas textures",
+                spec.build_zip
+            );
+
+            if let Some(extra_name) = spec.extra_build_zip {
+                let extra_loaded = &parsed_zips[extra_name];
+                assert!(
+                    extra_loaded.build.is_some(),
+                    "prefab `{key}` extra_build_zip `{extra_name}` has no build.bin"
+                );
+            }
+
+            let anim_loaded = &parsed_zips[spec.anim_zip];
+            let bank = anim_loaded.bank.as_ref().unwrap_or_else(|| {
+                panic!("prefab `{key}` anim_zip `{}` has no anim.bin", spec.anim_zip)
+            });
+            let clip = anim::find_clip(bank, spec.clip, spec.preferred_facing).unwrap_or_else(|| {
+                let names: Vec<&str> = bank.clips.iter().take(12).map(|c| c.name.as_str()).collect();
+                panic!(
+                    "prefab `{key}` missing exact clip `{}` in `{}` (sample clips: {:?})",
+                    spec.clip, spec.anim_zip, names
+                )
+            });
+            assert!(
+                !clip.frames.is_empty(),
+                "prefab `{key}` clip `{}` in `{}` has 0 frames",
+                spec.clip,
+                spec.anim_zip
+            );
+
+            // 2. Verify full SpriteLibrary evaluation produces real geometry (not fallback quad).
+            let cached = library
+                .get_or_load(key)
+                .unwrap_or_else(|| panic!("SpriteLibrary::get_or_load failed for `{key}`"));
+            assert_ne!(
+                cached.atlas_texture_ids.first().copied(),
+                Some(u32::MAX),
+                "prefab `{key}` fell back to placeholder quad instead of real Steam DST geometry"
+            );
+            assert!(
+                cached.frames.iter().any(|verts| !verts.is_empty() && verts.len() % 3 == 0),
+                "prefab `{key}` produced empty or non-triangle geometry"
+            );
         }
     }
 }

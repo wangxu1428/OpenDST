@@ -20,7 +20,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const WINDOW_TITLE: &str = "OpenDST v0.5 Playable Vulkan Client";
+const WINDOW_TITLE: &str = "OpenDST v0.6 Playable Vulkan Client";
 const DEFAULT_ANIM_TIME_SEC: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -123,7 +123,13 @@ struct Args {
     /// Verify restored live state after a cold server restart
     #[arg(long)]
     play_day1_reconnect_check: bool,
-    /// Output directory for Day-1 E2E PNG captures
+    /// Run the real UDP and Vulkan v0.6 combat/AI/tech/cooking playthrough driver
+    #[arg(long)]
+    play_v06_e2e: bool,
+    /// Verify restored v0.6 live state after a cold server restart
+    #[arg(long)]
+    play_v06_reconnect_check: bool,
+    /// Output directory for E2E PNG captures
     #[arg(long)]
     screenshots_dir: Option<PathBuf>,
     /// Output PNG path for the reconnect check
@@ -649,17 +655,39 @@ impl ApplicationHandler for InteractiveApp {
                                 self.paused = !self.paused;
                             }
                         }
-                        KeyCode::KeyZ if pressed => {
+                        KeyCode::KeyF if pressed => {
                             if let Some(network) = &mut self.network {
-                                if let Err(error) = network.send_command(opendst_net::NetCommandKind::CraftRecipe { recipe_id: 1 }) {
-                                    eprintln!("[OpenDST] CraftRecipe(Axe) send failed: {error}");
+                                if let Err(error) = network.send_command(opendst_net::NetCommandKind::AttackNearest) {
+                                    eprintln!("[OpenDST] AttackNearest send failed: {error}");
                                 }
                             }
                         }
-                        KeyCode::KeyX if pressed => {
+                        KeyCode::KeyZ | KeyCode::KeyX | KeyCode::KeyC | KeyCode::KeyR | KeyCode::KeyY
+                        | KeyCode::KeyV | KeyCode::KeyB | KeyCode::KeyG | KeyCode::KeyN | KeyCode::KeyK
+                        | KeyCode::KeyH | KeyCode::KeyJ | KeyCode::KeyL
+                            if pressed =>
+                        {
                             if let Some(network) = &mut self.network {
-                                if let Err(error) = network.send_command(opendst_net::NetCommandKind::CraftRecipe { recipe_id: 2 }) {
-                                    eprintln!("[OpenDST] CraftRecipe(Campfire) send failed: {error}");
+                                let recipe_id = match code {
+                                    KeyCode::KeyZ => 1,  // Axe
+                                    KeyCode::KeyX => 2,  // Campfire
+                                    KeyCode::KeyC => 3,  // Pickaxe
+                                    KeyCode::KeyR => 4,  // Torch
+                                    KeyCode::KeyY => 5,  // ArmorGrass
+                                    KeyCode::KeyV => 6,  // ResearchLab
+                                    KeyCode::KeyB => 7,  // Firepit
+                                    KeyCode::KeyG => 8,  // Rope
+                                    KeyCode::KeyN => 9,  // Boards
+                                    KeyCode::KeyK => 10, // CutStone
+                                    KeyCode::KeyH => 11, // Spear
+                                    KeyCode::KeyJ => 12, // ArmorWood
+                                    KeyCode::KeyL => 13, // Cookpot
+                                    _ => 0,
+                                };
+                                if recipe_id != 0 {
+                                    if let Err(error) = network.send_command(opendst_net::NetCommandKind::CraftRecipe { recipe_id }) {
+                                        eprintln!("[OpenDST] CraftRecipe({recipe_id}) send failed: {error}");
+                                    }
                                 }
                             }
                         }
@@ -829,28 +857,36 @@ fn main() {
         std::process::exit(2);
     }
 
-    if args.play_day1_e2e && args.play_day1_reconnect_check {
-        eprintln!("[OpenDST] choose one Day-1 driver mode");
+    let driver_count = usize::from(args.play_day1_e2e)
+        + usize::from(args.play_day1_reconnect_check)
+        + usize::from(args.play_v06_e2e)
+        + usize::from(args.play_v06_reconnect_check);
+    if driver_count > 1 {
+        eprintln!("[OpenDST] choose only one E2E driver mode");
         std::process::exit(2);
     }
-    if (args.play_day1_e2e || args.play_day1_reconnect_check) && args.connect.is_none() {
-        eprintln!("[OpenDST] Day-1 driver modes require --connect <ADDR>");
+    if driver_count == 1 && args.connect.is_none() {
+        eprintln!("[OpenDST] E2E driver modes require --connect <ADDR>");
         std::process::exit(2);
     }
-    if args.play_day1_e2e && args.screenshots_dir.is_none() {
-        eprintln!("[OpenDST] --play-day1-e2e requires --screenshots-dir <PATH>");
+    if (args.play_day1_e2e || args.play_v06_e2e) && args.screenshots_dir.is_none() {
+        eprintln!("[OpenDST] E2E playthrough mode requires --screenshots-dir <PATH>");
         std::process::exit(2);
     }
     if args.play_day1_reconnect_check && args.screenshot_out.is_none() {
         eprintln!("[OpenDST] --play-day1-reconnect-check requires --screenshot-out <PATH>");
         std::process::exit(2);
     }
+    if args.play_v06_reconnect_check && args.screenshots_dir.is_none() && args.screenshot_out.is_none() {
+        eprintln!("[OpenDST] --play-v06-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
+        std::process::exit(2);
+    }
     if args.host_play && args.connect.is_some() {
         eprintln!("[OpenDST] --host-play and --connect are mutually exclusive");
         std::process::exit(2);
     }
-    if args.host_play && (args.play_day1_e2e || args.play_day1_reconnect_check) {
-        eprintln!("[OpenDST] --host-play is interactive and cannot be combined with a Day-1 driver");
+    if args.host_play && driver_count > 0 {
+        eprintln!("[OpenDST] --host-play is interactive and cannot be combined with an E2E driver");
         std::process::exit(2);
     }
 
@@ -871,6 +907,34 @@ fn main() {
             Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
             Err(error) => {
                 eprintln!("[OpenDST] Day-1 reconnect check failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v06_e2e {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v06_e2e(address, args.screenshots_dir.as_deref().unwrap()) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] v0.6 E2E failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v06_reconnect_check {
+        let address = args.connect.as_deref().unwrap_or_default();
+        let shot_path = args.screenshot_out.clone().unwrap_or_else(|| {
+            args.screenshots_dir
+                .as_ref()
+                .expect("checked above")
+                .join("06_reconnected_v06.png")
+        });
+        match opendst_client::network::run_v06_reconnect_check(address, &shot_path) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] v0.6 reconnect check failed: {error}");
                 std::process::exit(6);
             }
         }

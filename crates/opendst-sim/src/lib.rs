@@ -2,6 +2,8 @@
 //! authoritative command execution, parallel tick stepping, and multi-shard orchestration.
 
 pub mod digest;
+pub mod data;
+pub mod ai;
 pub mod scheduler;
 pub mod shard;
 pub mod sim;

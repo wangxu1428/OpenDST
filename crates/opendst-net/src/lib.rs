@@ -106,14 +106,23 @@ mod tests {
             alive: true,
             hands_item: 23,
             hands_uses: 0x1234,
-            craftable_mask: 0b1010_0101,
+            body_item: 16,
+            body_uses: 0x2345,
+            tech_tier: 1,
+            charlie_hits: 0x3456,
+            craftable_mask: 0xA5A5,
+            prototyped_mask: 0x5AA5,
             prompt_kind: 7,
             prompt_target_id: 0x1020_3040,
             slots: std::array::from_fn(|index| (index as u8 + 1, index as u16 * 101)),
+            cookpot_slots: [18, 19, 20, 21],
+            cookpot_progress_u8: 83,
+            cookpot_result: 26,
+            kills: 12,
             world_digest: [0xA5; 16],
         };
         let payload = snapshot.encode();
-        assert_eq!(payload.len(), 116);
+        assert_eq!(payload.len(), 133);
         let packet =
             encode_packet(PacketKind::PlayerHudSnapshot, 31, snapshot.server_tick, &payload)
                 .unwrap();
@@ -145,17 +154,26 @@ mod tests {
             alive: true,
             hands_item: 0,
             hands_uses: 0,
+            body_item: 0,
+            body_uses: 0,
+            tech_tier: 0,
+            charlie_hits: 0,
             craftable_mask: 0,
+            prototyped_mask: 0,
             prompt_kind: 0,
             prompt_target_id: 0,
             slots: [(0, 0); 15],
+            cookpot_slots: [0; 4],
+            cookpot_progress_u8: 0,
+            cookpot_result: 0,
+            kills: 0,
             world_digest: [0; 16],
         };
         let mut payload = snapshot.encode();
         assert!(PlayerHudSnapshot::decode(&payload[..payload.len() - 1]).is_err());
         payload.push(0);
         assert!(PlayerHudSnapshot::decode(&payload).is_err());
-        payload.truncate(116);
+        payload.truncate(133);
         payload[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(PlayerHudSnapshot::decode(&payload).is_err());
     }

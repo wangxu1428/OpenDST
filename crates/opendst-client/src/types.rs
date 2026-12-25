@@ -147,9 +147,18 @@ pub struct GameplayHudState {
     pub charlie_warning: bool,
     pub hands_item: u8,
     pub hands_uses: u16,
-    pub craftable_mask: u8,
+    pub body_item: u8,
+    pub body_uses: u16,
+    pub tech_tier: u8,
+    pub charlie_hits: u16,
+    pub craftable_mask: u16,
+    pub prototyped_mask: u16,
     pub prompt_kind: u8,
     pub slots: [(u8, u16); 15],
+    pub cookpot_slots: [u8; 4],
+    pub cookpot_progress_u8: u8,
+    pub cookpot_result: u8,
+    pub kills: u16,
 }
 
 /// 每帧由 Scene 构建、交给 wgpu Renderer 绘制的完整只读数据包

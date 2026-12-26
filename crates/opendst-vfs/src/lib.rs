@@ -445,6 +445,37 @@ impl VirtualFs {
         false
     }
 
+    /// Exact normalized path existence check with NO suffix fallback (used by asset
+    /// resolvers so `"main.lua"` / `"empty"` do not alias `"scripts/main.lua"`).
+    pub fn exists_exact(&self, rel: &str) -> bool {
+        let norm = normalize(rel);
+        if norm.is_empty() || norm.contains('\0') {
+            return false;
+        }
+        for mod_entry in &self.workshop_mods {
+            if exists_within_root(&mod_entry.root_path, &norm) {
+                return true;
+            }
+        }
+        for mod_root in self.mod_roots.iter().rev() {
+            if exists_within_root(mod_root, &norm) {
+                return true;
+            }
+        }
+        let key = norm.to_ascii_lowercase();
+        if self.entries.contains_key(&key) {
+            return true;
+        }
+        let disk = self.install.data_dir.join(&norm);
+        if disk.is_file() && is_within_root(&self.install.data_dir, &disk) {
+            return true;
+        }
+        if let Some(found) = find_case_insensitive(&self.install.data_dir, &norm) {
+            return found.is_file() && is_within_root(&self.install.data_dir, &found);
+        }
+        false
+    }
+
     /// Reads raw script bytes without inflating Latin-1 bytes (`0x80..=0xFF`) into
     /// multi-byte UTF-8. Strips a leading UTF-8 BOM if present and explicitly rejects
     /// compiled Lua bytecode (`\x1b`).

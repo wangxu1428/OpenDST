@@ -435,6 +435,8 @@ GLOBAL.CFG_F = {
     let _ = fs::remove_dir_all(root);
 }
 
+
+
 #[test]
 fn nested_modimport_preserves_budget_and_pcall_cannot_swallow_cancel() {
     let root = unique_temp_dir("budget");
@@ -482,6 +484,8 @@ GLOBAL.SHOULD_NEVER_REACH = true
     assert!(reached.is_nil(), "mod must not continue after sticky cancellation!");
     let _ = fs::remove_dir_all(root);
 }
+
+
 
 #[test]
 fn r3_regression_callback_errors_ctor_rollback_action_rollback_client_exclusion_and_resolvefilepath() {
@@ -638,6 +642,8 @@ end)
     assert!(ok);
     let _ = fs::remove_dir_all(root);
 }
+
+
 
 #[test]
 fn real_steam_workshop_five_popular_mods_e2e() {
@@ -864,11 +870,43 @@ fn real_steam_workshop_five_popular_mods_e2e() {
         .unwrap()
         .is_valid(fail_guid as u32);
     assert!(fail_guid > 0 && !fail_guid_live, "failed GUID {fail_guid} still live in native EntityStore");
+    let update_clean: bool = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local g = rawget(_G, "_M44_FAIL_GUID") or 0
+            for _, tname in ipairs({ "UpdatingEnts", "NewUpdatingEnts", "WallUpdatingEnts", "NewWallUpdatingEnts" }) do
+                local t = rawget(_G, tname)
+                if type(t) == "table" and t[g] ~= nil then return false end
+            end
+            return Ents[g] == nil
+            "#,
+        )
+        .eval()
+        .expect("check update tables after rollback");
+    assert!(update_clean, "failed GUID leaked into Ents or update registries");
     assert_eq!(
         (post_all, post_ents, post_clients, post_native_live, post_netvars),
         (pre_all, pre_ents, pre_clients, pre_native_live, pre_netvars),
         "orphaned player/entity/netvar left after mid-constructor failure!"
     );
+
+    // P2-09: verify compatible `RunInSandboxSafeCatchInfiniteLoops` stays installed after `util.lua`.
+    let (sb_ok, sb_val): (bool, i64) = host
+        .runtime()
+        .lua()
+        .load(r#"return RunInSandboxSafeCatchInfiniteLoops("return 42")"#)
+        .eval()
+        .expect("RunInSandboxSafeCatchInfiniteLoops return 42");
+    assert!(sb_ok && sb_val == 42, "sandbox returned ({sb_ok}, {sb_val})");
+    let (loop_ok, loop_err): (bool, String) = host
+        .runtime()
+        .lua()
+        .load(r#"return RunInSandboxSafeCatchInfiniteLoops("while true do end", nil, 5000)"#)
+        .eval()
+        .expect("RunInSandboxSafeCatchInfiniteLoops loop abort");
+    assert!(!loop_ok && !loop_err.is_empty(), "infinite loop must abort cleanly: ({loop_ok}, {loop_err})");
 
     // P1-01 hard E2E proof: spawn real `deerclops` and verify Epic Healthbar's hook actually
     // ran under LuaJIT 2.1 (no `unpack(arg)` crash) and attached `epichealth_proxy`!
@@ -1119,4 +1157,318 @@ end)
     assert!(live.find("810003").unwrap().error.is_some());
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn r5_regression_local_ca_mixed_rpc_input_prefab_isolation_exact_exists_and_authoritative_modinfo() {
+    let root = unique_temp_dir("r5_reg");
+    let install = make_minimal_install(&root);
+    let workshop = root.join("workshop");
+
+    // Mod 1 (P1-02 / P2-01 / P2-08): faithful modutil fixture, verifies preloaded brain &
+    // mixed-case RPC EXIST before throwing, mutates shared nested action ref, then fails!
+    let m1 = workshop.join("910001");
+    fs::create_dir_all(&m1).unwrap();
+    fs::write(
+        m1.join("modinfo.lua"),
+        "name='FailR5'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n",
+    )
+    .unwrap();
+    fs::write(
+        m1.join("modmain.lua"),
+        r#"
+AddBrainPostInit("r5_brain", function() GLOBAL.BAD_BRAIN = true end)
+GLOBAL.PRE_BRAIN_COUNT = #GLOBAL.package.loaded["brains/r5_brain"].modpostinitfns
+AddModRPCHandler("ShowMe", "MixedCaseRpc", function() GLOBAL.BAD_RPC = true end)
+GLOBAL.PRE_RPC_PRESENT = (GLOBAL.MOD_RPC.showme ~= nil and GLOBAL.MOD_RPC.showme.mixedcaserpc ~= nil)
+AddClientModRPCHandler("ShowMe", "MixedClient", function() end)
+AddShardModRPCHandler("ShowMe", "MixedShard", function() end)
+-- P2-08: mutate a shared nested table held by a surviving external reference.
+GLOBAL.ACTIONS.SHARED_ACT.shared.tag = "mutated"
+GLOBAL.ACTIONS.SHARED_ACT.cycle.self_ref = nil
+error("r5_fail_after_verified_install")
+"#,
+    )
+    .unwrap();
+
+    // Mod 2 (P1-01): fails on 2nd AddComponentAction flush inside REAL local-upvalue registry!
+    let m2 = workshop.join("910002");
+    fs::create_dir_all(&m2).unwrap();
+    fs::write(
+        m2.join("modinfo.lua"),
+        "name='FailLocalCA'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=8\n",
+    )
+    .unwrap();
+    fs::write(
+        m2.join("modmain.lua"),
+        r#"
+AddComponentAction("SCENE", "ok_first", function() end)
+AddComponentAction("SCENE", "boom_second", function() end)
+"#,
+    )
+    .unwrap();
+
+    // Mod 3 (P1-03 + P2-07): dead conditional branch in modinfo MUST NOT retain static scanner flags!
+    let m3 = workshop.join("910003");
+    fs::create_dir_all(&m3).unwrap();
+    fs::write(
+        m3.join("modinfo.lua"),
+        r#"
+name = "AuthModInfo"
+if false then
+    client_only_mod = true
+    dst_compatible = false
+    priority = 999
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        m3.join("modmain.lua"),
+        r#"
+AddSimPostInit(function()
+    GLOBAL.TheInput:AddTextInputHandler(function() error("r5_text_input_boom") end)
+    GLOBAL.TheInput:AddMouseButtonHandler(function() end)
+    GLOBAL.TheInput:AddMoveHandler(function() end)
+    GLOBAL.TheInput:AddControlMappingHandler(function() end)
+    GLOBAL.TheInput:AddGestureHandler("swipe", function() end)
+end)
+"#,
+    )
+    .unwrap();
+
+    // Verify P2-07 authoritative modinfo evaluation (static scanner sees dead branch, Lua wins!).
+    let mut rt_auth = WorkshopModRuntime::from_workshop_dir(&workshop, Some(&["910003"])).unwrap();
+    rt_auth.evaluate_and_sort_modinfos();
+    let m3_meta = &rt_auth.mods()[0];
+    assert!(!m3_meta.client_only_mod, "dead branch leaked client_only_mod=true");
+    assert!(!m3_meta.dst_compatible, "dead branch leaked dst_compatible=true or missed default false");
+    assert_eq!(m3_meta.priority, 0.0, "dead branch leaked priority=999");
+
+    // Run Mods 1, 2, 3 together with faithful `package.loaded.modutil`, local-upvalue
+    // `AddComponentAction`, and case-normalizing RPC metatables matching official DST!
+    let mut vfs = VirtualFs::open(install).unwrap();
+    let mut mod_rt = WorkshopModRuntime::from_workshop_dir(&workshop, None)
+        .unwrap()
+        .with_client_only_mods(true);
+    mod_rt.mount_into_vfs(&mut vfs).unwrap();
+    let vfs = Arc::new(vfs);
+    let lua_rt = LuaRuntime::new(Arc::clone(&vfs) as Arc<dyn ScriptProvider>).unwrap();
+    let lua = lua_rt.lua();
+
+    lua.load(
+        r#"
+        local shared = { tag = "orig" }
+        local cyc = {}
+        cyc.self_ref = cyc
+        _G.EXT_SHARED_REF = shared
+        _G.EXT_CYCLE_REF = cyc
+        _G.ACTIONS = { SHARED_ACT = { id = "SHARED_ACT", shared = shared, cycle = cyc } }
+        _G.STRINGS = { ACTIONS = {} }
+        _G.ACTION_MOD_IDS = {}
+        _G.MOD_ACTIONS_BY_ACTION_CODE = {}
+        _G.RPC_QUEUE_RATE_LIMIT = 10
+        _G.RPC_QUEUE_RATE_LIMIT_PER_MOD = 2
+        local function __index_lower(t, k) return rawget(t, string.lower(k)) end
+        local function __newindex_lower(t, k, v) rawset(t, string.lower(k), v) end
+        local function setmetadata(tab) setmetatable(tab, { __index = __index_lower, __newindex = __newindex_lower }) end
+        _G.MOD_RPC = {}; _G.MOD_RPC_HANDLERS = {}
+        _G.CLIENT_MOD_RPC = {}; _G.CLIENT_MOD_RPC_HANDLERS = {}
+        _G.SHARD_MOD_RPC = {}; _G.SHARD_MOD_RPC_HANDLERS = {}
+        setmetadata(MOD_RPC); setmetadata(MOD_RPC_HANDLERS)
+        setmetadata(CLIENT_MOD_RPC); setmetadata(CLIENT_MOD_RPC_HANDLERS)
+        setmetadata(SHARD_MOD_RPC); setmetadata(SHARD_MOD_RPC_HANDLERS)
+        function AddModRPCHandler(ns, name, fn)
+            if MOD_RPC[ns] == nil then
+                MOD_RPC[ns] = {}; MOD_RPC_HANDLERS[ns] = {}
+                setmetadata(MOD_RPC[ns]); setmetadata(MOD_RPC_HANDLERS[ns])
+            end
+            table.insert(MOD_RPC_HANDLERS[ns], fn)
+            MOD_RPC[ns][name] = { namespace = ns, id = #MOD_RPC_HANDLERS[ns] }
+            setmetadata(MOD_RPC[ns][name])
+            RPC_QUEUE_RATE_LIMIT = RPC_QUEUE_RATE_LIMIT + RPC_QUEUE_RATE_LIMIT_PER_MOD
+        end
+        function AddClientModRPCHandler(ns, name, fn)
+            if CLIENT_MOD_RPC[ns] == nil then
+                CLIENT_MOD_RPC[ns] = {}; CLIENT_MOD_RPC_HANDLERS[ns] = {}
+                setmetadata(CLIENT_MOD_RPC[ns]); setmetadata(CLIENT_MOD_RPC_HANDLERS[ns])
+            end
+            table.insert(CLIENT_MOD_RPC_HANDLERS[ns], fn)
+            CLIENT_MOD_RPC[ns][name] = { namespace = ns, id = #CLIENT_MOD_RPC_HANDLERS[ns] }
+            setmetadata(CLIENT_MOD_RPC[ns][name])
+        end
+        function AddShardModRPCHandler(ns, name, fn)
+            if SHARD_MOD_RPC[ns] == nil then
+                SHARD_MOD_RPC[ns] = {}; SHARD_MOD_RPC_HANDLERS[ns] = {}
+                setmetadata(SHARD_MOD_RPC[ns]); setmetadata(SHARD_MOD_RPC_HANDLERS[ns])
+            end
+            table.insert(SHARD_MOD_RPC_HANDLERS[ns], fn)
+            SHARD_MOD_RPC[ns][name] = { namespace = ns, id = #SHARD_MOD_RPC_HANDLERS[ns] }
+            setmetadata(SHARD_MOD_RPC[ns][name])
+        end
+
+        -- P1-01: official local-upvalue registry topology (NOT globals!).
+        local MOD_COMPONENT_ACTIONS = {}
+        local MOD_ACTION_COMPONENT_NAMES = {}
+        local MOD_ACTION_COMPONENT_IDS = {}
+        _G.INSPECT_LOCAL_CA = function(mn) return MOD_COMPONENT_ACTIONS[mn] end
+        function AddComponentAction(atype, comp, fn, mn)
+            if comp == "boom_second" then error("local_ca_flush_boom") end
+            if MOD_COMPONENT_ACTIONS[mn] == nil then
+                MOD_COMPONENT_ACTIONS[mn] = { [atype] = {} }
+                MOD_ACTION_COMPONENT_NAMES[mn] = {}
+                MOD_ACTION_COMPONENT_IDS[mn] = {}
+            end
+            MOD_COMPONENT_ACTIONS[mn][atype][comp] = fn
+            table.insert(MOD_ACTION_COMPONENT_NAMES[mn], comp)
+            MOD_ACTION_COMPONENT_IDS[mn][comp] = #MOD_ACTION_COMPONENT_NAMES[mn]
+        end
+
+        -- P1-03: record all 5 newly intercepted `TheInput` handlers.
+        _G.INPUT_CBS = {}
+        local function rec_input(name)
+            return function(_self, ...)
+                local args = { ... }
+                local cb = args[#args]
+                _G.INPUT_CBS[name] = cb
+                return { Remove = function() _G.INPUT_CBS[name] = nil end }
+            end
+        end
+        _G.TheInput = {
+            AddTextInputHandler = rec_input("text"),
+            AddMouseButtonHandler = rec_input("mouse"),
+            AddMoveHandler = rec_input("move"),
+            AddControlMappingHandler = rec_input("map"),
+            AddGestureHandler = rec_input("gesture"),
+            AddKeyUpHandler = rec_input("ku"),
+            AddKeyDownHandler = rec_input("kd"),
+            AddKeyHandler = rec_input("k"),
+            AddControlHandler = rec_input("ctrl"),
+            AddGeneralControlHandler = rec_input("gctrl"),
+        }
+
+        local brain = { modpostinitfns = {} }
+        package.loaded["brains/r5_brain"] = brain
+        _G.R5_BRAIN = brain
+        package.loaded.modutil = {
+            InsertPostInitFunctions = function(env)
+                env.postinitfns = { GamePostInit = {}, SimPostInit = {}, PrefabPostInit = {}, PrefabPostInitAny = {}, ComponentPostInit = {}, ClassPostConstruct = {} }
+                env.postinitdata = {}
+                env.AddBrainPostInit = function(b, fn) table.insert(package.loaded["brains/" .. b].modpostinitfns, fn) end
+                env.AddModRPCHandler = AddModRPCHandler
+                env.AddClientModRPCHandler = AddClientModRPCHandler
+                env.AddShardModRPCHandler = AddShardModRPCHandler
+                env.AddComponentAction = function(a, c, f) AddComponentAction(a, c, f, env.modname) end
+                env.AddSimPostInit = function(fn) table.insert(env.postinitfns.SimPostInit, fn) end
+                env.AddPrefabPostInit = function() end
+                env.AddPrefabPostInitAny = function() end
+                env.AddPlayerPostInit = function() end
+                env.AddComponentPostInit = function() end
+                env.AddGamePostInit = function() end
+                env.AddClassPostConstruct = function() end
+                env.AddGlobalClassPostConstruct = function() end
+                env.AddAction = function() end
+            end
+        }
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    mod_rt.load_into_lua(lua, Arc::clone(&vfs)).unwrap();
+    mod_rt.fire_post_inits(lua, None).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r#"
+            assert(_G.PRE_BRAIN_COUNT == 1, "brain hook must have existed BEFORE failure!")
+            assert(_G.PRE_RPC_PRESENT == true, "mixed-case RPC must have existed BEFORE failure!")
+            assert(#_G.R5_BRAIN.modpostinitfns == 0, "preloaded brain hook was not rolled back!")
+            assert(MOD_RPC.showme == nil and CLIENT_MOD_RPC.showme == nil and SHARD_MOD_RPC.showme == nil, "mixed-case RPC namespaces were not rolled back!")
+            assert(RPC_QUEUE_RATE_LIMIT == 10, "RPC_QUEUE_RATE_LIMIT leaked: " .. tostring(RPC_QUEUE_RATE_LIMIT))
+            assert(_G.INSPECT_LOCAL_CA("workshop-910002") == nil, "local upvalue component action leaked!")
+            assert(_G.EXT_SHARED_REF.tag == "orig", "shared nested action table not restored in place!")
+            assert(_G.EXT_CYCLE_REF.self_ref == _G.EXT_CYCLE_REF, "cyclic nested action table not restored in place!")
+            -- P1-03: firing the AddTextInputHandler callback registered during SimPostInit MUST
+            -- attribute the error back to workshop-910003!
+            assert(_G.INPUT_CBS.text ~= nil and _G.INPUT_CBS.gesture ~= nil, "INPUT_CBS text=" .. tostring(_G.INPUT_CBS.text) .. " gesture=" .. tostring(_G.INPUT_CBS.gesture))
+            _G.INPUT_CBS.text()
+            return true
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+    let rep = mod_rt.sync_report();
+    assert!(
+        rep.find("910003")
+            .unwrap()
+            .callback_errors
+            .iter()
+            .any(|e| e.contains("AddTextInputHandler") && e.contains("r5_text_input_boom")),
+        "missing attributed AddTextInputHandler error: {:?}",
+        rep.find("910003")
+    );
+
+    // P1-04 & P2-04: broken prefab mod + bogus non-Prefab table vs healthy mod.
+    let p_root = unique_temp_dir("r5_prefab_iso");
+    let p_install = make_minimal_install(&p_root);
+    let p_ws = p_root.join("workshop");
+    let bad_p = p_ws.join("920001");
+    fs::create_dir_all(bad_p.join("scripts/prefabs")).unwrap();
+    fs::write(bad_p.join("modinfo.lua"), "name='BadPrefab'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
+    fs::write(bad_p.join("modmain.lua"), "PrefabFiles = { 'fake_tbl' }\n").unwrap();
+    fs::write(bad_p.join("scripts/prefabs/fake_tbl.lua"), "return { name = 'existing_pf' }\n").unwrap();
+    let good_p = p_ws.join("920002");
+    fs::create_dir_all(good_p.join("scripts/prefabs")).unwrap();
+    fs::write(good_p.join("modinfo.lua"), "name='GoodPrefab'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=1\n").unwrap();
+    fs::write(good_p.join("modmain.lua"), "PrefabFiles = { 'real_pf' }\n").unwrap();
+    fs::write(good_p.join("scripts/prefabs/real_pf.lua"), "return Prefab('real_pf_ok', function() return {} end)\n").unwrap();
+
+    let mut p_vfs = VirtualFs::open(p_install).unwrap();
+    let mut p_rt = WorkshopModRuntime::from_workshop_dir(&p_ws, None).unwrap();
+    p_rt.mount_into_vfs(&mut p_vfs).unwrap();
+    // P2-05: verify exact asset check rejects BOTH "empty" AND "main.lua".
+    let p_vfs_arc = Arc::new(p_vfs);
+    assert!(!p_vfs_arc.exists_exact("empty"));
+    assert!(!p_vfs_arc.exists_exact("main.lua"));
+    assert!(p_vfs_arc.exists_exact("scripts/empty.lua"));
+
+    let p_lua = LuaRuntime::new(Arc::clone(&p_vfs_arc) as Arc<dyn ScriptProvider>).unwrap();
+    p_lua.lua().load(
+        r#"
+        Prefab = setmetatable({}, { __call = function(cls, name, fn, assets, deps)
+            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {}, is_a = function(_, c) return c == cls end }, {})
+        end })
+        local orig_existing = { name = "existing_pf", marker = "keep_me" }
+        Prefabs = { existing_pf = orig_existing }
+        function LoadPrefabFile(path)
+            local fn, err = loadfile(path)
+            assert(fn, err)
+            return { fn() }
+        end
+        function RegisterSinglePrefab(p) Prefabs[p.name] = p end
+        TheSim = { LoadPrefabs = function() end }
+        "#,
+    ).exec().unwrap();
+    p_rt.load_into_lua(p_lua.lua(), p_vfs_arc).unwrap();
+    // Provide GetMod + loadedprefabs on fallback ModManager and run RegisterPrefabs.
+    p_lua.lua().load("ModManager.loadedprefabs = {}").exec().unwrap();
+    p_lua.lua().load("ModManager:RegisterPrefabs()").exec().unwrap();
+    let p_ok: bool = p_lua.lua().load(
+        r#"
+        assert(Prefabs.existing_pf ~= nil and Prefabs.existing_pf.marker == "keep_me", "bogus table overwrote existing_pf!")
+        assert(Prefabs.real_pf_ok ~= nil, "healthy mod prefab failed to register after broken mod!")
+        return true
+        "#,
+    ).eval().unwrap();
+    assert!(p_ok);
+    let p_rep = p_rt.sync_report();
+    assert!(p_rep.find("920001").unwrap().error.is_some());
+    assert_eq!(p_rep.find("920001").unwrap().prefab_files_registered, 0);
+    assert!(p_rep.find("920002").unwrap().error.is_none());
+    assert_eq!(p_rep.find("920002").unwrap().prefab_files_registered, 1);
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(p_root);
 }

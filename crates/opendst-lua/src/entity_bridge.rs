@@ -212,7 +212,8 @@ fn retire_entity_and_notify(
 }
 
 /// Unconditionally retires a native entity and purges its netvars + aux state (used during
-/// failure rollback even when Lua `ent:Remove()` threw).
+/// failure rollback even when Lua `ent:Remove()` threw). Keeps `Ents[guid]` intact while
+/// `OnRemoveEntity(guid)` runs so official `NumEnts` and update registries clean up properly.
 pub(crate) fn force_retire_entity_and_netvars(lua: &Lua, bridge: &SimWorldBridge, guid: u32) {
     let was_live = lock_entities(&bridge.entities)
         .map(|mut store| store.retire(guid))
@@ -225,6 +226,20 @@ pub(crate) fn force_retire_entity_and_netvars(lua: &Lua, bridge: &SimWorldBridge
         if let Ok(Value::Function(on_remove)) = lua.globals().get::<Value>("OnRemoveEntity") {
             let _ = on_remove.call::<()>(guid as i64);
         }
+    }
+    let g_i64 = guid as i64;
+    for tbl_name in [
+        "UpdatingEnts",
+        "NewUpdatingEnts",
+        "WallUpdatingEnts",
+        "NewWallUpdatingEnts",
+    ] {
+        if let Ok(Value::Table(tbl)) = lua.globals().raw_get::<Value>(tbl_name) {
+            let _ = tbl.raw_set(g_i64, Value::Nil);
+        }
+    }
+    if let Ok(Value::Table(ents)) = lua.globals().raw_get::<Value>("Ents") {
+        let _ = ents.raw_set(g_i64, Value::Nil);
     }
 }
 

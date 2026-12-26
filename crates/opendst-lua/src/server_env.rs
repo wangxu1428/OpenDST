@@ -382,16 +382,21 @@ impl UserData for MapHandle {
                 if !tx.is_finite()
                     || !ty.is_finite()
                     || !node_id.is_finite()
-                    || tx < (i32::MIN as f64)
+                    || tx < 0.0
+                    || ty < 0.0
                     || tx > (i32::MAX as f64)
-                    || ty < (i32::MIN as f64)
                     || ty > (i32::MAX as f64)
                     || node_id < 0.0
                     || node_id > (u16::MAX as f64)
                 {
                     return Ok(());
                 }
-                this.lock()?.set_node_id(tx as i32, ty as i32, node_id as u16);
+                let mut g = this.lock()?;
+                let (w, h) = g.get_size();
+                let (ux, uy) = (tx.floor() as u32, ty.floor() as u32);
+                if ux < w && uy < h {
+                    g.set_node_id(ux as i32, uy as i32, node_id.floor() as u16);
+                }
                 Ok(())
             },
         );
@@ -408,7 +413,7 @@ impl UserData for MapHandle {
             }
             let g = this.lock()?;
             let (w, h) = g.get_size();
-            let (ux, uy) = (tx as u32, ty as u32);
+            let (ux, uy) = (tx.floor() as u32, ty.floor() as u32);
             if ux >= w || uy >= h {
                 return Ok(0_i64);
             }

@@ -1,8 +1,8 @@
 # OpenDST — 100% 原生 Rust 重写《饥荒联机版》
 
 > **许可证：** `LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
-> **当前里程碑：** **Stage 6 (`v1.0-vanilla-parity-release`) 已验收通过** — 6 大经典角色专属机制（91/91 常量）、炼金引擎/灵子分解器 36 项配方、真实服务端复制动画/迷雾小地图/音效环、15/15 子系统诚实总审与干净跨端复建全绿交付；完整总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)**
-> **历史归档：** `archive/v0.2-prototype`、`archive/v0.3-m1-lua`、`v0.4-n5`、`v0.5-slice`、`v0.6-combat-ai-tech`、`v0.7-worldgen-seasons`、`v0.8-bosses-raids-multiplayer`、`v0.9-caves-shards-scale`、`v1.0-vanilla-parity-release`
+> **当前里程碑：** **全路线图 Stage 0–7 (`v0.4-n5` → `v1.0-vanilla-parity-release` → `v1.1-workshop-sidecar`) 全部验收通关** — 100% 纯原生 Rust 主线 + 15/15 子系统诚实总审 + 独立物理隔离副仓 `T1–T6` 6/6 实机压测全绿；完整打勾总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)**
+> **历史归档：** `archive/v0.2-prototype`、`archive/v0.3-m1-lua`、`v0.4-n5`、`v0.5-slice`、`v0.6-combat-ai-tech`、`v0.7-worldgen-seasons`、`v0.8-bosses-raids-multiplayer`、`v0.9-caves-shards-scale`、`v1.0-vanilla-parity-release`、`v1.1-workshop-sidecar`
 
 ## 项目目标与工程边界
 
@@ -32,7 +32,7 @@
 - [x] **Stage 4 (`v0.8-bosses-raids-multiplayer`)**：周期猎犬潮 + 巨鹿/熊獾 Boss（55/55 官方常量）+ 真多客户端 UDP 合击 + CAS 共享箱子 + 复活 + 双轮盲审（[V08_REPORT.md](docs/V08_REPORT.md)）
 - [x] **Stage 5 (`v0.9-caves-shards-scale`)**：双进程 `Master ↔ Caves` WAL 原子迁徙（72 项官方常量）+ `70k dense_zone` 30.28ms 达标 + `9/9` 跨 OS 逐位一致 + 双轮盲审（[V09_REPORT.md](docs/V09_REPORT.md)）
 - [x] **Stage 6 (`v1.0-vanilla-parity-release`)**：6 大经典角色（91/91 常量）+ 炼金/灵子科技台 + 15/15 诚实一致性总审 + 干净跨端复建 + 双轮盲审（[V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md)）
-- [ ] **Stage 7 (`v1.1-workshop-sidecar`)**：物理隔离创意工坊 Mod 兼容副仓（独立仓库与进程）
+- [x] **Stage 7 (`v1.1-workshop-sidecar`)**：物理隔离独立副仓 `opendst-workshop-sidecar` + 30s 实机 `T1–T6` 6/6 故障隔离压测 + R3 盲审 0 发现 + 主线 N0 5/5 零回流（[V11_SIDECAR_SPEC.md](docs/V11_SIDECAR_SPEC.md)）
 
 ## 快速启动与常用命令
 

@@ -79,12 +79,12 @@
     - [x] 15 大原版子系统诚实总审报告（[docs/V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md)）：`15/15` 全覆核（`verified_core=4`、`verified_subset=11`、`unverified=0`，诚实列出每项剩余未移植边界，零虚假“100% 一致”宣称）
     - [x] 从零干净源码跨平台复建（`cargo clean` + `293/293` Release 单测 0 警告 + Linux 静态 `musl` ELF 0 警告 + A100 Linux 实跑全绿）+ `tools/v10_e2e_verify.py --round 2` **10/10 PASS**（Schema v8 冷重启摘要逐位一致 `d2741bc80c7cda33ac552fda5953527b`、6 帧实机预览 `1.62 MiB` 主控亲眼核验）+ `v09/v08/v07/v06/v05` 五代全回归全绿 + `n0_isolation_audit` **5/5 PASS** + 双轮零上下文盲审 **APPROVED（0 发现）**
 
-- [ ] **Stage 7 (`v1.1-workshop-sidecar`) — 创意工坊 Mod 物理隔离兼容副仓（决策 2A）**
-  - **目标**：在**物理独立仓库、独立进程、独立构建与独立发布周期**内验证外部 Mod 兼容副仓，严守 v0.4 §5 隔离铁律（主线 `opendst` 仓**零新增兼容代码、零 Lua、零阻塞**）。
-  - **核心交付项**：
-    - [ ] 建立独立物理隔离目录/私仓 `opendst-workshop-sidecar`（绝不合入 `opendst` 主线依赖图）
-    - [ ] 仅通过 `opendst` 既有公开网络协议/只读快照边界实现外部进程通信、资源配额限制与沙箱执行
-    - [ ] 故障隔离压测（副仓慢读、堆积、异常崩溃、强杀进程均不影响 `opendst-server` 权威 Tick 延迟与状态一致性）+ `opendst` 主线零回流隔离审计 5/5 PASS → 打勾并推送
+- [x] **Stage 7 (`v1.1-workshop-sidecar`) — 创意工坊 Mod 物理隔离兼容副仓（决策 2A）**
+  - **状态**：已完成并验收结项 · 独立物理隔离仓：`opendst-workshop-sidecar` · 主线规格：[docs/V11_SIDECAR_SPEC.md](docs/V11_SIDECAR_SPEC.md) · 主线 Tag：`v1.1-workshop-sidecar`（主线零新增任何工坊代码/依赖/开关）
+  - **已交付核验**：
+    - [x] 建立独立物理隔离仓 `opendst-workshop-sidecar`（`LicenseRef-Freeware-Non-Commercial`，仅依赖 `clap`/`crc32fast`/`serde`/`serde_json`/`thiserror`，与 `opendst` 主线零 `Cargo.toml`/`Cargo.lock`/源码耦合，`34/34` 单测 0 警告）
+    - [x] 严格通过既有公开 UDP 协议（153B `PlayerHudSnapshot`、`PacketKind=3` 严禁）与受限文件系统沙箱（防符号链接逃逸/Windows 大小写绕过/禁写 `.odsv`）通信，强制开启 Windows Job Object 256 MiB / CPU 硬上限（及 Linux cgroup v2 `quota/period` 校验）与 2.0 ms 看门狗熔断
+    - [x] 直连最终 `v1.0` `opendst-server.exe` 实机 30 秒完整故障隔离压测 **`T1–T6` 6/6 PASS**：`T1` 30s 慢读零拖累（`927` 帧，`rx_queue_dropped_oldest=46`，RSS 增量 `1.37 MiB`）、`T2` 泛洪+`1464B` 超大包与 `PacketKind=3` 注入零崩溃（健康对端 `87` 帧不停，`p99=10.34ms`）、`T3` 副仓 `panic(101)` 主服稳跑、`T4` 存档期强杀副仓原子恢复摘要逐位一致（`33b8a388...`）、`T5` 内存失控被 Windows Job Object 强杀于 `255.97/256 MiB`（`exit=137`, `job_object_active=true`）、`T6` 缺席退避 + 主线 `n0_isolation_audit.py` **5/5 PASS** + 三轮零上下文盲审 **APPROVED（0 发现）**
 
 ---
 

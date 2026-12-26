@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use opendst_lua::mp_shard::{
     accept_with_timeout, decode_lua_value, encode_lua_value, migrate_player_over_shard_link,
     read_wire_frame, read_wire_frame_deadline, run_hybrid_mp_e2e, run_spatial_benchmark,
-    run_spatial_benchmark_on_store, write_wire_frame, write_wire_frame_deadline,
+    run_spatial_benchmark_on_store, write_wire_frame, write_wire_frame_deadline_progress,
     ClientWireMessage, DropCallbackState, HybridShardNode, OutboundJournalState, OwnershipPhase,
     ReconcileOutcome, ServerWireMessage, ShardLinkMessage, TransferState, TypedLuaValue,
     DEFAULT_MP_CULL_RADIUS,
@@ -314,9 +314,7 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
                     end
                     if data ~= nil and rawget(_G, "ALIAS_FLINT_ON_MS_PLAYERSPAWN") == true then
                         ALIAS_FLINT_ON_MS_PLAYERSPAWN = false
-                        local f = SpawnPrefab("flint")
-                        data.components.inventory.itemslots[1] = f
-                        data.components.inventory.itemslots[2] = f
+                        data.components.inventory.itemslots[2] = data.components.inventory.itemslots[1]
                     end
                     if data ~= nil and rawget(_G, "INVALIDATE_ON_MS_PLAYERSPAWN_GUID") == data.GUID then
                         INVALIDATE_ON_MS_PLAYERSPAWN_GUID = nil
@@ -1464,6 +1462,17 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     assert_eq!(ack_302.state, TransferState::CleanupPending);
     assert!(b.inbound_owned_guids("1", 302).unwrap().is_empty());
     assert_eq!(b.ownership_phase("KU_cp"), Some(OwnershipPhase::PendingIn));
+    // P1-03: verify broadcast_frame quarantines entities inside [pre_staging ..= ub]
+    // while enumeration_incomplete == true!
+    b.broadcast_frame().unwrap();
+    let inc_sees_leaked = match read_wire_frame::<ServerWireMessage>(&mut obs_s).unwrap() {
+        ServerWireMessage::FrameBroadcast { frame, .. } => frame
+            .entities
+            .iter()
+            .any(|e| e.prefab == "wilson" && e.guid != _obs_g),
+        other => panic!("{other:?}"),
+    };
+    assert!(!inc_sees_leaked, "incomplete enumeration record must remain quarantined from broadcasts");
     let intervening_player_g = b.host.spawn_player("willow", "KU_intervene", "WillowI").unwrap();
     let _gi = b.register_active_owner("KU_intervene", intervening_player_g).unwrap();
     let intervening_rock_g: u32 = b
@@ -1543,11 +1552,15 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     );
     a.rollback_outbound_migration(303).unwrap();
 
-    // P1-02: entity spawned inside throwing ms_playerspawn callback MUST be captured & cleaned up on Abort!
+    // P0-01 + P1-02: entity spawned inside throwing ms_playerspawn callback MUST be
+    // captured & cleaned up on Abort while an unrelated Player B who joined BETWEEN
+    // Prepare and Commit stays completely untouched!
     let (pkt_305, _, _) = a.prepare_outbound_migration(305, "2", 777, wg2, "KU_cp").unwrap();
     let b_305_pre = b.live_entity_count().unwrap();
     let prep_305 = b.handle_inbound_prepare(&pkt_305);
     assert_eq!(prep_305.state, TransferState::PendingIn);
+    let between_player_g = b.host.spawn_player("willow", "KU_between_305", "BetweenB").unwrap();
+    let _gb305 = b.register_active_owner("KU_between_305", between_player_g).unwrap();
     b.host.runtime().lua().load("SPAWN_TWIG_ON_MS_PLAYERSPAWN_THROW = true").exec().unwrap();
     assert_eq!(
         b.handle_inbound_commit("1", "2", 305, "KU_cp", &pkt_305.payload_hash, pkt_305.ownership_generation).state,
@@ -1557,17 +1570,29 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
         b.handle_inbound_abort("1", "2", 305, "KU_cp", &pkt_305.payload_hash, pkt_305.ownership_generation).state,
         TransferState::TerminalAborted
     );
-    assert_eq!(b.live_entity_count().unwrap(), b_305_pre, "twig spawned inside throwing ms_playerspawn must be cleaned up");
+    assert!(b.is_entity_valid(between_player_g).unwrap(), "Player B joined between Prepare and Commit must survive Abort");
+    assert_eq!(b.live_entity_count().unwrap(), b_305_pre + 1, "twig spawned inside throwing ms_playerspawn must be cleaned up");
     a.rollback_outbound_migration(305).unwrap();
 
-    // P1-03: aliasing two transferable flints inside ms_playerspawn MUST fail post-promotion validation!
+    // P2-02: Prepare TWO distinct flints in expected inventory; during ms_playerspawn
+    // replace slot 2 with slot 1's GUID (exact canonical parity preserved!) and assert
+    // rejection comes SPECIFICALLY from ensure_unique_transferable_guids!
+    a.host
+        .runtime()
+        .lua()
+        .load("local p=Ents[...]; p.components.inventory:GiveItem(SpawnPrefab('flint'), 1); p.components.inventory:GiveItem(SpawnPrefab('flint'), 2)")
+        .call::<()>(wg2 as i64)
+        .unwrap();
     let (pkt_306, _, _) = a.prepare_outbound_migration(306, "2", 777, wg2, "KU_cp").unwrap();
     let prep_306 = b.handle_inbound_prepare(&pkt_306);
     assert_eq!(prep_306.state, TransferState::PendingIn);
     b.host.runtime().lua().load("ALIAS_FLINT_ON_MS_PLAYERSPAWN = true").exec().unwrap();
-    assert_eq!(
-        b.handle_inbound_commit("1", "2", 306, "KU_cp", &pkt_306.payload_hash, pkt_306.ownership_generation).state,
-        TransferState::PromotionFailedCleanupPending
+    let com_306 = b.handle_inbound_commit("1", "2", 306, "KU_cp", &pkt_306.payload_hash, pkt_306.ownership_generation);
+    assert_eq!(com_306.state, TransferState::PromotionFailedCleanupPending);
+    assert!(
+        com_306.error.as_deref().is_some_and(|e| e.contains("aliased transferable")),
+        "expected ensure_unique_transferable_guids rejection, got: {:?}",
+        com_306.error
     );
     assert_eq!(
         b.handle_inbound_abort("1", "2", 306, "KU_cp", &pkt_306.payload_hash, pkt_306.ownership_generation).state,
@@ -1575,9 +1600,26 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     );
     a.rollback_outbound_migration(306).unwrap();
 
-    // P1-05: Player A transfers item to Player B, refreshes, Player A root vanishes -> item stays alive on Player B!
-    let pa_g = b.host.spawn_player("wilson", "KU_pa_give", "PA").unwrap();
-    let pa_gen = b.register_active_owner("KU_pa_give", pa_g).unwrap();
+    // P1-01 + P1-05: Player A connects over TCP, transfers item to Player B,
+    // disconnects directly (exercising retire_disconnected_client!) -> item stays alive on Player B!
+    let pa_join = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr_b).unwrap();
+        write_wire_frame(
+            &mut s,
+            &ClientWireMessage::Join {
+                userid: "KU_pa_give".to_string(),
+                display_name: "PA".to_string(),
+                prefab: "wilson".to_string(),
+            },
+        )
+        .unwrap();
+        match read_wire_frame::<ServerWireMessage>(&mut s).unwrap() {
+            ServerWireMessage::Welcome { .. } => s,
+            other => panic!("{other:?}"),
+        }
+    });
+    let (pa_cid, pa_g) = b.accept_and_join_client().unwrap();
+    let pa_stream = pa_join.join().unwrap();
     let pb_g = b.host.spawn_player("willow", "KU_pb_recv", "PB").unwrap();
     let _pb_gen = b.register_active_owner("KU_pb_recv", pb_g).unwrap();
     let shared_twig: u32 = b
@@ -1596,7 +1638,7 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
         .call::<i64>((pa_g as i64, pb_g as i64))
         .unwrap() as u32;
     b.refresh_owner_tree_guids("KU_pa_give", pa_g).unwrap();
-    // Transfer twig from A to B WITHOUT refreshing A's tree, then delete A's root!
+    // Transfer twig from A to B WITHOUT refreshing A's tree, then drop A's TCP socket!
     b.host
         .runtime()
         .lua()
@@ -1605,23 +1647,14 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
             local pa_g, pb_g, tw_g = ...
             Ents[pa_g].components.inventory.itemslots[1] = nil
             Ents[pb_g].components.inventory:GiveItem(Ents[tw_g], 1)
-            Ents[pa_g] = nil
             "#,
         )
         .call::<()>((pa_g as i64, pb_g as i64, shared_twig as i64))
         .unwrap();
-    b.despawn_player_scoped(
-        pa_g,
-        "KU_pa_give",
-        pa_gen,
-        &[OwnershipPhase::Active],
-        true,
-        false,
-        None,
-        None,
-    )
-    .unwrap();
-    assert!(b.is_entity_valid(shared_twig).unwrap(), "item transferred to Player B must survive Player A missing-root retirement");
+    drop(pa_stream);
+    let _ = b.process_client_rpcs(&[pa_cid]).unwrap();
+    assert!(!b.is_entity_valid(pa_g).unwrap(), "disconnected Player A must retire");
+    assert!(b.is_entity_valid(shared_twig).unwrap(), "item transferred to Player B must survive Player A retire_disconnected_client!");
 
     // P0-01: immutable Committed proof cannot be overwritten with AbortedRemote!
     let (pkt_304, _, _) = a.prepare_outbound_migration(304, "2", 777, wg2, "KU_cp").unwrap();
@@ -2070,36 +2103,73 @@ fn mp_r4_redirect_resume_retiring_fairness_deadline_and_mutual_aoi() {
         "expected TimedOut/WouldBlock on partial body, got: {err}"
     );
 
-    // (c) P2-04: deterministic partial-write backpressure -> MUST return Err(TimedOut/WouldBlock)!
+    // (c) P2-01: prove positive incomplete partial write (0 < bytes_written < total_bytes)
+    // followed by deterministic TimedOut/WouldBlock deadline error!
     let wr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let wr_addr = wr_listener.local_addr().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let (drained_tx, drained_rx) = std::sync::mpsc::channel::<()>();
     let wr_reader = thread::spawn(move || {
-        let (_s, _) = accept_with_timeout(&wr_listener, Duration::from_secs(2)).unwrap();
+        let (mut s, _) = accept_with_timeout(&wr_listener, Duration::from_secs(2)).unwrap();
+        let _ = ready_rx.recv();
+        // Drain strictly 128 KiB BEFORE the blocking deadline write starts, then
+        // stay completely silent past the deadline so chunked writes make positive
+        // partial progress and deterministically hit TimedOut before completing!
+        let mut drain = vec![0u8; 64 * 1024];
+        let mut drained = 0usize;
+        while drained < 128 * 1024 {
+            match s.read(&mut drain) {
+                Ok(0) => break,
+                Ok(n) => drained += n,
+                Err(_) => break,
+            }
+        }
+        let _ = drained_tx.send(());
         thread::sleep(Duration::from_millis(550));
     });
     let mut wr_cli = TcpStream::connect(wr_addr).unwrap();
     wr_cli.set_nonblocking(true).unwrap();
     let filler = vec![0x41u8; 64 * 1024];
     let mut filled_bytes = 0usize;
+    let mut hit_would_block = false;
     while filled_bytes < 64 * 1024 * 1024 {
         match wr_cli.write(&filler) {
             Ok(0) => break,
             Ok(n) => filled_bytes += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                hit_would_block = true;
+                break;
+            }
             Err(e) => panic!("unexpected filler write error: {e}"),
         }
     }
-    assert!(filled_bytes > 0, "expected loopback send buffer backpressure");
+    assert!(filled_bytes > 0 && hit_would_block, "expected WouldBlock backpressure: filled={filled_bytes}");
     wr_cli.set_nonblocking(false).unwrap();
+    ready_tx.send(()).unwrap();
+    drained_rx.recv().unwrap();
+    thread::sleep(Duration::from_millis(20));
     let big_msg = ServerWireMessage::Error {
-        message: "Z".repeat(256 * 1024),
+        message: "Z".repeat(3 * 1024 * 1024 + 512 * 1024),
     };
     let wr_t0 = Instant::now();
-    let wr_err = write_wire_frame_deadline(&mut wr_cli, &big_msg, Instant::now() + Duration::from_millis(120))
-        .expect_err("saturated write against non-reading peer MUST hit deadline")
-        .to_string();
+    let (bytes_written, total_bytes, wr_res) = write_wire_frame_deadline_progress(
+        &mut wr_cli,
+        &big_msg,
+        Instant::now() + Duration::from_millis(180),
+    )
+    .unwrap();
     let wr_elapsed = wr_t0.elapsed();
-    assert!(wr_elapsed < Duration::from_millis(450), "write ignored deadline: {wr_elapsed:?} ({wr_err})");
+    let wr_err = match wr_res {
+        Err(e) => e.to_string(),
+        Ok(()) => panic!(
+            "saturated partial write against silent peer MUST hit deadline (filled={filled_bytes} written={bytes_written}/{total_bytes} elapsed={wr_elapsed:?})"
+        ),
+    };
+    assert!(
+        bytes_written > 0 && bytes_written < total_bytes,
+        "expected positive incomplete partial write (0 < {bytes_written} < {total_bytes})"
+    );
+    assert!(wr_elapsed < Duration::from_millis(500), "write ignored deadline: {wr_elapsed:?} ({wr_err})");
     assert!(
         wr_err.contains("TimedOut") || wr_err.contains("WouldBlock"),
         "expected TimedOut/WouldBlock on write deadline, got: {wr_err}"

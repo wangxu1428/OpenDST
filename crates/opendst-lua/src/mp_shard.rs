@@ -347,31 +347,87 @@ fn remaining_timeout(deadline: Instant, op: &str) -> Result<Duration, LuaError> 
     Ok(rem)
 }
 
-fn write_all_deadline(
+fn write_all_deadline_progress(
     stream: &mut TcpStream,
-    mut buf: &[u8],
+    buf: &[u8],
     deadline: Instant,
-) -> Result<(), LuaError> {
-    while !buf.is_empty() {
-        let rem = remaining_timeout(deadline, "write")?;
-        stream
-            .set_write_timeout(Some(rem))
-            .map_err(|e| LuaError::Runtime(format!("set_write_timeout failed: {e}")))?;
-        match stream.write(buf) {
+) -> (usize, Result<(), LuaError>) {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let rem = match remaining_timeout(deadline, "write") {
+            Ok(r) => r,
+            Err(e) => return (written, Err(e)),
+        };
+        if let Err(e) = stream.set_write_timeout(Some(rem)) {
+            return (
+                written,
+                Err(LuaError::Runtime(format!("set_write_timeout failed: {e}"))),
+            );
+        }
+        let end = buf.len().min(written + 64 * 1024);
+        match stream.write(&buf[written..end]) {
             Ok(0) => {
-                return Err(LuaError::Runtime("wire write closed (0 bytes)".to_string()));
+                return (
+                    written,
+                    Err(LuaError::Runtime("wire write closed (0 bytes)".to_string())),
+                );
             }
-            Ok(n) => buf = &buf[n..],
+            Ok(n) => written += n,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                return Err(LuaError::Runtime(format!(
-                    "wire write error ({:?}): {e}",
-                    e.kind()
-                )));
+                return (
+                    written,
+                    Err(LuaError::Runtime(format!(
+                        "wire write error ({:?}): {e}",
+                        e.kind()
+                    ))),
+                );
             }
         }
     }
-    Ok(())
+    (written, Ok(()))
+}
+
+/// Writes a length-prefixed JSON wire frame bounded by an absolute `Instant`
+/// deadline, returning `(bytes_written, total_bytes, result)` for diagnostics.
+pub fn write_wire_frame_deadline_progress<T: Serialize>(
+    stream: &mut TcpStream,
+    msg: &T,
+    deadline: Instant,
+) -> Result<(usize, usize, Result<(), LuaError>), LuaError> {
+    let framed = encode_frame_bytes(msg)?;
+    let total = framed.len();
+    let (written, res) = write_all_deadline_progress(stream, &framed, deadline);
+    if res.is_err() {
+        return Ok((written, total, res));
+    }
+    let rem = match remaining_timeout(deadline, "flush") {
+        Ok(r) => r,
+        Err(e) => return Ok((written, total, Err(e))),
+    };
+    if let Err(e) = stream.set_write_timeout(Some(rem)) {
+        return Ok((
+            written,
+            total,
+            Err(LuaError::Runtime(format!("set_write_timeout failed: {e}"))),
+        ));
+    }
+    if let Err(e) = stream.flush() {
+        return Ok((
+            written,
+            total,
+            Err(LuaError::Runtime(format!("wire flush error: {e}"))),
+        ));
+    }
+    Ok((written, total, Ok(())))
+}
+
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    buf: &[u8],
+    deadline: Instant,
+) -> Result<(), LuaError> {
+    write_all_deadline_progress(stream, buf, deadline).1
 }
 
 fn read_exact_deadline(
@@ -841,6 +897,14 @@ pub enum RemoteDecisionProof {
     },
 }
 
+#[derive(Debug, Clone)]
+struct AllocInterval {
+    pre_lua: HashSet<u32>,
+    pre_rust: HashSet<u32>,
+    upper_bound: Option<u32>,
+    incomplete: bool,
+}
+
 struct PendingOutboundJournal {
     to_shard_id: String,
     userid: String,
@@ -849,6 +913,10 @@ struct PendingOutboundJournal {
     payload_hash: String,
     detached_items: Vec<DetachedIrreplaceable>,
     drop_ops: Vec<ItemDropOp>,
+    // P1-04: transferable item GUIDs captured during prepare so absent-root
+    // commit/retry still retires destination-committed items without touching
+    // dropped irreplaceables!
+    transferable_removal_guids: BTreeMap<u32, bool>,
     removal_guids: BTreeMap<u32, bool>,
     despawn_started: bool,
     remote_dispatched: bool,
@@ -865,10 +933,11 @@ struct InboundTransferRecord {
     payload_hash: String,
     generation: u64,
     owned_guids: BTreeSet<u32>,
-    pre_staging_lua_guids: HashSet<u32>,
-    pre_staging_native_guids: HashSet<u32>,
-    tx_alloc_upper_bound: Option<u32>,
-    enumeration_incomplete: bool,
+    // P0-01 + P1-02: separate disjoint staging & promotion allocation intervals;
+    // set to None on terminal Committed/TerminalAborted/TerminalRejected to drop
+    // 100% of world-sized HashSet heap capacity immediately!
+    staging_interval: Option<AllocInterval>,
+    promotion_interval: Option<AllocInterval>,
     prior_ownership: Option<OwnershipRecord>,
     roster_delta: Option<RosterDelta>,
     pre_all_players_guids: HashSet<u32>,
@@ -2497,27 +2566,31 @@ impl HybridShardNode {
             OwnershipPhase::Joining,
             OwnershipPhase::Retiring,
         ];
-        let mut guids = self
-            .ownership
-            .get(&conn.userid)
-            .map(|r| {
-                let mut m = BTreeMap::new();
-                for &g in &r.known_tree_guids {
-                    m.insert(g, false);
-                }
-                m.entry(conn.player_guid).or_insert(false);
-                m
-            })
-            .unwrap_or_else(|| {
+        // P1-01: build retirement from current live tree whenever root is alive;
+        // fall back to known_tree_guids ONLY when root is missing, and filter
+        // out items currently owned by other live players!
+        let player_live = self.is_entity_valid(conn.player_guid).unwrap_or(false);
+        let mut guids = if player_live {
+            self.collect_player_tree_guids(conn.player_guid).unwrap_or_else(|_| {
                 let mut m = BTreeMap::new();
                 m.insert(conn.player_guid, false);
                 m
-            });
-        if let Ok(live_map) = self.collect_player_tree_guids(conn.player_guid) {
-            for (g, _) in live_map {
-                guids.entry(g).or_insert(false);
+            })
+        } else {
+            let other_owned = self
+                .collect_other_live_players_item_guids(&conn.userid)
+                .unwrap_or_default();
+            let mut m = BTreeMap::new();
+            if let Some(r) = self.ownership.get(&conn.userid) {
+                for &g in &r.known_tree_guids {
+                    if !other_owned.contains(&g) {
+                        m.insert(g, false);
+                    }
+                }
             }
-        }
+            m.entry(conn.player_guid).or_insert(false);
+            m
+        };
         if let Err(err) = self.despawn_player_scoped(
             conn.player_guid,
             &conn.userid,
@@ -2785,8 +2858,11 @@ impl HybridShardNode {
         Ok(out)
     }
 
-    fn quarantined_inbound_guids(&self) -> HashSet<u32> {
+    fn quarantined_inbound_guids(&self) -> (HashSet<u32>, bool) {
         let mut set = HashSet::new();
+        let mut suppress_all = false;
+        let mut cur_lua_opt = None;
+        let mut cur_rust_opt = None;
         for rec in self.inbound_transfers.values() {
             if matches!(
                 rec.state,
@@ -2801,9 +2877,44 @@ impl HybridShardNode {
                 if rec.ack.new_guid > 0 {
                     set.insert(rec.ack.new_guid);
                 }
+                // P1-03: reconstruct bounded intervals for any incomplete
+                // enumeration record so uncommitted entities/lights/sounds
+                // NEVER leak into broadcasts!
+                for iv in [&rec.staging_interval, &rec.promotion_interval]
+                    .into_iter()
+                    .flatten()
+                {
+                    if iv.incomplete {
+                        let Some(ub) = iv.upper_bound else {
+                            suppress_all = true;
+                            continue;
+                        };
+                        if cur_lua_opt.is_none() {
+                            cur_lua_opt = self.snapshot_ent_guids().ok();
+                        }
+                        if cur_rust_opt.is_none() {
+                            cur_rust_opt = self.snapshot_native_guids().ok();
+                        }
+                        match (&cur_lua_opt, &cur_rust_opt) {
+                            (Some(cl), Some(cr)) => {
+                                for &g in cl.difference(&iv.pre_lua) {
+                                    if g <= ub {
+                                        set.insert(g);
+                                    }
+                                }
+                                for &g in cr.difference(&iv.pre_rust) {
+                                    if g <= ub {
+                                        set.insert(g);
+                                    }
+                                }
+                            }
+                            _ => suppress_all = true,
+                        }
+                    }
+                }
             }
         }
-        set
+        (set, suppress_all)
     }
 
     /// Broadcasts per-recipient AOI [`HybridSimFrame`]s in round-robin order
@@ -2860,13 +2971,13 @@ impl HybridShardNode {
             clock_tbl.get("dusk_segs")?,
             clock_tbl.get("night_segs")?,
         );
-        let quarantined = self.quarantined_inbound_guids();
+        let (quarantined, suppress_all) = self.quarantined_inbound_guids();
         let shared_sounds: Vec<HybridSoundEvent> = {
             let mut store = lock_entities(&self.host.bridge().entities)?;
             store
                 .sound_events
                 .drain(..)
-                .filter(|ev| !quarantined.contains(&ev.guid))
+                .filter(|ev| !suppress_all && !quarantined.contains(&ev.guid))
                 .map(|ev| HybridSoundEvent {
                     guid: ev.guid,
                     event_path: ev.path,
@@ -2904,7 +3015,10 @@ impl HybridShardNode {
                     MAX_SNAPSHOT_ENTITIES,
                 )
             };
-            if !quarantined.is_empty() {
+            if suppress_all {
+                frame.entities.clear();
+                frame.lights.clear();
+            } else if !quarantined.is_empty() {
                 frame.entities.retain(|e| !quarantined.contains(&e.guid));
                 frame.lights.retain(|l| !quarantined.contains(&l.guid));
             }
@@ -3020,13 +3134,13 @@ impl HybridShardNode {
             clock_tbl.get("night_segs")?,
         );
 
-        let quarantined = self.quarantined_inbound_guids();
+        let (quarantined, suppress_all) = self.quarantined_inbound_guids();
         let shared_sounds: Vec<HybridSoundEvent> = {
             let mut store = lock_entities(&self.host.bridge().entities)?;
             store
                 .sound_events
                 .drain(..)
-                .filter(|ev| !quarantined.contains(&ev.guid))
+                .filter(|ev| !suppress_all && !quarantined.contains(&ev.guid))
                 .map(|ev| HybridSoundEvent {
                     guid: ev.guid,
                     event_path: ev.path,
@@ -3067,7 +3181,10 @@ impl HybridShardNode {
                     MAX_SNAPSHOT_ENTITIES,
                 )
             };
-            if !quarantined.is_empty() {
+            if suppress_all {
+                frame.entities.clear();
+                frame.lights.clear();
+            } else if !quarantined.is_empty() {
                 frame.entities.retain(|e| !quarantined.contains(&e.guid));
                 frame.lights.retain(|l| !quarantined.contains(&l.guid));
             }
@@ -3078,7 +3195,6 @@ impl HybridShardNode {
                 frame,
                 players: players.clone(),
             };
-            sent_count += 1;
             let framed = match encode_frame_bytes(&msg) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -3087,6 +3203,13 @@ impl HybridShardNode {
                     continue;
                 }
             };
+            // P2-03: recheck broadcast deadline AFTER export/serialization and
+            // BEFORE pushing into out_queue so expired budgets never accumulate
+            // stale snapshots or falsely trigger slow-consumer disconnects!
+            if Instant::now() >= tick_deadline {
+                break;
+            }
+            sent_count += 1;
             if let Some(conn) = self.clients.get_mut(&cid) {
                 if let Err(err) = conn.io.enqueue_frame(framed) {
                     eprintln!("[m45-mp] isolating slow client {cid}: {err}");
@@ -3426,6 +3549,16 @@ impl HybridShardNode {
             .collect();
         irrep_prefabs.sort();
 
+        // P1-04: capture transferable item GUIDs during preparation (excluding
+        // detached irreplaceables!) so absent-root commit recovery never orphans
+        // destination-committed items on source!
+        let mut transferable_removal_guids: BTreeMap<u32, bool> = BTreeMap::new();
+        transferable_removal_guids.insert(guid, false);
+        for it in before.items.iter().filter(|it| !it.irreplaceable) {
+            if !seen_drop_guids.contains(&it.guid) {
+                transferable_removal_guids.insert(it.guid, false);
+            }
+        }
         // Install recoverable journal in PreparedLocal BEFORE first Lua mutation!
         self.pending_outbound.insert(
             transfer_id,
@@ -3437,6 +3570,7 @@ impl HybridShardNode {
                 payload_hash: String::new(),
                 detached_items,
                 drop_ops,
+                transferable_removal_guids,
                 removal_guids: BTreeMap::new(),
                 despawn_started: false,
                 remote_dispatched: false,
@@ -3902,10 +4036,21 @@ impl HybridShardNode {
         let dropped_irrep_guids: HashSet<u32> = drop_snapshot.iter().map(|d| d.guid).collect();
 
         if !already_despawned {
-            // P1-03: snapshot complete remaining removal_guids into persistent journal
-            // BEFORE clearing any inventory slot or removing any entity!
+            // P1-03 + P1-04: snapshot complete remaining removal_guids into
+            // persistent journal BEFORE clearing slots; if root is already absent,
+            // recover from transferable_removal_guids (excluding dropped
+            // irreplaceables and items owned by other live players!).
             let mut removal_guids = if !despawn_started {
-                let mut snap = self.collect_player_tree_guids(guid)?;
+                let mut snap = if self.is_entity_valid(guid)? {
+                    self.collect_player_tree_guids(guid)?
+                } else {
+                    let other_owned = self.collect_other_live_players_item_guids(&userid)?;
+                    let mut m = self.pending_outbound[&transfer_id]
+                        .transferable_removal_guids
+                        .clone();
+                    m.retain(|g, _| !other_owned.contains(g));
+                    m
+                };
                 snap.retain(|g, _| !dropped_irrep_guids.contains(g));
                 if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
                     j.removal_guids = snap.clone();
@@ -3914,6 +4059,15 @@ impl HybridShardNode {
                 snap
             } else {
                 let mut m = self.pending_outbound[&transfer_id].removal_guids.clone();
+                if !self.is_entity_valid(guid)? {
+                    let other_owned = self.collect_other_live_players_item_guids(&userid)?;
+                    for (&g, _) in &self.pending_outbound[&transfer_id].transferable_removal_guids {
+                        if !dropped_irrep_guids.contains(&g) && !other_owned.contains(&g) {
+                            m.entry(g).or_insert(false);
+                        }
+                    }
+                    m.retain(|g, _| !other_owned.contains(g));
+                }
                 m.retain(|g, _| !dropped_irrep_guids.contains(g));
                 m
             };
@@ -4294,23 +4448,27 @@ impl HybridShardNode {
                 // P0-01 & P1-05: when live player root exists, use ONLY the live
                 // remaining tree (so dropped irreplaceables are never deleted!).
                 // Fall back to known_tree_guids ONLY when the player root is
-                // missing, excluding items now owned by another live player!
+                // missing.
                 if player_live {
                     local_map = self.collect_player_tree_guids(guid)?;
                 } else {
                     local_map = BTreeMap::new();
-                    let other_owned = self.collect_other_live_players_item_guids(userid)?;
                     if let Some(own) = self.ownership.get(userid) {
                         for &g in &own.known_tree_guids {
-                            if !other_owned.contains(&g) {
-                                local_map.insert(g, false);
-                            }
+                            local_map.insert(g, false);
                         }
                     }
                 }
                 &mut local_map
             }
         };
+        // P1-01: ALWAYS filter candidate removal GUIDs against other live players'
+        // currently owned items (even on pre_removal_guids / retry paths!) so an
+        // item transferred to Player B is NEVER deleted when Player A retires!
+        if !mark_migrated_away {
+            let other_owned = self.collect_other_live_players_item_guids(userid)?;
+            removal_map.retain(|g, _| *g == guid || !other_owned.contains(g));
+        }
         removal_map.entry(guid).or_insert(false);
 
         if self.inject_disconnect_remove_error && !mark_migrated_away {
@@ -4591,10 +4749,8 @@ impl HybridShardNode {
                 payload_hash: pkt.payload_hash.clone(),
                 generation: pkt.ownership_generation,
                 owned_guids: BTreeSet::new(),
-                pre_staging_lua_guids: HashSet::new(),
-                pre_staging_native_guids: HashSet::new(),
-                tx_alloc_upper_bound: None,
-                enumeration_incomplete: false,
+                staging_interval: None,
+                promotion_interval: None,
                 prior_ownership: None,
                 roster_delta: None,
                 pre_all_players_guids: HashSet::new(),
@@ -4987,10 +5143,13 @@ impl HybridShardNode {
                             payload_hash: pkt.payload_hash.clone(),
                             generation: pkt.ownership_generation,
                             owned_guids: owned,
-                            pre_staging_lua_guids: pre_lua,
-                            pre_staging_native_guids: pre_rust,
-                            tx_alloc_upper_bound,
-                            enumeration_incomplete: true,
+                            staging_interval: Some(AllocInterval {
+                                pre_lua,
+                                pre_rust,
+                                upper_bound: tx_alloc_upper_bound,
+                                incomplete: true,
+                            }),
+                            promotion_interval: None,
                             prior_ownership,
                             roster_delta: None,
                             pre_all_players_guids: pre_ap,
@@ -5030,10 +5189,8 @@ impl HybridShardNode {
                                 payload_hash: pkt.payload_hash.clone(),
                                 generation: pkt.ownership_generation,
                                 owned_guids: owned,
-                                pre_staging_lua_guids: pre_lua,
-                                pre_staging_native_guids: pre_rust,
-                                tx_alloc_upper_bound,
-                                enumeration_incomplete: false,
+                                staging_interval: None,
+                                promotion_interval: None,
                                 prior_ownership,
                                 roster_delta: None,
                                 pre_all_players_guids: pre_ap,
@@ -5088,10 +5245,8 @@ impl HybridShardNode {
                 payload_hash: pkt.payload_hash.clone(),
                 generation: pkt.ownership_generation,
                 owned_guids,
-                pre_staging_lua_guids: pre_lua,
-                pre_staging_native_guids: pre_rust,
-                tx_alloc_upper_bound: None,
-                enumeration_incomplete: false,
+                staging_interval: None,
+                promotion_interval: None,
                 prior_ownership,
                 roster_delta: None,
                 pre_all_players_guids: pre_ap,
@@ -5193,9 +5348,38 @@ impl HybridShardNode {
             }
         }
 
+        // P0-01: refuse to enter Lua promotion if pre_promotion baseline snapshots
+        // cannot be captured (leaving PendingIn intact & unpromoted!).
+        let promo_pre_lua = match self.snapshot_ent_guids() {
+            Ok(g) => g,
+            Err(e) => {
+                return Self::make_ack(
+                    &self.shard_id,
+                    transfer_id,
+                    userid,
+                    payload_hash,
+                    generation,
+                    TransferState::CleanupPending,
+                    Some(format!("cannot snapshot pre_promotion Lua GUIDs: {e}")),
+                );
+            }
+        };
+        let promo_pre_rust = match self.snapshot_native_guids() {
+            Ok(g) => g,
+            Err(e) => {
+                return Self::make_ack(
+                    &self.shard_id,
+                    transfer_id,
+                    userid,
+                    payload_hash,
+                    generation,
+                    TransferState::CleanupPending,
+                    Some(format!("cannot snapshot pre_promotion native GUIDs: {e}")),
+                );
+            }
+        };
         // P1-06: journal PromotingUncertain BEFORE entering Lua ms_playerspawn
         // / AllPlayers mutation so Status/Commit retries NEVER re-invoke it!
-        // P1-02: capture bounded allocations made DURING ms_playerspawn promotion!
         {
             let rec = self.inbound_transfers.get_mut(&key).unwrap();
             rec.state = TransferState::PromotingUncertain;
@@ -5204,8 +5388,6 @@ impl HybridShardNode {
             rec.ack.owner_live = false;
             rec.ack.reservation_token = None;
         }
-        let promo_pre_lua = self.snapshot_ent_guids();
-        let promo_pre_rust = self.snapshot_native_guids();
 
         let roster_delta = match self.apply_roster_upsert(ConnectedClient {
             userid: userid.to_string(),
@@ -5253,27 +5435,26 @@ impl HybridShardNode {
             )
             .call::<()>((pending_guid as i64, userid));
 
-        // Capture any entities spawned DURING ms_playerspawn on BOTH Ok and Err!
+        // P0-01: record separate promotion_interval disjoint from staging_interval!
         let promo_ub = self.current_max_live_native_guid();
-        match (
-            promo_pre_lua,
-            promo_pre_rust,
-            self.snapshot_ent_guids(),
-            self.snapshot_native_guids(),
-        ) {
-            (Ok(pl), Ok(pr), Ok(al), Ok(ar)) => {
+        match (self.snapshot_ent_guids(), self.snapshot_native_guids()) {
+            (Ok(al), Ok(ar)) => {
                 let rec = self.inbound_transfers.get_mut(&key).unwrap();
-                for g in al.difference(&pl) {
+                for g in al.difference(&promo_pre_lua) {
                     rec.owned_guids.insert(*g);
                 }
-                for g in ar.difference(&pr) {
+                for g in ar.difference(&promo_pre_rust) {
                     rec.owned_guids.insert(*g);
                 }
             }
             _ => {
                 let rec = self.inbound_transfers.get_mut(&key).unwrap();
-                rec.tx_alloc_upper_bound = promo_ub;
-                rec.enumeration_incomplete = true;
+                rec.promotion_interval = Some(AllocInterval {
+                    pre_lua: promo_pre_lua,
+                    pre_rust: promo_pre_rust,
+                    upper_bound: promo_ub,
+                    incomplete: true,
+                });
             }
         }
 
@@ -5289,28 +5470,31 @@ impl HybridShardNode {
         }
 
         // P0-02 + P1-03: post-promotion revalidation AFTER ms_playerspawn ran
-        // (including unique transferable physical GUID check)!
-        let post_valid = match self.read_player_vitals(pending_guid) {
+        // (propagating exact ensure_unique_transferable_guids error message!).
+        let post_err = match self.read_player_vitals(pending_guid) {
             Ok(snap) => {
-                snap.userid == userid
-                    && snap.prefab == expected_prefab
-                    && snap.parity_inventory() == expected_inv
-                    && Self::ensure_unique_transferable_guids(&snap, "handle_inbound_commit(post)")
-                        .is_ok()
+                if snap.userid != userid || snap.prefab != expected_prefab {
+                    Some("post-promotion identity/prefab mismatch".to_string())
+                } else if let Err(ue) =
+                    Self::ensure_unique_transferable_guids(&snap, "handle_inbound_commit(post)")
+                {
+                    Some(ue.to_string())
+                } else if snap.parity_inventory() != expected_inv {
+                    Some("post-promotion inventory parity mismatch".to_string())
+                } else {
+                    None
+                }
             }
-            Err(_) => false,
+            Err(e) => Some(format!("post-promotion entity vanished: {e}")),
         };
-        if !post_valid {
+        if let Some(err_msg) = post_err {
             let rec = self.inbound_transfers.get_mut(&key).unwrap();
             rec.state = TransferState::PromotionFailedCleanupPending;
             rec.ack.responder_shard_id = self.shard_id.clone();
             rec.ack.state = TransferState::PromotionFailedCleanupPending;
             rec.ack.owner_live = false;
             rec.ack.reservation_token = None;
-            rec.ack.error = Some(
-                "post-promotion revalidation failed after ms_playerspawn (entity invalidated or mutated)"
-                    .to_string(),
-            );
+            rec.ack.error = Some(err_msg);
             return rec.ack.clone();
         }
 
@@ -5323,12 +5507,10 @@ impl HybridShardNode {
         rec.ack.owner_live = true;
         rec.ack.reservation_token = token;
         rec.ack.error = None;
-        // P1-06: release pre-staging baselines immediately upon terminal Commit!
-        rec.pre_staging_lua_guids.clear();
-        rec.pre_staging_native_guids.clear();
-        rec.pre_all_players_guids.clear();
-        rec.tx_alloc_upper_bound = None;
-        rec.enumeration_incomplete = false;
+        // P1-02: drop 100% of world-sized baseline HashSet heap capacity!
+        rec.staging_interval = None;
+        rec.promotion_interval = None;
+        rec.pre_all_players_guids = HashSet::new();
         rec.prior_ownership = None;
         if let Some(own) = self.ownership.get_mut(userid) {
             if own.generation == generation
@@ -5374,10 +5556,8 @@ impl HybridShardNode {
             roster_delta,
             prior_ownership,
             expected_guid,
-            enum_incomplete,
-            pre_lua,
-            pre_rust,
-            tx_alloc_ub,
+            mut staging_iv,
+            mut promotion_iv,
         ) = {
             let Some(rec) = self.inbound_transfers.get(&key) else {
                 // Install terminal abort tombstone so late Prepare cannot resurrect this key!
@@ -5399,10 +5579,8 @@ impl HybridShardNode {
                         payload_hash: payload_hash.to_string(),
                         generation,
                         owned_guids: BTreeSet::new(),
-                        pre_staging_lua_guids: HashSet::new(),
-                        pre_staging_native_guids: HashSet::new(),
-                        tx_alloc_upper_bound: None,
-                        enumeration_incomplete: false,
+                        staging_interval: None,
+                        promotion_interval: None,
                         prior_ownership: None,
                         roster_delta: None,
                         pre_all_players_guids: HashSet::new(),
@@ -5434,10 +5612,8 @@ impl HybridShardNode {
                 rec.roster_delta.clone(),
                 rec.prior_ownership.clone(),
                 rec.ack.new_guid,
-                rec.enumeration_incomplete,
-                rec.pre_staging_lua_guids.clone(),
-                rec.pre_staging_native_guids.clone(),
-                rec.tx_alloc_upper_bound,
+                rec.staging_interval.clone(),
+                rec.promotion_interval.clone(),
             )
         };
 
@@ -5451,45 +5627,53 @@ impl HybridShardNode {
             return rec.ack.clone();
         }
 
-        // P0-02 + P1-02: if prior staging enumeration was incomplete, reconstruct
-        // owned_guids STRICTLY within [pre_staging ..= tx_alloc_upper_bound] so
-        // later unrelated Player B joins or world spawns are NEVER swept!
-        if enum_incomplete {
-            let Some(ub) = tx_alloc_ub else {
-                let rec = self.inbound_transfers.get_mut(&key).unwrap();
-                rec.state = TransferState::CleanupPending;
-                rec.ack.responder_shard_id = self.shard_id.clone();
-                rec.ack.state = TransferState::CleanupPending;
-                rec.ack.error = Some(
-                    "incomplete enumeration missing bounded tx_alloc_upper_bound".to_string(),
-                );
-                return rec.ack.clone();
-            };
-            match (self.snapshot_ent_guids(), self.snapshot_native_guids()) {
-                (Ok(cur_lua), Ok(cur_rust)) => {
-                    for &g in cur_lua.difference(&pre_lua) {
+        // P0-01: reconstruct ownership independently from each incomplete disjoint
+        // bounded interval (staging_interval AND promotion_interval) so an
+        // unrelated Player B who joined BETWEEN Prepare and Commit is NEVER touched!
+        let has_incomplete = staging_iv.as_ref().is_some_and(|i| i.incomplete)
+            || promotion_iv.as_ref().is_some_and(|i| i.incomplete);
+        if has_incomplete {
+            let (cur_lua, cur_rust) =
+                match (self.snapshot_ent_guids(), self.snapshot_native_guids()) {
+                    (Ok(l), Ok(r)) => (l, r),
+                    (Err(e), _) | (_, Err(e)) => {
+                        let rec = self.inbound_transfers.get_mut(&key).unwrap();
+                        rec.state = TransferState::CleanupPending;
+                        rec.ack.responder_shard_id = self.shard_id.clone();
+                        rec.ack.state = TransferState::CleanupPending;
+                        rec.ack.error = Some(format!("incomplete enumeration retry failed: {e}"));
+                        return rec.ack.clone();
+                    }
+                };
+            for iv_opt in [&mut staging_iv, &mut promotion_iv] {
+                if let Some(iv) = iv_opt.as_mut().filter(|i| i.incomplete) {
+                    let Some(ub) = iv.upper_bound else {
+                        let rec = self.inbound_transfers.get_mut(&key).unwrap();
+                        rec.state = TransferState::CleanupPending;
+                        rec.ack.responder_shard_id = self.shard_id.clone();
+                        rec.ack.state = TransferState::CleanupPending;
+                        rec.ack.error = Some(
+                            "incomplete enumeration missing bounded upper_bound".to_string(),
+                        );
+                        return rec.ack.clone();
+                    };
+                    for &g in cur_lua.difference(&iv.pre_lua) {
                         if g <= ub {
                             owned_guids.insert(g);
                         }
                     }
-                    for &g in cur_rust.difference(&pre_rust) {
+                    for &g in cur_rust.difference(&iv.pre_rust) {
                         if g <= ub {
                             owned_guids.insert(g);
                         }
                     }
-                    if let Some(rec) = self.inbound_transfers.get_mut(&key) {
-                        rec.owned_guids = owned_guids.clone();
-                        rec.enumeration_incomplete = false;
-                    }
+                    iv.incomplete = false;
                 }
-                (Err(e), _) | (_, Err(e)) => {
-                    let rec = self.inbound_transfers.get_mut(&key).unwrap();
-                    rec.state = TransferState::CleanupPending;
-                    rec.ack.responder_shard_id = self.shard_id.clone();
-                    rec.ack.state = TransferState::CleanupPending;
-                    rec.ack.error = Some(format!("incomplete enumeration retry failed: {e}"));
-                    return rec.ack.clone();
-                }
+            }
+            if let Some(rec) = self.inbound_transfers.get_mut(&key) {
+                rec.owned_guids = owned_guids.clone();
+                rec.staging_interval = staging_iv.clone();
+                rec.promotion_interval = promotion_iv.clone();
             }
         }
 
@@ -5523,12 +5707,10 @@ impl HybridShardNode {
         }
         let rec = self.inbound_transfers.get_mut(&key).unwrap();
         rec.owned_guids = owned_guids;
-        // P1-06: release pre-staging baselines immediately upon terminal Abort!
-        rec.pre_staging_lua_guids.clear();
-        rec.pre_staging_native_guids.clear();
-        rec.pre_all_players_guids.clear();
-        rec.tx_alloc_upper_bound = None;
-        rec.enumeration_incomplete = false;
+        // P1-02: drop 100% of world-sized baseline HashSet heap capacity!
+        rec.staging_interval = None;
+        rec.promotion_interval = None;
+        rec.pre_all_players_guids = HashSet::new();
         rec.prior_ownership = None;
         rec.state = TransferState::TerminalAborted;
         rec.ack.responder_shard_id = self.shard_id.clone();

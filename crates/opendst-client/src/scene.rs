@@ -10,6 +10,10 @@ use opendst_vfs::{DstInstallation, VirtualFs};
 
 use crate::camera::DstCamera;
 use crate::catalog::{fallback_ground_textures, load_ground_textures, prefab_spec, tile_visual, SpriteLibrary};
+use crate::hybrid_scene::{
+    apply_hybrid_ambient, build_world_map_from_hybrid_terrain, facing_dir_from_rad,
+    hybrid_uniform_scale, tint_with_add_colour, HybridAnimMeta, HybridSceneStats,
+};
 use crate::interp::InterpolatedFrame;
 use crate::lighting::{LightingState, PackedLights};
 use crate::minimap::{AnimFrameClock, AnimPlaybackMode};
@@ -49,6 +53,12 @@ struct SceneEntity {
     light: Option<(f32, [f32; 3], f32)>,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveHybridEntry {
+    meta: HybridAnimMeta,
+    facing_rad: f32,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SceneBuildStats {
     pub boss_skeletons_rendered: u32,
@@ -84,6 +94,10 @@ pub struct WorldScene {
     paperdoll_swaps_active: u32,
     last_build_stats: SceneBuildStats,
     lighting_override: Option<(LightingState, Vec<PointLightGpu>)>,
+    hybrid_mode: bool,
+    hybrid_entries: HashMap<usize, ActiveHybridEntry>,
+    hybrid_stats: HybridSceneStats,
+    active_season: Arc<str>,
 }
 
 impl WorldScene {
@@ -237,6 +251,10 @@ impl WorldScene {
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
             lighting_override: None,
+            hybrid_mode: false,
+            hybrid_entries: HashMap::new(),
+            hybrid_stats: HybridSceneStats::default(),
+            active_season: Arc::from("autumn"),
         }
     }
 
@@ -308,6 +326,10 @@ impl WorldScene {
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
             lighting_override: None,
+            hybrid_mode: false,
+            hybrid_entries: HashMap::new(),
+            hybrid_stats: HybridSceneStats::default(),
+            active_season: Arc::from("autumn"),
         }
     }
 
@@ -388,6 +410,10 @@ impl WorldScene {
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
             lighting_override: None,
+            hybrid_mode: false,
+            hybrid_entries: HashMap::new(),
+            hybrid_stats: HybridSceneStats::default(),
+            active_season: Arc::from("autumn"),
         }
     }
 
@@ -472,6 +498,10 @@ impl WorldScene {
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
             lighting_override: None,
+            hybrid_mode: false,
+            hybrid_entries: HashMap::new(),
+            hybrid_stats: HybridSceneStats::default(),
+            active_season: Arc::from("autumn"),
         };
         (scene, server_map, (sx, sz))
     }
@@ -553,6 +583,10 @@ impl WorldScene {
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
             lighting_override: None,
+            hybrid_mode: false,
+            hybrid_entries: HashMap::new(),
+            hybrid_stats: HybridSceneStats::default(),
+            active_season: Arc::from("autumn"),
         }
     }
 
@@ -623,6 +657,10 @@ impl WorldScene {
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
             lighting_override: None,
+            hybrid_mode: false,
+            hybrid_entries: HashMap::new(),
+            hybrid_stats: HybridSceneStats::default(),
+            active_season: Arc::from("autumn"),
         }
     }
 
@@ -726,6 +764,167 @@ impl WorldScene {
         }
         self.total_raw_entities = self.entities.len();
         self.lighting_override = Some((light_state, packed_lights.gpu_lights));
+    }
+
+    /// Constructs a live hybrid [`WorldScene`] directly from `OfficialSimHost`'s
+    /// `worldgen_main.lua`-generated `ServerMap` tile grid (zero fake demo terrain).
+    pub fn from_hybrid_terrain(
+        vfs: Arc<VirtualFs>,
+        width: u32,
+        height: u32,
+        tile_scale: f32,
+        tiles: Vec<u16>,
+        spawn_xz: [f32; 2],
+        world_label: String,
+    ) -> Self {
+        let map = build_world_map_from_hybrid_terrain(width, height, tile_scale, tiles, world_label.clone());
+        let terrain_vertices = build_blended_terrain_mesh(&map).into_combined_vertices();
+        let ground_textures = load_ground_textures(&vfs);
+        let world_span = (map.width.max(map.height) as f32) * map.tile_scale;
+        let fx = if spawn_xz[0].is_finite() { spawn_xz[0] } else { 0.0 };
+        let fz = if spawn_xz[1].is_finite() { spawn_xz[1] } else { 0.0 };
+        let sprites = SpriteLibrary::new(vfs.clone());
+        let skeleton_cache = Some(SkeletonCache::new(vfs));
+        Self {
+            world_label,
+            world_span,
+            default_focus: (fx, fz),
+            terrain_vertices,
+            ground_textures,
+            entities: Vec::new(),
+            spatial: SpatialGrid2D::new(8.0),
+            sprites,
+            total_raw_entities: 0,
+            query_buf: Vec::with_capacity(2048),
+            procedural_sprites: false,
+            cave_mood: false,
+            player_light_override: None,
+            active_character_id: 0,
+            active_wolfgang_form: 0,
+            entity_anim_clocks: HashMap::new(),
+            anim_clips_played: BTreeSet::new(),
+            last_anim_time_sec: None,
+            skeleton_cache,
+            skeleton_evaluator: SkeletonEvaluator::new(),
+            use_skeletons: true,
+            player_equipment: (0, 0, 0),
+            skeleton_layers_rendered: 0,
+            paperdoll_swaps_active: 0,
+            last_build_stats: SceneBuildStats::default(),
+            lighting_override: None,
+            hybrid_mode: true,
+            hybrid_entries: HashMap::new(),
+            hybrid_stats: HybridSceneStats::default(),
+            active_season: Arc::from("autumn"),
+        }
+    }
+
+    /// Populates the live hybrid scene from an interpolated 240Hz frame and its side-channel
+    /// [`HybridAnimMeta`] entries, preserving official Lua ambient light and season state.
+    pub fn apply_hybrid_interpolated_frame(
+        &mut self,
+        frame: &InterpolatedFrame,
+        light_state: LightingState,
+        packed_lights: PackedLights,
+    ) {
+        self.entities.clear();
+        self.hybrid_entries.clear();
+        self.spatial = SpatialGrid2D::new(8.0);
+        self.hybrid_mode = true;
+        self.use_skeletons = true;
+        self.active_season = Arc::clone(&frame.season);
+
+        let effective_light =
+            apply_hybrid_ambient(light_state, frame.ambient_light, &frame.season);
+        let active_lights = packed_lights.active_count.min(16) as u32;
+
+        // O(N) merge scan: both `frame.entities` and `frame.hybrid_meta` are sorted by entity_id.
+        let mut meta_idx = 0usize;
+        for ent in &frame.entities {
+            while meta_idx < frame.hybrid_meta.len()
+                && frame.hybrid_meta[meta_idx].entity_id < ent.entity_id
+            {
+                meta_idx += 1;
+            }
+            let meta = frame
+                .hybrid_meta
+                .get(meta_idx)
+                .filter(|m| m.entity_id == ent.entity_id);
+
+            let static_key = meta
+                .and_then(|m| {
+                    prefab_spec(&m.prefab)
+                        .map(|s| s.key)
+                        .or_else(|| entity_skeleton_spec(&m.prefab).map(|s| s.key))
+                })
+                .or_else(|| {
+                    let raw = prefab_name(ent.prefab_id)?;
+                    if ent.prefab_id == 1 {
+                        let ck = character_prefab_key(self.active_character_id);
+                        prefab_spec(ck).map(|s| s.key).or_else(|| prefab_spec("wilson").map(|s| s.key))
+                    } else {
+                        prefab_spec(raw)
+                            .map(|s| s.key)
+                            .or_else(|| entity_skeleton_spec(raw).map(|s| s.key))
+                    }
+                });
+
+            let Some(prefab_key) = static_key.or_else(|| meta.map(|_| "unknown")) else {
+                continue;
+            };
+            let idx = self.entities.len();
+            let x = if ent.pos[0].is_finite() { ent.pos[0] } else { 0.0 };
+            let z = if ent.pos[2].is_finite() { ent.pos[2] } else { 0.0 };
+            let facing = if ent.facing_rad.cos() < 0.0 { 1u8 } else { 0u8 };
+            let scale_mul = if let Some(m) = meta {
+                hybrid_uniform_scale(ent.scale, m.scale_xyz)
+            } else if ent.scale.is_finite() && ent.scale > 0.0 {
+                ent.scale
+            } else {
+                1.0
+            };
+            let anim_clip_state = if let Some(m) = meta {
+                if m.anim.contains("run") || m.anim.contains("walk") {
+                    "run"
+                } else {
+                    "idle"
+                }
+            } else if ent.anim_speed > 0.25 && matches!(ent.prefab_id, 1 | 46 | 47 | 125) {
+                "run"
+            } else {
+                "idle"
+            };
+            self.spatial.insert(idx as u32, x, z, 1u64);
+            self.entities.push(SceneEntity {
+                entity_id: ent.entity_id as u32,
+                prefab_key,
+                anim_clip_state,
+                x,
+                z,
+                phase_offset: (ent.entity_id.wrapping_mul(2654435761) % 1000) as f32 * 0.005,
+                facing,
+                scale_mul,
+                tint: ent.tint,
+                light: None,
+            });
+            if let Some(m) = meta {
+                self.hybrid_entries.insert(
+                    idx,
+                    ActiveHybridEntry {
+                        meta: m.clone(),
+                        facing_rad: ent.facing_rad,
+                    },
+                );
+            }
+        }
+        self.total_raw_entities = self.entities.len();
+        self.hybrid_stats.total_frame_entities = self.entities.len() as u32;
+        self.hybrid_stats.dynamic_lights_active = active_lights;
+        self.lighting_override = Some((effective_light, packed_lights.gpu_lights));
+    }
+
+    pub fn hybrid_stats(&self) -> HybridSceneStats {
+        self.hybrid_stats
     }
 
     pub fn set_active_character(&mut self, character_id: u8, wolfgang_form: u8) {
@@ -1231,10 +1430,27 @@ impl WorldScene {
             let mut candidates: Vec<(f32, usize)> = Vec::new();
             for &(_, idx) in &visible {
                 let ent = &self.entities[idx];
+                let dx = ent.x - camera.target_x;
+                let dz = ent.z - camera.target_z;
+                let dist_sq = dx * dx + dz * dz;
+                if self.hybrid_mode && self.hybrid_entries.contains_key(&idx) {
+                    let lod_limit_sq = entity_skeleton_spec(ent.prefab_key)
+                        .map(|spec| match spec.category {
+                            SkeletonCategory::Character | SkeletonCategory::Boss => {
+                                SKELETON_LOD_DIST_SQ_HERO
+                            }
+                            SkeletonCategory::Mob | SkeletonCategory::Boat => {
+                                SKELETON_LOD_DIST_SQ_MOB
+                            }
+                            SkeletonCategory::Structure => SKELETON_LOD_DIST_SQ_STRUCTURE,
+                        })
+                        .unwrap_or(SKELETON_LOD_DIST_SQ_MOB);
+                    if dist_sq <= lod_limit_sq {
+                        candidates.push((dist_sq, idx));
+                    }
+                    continue;
+                }
                 if let Some(spec) = entity_skeleton_spec(ent.prefab_key) {
-                    let dx = ent.x - camera.target_x;
-                    let dz = ent.z - camera.target_z;
-                    let dist_sq = dx * dx + dz * dz;
                     let lod_limit_sq = match spec.category {
                         SkeletonCategory::Character | SkeletonCategory::Boss => {
                             SKELETON_LOD_DIST_SQ_HERO
@@ -1263,8 +1479,89 @@ impl WorldScene {
         self.skeleton_layers_rendered = 0;
         self.paperdoll_swaps_active = 0;
         self.last_build_stats = SceneBuildStats::default();
+        self.hybrid_stats.skeleton_rendered_entities = 0;
+        self.hybrid_stats.sprite_fallback_entities = 0;
+        self.hybrid_stats.override_swaps_applied = 0;
         for &(_, idx) in &visible {
             let ent = self.entities[idx].clone();
+            if self.hybrid_mode && self.use_skeletons && skeleton_allowed.contains(&idx) {
+                if let Some(entry) = self.hybrid_entries.get(&idx) {
+                    let within_budget = skeleton_entities_emitted < MAX_SKELETON_ENTITIES_PER_FRAME
+                        && skeleton_quads_emitted < MAX_SKELETON_QUAD_BUDGET;
+                    if within_budget {
+                        let facing = facing_dir_from_rad(entry.facing_rad);
+                        let tint = tint_with_add_colour(ent.tint, entry.meta.add_colour);
+                        let live_res = self.skeleton_cache.as_mut().and_then(|cache| {
+                            cache.eval_live_anim(
+                                &self.skeleton_evaluator,
+                                &entry.meta.prefab,
+                                &entry.meta.bank,
+                                &entry.meta.build,
+                                entry.meta.skin_build.as_deref(),
+                                &entry.meta.anim,
+                                entry.meta.anim_time_sec,
+                                entry.meta.looping,
+                                facing,
+                                &entry.meta.override_symbols,
+                                &entry.meta.hidden_symbols,
+                                &entry.meta.hidden_layers,
+                                tint,
+                            )
+                        });
+                        if let Some((evaluated, swaps)) = live_res {
+                            let layer_count = evaluated.layers.len();
+                            if layer_count > 0
+                                && skeleton_quads_emitted.saturating_add(layer_count)
+                                    <= MAX_SKELETON_QUAD_BUDGET
+                            {
+                                let scale = ANIM_PIXEL_TO_WU * ent.scale_mul;
+                                rendered_count += 1;
+                                skeleton_entities_emitted += 1;
+                                skeleton_quads_emitted =
+                                    skeleton_quads_emitted.saturating_add(layer_count);
+                                self.skeleton_layers_rendered = self
+                                    .skeleton_layers_rendered
+                                    .saturating_add(layer_count as u32);
+                                self.last_build_stats.skeleton_layers_rendered =
+                                    self.skeleton_layers_rendered;
+                                self.hybrid_stats.skeleton_rendered_entities = self
+                                    .hybrid_stats
+                                    .skeleton_rendered_entities
+                                    .saturating_add(1);
+                                self.hybrid_stats.override_swaps_applied = self
+                                    .hybrid_stats
+                                    .override_swaps_applied
+                                    .saturating_add(swaps);
+                                self.paperdoll_swaps_active =
+                                    self.paperdoll_swaps_active.max(swaps);
+                                self.anim_clips_played
+                                    .insert(entry.meta.anim.to_string());
+                                emit_directional_shadow(
+                                    &mut shadow_vertices,
+                                    ent.x,
+                                    ent.z,
+                                    (evaluated.bounds.width() * scale * 0.45).clamp(0.45, 2.2),
+                                    (evaluated.bounds.height() * scale).clamp(0.6, 5.5),
+                                    proj_x,
+                                    proj_z,
+                                    shadow_alpha,
+                                );
+                                emit_sprite_vertices(
+                                    Vec3::new(ent.x, 0.0, ent.z),
+                                    cam_right,
+                                    Vec3::Y,
+                                    scale,
+                                    [1.0, 1.0, 1.0, 1.0],
+                                    &evaluated.layers,
+                                    &mut sprite_vertices,
+                                    &mut sprite_batches,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if self.use_skeletons && self.skeleton_cache.is_some() && skeleton_allowed.contains(&idx)
             {
                 let char_key_id = character_id_by_key(ent.prefab_key);
@@ -1420,6 +1717,12 @@ impl WorldScene {
 
             let scale = ANIM_PIXEL_TO_WU * cached.spec.scale * ent.scale_mul;
             rendered_count += 1;
+            if self.hybrid_mode {
+                self.hybrid_stats.sprite_fallback_entities = self
+                    .hybrid_stats
+                    .sprite_fallback_entities
+                    .saturating_add(1);
+            }
 
             // Emit directional soft ground shadow (12-segment radial fan sheared along sun dir)
             if ent.prefab_key != "campfire_fire" && ent.prefab_key != "fireflies" {
@@ -1475,6 +1778,10 @@ impl WorldScene {
             }
         }
 
+        if let Some(ref cache) = self.skeleton_cache {
+            self.hybrid_stats.unique_builds_loaded = cache.build_count() as u32;
+            self.hybrid_stats.unique_banks_loaded = cache.bank_count() as u32;
+        }
         let vp = camera.view_proj(aspect);
         let veil_u32 = (darkness_veil.clamp(0.0, 1.0) * 1000.0).round() as u32;
         let halo_u32 = (fire_halo_strength.clamp(0.0, 1.0) * 1000.0).round() as u32;

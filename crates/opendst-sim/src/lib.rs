@@ -5,6 +5,7 @@ pub mod digest;
 pub mod data;
 pub mod ai;
 pub mod bosses;
+pub mod bosses_ext;
 pub mod caves;
 pub mod characters;
 pub mod climate;

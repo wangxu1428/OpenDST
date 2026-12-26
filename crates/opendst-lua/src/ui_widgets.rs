@@ -79,26 +79,31 @@ impl VAnchor {
     }
 }
 
-/// Scale modes matching DST `SCALEMODE_*` constants.
+/// Scale modes matching official DST `scripts/constants.lua` `SCALEMODE_*` constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(i32)]
 pub enum ScaleMode {
+    /// `SCALEMODE_NONE = 0`
     #[default]
-    Fixed = 0,
-    Proportional = 1,
-    FillScreen = 2,
+    None = 0,
+    /// `SCALEMODE_FILLSCREEN = 1`
+    FillScreen = 1,
+    /// `SCALEMODE_PROPORTIONAL = 2`
+    Proportional = 2,
+    /// `SCALEMODE_FIXEDPROPORTIONAL = 3`
     FixedProportional = 3,
+    /// `SCALEMODE_FIXEDSCREEN_NONDYNAMIC = 4`
     FixedScreen = 4,
 }
 
 impl ScaleMode {
     pub fn from_i32(v: i32) -> Self {
         match v {
-            1 => Self::Proportional,
-            2 => Self::FillScreen,
+            1 => Self::FillScreen,
+            2 => Self::Proportional,
             3 => Self::FixedProportional,
             4 => Self::FixedScreen,
-            _ => Self::Fixed,
+            _ => Self::None,
         }
     }
 
@@ -111,7 +116,8 @@ impl ScaleMode {
         let sx = vp_w / DST_UI_WIDTH;
         let sy = vp_h / DST_UI_HEIGHT;
         match self {
-            Self::Fixed | Self::FixedScreen => [1.0, 1.0],
+            Self::None => [1.0, 1.0],
+            Self::FillScreen => [sx, sy],
             Self::Proportional => {
                 let mut u = sx.min(sy);
                 if let Some(cap) = max_prop_upscale.filter(|v| v.is_finite() && *v > 0.0) {
@@ -119,8 +125,7 @@ impl ScaleMode {
                 }
                 [u, u]
             }
-            Self::FillScreen => [sx, sy],
-            Self::FixedProportional => {
+            Self::FixedProportional | Self::FixedScreen => {
                 let u = sx.min(sy);
                 [u, u]
             }
@@ -167,12 +172,18 @@ impl ScissorRect {
 
     /// Returns `true` when the clipped area is zero or non-finite.
     pub fn is_empty(self) -> bool {
+        let x1 = self.x + self.w;
+        let y1 = self.y + self.h;
         !(self.x.is_finite()
             && self.y.is_finite()
             && self.w.is_finite()
             && self.h.is_finite()
+            && x1.is_finite()
+            && y1.is_finite()
             && self.w > 0.0
-            && self.h > 0.0)
+            && self.h > 0.0
+            && x1 > self.x
+            && y1 > self.y)
     }
 
     /// Intersects `self` with `other`; disjoint rectangles produce an empty rect (`w == 0`).
@@ -211,15 +222,23 @@ pub struct UiTransformNode {
     pub position: [f32; 3],
     pub scale: [f32; 3],
     pub rotation_deg: f32,
-    /// `0 = Middle, 1 = Left, 2 = Right`.
+    /// `0 = Middle, 1 = Left, 2 = Right` (matching `scripts/constants.lua`).
     pub h_anchor: i32,
-    /// `0 = Middle, 1 = Top, 2 = Bottom`.
+    /// `0 = Middle, 1 = Top, 2 = Bottom` (matching `scripts/constants.lua`).
     pub v_anchor: i32,
-    /// `0 = Fixed, 1 = Proportional, 2 = FillScreen, 3 = FixedProportional, 4 = FixedScreen`.
+    #[serde(default)]
+    pub has_h_anchor: bool,
+    #[serde(default)]
+    pub has_v_anchor: bool,
+    /// `0 = None, 1 = FillScreen, 2 = Proportional, 3 = FixedProportional, 4 = FixedScreen`.
     pub scale_mode: i32,
     pub max_prop_upscale: Option<f32>,
     pub visible: bool,
+    /// Viewport-logical scissor `[x, y, w, h]` (top-left origin, `+Y` down).
     pub scissor: Option<ScissorRect>,
+    /// Widget-local scissor `[x, y, w, h]` from `UITransform:SetScissor` (DST Y-up).
+    #[serde(default)]
+    pub local_scissor: Option<ScissorRect>,
     pub z_index: i32,
     pub parent: Option<u32>,
     pub children: Vec<u32>,
@@ -233,10 +252,13 @@ impl Default for UiTransformNode {
             rotation_deg: 0.0,
             h_anchor: HAnchor::Middle.as_i32(),
             v_anchor: VAnchor::Middle.as_i32(),
-            scale_mode: ScaleMode::Fixed.as_i32(),
+            has_h_anchor: false,
+            has_v_anchor: false,
+            scale_mode: ScaleMode::None.as_i32(),
             max_prop_upscale: None,
             visible: true,
             scissor: None,
+            local_scissor: None,
             z_index: 0,
             parent: None,
             children: Vec::new(),
@@ -251,9 +273,13 @@ pub struct ImageWidgetNode {
     pub texture: String,
     pub tint: [f32; 4],
     pub size: [f32; 2],
+    #[serde(default)]
+    pub explicit_size: bool,
     pub uv_scale: [f32; 2],
     pub clickable: bool,
+    /// Matches Klei `ANCHOR_MIDDLE = 0, ANCHOR_LEFT = 1, ANCHOR_RIGHT = 2`.
     pub h_align: i32,
+    /// Matches Klei `ANCHOR_MIDDLE = 0, ANCHOR_TOP = 1, ANCHOR_BOTTOM = 2`.
     pub v_align: i32,
     pub effect: String,
     pub blend_mode: i32,
@@ -266,6 +292,7 @@ impl Default for ImageWidgetNode {
             texture: String::new(),
             tint: DEFAULT_WHITE,
             size: [0.0, 0.0],
+            explicit_size: false,
             uv_scale: [1.0, 1.0],
             clickable: false,
             h_align: HAnchor::Middle.as_i32(),
@@ -706,17 +733,20 @@ pub enum UiDrawCmd {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ResolvedNode {
-    guid: u32,
-    pos_px: [f32; 2],
-    world_z: f32,
-    world_scale: [f32; 3],
-    world_rot_deg: f32,
-    tint: [f32; 4],
-    scissor_logical: Option<ScissorRect>,
-    z_order: i32,
-    dfs_order: usize,
+pub struct ResolvedNode {
+    pub guid: u32,
+    pub pos_px: [f32; 2],
+    pub world_z: f32,
+    pub world_scale: [f32; 3],
+    pub world_rot_deg: f32,
+    pub tint: [f32; 4],
+    pub scissor_px: Option<ScissorRect>,
+    pub z_order: i32,
+    pub dfs_order: usize,
 }
+
+const MAX_ATLAS_XML_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ATLAS_TEX_DIM: u32 = 16_384;
 
 /// Per-world retained UI widget scene graph.
 #[derive(Debug, Clone)]
@@ -729,6 +759,7 @@ pub struct UiWidgetGraph {
     pub focused_text_edit: Option<u32>,
     pub mouse_pos: [f32; 2],
     pub viewport: [f32; 2],
+    atlas_dims_cache: HashMap<String, Option<HashMap<String, [f32; 2]>>>,
 }
 
 impl Default for UiWidgetGraph {
@@ -749,7 +780,31 @@ impl UiWidgetGraph {
             focused_text_edit: None,
             mouse_pos: [0.0, 0.0],
             viewport: [DST_UI_WIDTH, DST_UI_HEIGHT],
+            atlas_dims_cache: HashMap::new(),
         }
+    }
+
+    /// Resolves and caches intrinsic element pixel dimensions from a DST atlas XML + KTEX header.
+    pub fn resolve_atlas_element_size(
+        &mut self,
+        provider: &dyn crate::ScriptProvider,
+        atlas: &str,
+        texture: &str,
+    ) -> Option<[f32; 2]> {
+        let norm_atlas = atlas.trim().replace('\\', "/").to_ascii_lowercase();
+        let norm_tex = texture.trim().replace('\\', "/").to_ascii_lowercase();
+        if norm_atlas.is_empty() || norm_tex.is_empty() {
+            return None;
+        }
+        if !self.atlas_dims_cache.contains_key(&norm_atlas) {
+            let parsed = parse_atlas_dims_from_provider(provider, &norm_atlas);
+            self.atlas_dims_cache.insert(norm_atlas.clone(), parsed);
+        }
+        self.atlas_dims_cache
+            .get(&norm_atlas)
+            .and_then(|opt| opt.as_ref())
+            .and_then(|m| m.get(&norm_tex))
+            .copied()
     }
 
     /// Creates an empty per-world UI widget scene graph preloaded with DST default font aliases.
@@ -812,9 +867,11 @@ impl UiWidgetGraph {
         guid
     }
 
-    /// Inserts or replaces a node with an explicit GUID (e.g. synced from `EntityStore`).
+    /// Inserts or replaces a node with an explicit GUID (e.g. synced from `EntityStore`),
+    /// strictly reconciling bidirectional parent/child edges to avoid stale or cyclic links.
     pub fn insert_node(&mut self, mut record: UiNodeRecord) {
         let guid = record.guid;
+        let replacement_children = std::mem::take(&mut record.transform.children);
         if let Some(prev) = self.nodes.remove(&guid) {
             if let Some(old_p) = prev.transform.parent {
                 if let Some(p) = self.nodes.get_mut(&old_p) {
@@ -823,11 +880,14 @@ impl UiWidgetGraph {
             } else {
                 self.roots.retain(|&r| r != guid);
             }
-            // Preserve existing children unless replacement explicitly supplies children.
-            if record.transform.children.is_empty() {
-                record.transform.children = prev.transform.children;
+            for old_child in prev.transform.children {
+                if let Some(cn) = self.nodes.get_mut(&old_child) {
+                    cn.transform.parent = None;
+                    if !self.roots.contains(&old_child) {
+                        self.roots.push(old_child);
+                    }
+                }
             }
-            record.transform.parent = None;
         }
         if let Some(p) = record.transform.parent {
             if !self.nodes.contains_key(&p) || p == guid {
@@ -845,6 +905,44 @@ impl UiWidgetGraph {
         } else if !self.roots.contains(&guid) {
             self.roots.push(guid);
         }
+        // Attach any valid, non-cyclic children explicitly supplied by `record`.
+        for child_id in replacement_children {
+            if child_id != guid && self.nodes.contains_key(&child_id) {
+                self.reparent(child_id, Some(guid));
+            }
+        }
+    }
+
+    /// Resolves a single node's composed screen-space transform using the exact same
+    /// ancestor composition as `build_draw_list` and `hit_test` (with cycle safety and
+    /// no fixed depth cap).
+    pub fn resolve_node_world_transform(
+        &self,
+        guid: u32,
+        vp_w: f32,
+        vp_h: f32,
+    ) -> Option<ResolvedNode> {
+        if !(vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0) {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = Some(guid);
+        while let Some(id) = cur {
+            if !seen.insert(id) {
+                return None;
+            }
+            let node = self.nodes.get(&id)?;
+            chain.push(id);
+            cur = node.transform.parent;
+        }
+        let mut parent_state: Option<ResolvedNode> = None;
+        for id in chain.into_iter().rev() {
+            let node = self.nodes.get(&id)?;
+            let resolved = resolve_node_transform(node, parent_state, vp_w, vp_h, 0)?;
+            parent_state = Some(resolved);
+        }
+        parent_state
     }
 
     /// Ensures a node record exists for `guid`, creating a default root node if absent.
@@ -1050,11 +1148,14 @@ impl UiWidgetGraph {
                 continue;
             }
 
-            let resolved = resolve_node_transform(node, parent_state, vp_w, vp_h, dfs_order);
+            let Some(resolved) = resolve_node_transform(node, parent_state, vp_w, vp_h, dfs_order)
+            else {
+                continue;
+            };
             dfs_order += 1;
 
             // Prune descendants when inherited scissor has collapsed to zero area.
-            let scissor_culled = resolved.scissor_logical.is_some_and(ScissorRect::is_empty);
+            let scissor_culled = resolved.scissor_px.is_some_and(ScissorRect::is_empty);
             if scissor_culled {
                 continue;
             }
@@ -1092,7 +1193,7 @@ impl UiWidgetGraph {
             let Some(node) = self.nodes.get(&r.guid) else {
                 continue;
             };
-            let screen_scissor = r.scissor_logical.map(|s| s.to_screen(vp_w, vp_h));
+            let screen_scissor = r.scissor_px.map(ScissorRect::to_array);
 
             if let Some(ref img) = node.image {
                 let size = [
@@ -1103,27 +1204,33 @@ impl UiWidgetGraph {
                     finite_or(img.uv_scale[0], 1.0) * if r.world_scale[0] < 0.0 { -1.0 } else { 1.0 },
                     finite_or(img.uv_scale[1], 1.0) * if r.world_scale[1] < 0.0 { -1.0 } else { 1.0 },
                 ];
-                commands.push(UiDrawCmd::ImageQuad {
-                    guid: node.guid,
-                    position: r.pos_px,
-                    size,
-                    rotation_deg: r.world_rot_deg,
-                    atlas: img.atlas.clone(),
-                    texture: img.texture.clone(),
-                    uv_scale,
-                    tint: mul_color(r.tint, img.tint),
-                    h_align: img.h_align,
-                    v_align: img.v_align,
-                    effect: img.effect.clone(),
-                    blend_mode: img.blend_mode,
-                    scissor: screen_scissor,
-                    z_order: r.z_order,
-                    world_z: r.world_z,
-                });
+                if size[0].is_finite() && size[1].is_finite() && uv_scale[0].is_finite() && uv_scale[1].is_finite() {
+                    commands.push(UiDrawCmd::ImageQuad {
+                        guid: node.guid,
+                        position: r.pos_px,
+                        size,
+                        rotation_deg: r.world_rot_deg,
+                        atlas: img.atlas.clone(),
+                        texture: img.texture.clone(),
+                        uv_scale,
+                        tint: mul_color(r.tint, img.tint),
+                        h_align: img.h_align,
+                        v_align: img.v_align,
+                        effect: img.effect.clone(),
+                        blend_mode: img.blend_mode,
+                        scissor: screen_scissor,
+                        z_order: r.z_order,
+                        world_z: r.world_z,
+                    });
+                }
             }
 
             if let Some(ref anim) = node.ui_anim {
-                let anim_scissor = match (r.scissor_logical, anim.scissor.map(ScissorRect::from_array)) {
+                let anim_sc_px = anim
+                    .scissor
+                    .map(|arr| ScissorRect::from_array(arr).to_screen(vp_w, vp_h))
+                    .map(ScissorRect::from_array);
+                let anim_scissor = match (r.scissor_px, anim_sc_px) {
                     (Some(a), Some(b)) => Some(a.intersect(b)),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
@@ -1134,22 +1241,24 @@ impl UiWidgetGraph {
                         finite_or(anim.size[0], 0.0).max(0.0) * r.world_scale[0].abs(),
                         finite_or(anim.size[1], 0.0).max(0.0) * r.world_scale[1].abs(),
                     ];
-                    commands.push(UiDrawCmd::UiAnimQuad {
-                        guid: node.guid,
-                        position: r.pos_px,
-                        size,
-                        rotation_deg: r.world_rot_deg,
-                        bank: anim.bank.clone(),
-                        build: anim.build.clone(),
-                        anim: anim.anim.clone(),
-                        time_sec: finite_or(anim.time_sec, 0.0).max(0.0),
-                        looping: anim.looping,
-                        mult_colour: mul_color(r.tint, anim.mult_colour),
-                        override_symbols: anim.override_symbols.clone(),
-                        scissor: anim_scissor.map(|s| s.to_screen(vp_w, vp_h)),
-                        z_order: r.z_order,
-                        world_z: r.world_z,
-                    });
+                    if size[0].is_finite() && size[1].is_finite() {
+                        commands.push(UiDrawCmd::UiAnimQuad {
+                            guid: node.guid,
+                            position: r.pos_px,
+                            size,
+                            rotation_deg: r.world_rot_deg,
+                            bank: anim.bank.clone(),
+                            build: anim.build.clone(),
+                            anim: anim.anim.clone(),
+                            time_sec: finite_or(anim.time_sec, 0.0).max(0.0),
+                            looping: anim.looping,
+                            mult_colour: mul_color(r.tint, anim.mult_colour),
+                            override_symbols: anim.override_symbols.clone(),
+                            scissor: anim_scissor.map(ScissorRect::to_array),
+                            z_order: r.z_order,
+                            world_z: r.world_z,
+                        });
+                    }
                 }
             }
 
@@ -1223,21 +1332,26 @@ impl UiWidgetGraph {
                 continue;
             }
             let effective_scissor = if let Some(ref anim) = node.ui_anim {
-                match (r.scissor_logical, anim.scissor.map(ScissorRect::from_array)) {
+                let anim_sc_px = anim
+                    .scissor
+                    .map(|arr| ScissorRect::from_array(arr).to_screen(vp_w, vp_h))
+                    .map(ScissorRect::from_array);
+                match (r.scissor_px, anim_sc_px) {
                     (Some(a), Some(b)) => Some(a.intersect(b)),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 }
             } else {
-                r.scissor_logical
+                r.scissor_px
             };
             if let Some(sc) = effective_scissor {
                 if sc.is_empty() {
                     continue;
                 }
-                let [sx, sy, sw, sh] = sc.to_screen(vp_w, vp_h);
-                if px < sx || px > sx + sw || py < sy || py > sy + sh {
+                let [sx, sy, sw, sh] = sc.to_array();
+                // Half-open [sx, sx+sw) x [sy, sy+sh) hit bounds.
+                if px < sx || px >= sx + sw || py < sy || py >= sy + sh {
                     continue;
                 }
             }
@@ -1245,7 +1359,7 @@ impl UiWidgetGraph {
             let (raw_size, h_align, v_align) = hit_bounds(node);
             let w = raw_size[0] * r.world_scale[0].abs();
             let h = raw_size[1] * r.world_scale[1].abs();
-            if !(w > 0.0 && h > 0.0) {
+            if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
                 continue;
             }
 
@@ -1256,6 +1370,9 @@ impl UiWidgetGraph {
             let (sin_r, cos_r) = rad.sin_cos();
             let local_x = dx * cos_r - dy * sin_r;
             let local_y = dx * sin_r + dy * cos_r;
+            if !(local_x.is_finite() && local_y.is_finite()) {
+                continue;
+            }
 
             let (x_min, x_max) = match HAnchor::from_i32(h_align) {
                 HAnchor::Middle => (-w * 0.5, w * 0.5),
@@ -1268,7 +1385,7 @@ impl UiWidgetGraph {
                 VAnchor::Bottom => (-h, 0.0),
             };
 
-            if local_x >= x_min && local_x <= x_max && local_y >= y_min && local_y <= y_max {
+            if local_x >= x_min && local_x < x_max && local_y >= y_min && local_y < y_max {
                 return Some(node.guid);
             }
         }
@@ -1324,13 +1441,52 @@ impl UiWidgetGraph {
     }
 }
 
+fn transform_local_scissor_to_px(
+    ls: ScissorRect,
+    pos_px: [f32; 2],
+    world_scale: [f32; 3],
+    world_rot_deg: f32,
+) -> ScissorRect {
+    if ls.is_empty() {
+        return ScissorRect::new(0.0, 0.0, 0.0, 0.0);
+    }
+    let rad = world_rot_deg.to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    let corners = [
+        [ls.x, ls.y],
+        [ls.x + ls.w, ls.y],
+        [ls.x, ls.y + ls.h],
+        [ls.x + ls.w, ls.y + ls.h],
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for [cx, cy] in corners {
+        let sx = cx * world_scale[0];
+        let sy = cy * world_scale[1];
+        let rx = sx * cos_r - sy * sin_r;
+        let ry = sx * sin_r + sy * cos_r;
+        let px = pos_px[0] + rx;
+        let py = pos_px[1] - ry;
+        if !(px.is_finite() && py.is_finite()) {
+            return ScissorRect::new(0.0, 0.0, 0.0, 0.0);
+        }
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    ScissorRect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
 fn resolve_node_transform(
     node: &UiNodeRecord,
     parent: Option<ResolvedNode>,
     vp_w: f32,
     vp_h: f32,
     dfs_order: usize,
-) -> ResolvedNode {
+) -> Option<ResolvedNode> {
     let px = finite_or(node.transform.position[0], 0.0);
     let py = finite_or(node.transform.position[1], 0.0);
     let pz = finite_or(node.transform.position[2], 0.0);
@@ -1340,45 +1496,53 @@ fn resolve_node_transform(
     let lrot = finite_or(node.transform.rotation_deg, 0.0);
     let mode = ScaleMode::from_i32(node.transform.scale_mode);
 
-    let own_scissor = node.transform.scissor;
-    let scissor_logical = match (parent.and_then(|p| p.scissor_logical), own_scissor) {
-        (Some(a), Some(b)) => Some(a.intersect(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-
-    if let Some(p) = parent {
+    let (pos_px, world_z, world_scale, world_rot_deg, tint, z_order) = if let Some(p) = parent {
         // Children inherit parent's world scale; only apply an extra scale_mode factor if explicit.
-        let mode_factor = if mode == ScaleMode::Fixed {
+        let mode_factor = if mode == ScaleMode::None {
             [1.0, 1.0]
         } else {
             mode.resolve_factor(vp_w, vp_h, node.transform.max_prop_upscale)
         };
-        let lx = px * p.world_scale[0] * mode_factor[0];
-        let ly = py * p.world_scale[1] * mode_factor[1];
+        let eff_sx = p.world_scale[0] * mode_factor[0];
+        let eff_sy = p.world_scale[1] * mode_factor[1];
+        let lx = px * eff_sx;
+        let ly = py * eff_sy;
         let rad = p.world_rot_deg.to_radians();
         let (sin_r, cos_r) = rad.sin_cos();
         // DST Y-up CCW rotation mapped onto screen Y-down coordinates.
         let rx = lx * cos_r - ly * sin_r;
         let ry = lx * sin_r + ly * cos_r;
-        let pos_px = [p.pos_px[0] + rx, p.pos_px[1] - ry];
-        let world_scale = [
-            p.world_scale[0] * mode_factor[0] * lsx,
-            p.world_scale[1] * mode_factor[1] * lsy,
-            p.world_scale[2] * lsz,
-        ];
-        ResolvedNode {
-            guid: node.guid,
-            pos_px,
-            world_z: p.world_z + pz,
+        // Official controls.lua anchors child containers (top_root, bottomright_root, etc.)
+        // directly to viewport edges whenever SetHAnchor / SetVAnchor was explicitly called.
+        let pos_x = if node.transform.has_h_anchor {
+            let ax = match HAnchor::from_i32(node.transform.h_anchor) {
+                HAnchor::Middle => vp_w * 0.5,
+                HAnchor::Left => 0.0,
+                HAnchor::Right => vp_w,
+            };
+            ax + lx
+        } else {
+            p.pos_px[0] + rx
+        };
+        let pos_y = if node.transform.has_v_anchor {
+            let ay = match VAnchor::from_i32(node.transform.v_anchor) {
+                VAnchor::Middle => vp_h * 0.5,
+                VAnchor::Top => 0.0,
+                VAnchor::Bottom => vp_h,
+            };
+            ay - ly
+        } else {
+            p.pos_px[1] - ry
+        };
+        let world_scale = [eff_sx * lsx, eff_sy * lsy, p.world_scale[2] * lsz];
+        (
+            [pos_x, pos_y],
+            p.world_z + pz,
             world_scale,
-            world_rot_deg: p.world_rot_deg + lrot,
-            tint: mul_color(p.tint, node.tint_mul),
-            scissor_logical,
-            z_order: p.z_order.saturating_add(node.transform.z_index),
-            dfs_order,
-        }
+            p.world_rot_deg + lrot,
+            mul_color(p.tint, node.tint_mul),
+            p.z_order.saturating_add(node.transform.z_index),
+        )
     } else {
         let [sm_x, sm_y] = mode.resolve_factor(vp_w, vp_h, node.transform.max_prop_upscale);
         let ax = match HAnchor::from_i32(node.transform.h_anchor) {
@@ -1394,18 +1558,119 @@ fn resolve_node_transform(
         // DST local +Y goes up, while screen-space +Y goes down.
         let pos_px = [ax + px * sm_x, ay - py * sm_y];
         let sm_z = sm_x.min(sm_y);
-        ResolvedNode {
-            guid: node.guid,
+        (
             pos_px,
-            world_z: pz,
-            world_scale: [sm_x * lsx, sm_y * lsy, sm_z * lsz],
-            world_rot_deg: lrot,
-            tint: mul_color(DEFAULT_WHITE, node.tint_mul),
-            scissor_logical,
-            z_order: node.transform.z_index,
-            dfs_order,
-        }
+            pz,
+            [sm_x * lsx, sm_y * lsy, sm_z * lsz],
+            lrot,
+            mul_color(DEFAULT_WHITE, node.tint_mul),
+            node.transform.z_index,
+        )
+    };
+
+    if !(pos_px[0].is_finite()
+        && pos_px[1].is_finite()
+        && world_z.is_finite()
+        && world_scale[0].is_finite()
+        && world_scale[1].is_finite()
+        && world_scale[2].is_finite()
+        && world_rot_deg.is_finite())
+    {
+        return None;
     }
+
+    let own_logical_px = node
+        .transform
+        .scissor
+        .map(|s| ScissorRect::from_array(s.to_screen(vp_w, vp_h)));
+    let own_local_px = node
+        .transform
+        .local_scissor
+        .map(|ls| transform_local_scissor_to_px(ls, pos_px, world_scale, world_rot_deg));
+    let mut scissor_px = parent.and_then(|p| p.scissor_px);
+    for rect in [own_logical_px, own_local_px].into_iter().flatten() {
+        scissor_px = Some(match scissor_px {
+            Some(prev) => prev.intersect(rect),
+            None => rect,
+        });
+    }
+
+    Some(ResolvedNode {
+        guid: node.guid,
+        pos_px,
+        world_z,
+        world_scale,
+        world_rot_deg,
+        tint,
+        scissor_px,
+        z_order,
+        dfs_order,
+    })
+}
+
+fn parse_atlas_dims_from_provider(
+    provider: &dyn crate::ScriptProvider,
+    atlas: &str,
+) -> Option<HashMap<String, [f32; 2]>> {
+    let xml_bytes = provider.read_asset_bytes(atlas).ok()?;
+    if xml_bytes.len() > MAX_ATLAS_XML_BYTES {
+        return None;
+    }
+    let xml = std::str::from_utf8(&xml_bytes).ok()?;
+    let tex_filename = extract_xml_attr(xml, "Texture", "filename")?;
+    let tex_path = match atlas.rfind('/') {
+        Some(idx) => format!("{}/{}", &atlas[..idx], tex_filename.replace('\\', "/")),
+        None => tex_filename.replace('\\', "/"),
+    };
+    let tex_bytes = provider.read_asset_bytes(&tex_path).ok()?;
+    if tex_bytes.len() < 12 || &tex_bytes[0..4] != b"KTEX" {
+        return None;
+    }
+    let tex_w = u16::from_le_bytes([tex_bytes[8], tex_bytes[9]]) as u32;
+    let tex_h = u16::from_le_bytes([tex_bytes[10], tex_bytes[11]]) as u32;
+    if tex_w == 0 || tex_h == 0 || tex_w > MAX_ATLAS_TEX_DIM || tex_h > MAX_ATLAS_TEX_DIM {
+        return None;
+    }
+    let tw = tex_w as f32;
+    let th = tex_h as f32;
+    let mut out = HashMap::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<Element ") {
+        rest = &rest[pos + 9..];
+        let end = rest.find("/>").or_else(|| rest.find('>'))?;
+        let tag = &rest[..end];
+        if let (Some(name), Some(u1), Some(u2), Some(v1), Some(v2)) = (
+            extract_attr_in_tag(tag, "name"),
+            extract_attr_in_tag(tag, "u1").and_then(|s| s.parse::<f32>().ok()),
+            extract_attr_in_tag(tag, "u2").and_then(|s| s.parse::<f32>().ok()),
+            extract_attr_in_tag(tag, "v1").and_then(|s| s.parse::<f32>().ok()),
+            extract_attr_in_tag(tag, "v2").and_then(|s| s.parse::<f32>().ok()),
+        ) {
+            let w = (u2 - u1).abs() * tw;
+            let h = (v2 - v1).abs() * th;
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                out.insert(name.replace('\\', "/").to_ascii_lowercase(), [w, h]);
+            }
+        }
+        rest = &rest[end..];
+    }
+    Some(out)
+}
+
+fn extract_xml_attr<'a>(xml: &'a str, tag_name: &str, attr: &str) -> Option<&'a str> {
+    let needle = format!("<{tag_name} ");
+    let pos = xml.find(&needle)?;
+    let slice = &xml[pos + needle.len()..];
+    let end = slice.find("/>").or_else(|| slice.find('>'))?;
+    extract_attr_in_tag(&slice[..end], attr)
+}
+
+fn extract_attr_in_tag<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let pos = tag.find(&needle)?;
+    let val_start = &tag[pos + needle.len()..];
+    let val_end = val_start.find('"')?;
+    Some(&val_start[..val_end])
 }
 
 fn hit_bounds(node: &UiNodeRecord) -> ([f32; 2], i32, i32) {
@@ -1524,24 +1789,49 @@ impl UiInputQueue {
         self.events.clear();
     }
 
-    /// Dispatches all queued events into `graph` and optional Lua `TheInput` callbacks.
-    ///
-    /// Returns the number of events processed.
-    pub fn dispatch_to_lua(
-        &mut self,
+    /// Drains all queued events using per-world mutex handles, releasing EVERY lock
+    /// before invoking Lua callbacks (prevents deadlocks and re-entrancy hazards).
+    pub fn dispatch_to_lua_handles(
+        queue: &Arc<Mutex<UiInputQueue>>,
+        graph: &Arc<Mutex<UiWidgetGraph>>,
         lua: &Lua,
-        graph: &mut UiWidgetGraph,
         vp_w: f32,
         vp_h: f32,
     ) -> mlua::Result<usize> {
-        let events = self.drain_all();
+        let events = lock_queue(queue)?.drain_all();
         let mut dispatched = 0usize;
         for ev in events {
-            let hit = apply_event_to_graph(graph, &ev, vp_w, vp_h);
+            let defer_to_lua = event_deferred_to_lua(lua, &ev);
+            let hit = {
+                let mut guard = lock_graph(graph)?;
+                apply_event_to_graph(&mut guard, &ev, vp_w, vp_h, !defer_to_lua)
+            };
             invoke_lua_input_callback(lua, &ev, hit)?;
             dispatched += 1;
         }
         Ok(dispatched)
+    }
+}
+
+fn has_global_method(lua: &Lua, global_name: &str, method: &str) -> bool {
+    lua.globals()
+        .get::<Table>(global_name)
+        .ok()
+        .and_then(|t| t.get::<Function>(method).ok())
+        .is_some()
+}
+
+fn event_deferred_to_lua(lua: &Lua, ev: &UiInputEvent) -> bool {
+    match ev {
+        UiInputEvent::TextInput(_) => {
+            has_global_method(lua, "TheInput", "OnText")
+                || has_global_method(lua, "TheFrontEnd", "OnTextInput")
+        }
+        UiInputEvent::Key { .. } => {
+            has_global_method(lua, "TheInput", "OnRawKey")
+                || has_global_method(lua, "TheFrontEnd", "OnRawKey")
+        }
+        _ => false,
     }
 }
 
@@ -1550,6 +1840,7 @@ fn apply_event_to_graph(
     ev: &UiInputEvent,
     vp_w: f32,
     vp_h: f32,
+    apply_direct_text_fallback: bool,
 ) -> Option<u32> {
     match ev {
         UiInputEvent::MouseMove { x, y } => {
@@ -1568,7 +1859,7 @@ fn apply_event_to_graph(
                 None
             }
         }
-        UiInputEvent::Key { key, down } if *down => {
+        UiInputEvent::Key { key, down } if *down && apply_direct_text_fallback => {
             if *key == KEY_BACKSPACE {
                 if let Some((_, te)) = graph.active_text_edit_mut() {
                     te.handle_backspace();
@@ -1596,7 +1887,7 @@ fn apply_event_to_graph(
             }
             None
         }
-        UiInputEvent::TextInput(text) => {
+        UiInputEvent::TextInput(text) if apply_direct_text_fallback => {
             let active_id = graph.focused_text_edit;
             if let Some((_, te)) = graph.active_text_edit_mut() {
                 for ch in text.chars() {
@@ -1608,9 +1899,7 @@ fn apply_event_to_graph(
             }
             None
         }
-        UiInputEvent::Key { .. } | UiInputEvent::Control { .. } | UiInputEvent::Scroll { .. } => {
-            None
-        }
+        _ => None,
     }
 }
 
@@ -1622,73 +1911,88 @@ fn sync_text_edit_to_text_node(graph: &mut UiWidgetGraph, guid: u32) {
     }
 }
 
-fn invoke_lua_input_callback(lua: &Lua, ev: &UiInputEvent, hit: Option<u32>) -> mlua::Result<()> {
+/// Dispatches input events using official DST `scripts/input.lua` instance-method
+/// signatures (`TheInput:OnMouseMove(x, y)`, `OnMouseButton(btn, down, x, y)`,
+/// `OnRawKey(key, down)`, `OnText(text)`, `OnControl(ctrl, down, analog)`).
+///
+/// Only falls back to `TheFrontEnd:*` directly when the matching `TheInput:*` method
+/// is absent, preventing double-dispatch because `TheInput` forwards to `TheFrontEnd`.
+fn invoke_lua_input_callback(lua: &Lua, ev: &UiInputEvent, _hit: Option<u32>) -> mlua::Result<()> {
     let globals = lua.globals();
-    let hit_val = hit
-        .map(|g| Value::Integer(g as _))
-        .unwrap_or(Value::Nil);
-    if let Ok(the_input) = globals.get::<Table>("TheInput") {
-        match ev {
-            UiInputEvent::MouseMove { x, y } => {
-                if let Ok(cb) = the_input.get::<Function>("OnMouseMove") {
-                    cb.call::<()>((*x as f64, *y as f64, hit_val.clone()))?;
+    let the_input = globals.get::<Table>("TheInput").ok();
+    let fe = globals.get::<Table>("TheFrontEnd").ok();
+    match ev {
+        UiInputEvent::MouseMove { x, y } => {
+            if let Some(ti) = the_input {
+                if let Ok(cb) = ti.get::<Function>("OnMouseMove") {
+                    cb.call::<()>((ti.clone(), *x as f64, *y as f64))?;
+                    return Ok(());
                 }
             }
-            UiInputEvent::MouseButton { button, down, x, y } => {
-                if let Ok(cb) = the_input.get::<Function>("OnMouseButton") {
-                    cb.call::<()>((*button, *down, *x as f64, *y as f64, hit_val.clone()))?;
-                }
-            }
-            UiInputEvent::Key { key, down } => {
-                if let Ok(cb) = the_input.get::<Function>("OnRawKey") {
-                    cb.call::<()>((*key, *down))?;
-                }
-            }
-            UiInputEvent::TextInput(text) => {
-                if let Ok(cb) = the_input.get::<Function>("OnTextInput") {
-                    cb.call::<()>(text.as_str())?;
-                }
-            }
-            UiInputEvent::Control { control, down } => {
-                if let Ok(cb) = the_input.get::<Function>("OnControl") {
-                    cb.call::<()>((*control, *down))?;
-                }
-            }
-            UiInputEvent::Scroll { delta_y } => {
-                if let Ok(cb) = the_input.get::<Function>("OnScroll") {
-                    cb.call::<()>(*delta_y as f64)?;
-                }
-            }
-        }
-    }
-    if let Ok(fe) = globals.get::<Table>("TheFrontEnd") {
-        match ev {
-            UiInputEvent::MouseMove { x, y } => {
+            if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnMouseMove") {
                     cb.call::<()>((fe.clone(), *x as f64, *y as f64))?;
                 }
             }
-            UiInputEvent::MouseButton { button, down, x, y } => {
+        }
+        UiInputEvent::MouseButton { button, down, x, y } => {
+            if let Some(ti) = the_input {
+                if let Ok(cb) = ti.get::<Function>("OnMouseButton") {
+                    cb.call::<()>((ti.clone(), *button, *down, *x as f64, *y as f64))?;
+                    return Ok(());
+                }
+            }
+            if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnMouseButton") {
                     cb.call::<()>((fe.clone(), *button, *down, *x as f64, *y as f64))?;
                 }
             }
-            UiInputEvent::Key { key, down } => {
+        }
+        UiInputEvent::Key { key, down } => {
+            if let Some(ti) = the_input {
+                if let Ok(cb) = ti.get::<Function>("OnRawKey") {
+                    cb.call::<()>((ti.clone(), *key, *down))?;
+                    return Ok(());
+                }
+            }
+            if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnRawKey") {
                     cb.call::<()>((fe.clone(), *key, *down))?;
                 }
             }
-            UiInputEvent::TextInput(text) => {
+        }
+        UiInputEvent::TextInput(text) => {
+            if let Some(ti) = the_input {
+                if let Ok(cb) = ti.get::<Function>("OnText") {
+                    cb.call::<()>((ti.clone(), text.as_str()))?;
+                    return Ok(());
+                }
+            }
+            if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnTextInput") {
                     cb.call::<()>((fe.clone(), text.as_str()))?;
                 }
             }
-            UiInputEvent::Control { control, down } => {
+        }
+        UiInputEvent::Control { control, down } => {
+            if let Some(ti) = the_input {
+                if let Ok(cb) = ti.get::<Function>("OnControl") {
+                    cb.call::<()>((ti.clone(), *control, *down, 0.0_f64))?;
+                    return Ok(());
+                }
+            }
+            if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnControl") {
                     cb.call::<()>((fe.clone(), *control, *down))?;
                 }
             }
-            UiInputEvent::Scroll { .. } => {}
+        }
+        UiInputEvent::Scroll { delta_y } => {
+            if let Some(ti) = the_input {
+                if let Ok(cb) = ti.get::<Function>("OnScroll") {
+                    cb.call::<()>((ti.clone(), *delta_y as f64))?;
+                }
+            }
         }
     }
     Ok(())
@@ -1835,10 +2139,11 @@ pub fn dispatch_ui_input(lua: &Lua, event: UiInputEvent) -> mlua::Result<Option<
     let Some(handles) = get_ui_bridge_handles(lua) else {
         return Ok(None);
     };
+    let defer_to_lua = event_deferred_to_lua(lua, &event);
     let hit = {
         let mut g = lock_graph(&handles.graph)?;
         let [vp_w, vp_h] = g.viewport;
-        apply_event_to_graph(&mut g, &event, vp_w, vp_h)
+        apply_event_to_graph(&mut g, &event, vp_w, vp_h, !defer_to_lua)
     };
     invoke_lua_input_callback(lua, &event, hit)?;
     Ok(hit)
@@ -1855,12 +2160,13 @@ pub fn dispatch_ui_input_with_viewport(
     let Some(handles) = get_ui_bridge_handles(lua) else {
         return Ok(None);
     };
+    let defer_to_lua = event_deferred_to_lua(lua, &event);
     let hit = {
         let mut g = lock_graph(&handles.graph)?;
         if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
             g.viewport = [vp_w, vp_h];
         }
-        apply_event_to_graph(&mut g, &event, vp_w, vp_h)
+        apply_event_to_graph(&mut g, &event, vp_w, vp_h, !defer_to_lua)
     };
     invoke_lua_input_callback(lua, &event, hit)?;
     Ok(hit)
@@ -2994,16 +3300,8 @@ fn install_input_bridge(
                 move |lua, (_self, vp_w, vp_h): (Value, Option<f64>, Option<f64>)| {
                     let w = vp_w.and_then(finite_f32_opt).unwrap_or(DST_UI_WIDTH);
                     let h = vp_h.and_then(finite_f32_opt).unwrap_or(DST_UI_HEIGHT);
-                    let events = lock_queue(&q)?.drain_all();
-                    let mut dispatched = 0usize;
-                    for ev in events {
-                        let hit = {
-                            let mut guard = lock_graph(&g)?;
-                            apply_event_to_graph(&mut guard, &ev, w, h)
-                        };
-                        invoke_lua_input_callback(lua, &ev, hit)?;
-                        dispatched += 1;
-                    }
+                    let dispatched =
+                        UiInputQueue::dispatch_to_lua_handles(&q, &g, lua, w, h)?;
                     Ok(dispatched as i64)
                 },
             )?,
@@ -3393,8 +3691,8 @@ mod tests {
             anim:SetScissor(100, 100, 800, 500)
 
             clicked_guid = nil
-            TheInput.OnMouseButton = function(btn, down, x, y, hit)
-                if down then clicked_guid = hit end
+            TheInput.OnMouseButton = function(self, btn, down, x, y)
+                if down then clicked_guid = self:HitTest(1280, 720, x, y) end
             end
             TheInput:PushTextInput("世界")
             TheInput:PushKey(8, true) -- KEY_BACKSPACE
@@ -3416,5 +3714,58 @@ mod tests {
             _ => None,
         });
         assert_eq!(text_cmd, Some(("你好世", Some("fonts/buttonfont_hd.zip"))));
+    }
+
+    #[test]
+    fn scalemode_constants_child_anchors_local_scissor_and_overflow_guards() {
+        // Official scripts/constants.lua SCALEMODE_* values.
+        assert_eq!(ScaleMode::None.as_i32(), 0);
+        assert_eq!(ScaleMode::FillScreen.as_i32(), 1);
+        assert_eq!(ScaleMode::Proportional.as_i32(), 2);
+        assert_eq!(ScaleMode::FixedProportional.as_i32(), 3);
+        assert_eq!(ScaleMode::FixedScreen.as_i32(), 4);
+
+        // Non-16:9 ultrawide 2560x1080 -> Proportional (2) = min(2.0, 1.5) = 1.5.
+        assert_eq!(ScaleMode::Proportional.resolve_factor(2560.0, 1080.0, None), [1.5, 1.5]);
+        assert_eq!(ScaleMode::FillScreen.resolve_factor(2560.0, 1080.0, None), [2.0, 1.5]);
+
+        let mut g = UiWidgetGraph::new();
+        let root = g.create_node("root");
+        let child = make_image_node(&mut g, "top_left_child", [10.0, -10.0, 0.0], [40.0, 40.0], true);
+        {
+            let c = g.get_mut(child).unwrap();
+            c.transform.h_anchor = HAnchor::Left.as_i32();
+            c.transform.v_anchor = VAnchor::Top.as_i32();
+            c.transform.has_h_anchor = true;
+            c.transform.has_v_anchor = true;
+            c.transform.local_scissor = Some(ScissorRect::new(-20.0, -20.0, 20.0, 40.0));
+        }
+        assert!(g.reparent(child, Some(root)));
+
+        let r = g.resolve_node_world_transform(child, 2560.0, 1080.0).unwrap();
+        assert!(approx_eq(r.pos_px[0], 10.0) && approx_eq(r.pos_px[1], 10.0));
+        // Local rect [-20..0, -20..20] around (10, 10) in Y-down -> [-10..10, -10..30].
+        let sc = r.scissor_px.unwrap();
+        assert!(approx_eq(sc.x, -10.0) && approx_eq(sc.w, 20.0) && approx_eq(sc.y, -10.0) && approx_eq(sc.h, 40.0));
+
+        // Half-open hit-test excludes exact right/bottom edge.
+        let box_node = make_image_node(&mut g, "box", [0.0, 0.0, 0.0], [100.0, 100.0], true);
+        assert_eq!(g.hit_test(1280.0, 720.0, 590.0, 310.0), Some(box_node));
+        assert_eq!(g.hit_test(1280.0, 720.0, 690.0, 360.0), None);
+
+        // Non-finite overflowed transform (1e20 * 1e20) is pruned instead of emitting Inf.
+        let bad = make_image_node(&mut g, "overflow", [0.0, 0.0, 0.0], [10.0, 10.0], true);
+        g.get_mut(bad).unwrap().transform.scale = [1e20, 1.0, 1.0];
+        let bad_child = make_image_node(&mut g, "overflow_child", [1e20, 0.0, 0.0], [10.0, 10.0], true);
+        assert!(g.reparent(bad_child, Some(bad)));
+        assert!(g.resolve_node_world_transform(bad_child, 1280.0, 720.0).is_none());
+
+        // Bidirectional edge reconciliation on insert_node replacement.
+        let p1 = g.create_node("p1");
+        let k1 = g.create_node("k1");
+        assert!(g.reparent(k1, Some(p1)));
+        g.insert_node(UiNodeRecord::new(p1, "p1_replaced"));
+        assert_eq!(g.get(k1).unwrap().transform.parent, None);
+        assert!(g.roots().contains(&k1));
     }
 }

@@ -85,6 +85,11 @@ pub trait ScriptProvider: Send + Sync {
         Ok(bytes)
     }
 
+    /// Reads raw asset bytes (e.g. atlas XML / KTEX headers from `images.zip`).
+    fn read_asset_bytes(&self, path: &str) -> Result<Vec<u8>, LuaError> {
+        self.read_script_bytes(path)
+    }
+
     fn file_exists(&self, path: &str) -> bool {
         self.read_script_bytes(path).is_ok()
     }
@@ -100,6 +105,13 @@ impl ScriptProvider for opendst_vfs::VirtualFs {
 
     fn read_script_bytes(&self, path: &str) -> Result<Vec<u8>, LuaError> {
         opendst_vfs::VirtualFs::read_script_bytes(self, path).map_err(|e| match e {
+            opendst_vfs::VfsError::NotFound(p) => LuaError::NotFound(p),
+            other => LuaError::Provider(other.to_string()),
+        })
+    }
+
+    fn read_asset_bytes(&self, path: &str) -> Result<Vec<u8>, LuaError> {
+        opendst_vfs::VirtualFs::read_file(self, path).map_err(|e| match e {
             opendst_vfs::VfsError::NotFound(p) => LuaError::NotFound(p),
             other => LuaError::Provider(other.to_string()),
         })
@@ -147,6 +159,11 @@ impl OfficialCoreSummary {
     }
 }
 
+/// Wrapper storing the per-world [`ScriptProvider`] in `mlua::Lua::app_data`
+/// so `ImageWidget:SetTexture` can resolve real atlas XML/KTEX element sizes.
+#[derive(Clone)]
+pub struct ScriptProviderHandle(pub Arc<dyn ScriptProvider>);
+
 /// Strictly per-world Lua runtime (no process-global statics).
 pub struct LuaRuntime {
     lua: Lua,
@@ -170,6 +187,7 @@ impl LuaRuntime {
         let engine_kind = compiled_engine_kind();
 
         install_engine_globals(&lua, Arc::clone(&provider), Arc::clone(&loaded_scripts))?;
+        lua.set_app_data(ScriptProviderHandle(Arc::clone(&provider)));
 
         Ok(Self {
             lua,

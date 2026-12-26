@@ -117,9 +117,10 @@ fn synthetic_widget_tree_lifecycle_hit_test_scissor_text_edit_and_cleanup() {
             root.entity:AddUITransform()
             root.UITransform:SetHAnchor(0)
             root.UITransform:SetVAnchor(0)
-            root.UITransform:SetScaleMode(1)
+            root.UITransform:SetScaleMode(2) -- SCALEMODE_PROPORTIONAL = 2
             root.UITransform:SetPosition(0, 0, 0)
-            root.UITransform:SetScissor(500, 260, 280, 200)
+            -- Widget-local DST Y-up scissor centered on root -> screen [500, 260, 280, 200].
+            root.UITransform:SetScissor(-140, -100, 280, 200)
 
             local btnA = CreateEntity("btnA")
             btnA.entity:AddUITransform()
@@ -194,17 +195,21 @@ fn synthetic_widget_tree_lifecycle_hit_test_scissor_text_edit_and_cleanup() {
 
             _G.callback_log = {}
             _G.TheInput = TheInput or {}
-            TheInput.OnMouseButton = function(button, down, x, y, hit)
-                -- Re-enter Rust graph queries inside callback to prove zero held locks.
+            TheInput.OnMouseButton = function(self, button, down, x, y)
+                -- Instance-method contract matching official scripts/input.lua;
+                -- re-enter Rust graph queries inside callback to prove zero held locks.
+                assert(self == TheInput)
+                local hit = self:HitTest(1280, 720, x, y)
                 local wc = TheFrontEnd:GetWidgetCount()
                 table.insert(_G.callback_log, string.format("btn:%d:%s:%s:%d", button, tostring(down), tostring(hit), wc))
             end
-            TheInput.OnTextInput = function(text)
-                local cur = edit.TextEditWidget:GetLineEditString()
-                table.insert(_G.callback_log, "txt:" .. text .. ":" .. cur)
+            TheInput.OnMouseMove = function(self, x, y)
+                assert(self == TheInput)
+                table.insert(_G.callback_log, string.format("move:%.0f,%.0f", x, y))
             end
+            -- Verify no double-dispatch to TheFrontEnd when TheInput defines the method.
             TheFrontEnd.OnMouseMove = function(self, x, y)
-                table.insert(_G.callback_log, string.format("fe_move:%.0f,%.0f", x, y))
+                error("TheFrontEnd.OnMouseMove must not be double-dispatched when TheInput:OnMouseMove exists")
             end
 
             _G._root = root
@@ -304,7 +309,7 @@ fn synthetic_widget_tree_lifecycle_hit_test_scissor_text_edit_and_cleanup() {
         .eval()
         .expect("read edited string");
     assert_eq!(edited_str, "Hi");
-    assert_eq!(log_len, 3, "expected move + button + text callbacks");
+    assert_eq!(log_len, 2, "expected move + button callbacks (no OnText handler -> Rust fallback)");
 
     // Enter ends editing and clears focus.
     dispatch_ui_input(
@@ -561,10 +566,11 @@ fn official_steam_scripts_ui_widgets_e2e() {
             screen:SetScaleMode(SCALEMODE_PROPORTIONAL)
             TheFrontEnd:PushScreen(screen)
 
-            -- Official background panel from images/global.xml
-            local bg = screen:AddChild(Image("images/global.xml", "panel.tex"))
-            bg:SetSize(900, 560)
+            -- Official background panel from images/global.xml (NO manual SetSize: verifies real XML+KTEX intrinsic dims!)
+            local bg = screen:AddChild(Image("images/global.xml", "square.tex"))
             bg:SetPosition(0, 0, 0)
+            local bg_w, bg_h = bg:GetSize()
+            assert(bg_w > 0 and bg_h > 0, string.format("expected real intrinsic atlas size for square.tex, got %s x %s", tostring(bg_w), tostring(bg_h)))
 
             -- Official title Text widget using TITLEFONT
             local title = screen:AddChild(Text(TITLEFONT, 48, "Don't Starve Together"))
@@ -613,8 +619,10 @@ fn official_steam_scripts_ui_widgets_e2e() {
             chat_edit:SetRegionSize(300, 36)
             chat_edit:SetForceEdit(true)
 
-            -- Route mouse clicks through hit-tested official Widget:OnControl.
-            TheInput.OnMouseButton = function(button, down, x, y, hit)
+            -- Route mouse clicks through official scripts/input.lua instance-method contract.
+            TheInput.OnMouseButton = function(self, button, down, x, y)
+                assert(self == TheInput)
+                local hit = self:HitTest(1280, 720, x, y)
                 if hit and Ents[hit] and Ents[hit].widget then
                     local w = Ents[hit].widget
                     if w.parent and w.parent.OnControl then
@@ -625,6 +633,16 @@ fn official_steam_scripts_ui_widgets_e2e() {
                         w:OnControl(CONTROL_ACCEPT, down)
                     end
                 end
+            end
+
+            -- Verify single authoritative text-editing path: when TheInput:OnText exists,
+            -- Rust does NOT pre-mutate the buffer before Lua validation runs.
+            _G._text_events = 0
+            TheInput.OnText = function(self, text)
+                assert(self == TheInput)
+                _G._text_events = _G._text_events + 1
+                assert(_G._chat_edit:GetString() == "", "Rust must not pre-mutate buffer before Lua TheInput:OnText")
+                _G._chat_edit:OnTextInput(text)
             end
 
             _G._screen = screen
@@ -740,11 +758,12 @@ fn official_steam_scripts_ui_widgets_e2e() {
     )
     .expect("chat backspace");
 
-    let chat_str: String = lua
-        .load("return _G._chat_edit:GetString()")
+    let (chat_str, text_events): (String, i64) = lua
+        .load("return _G._chat_edit:GetString(), _G._text_events")
         .eval()
         .expect("read official TextEdit string");
     assert_eq!(chat_str, "你好DS");
+    assert_eq!(text_events, 1, "official TheInput:OnText must fire once");
 
     let dl_after = export_ui_draw_list(lua, DST_UI_WIDTH, DST_UI_HEIGHT).expect("draw list after");
     assert!(dl_after.commands.iter().any(|c| matches!(

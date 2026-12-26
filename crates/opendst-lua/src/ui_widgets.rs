@@ -2469,6 +2469,12 @@ pub fn install_production_client_globals(lua: &Lua) -> mlua::Result<()> {
         ensure_method(fe, "OnControl", function(self, control, down)
             local cp = rawget(_G, "CONTROL_PRIMARY") or 0
             local ca = rawget(_G, "CONTROL_ACCEPT") or 29
+            -- Mirror frontend.lua:427-429: left-click release outside an unfocused forced editor dismisses it.
+            if self.textProcessorWidget ~= nil and not self.textProcessorWidget.focus and not down and control == cp then
+                if type(self.SetForceProcessTextInput) == "function" then
+                    self:SetForceProcessTextInput(false, self.textProcessorWidget)
+                end
+            end
             self.isprimary = (control == cp)
             local mapped = (control == cp) and ca or control
             local handled = false
@@ -2683,38 +2689,39 @@ pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
                 elseif fe ~= nil and type(fe.OnMouseButton) == "function" then
                     if fe:OnMouseButton(button, down, x, y) then consumed = true end
                 end
-                -- P1-1: Dispatch left/right clicks strictly through official TheFrontEnd:OnControl
-                -- (CONTROL_PRIMARY=0 sets TheFrontEnd.isprimary and maps to CONTROL_ACCEPT inside frontend.lua:431-441;
-                -- CONTROL_SECONDARY=1). Middle (1002) dispatches raw OnMouseButton identity only.
+                -- P1-1 / R5 P2: Dispatch left/right clicks strictly through official TheFrontEnd:OnControl
+                -- regardless of target ~= nil (frontend.lua:427-429 dismisses an unfocused forced editor
+                -- when CONTROL_PRIMARY is released on empty space). Keep target ~= nil only for widget focus
+                -- and raw middle-button (1002) dispatch.
                 if not consumed then
                     local _, vh = TheSim:GetScreenSize()
                     local target = top_widget_at_dst_pt(x, vh - y)
-                    if target ~= nil then
-                        if button == 1000 then
-                            if target.SetFocus and not target.focus then target:SetFocus() end
-                            if fe ~= nil and type(fe.OnControl) == "function" then
-                                if fe:OnControl(rawget(_G, "CONTROL_PRIMARY") or 0, down) then
-                                    consumed = true
-                                end
-                            elseif target.OnControl then
-                                if target:OnControl(rawget(_G, "CONTROL_ACCEPT") or 29, down) then
-                                    consumed = true
-                                end
-                            end
-                        elseif button == 1001 then
-                            if fe ~= nil and type(fe.OnControl) == "function" then
-                                if fe:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
-                                    consumed = true
-                                end
-                            elseif target.OnControl then
-                                if target:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
-                                    consumed = true
-                                end
-                            end
-                        elseif target.OnMouseButton then
-                            if target:OnMouseButton(button, down, x, y) then
+                    if button == 1000 then
+                        if target ~= nil and target.SetFocus and not target.focus then
+                            target:SetFocus()
+                        end
+                        if fe ~= nil and type(fe.OnControl) == "function" then
+                            if fe:OnControl(rawget(_G, "CONTROL_PRIMARY") or 0, down) then
                                 consumed = true
                             end
+                        elseif target ~= nil and target.OnControl then
+                            if target:OnControl(rawget(_G, "CONTROL_ACCEPT") or 29, down) then
+                                consumed = true
+                            end
+                        end
+                    elseif button == 1001 then
+                        if fe ~= nil and type(fe.OnControl) == "function" then
+                            if fe:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
+                                consumed = true
+                            end
+                        elseif target ~= nil and target.OnControl then
+                            if target:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
+                                consumed = true
+                            end
+                        end
+                    elseif target ~= nil and target.OnMouseButton then
+                        if target:OnMouseButton(button, down, x, y) then
+                            consumed = true
                         end
                     end
                 end

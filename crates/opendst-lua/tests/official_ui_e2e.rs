@@ -1125,4 +1125,32 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
     opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 5.0, y: 5.0 }).expect("move off ui");
     let scroll_out = opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::Scroll { delta_y: 1.0 }).expect("scroll miss");
     assert!(!scroll_out.capture_before.captures_pointer && scroll_out.consumed, "consumed scroll with no pointer hit must set consumed=true ({scroll_out:?})");
+
+    // R5 P2 regression: left-clicking empty space (target == nil) dispatches CONTROL_PRIMARY through
+    // TheFrontEnd:OnControl so an unfocused forced TextEdit is dismissed in BOTH Lua and native state (frontend.lua:427-429).
+    lua.load(
+        r#"
+        local ed = rawget(_G, "_r4_forced_ed")
+        ed:SetPosition(0, 0, 0)
+        ed:SetRegionSize(160, 40)
+        ed:SetForceEdit(true)
+        ed:SetEditing(true)
+        if ed.focus then ed:ClearFocus() end
+        "#,
+    )
+    .exec()
+    .expect("arm forced editor for outside click");
+    assert!(opendst_lua::query_ui_capture_state(lua).captures_keyboard, "forced editor must capture keyboard before outside click");
+    opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 5.0, y: 5.0 }).expect("move to empty space");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseButton { button: 1000, down, x: 5.0, y: 5.0 }).expect("outside click");
+    }
+    let (outside_still_editing, outside_cap): (bool, bool) = (
+        lua.load("return _G._r4_forced_ed.editing == true").eval().unwrap(),
+        opendst_lua::query_ui_capture_state(lua).captures_keyboard,
+    );
+    assert!(
+        !outside_still_editing && !outside_cap,
+        "clicking empty space must dismiss unfocused forced TextEdit in Lua and native state (editing={outside_still_editing}, cap={outside_cap})"
+    );
 }

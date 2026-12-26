@@ -228,10 +228,12 @@
     - [x] 本地 RTX 4060 `--verify-ui-e2e` 实机验收全绿（主控亲眼高分核验 1600×900 4 面板实机截图）：实加载正版 `fonts/fallback_full_packed.zip`（44,201 Noto Sans CJK SC 字形）+ `dst_buttonfont` + `dst_opensans50`，`quads=482`、`batches=32`、`glyphs_rasterized=477`、`missing_glyphs=0`、`gpu_errors=0`、`unresolved_bindings=0`、`anim_clip_fallbacks=0`；悬停/点击回调（`button_clicks_fired=2`）、走官方 `scripts/input.lua -> frontend.lua` 完整中文编辑提交（`text_edit_commit_count=1`, `text_edit_final_text="你好DS!"`）、Panel 4 实景世界叠加由威尔逊实时 `components.health`（`150/150 -> 75/150`）驱动的真实 `status_meter/anim` 血条（`health_meter_pixel_diff_ratio=0.1534`）与紧贴 1px 四边零泄漏 GPU Scissor 裁剪（`scissor_outside_max_channel_diff=0`、`scissor_interior_edge_min_diff_ratio=1.0`）；静态 UI 合成吞吐 `418.19 FPS`（`2.39ms`，`live_hybrid_sim_ticks=5`）
     - [x] 双端 Release 0 警告全绿（`opendst-vfs` 8/8、`opendst-client` 145/145、`opendst-lua ui_widgets` 9/9、`official_ui_e2e` 3/3、Linux `musl` 静态无头专服 0w）+ `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS** + 跨厂 Codex R6 `APPROVED`
 
-- [ ] **Stage M4.4 (`v4.4-community-workshop-mods`) — 原生社区创意工坊 Mod 运行时兼容**
-  - **目标交付**：
-    - [ ] 在 `opendst-vfs` + `opendst-lua` 完整打通 `ModIndex` / `ModManager` / `workshop/content/322330/*` 覆盖挂载（`modinfo.lua`、`modmain.lua`、`Assets`、`AddPrefabPostInit`、`AddComponentPostInit`、`AddClassPostConstruct`）
-    - [ ] 真机实测老大本机热门订阅工坊 Mod（`Combined Status` / `Geometric Placement` / `Epic Healthbar` / `Show Me` / `Too Many Items Plus` 等）加载运行零崩溃、UI 与逻辑真实生效 + 盲审 `APPROVED`
+- [x] **Stage M4.4 (`v4.4-community-workshop-mods`) — 原生社区创意工坊 Mod 运行时兼容**
+  - **状态**：已完成并验收结项 · Tag: `v4.4-community-workshop-mods`（代码定格 `352b2b9`，跨厂原生 Codex `gpt-6.3-astra` 13 轮零上下文盲审 `codex_1ed6b46fad507456` `VERDICT: APPROVED`，0 P0/P1/P2）
+  - **已交付核验**：
+    - [x] 在 `opendst-vfs` + `opendst-lua` 实装原子工坊 VFS 覆盖挂载（`WorkshopModRegistry`、`exists_exact` 精确匹配、防符号链接/遍历逃逸）、隔离 `modinfo.lua` 配置求值与优先级排序、Lua 5.1 隐式 `arg` 词法兼容注入（保留精确行号）、准备态 worldgen VM 挂载 `modworldgenmain.lua`、`VmBudget` 粘性取消与宿主级 `RawDebugUpvalues`（不开放 Lua 写调试权限）、以及跨 Mod 所有权链式事务回滚（`ActionKeyDeltaLedger`、`RpcDeltaLedger`、`ModuleProvenanceLedger`、6 表更新注册 + 原生 `NetVarStore` 清理、原子延迟 `Prefab.is_instance` 发布）
+    - [x] 本地 Steam 真实订阅 5 大热门工坊 Mod 全量实测零报错通关（`OPENDST_REQUIRE_STEAM_MODS=1`，`workshop_mod_e2e` **8/8 PASS**，`168.35s`）：`1185229307`（**Epic Healthbar** v105，实机生成 `deerclops` 触发 `b.epichealth.prefab == "epichealth_proxy"`）、`2287303119`（**Show Me (New)** v1.0.0，`115` prefab postinits）、`376333686`（**Combined Status** v1.9.8，`10` class postconstructs）、`351325790`（**Geometric Placement** v3.2.0，`28` assets / `2` prefabs / `3` keys，无头态使用官方 `CONTROLLEROFFSET=true` 覆盖）、`1365141672`（**Too Many Items Plus** v1.1.3），全 5 项真实工坊预制体实机生成校验通过、`ticks=30`、`ents=19,389 == rust_ents=19,389`、`total_errors=0`、`callback_errors=[]`
+    - [x] 双端 Release 0 警告全绿（`opendst-vfs` 11/11、`workshop_mod_e2e` 8/8、Windows 客户端/专服 + Linux `musl` 静态无头专服 0w）+ `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS** + 跨厂 Codex R13 `APPROVED`
 
 - [ ] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`) — 真多人联机/洞穴切服 + 热点加速 + 云端 A100 压测与终审收官**
   - **目标交付**：

@@ -2,7 +2,7 @@
 
 > **许可证**　`LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
 
-**当前主线 `main` · Phase 4（`v4.0` → `v4.5`）** 采用 OpenMW 范式。继 `v4.0`–`v4.2` 后，最新结项标签 **`v4.3-official-ui-widgets-and-input`** 已打通原生 `TheFrontEnd` UI Widget 引擎、输入路由与 GPU UI 合批渲染，零报错激活未修改正版 `PlayerHud` 与 44,201 字形 CJK `TextEdit` 中文提交。社区工坊 Mod 运行时兼容与混合引擎多人联机分列 M4.4–M4.5。
+**当前主线 `main` · Phase 4（`v4.0` → `v4.5`）** 采用 OpenMW 范式。继 `v4.0`–`v4.3` 后，最新结项标签 **`v4.4-community-workshop-mods`** 已完整打通原生社区创意工坊 Mod 运行时兼容与事务回滚，实测本机 5 大热门 Steam 工坊 Mod 全载运行 `total_errors=0`。收官阶段 M4.5 正在推进混合引擎多人联机、地表↔洞穴切服与云端 A100 压测。
 
 **已归档 · Phase 1–3** 纯 Rust 里程碑（Stage 0–18，`v0.4-n5` → `v3.4-a100-deep-perf-and-final-signoff`）已完整验收，136k LOC，453/453 单测通过，永久封存于远端分支 `archive/v3.4-pure-rust`（`72badd3`）。详见 [路线图与验收总账](docs/ROADMAP.md) 和 [Phase 3 总审报告](docs/V34_PHASE3_PARITY_REPORT.md)。
 
@@ -23,7 +23,9 @@
 - [x] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`)** — 原生 `TheFrontEnd` UI Widget 引擎、统一输入系统与屏幕空间 GPU UI 合批渲染，跨厂 Codex R6 盲审 `APPROVED`。
   - 零报错激活未修改正版 `PlayerHud` + `CraftingMenu` + `StatusDisplays` + `InventoryBar`（`88` 条实机 HUD 绘制指令）；实加载正版 `fonts/fallback_full_packed.zip`（44,201 CJK 字形），RTX 4060 `--verify-ui-e2e` 验证悬停/点击、真实 `scripts/input.lua -> frontend.lua` 中文提交 `"你好DS!"`、实时威尔逊 `150->75` HP `status_meter` 像素变化与紧贴 1px 四边零泄漏 GPU Scissor 裁剪（`gpu_errors=0`、`missing_glyphs=0`、`unresolved_bindings=0`）。
   - 双端 Release 0 警告全绿（`opendst-vfs` 8/8、`opendst-client` 145/145、`ui_widgets` 9/9、`official_ui_e2e` 3/3、Linux `musl` 0w）+ `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**。
-- [ ] **Stage M4.4 (`v4.4-community-workshop-mods`)** — 实现社区创意工坊 Mod 运行时兼容，验证订阅 Mod 的界面与逻辑。
+- [x] **Stage M4.4 (`v4.4-community-workshop-mods`)** — 原生社区创意工坊 Mod 运行时兼容与事务回滚，跨厂 Codex R13 盲审 `APPROVED`。
+  - 实装工坊 VFS 覆盖挂载、隔离 `modinfo.lua` 求值、Lua 5.1 隐式 `arg` 词法注入、`modworldgenmain.lua` 准备态世界生成、`VmBudget` 粘性取消与所有权链式事务回滚（Action/RPC/ComponentAction/Prefab/Module/NetVar）。
+  - `OPENDST_REQUIRE_STEAM_MODS=1` 实机跑通 5 大 Steam 热门订阅 Mod（`Epic Healthbar` 实机 `deerclops` 触发 `epichealth_proxy`、`Show Me (New)`、`Combined Status`、`Geometric Placement`、`Too Many Items Plus`）：`workshop_mod_e2e` **8/8 PASS**、`ents=19,389 == rust_ents=19,389`、`total_errors=0`、`callback_errors=[]`，`opendst-vfs` 11/11、Linux `musl` 0w、`n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**。
 - [ ] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`)** — 打通多人联机与地表、洞穴切服，完成热点加速、云端 A100 压测和最终验收。
 
 ## 项目架构与 v4 净室工程边界

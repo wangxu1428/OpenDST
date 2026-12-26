@@ -1,0 +1,470 @@
+{
+  "schema": "opendst_v09_e2e_v1",
+  "round_header": "Round 2 | 2026-12-26 05:10",
+  "ports": {
+    "master_1": 58093,
+    "caves_1": 58094,
+    "ipc_1": 58095,
+    "master_2": 53791,
+    "caves_2": 53792,
+    "ipc_2": 53793
+  },
+  "time_scale": 8.0,
+  "seed": 1337,
+  "shards_phase1": {
+    "master_exit_code": 1,
+    "caves_exit_code": 1,
+    "master_summary": null,
+    "caves_summary": null
+  },
+  "shards_phase2": {
+    "master_exit_code": 1,
+    "caves_exit_code": 1,
+    "master_summary": null,
+    "caves_summary": null
+  },
+  "playthrough": {
+    "cave_survival": {
+      "bat_encountered": true,
+      "bats_killed": 1,
+      "charlie_hits": 0,
+      "dark_sanity_rate_observed": false,
+      "earthquake_observed": true,
+      "lantern_equipped": true,
+      "lantern_lit_in_cave": true,
+      "lightbulb_picked": 2,
+      "quake_count": 1,
+      "quake_drops_spawned": 8,
+      "sanity_drain_verified": true
+    },
+    "cave_tiles": {
+      "BRICK": 18,
+      "BRICK_GLOW": 19,
+      "CAVE": 13,
+      "CAVE_NOISE": 126,
+      "FUNGUS": 14,
+      "FUNGUSGREEN": 25,
+      "FUNGUSMOON": 46,
+      "FUNGUSMOON_NOISE": 120,
+      "FUNGUSRED": 24,
+      "FUNGUS_NOISE": 127,
+      "MUD": 17,
+      "SINKHOLE": 15,
+      "TILES": 20,
+      "TILES_GLOW": 21,
+      "TRIM": 22,
+      "TRIM_GLOW": 23,
+      "UNDERROCK": 16,
+      "WALL_CAVE": 154,
+      "WALL_FUNGUS": 155,
+      "WALL_MUD": 157,
+      "WALL_ROCKY": 151,
+      "WALL_SINKHOLE": 156
+    },
+    "caves_world_digest": "149d6bbc6c40d83b5ca9718b3d746a6f",
+    "engine_tuning": {
+      "BATCAVE_MAX_CHILDREN": 4.0,
+      "BATCAVE_REGEN_PERIOD": 120.0,
+      "BATCAVE_SPAWN_PERIOD": 20.0,
+      "BAT_ATTACK_DIST": 1.5,
+      "BAT_ATTACK_PERIOD": 1.0,
+      "BAT_DAMAGE": 20.0,
+      "BAT_ESCAPE_RADIUS": 40.0,
+      "BAT_ESCAPE_TIME": 60.0,
+      "BAT_HEALTH": 50.0,
+      "BAT_HIT_DIST": 1.0,
+      "BAT_TARGET_DIST": 8.0,
+      "BAT_WALK_SPEED": 8.0,
+      "BUNNYMAN_ATTACK_PERIOD": 2.0,
+      "BUNNYMAN_DAMAGE": 40.0,
+      "BUNNYMAN_HEALTH": 200.0,
+      "BUNNYMAN_RUN_SPEED": 6.0,
+      "BUNNYMAN_SEE_MEAT_DIST": 8.0,
+      "BUNNYMAN_WALK_SPEED": 3.0,
+      "CAVEIN_BOULDER_MINE": 3.0,
+      "CAVES_MOISTURE_MULT": 3.0,
+      "CAVES_TEMP_LOCUS": 0.0,
+      "CAVES_TEMP_MULT": 0.6,
+      "CAVE_BANANA_GROW_TIME": 1920.0,
+      "CAVE_BANANA_TREE_REGROWTH_TIME": 2400.0,
+      "CAVE_ENTRANCE_BATS_MAX_CHILDREN": 6.0,
+      "CAVE_ENTRANCE_BATS_REGEN_PERIOD": 60.0,
+      "CAVE_ENTRANCE_BATS_SPAWN_PERIOD": 1.0,
+      "CAVE_LIGHT_WAKE_TIME": 4.0,
+      "FLOWER_CAVE_LIGHT_TIME": 90.0,
+      "FLOWER_CAVE_RECHARGE_TIME": 110.0,
+      "FLOWER_CAVE_REGROWTH_TIME": 2400.0,
+      "FLOWER_CAVE_REGROW_TIME": 1440.0,
+      "FLOWER_CAVE_WITHERED_LIGHT_TIME": 20.0,
+      "LANTERN_LIGHTTIME": 468.0,
+      "MINERHAT_LIGHTTIME": 468.0,
+      "MONKEY_ATTACK_PERIOD": 2.0,
+      "MONKEY_HEALTH": 125.0,
+      "MONKEY_MELEE_DAMAGE": 20.0,
+      "MONKEY_MELEE_RANGE": 3.0,
+      "MONKEY_MOVE_SPEED": 7.0,
+      "MONKEY_RANGED_DAMAGE": 0.0,
+      "MONKEY_RANGED_RANGE": 17.0,
+      "QUAKE_BLOCKER_RANGE": 40.0,
+      "QUAKE_FREQUENCY_MULTIPLIER": 1.0,
+      "ROPEBRIDGE_EARTHQUAKE_DAMAGE_TAKEN": 50.0,
+      "ROPEBRIDGE_EARTHQUAKE_TIMETOBREAK": 3.0,
+      "SANITY_BECOME_INSANE_THRESH": 0.15,
+      "SANITY_BECOME_SANE_THRESH": 0.175,
+      "SANITY_NIGHT_DARK": -0.8333333333333334,
+      "SANITY_NIGHT_LIGHT": -0.08333333333333333,
+      "SANITY_NIGHT_MID": -0.08333333333333333,
+      "SLURTLE_DAMAGE": 25.0,
+      "SLURTLE_HEALTH": 1200.0,
+      "SLURTLE_SHELL_ABSORB": 0.95,
+      "SPIDER_HIDER_HEALTH": 225.0,
+      "SPIDER_SPITTER_HEALTH": 350.0,
+      "TORCH_FUEL": 75.0,
+      "WORMLIGHT_DURATION": 240.0,
+      "WORMLIGHT_RADIUS": 3.0,
+      "WORM_ATTACK_DIST": 3.0,
+      "WORM_ATTACK_PERIOD": 4.0,
+      "WORM_CHASE_DIST": 50.0,
+      "WORM_CHASE_TIME": 20.0,
+      "WORM_DAMAGE": 75.0,
+      "WORM_EATING_COOLDOWN": 30.0,
+      "WORM_FOOD_DIST": 15.0,
+      "WORM_HEALTH": 900.0,
+      "WORM_LURE_COOLDOWN": 30.0,
+      "WORM_LURE_TIME": 30.0,
+      "WORM_LURE_VARIANCE": 10.0,
+      "WORM_TARGET_DIST": 20.0,
+      "WORM_WANDER_DIST": 30.0
+    },
+    "final_state": {
+      "body_item": 16,
+      "charlie_hits": 0,
+      "day": 1,
+      "hands_item": 55,
+      "head_item": 0,
+      "hp": 134.0,
+      "hunger": 141.0405731201172,
+      "inventory_counts": {
+        "armorwood": 1,
+        "berries": 4,
+        "flint": 2,
+        "lantern": 1,
+        "pickaxe": 1,
+        "spear": 1,
+        "torch": 1,
+        "twigs": 1
+      },
+      "migration_epoch": 2,
+      "prototyped_mask": 0,
+      "sanity": 198.17822265625,
+      "tech_tier": 0
+    },
+    "item_ledger": {
+      "acquired": {
+        "lantern": 1,
+        "lightbulb": 2
+      },
+      "conservation_hash": "ebfdbcbd0bd35fa8346e39cc94a9421c",
+      "consumed": {
+        "lightbulb": 2,
+        "rope": 2,
+        "twigs": 3
+      },
+      "duplicate_item_uids": [],
+      "max_simultaneous_shards_for_player": 1,
+      "post_return_forest": {
+        "armorwood": 1,
+        "berries": 4,
+        "flint": 2,
+        "lantern": 1,
+        "pickaxe": 1,
+        "spear": 1,
+        "torch": 1,
+        "twigs": 1
+      },
+      "pre_enter_forest": {
+        "armorwood": 1,
+        "berries": 4,
+        "flint": 2,
+        "pickaxe": 1,
+        "rope": 2,
+        "spear": 1,
+        "torch": 1,
+        "twigs": 4
+      }
+    },
+    "master_world_digest": "8369176fbdb66e93c45cfec5f32ed470",
+    "migration": {
+      "active_shard_after": "master",
+      "entered_cave": true,
+      "epochs": [
+        1,
+        2
+      ],
+      "exited_cave": true,
+      "migration_count": 2,
+      "player_on_both_shards": false,
+      "rollback_errors": 0
+    },
+    "ok": true,
+    "save_ack_caves": true,
+    "save_ack_master": true,
+    "screenshots": {
+      "01_forest_sinkhole": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\01_forest_sinkhole.png",
+      "02_caves_arrival_dark": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\02_caves_arrival_dark.png",
+      "03_lantern_lightbulbs": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\03_lantern_lightbulbs.png",
+      "04_bat_combat_quake": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\04_bat_combat_quake.png",
+      "05_forest_return_save": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\05_forest_return_save.png"
+    },
+    "shard_digests": {
+      "caves": "149d6bbc6c40d83b5ca9718b3d746a6f",
+      "master": "8369176fbdb66e93c45cfec5f32ed470"
+    },
+    "exit_code": 0
+  },
+  "reconnect": {
+    "caves_world_digest": "149d6bbc6c40d83b5ca9718b3d746a6f",
+    "final_state": {
+      "body_item": 16,
+      "charlie_hits": 0,
+      "day": 1,
+      "hands_item": 55,
+      "head_item": 0,
+      "hp": 134.0,
+      "hunger": 141.0405731201172,
+      "inventory_counts": {
+        "armorwood": 1,
+        "berries": 4,
+        "flint": 2,
+        "lantern": 1,
+        "pickaxe": 1,
+        "spear": 1,
+        "torch": 1,
+        "twigs": 1
+      },
+      "migration_epoch": 2,
+      "prototyped_mask": 0,
+      "sanity": 198.17822265625,
+      "tech_tier": 0
+    },
+    "item_ledger": {
+      "conservation_hash": "ebfdbcbd0bd35fa8346e39cc94a9421c",
+      "duplicate_item_uids": [],
+      "max_simultaneous_shards_for_player": 1,
+      "post_reconnect": {
+        "armorwood": 1,
+        "berries": 4,
+        "flint": 2,
+        "lantern": 1,
+        "pickaxe": 1,
+        "spear": 1,
+        "torch": 1,
+        "twigs": 1
+      }
+    },
+    "master_world_digest": "8369176fbdb66e93c45cfec5f32ed470",
+    "ok": true,
+    "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\06_reconnected_dual_shard.png",
+    "shard_digests": {
+      "caves": "149d6bbc6c40d83b5ca9718b3d746a6f",
+      "master": "8369176fbdb66e93c45cfec5f32ed470"
+    },
+    "exit_code": 0
+  },
+  "save_check_master": {
+    "shard": "master",
+    "path": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v09_e2e_w21_2bni\\master",
+    "exists": true,
+    "files": [
+      "day1_save.odsv",
+      "day1_save.odsv.bak",
+      "migration_wal.json"
+    ],
+    "tmp_leftovers": [],
+    "stuck_wal_entries": [],
+    "save_version": 7,
+    "ok": true
+  },
+  "save_check_caves": {
+    "shard": "caves",
+    "path": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v09_e2e_w21_2bni\\caves",
+    "exists": true,
+    "files": [
+      "day1_save.odsv",
+      "day1_save.odsv.bak",
+      "migration_wal.json"
+    ],
+    "tmp_leftovers": [],
+    "stuck_wal_entries": [],
+    "save_version": 7,
+    "ok": true
+  },
+  "screenshots": [
+    {
+      "name": "01_forest_sinkhole.png",
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\01_forest_sinkhole.png",
+      "exists": true,
+      "bytes": 835062,
+      "width": 1280,
+      "height": 720,
+      "sha256": "77145826295240309794c356c68cbacbf98ad943c907841c0d5c630a1d795514",
+      "valid": true,
+      "error": null
+    },
+    {
+      "name": "02_caves_arrival_dark.png",
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\02_caves_arrival_dark.png",
+      "exists": true,
+      "bytes": 520383,
+      "width": 1280,
+      "height": 720,
+      "sha256": "31aa851e743593fc34fd28e6a8fedad3a5c16fe125706115933671ac45e5eeb3",
+      "valid": true,
+      "error": null
+    },
+    {
+      "name": "03_lantern_lightbulbs.png",
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\03_lantern_lightbulbs.png",
+      "exists": true,
+      "bytes": 583550,
+      "width": 1280,
+      "height": 720,
+      "sha256": "6cf270e6fdaec7d1179be5ca983631e00a3e6d6952ecf2af94e05907ab037e9c",
+      "valid": true,
+      "error": null
+    },
+    {
+      "name": "04_bat_combat_quake.png",
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\04_bat_combat_quake.png",
+      "exists": true,
+      "bytes": 520080,
+      "width": 1280,
+      "height": 720,
+      "sha256": "6bbccbe2becb09d81d7643ff175c4f04d04960bf2300e5fa389a417919639fb6",
+      "valid": true,
+      "error": null
+    },
+    {
+      "name": "05_forest_return_save.png",
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\05_forest_return_save.png",
+      "exists": true,
+      "bytes": 791595,
+      "width": 1280,
+      "height": 720,
+      "sha256": "1bd7a9862f76dfb567f528bd66b6c85d8f08b926900ed582571e15ac6eb5465c",
+      "valid": true,
+      "error": null
+    },
+    {
+      "name": "06_reconnected_dual_shard.png",
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\06_reconnected_dual_shard.png",
+      "exists": true,
+      "bytes": 861488,
+      "width": 1280,
+      "height": 720,
+      "sha256": "5da31506fb14cdb824a2e4dea5810fb09a137a610ae0385b4b5ae9faef7d4b5b",
+      "valid": true,
+      "error": null
+    }
+  ],
+  "preview": {
+    "ok": true,
+    "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v09_preview.png",
+    "bytes": 1443491,
+    "width": 1960,
+    "height": 842,
+    "banner": "Round 2 | 2026-12-26 05:10",
+    "renderer": "pillow"
+  },
+  "oracle_tuning": {
+    "ok": true,
+    "oracle_path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\dst_oracle\\tuning_evaluated.json",
+    "engine_key_count": 72,
+    "matched_count": 72,
+    "mismatches": [],
+    "missing_in_oracle": [],
+    "missing_required_keys": [],
+    "non_finite_keys": [],
+    "min_keys_required": 33
+  },
+  "cave_tiles": {
+    "ok": true,
+    "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\dst_oracle\\world_tiles.json",
+    "checked": 7,
+    "mismatches": []
+  },
+  "perf_matrix": {
+    "provided": true,
+    "ok": true,
+    "env_class": "windows_local",
+    "full_production_path": true,
+    "sustain_secs": 2.0,
+    "highest_passing_tier": 70000,
+    "first_failing_tier": 200000,
+    "dense_70k_status": "PASS",
+    "dense_70k_p99_ms": 30.277,
+    "warnings": [
+      "SHORT WINDOW WARNING: measured 2.0s vs 1800.0s target"
+    ],
+    "errors": []
+  },
+  "evaluation": {
+    "verdict": "PASS",
+    "gates": {
+      "client_play_ok": true,
+      "client_reconnect_ok": true,
+      "save_dir_master_ok": true,
+      "save_dir_caves_ok": true,
+      "dual_shard_milestones": true,
+      "zero_item_duplication": true,
+      "dual_shard_restart_parity": true,
+      "oracle_tuning_matched": true,
+      "cave_tiles_matched": true,
+      "screenshots_valid_6": true,
+      "screenshots_distinct_6": true,
+      "preview_under_2mib": true,
+      "perf_matrix_valid": true
+    },
+    "failed_gates": [],
+    "milestones": {
+      "ok": true,
+      "checks": {
+        "entered_cave": true,
+        "exited_cave": true,
+        "migration_count_ge_2": true,
+        "migration_epochs_increasing": true,
+        "returned_to_master": true,
+        "no_rollback_errors": true,
+        "player_not_on_both_shards": true,
+        "lightbulb_picked": true,
+        "lantern_equipped": true,
+        "lantern_lit_in_cave": true,
+        "sanity_drain_verified": true,
+        "bat_encountered_or_killed": true,
+        "earthquake_observed": true,
+        "charlie_hits_zero": true,
+        "save_ack_master": true,
+        "save_ack_caves": true
+      },
+      "failed": []
+    },
+    "item_ledger": {
+      "ok": true,
+      "item_kinds_checked": 10,
+      "duplicate_uid_count": 0,
+      "max_simultaneous_shards_for_player": 1,
+      "conservation_diffs": {},
+      "mismatches": []
+    },
+    "restart_parity": {
+      "ok": true,
+      "master_digest_match": true,
+      "caves_digest_match": true,
+      "master_pre": "8369176fbdb66e93c45cfec5f32ed470",
+      "master_post": "8369176fbdb66e93c45cfec5f32ed470",
+      "caves_pre": "149d6bbc6c40d83b5ca9718b3d746a6f",
+      "caves_post": "149d6bbc6c40d83b5ca9718b3d746a6f",
+      "state_diffs": {}
+    }
+  }
+}

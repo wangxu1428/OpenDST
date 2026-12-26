@@ -63,13 +63,13 @@
     - [x] 真多客户端联机协同（2–4 并发实时 UDP 客户端接入同一权威 `v08_raid_coop` 世界）：服务端权威 `target_tick` 规范 `(target_tick, player_slot, client_seq)` 排序、`VersionedSharedChest` 单调版本 CAS 并发冲突裁决（零复制 + 耐久/新鲜度保留防免费修补）、双客户端实时合击巨鹿（实测 P1 `1428` + P2 `2572` = `4000` HP）、幽灵态理智衰减与 `reviver` / `resurrectionstone` 复活、冻伤/催眠动作门禁
     - [x] Schema v6 (`ODSV`) 原子存读档（向下兼容 v1–v5）+ `tools/v08_e2e_verify.py --round 2` **9/9 PASS**（冷重启摘要逐位一致 `de907642461a8300fc0e6a60c61b25cb`、6 帧双人巨鹿合击预览 `1.82 MiB` 主控亲眼核验）+ `v07` 10/10 + `v06` 9/9 + `v05` 8/8 + `233/233` Release 单测 0 警告 + `n0_isolation_audit` **5/5 PASS** + A100 Linux 静态 `musl` ELF 全绿 + 双轮零上下文盲审 **APPROVED（0 发现）**
 
-- [ ] **Stage 5 (`v0.9-caves-shards-scale`) — 洞穴多层分片实机迁移 + 全生产路径性能与长稳复测**
-  - **目标**：打通主世界（Forest）与洞穴（Caves）双分片实机互通，并在**完整生产玩法路径**上重跑容量与性能大考，攻克 `70,000` 高密度瓶颈。
-  - **核心交付项**：
-    - [ ] 实机双分片服务端（`Master` 地表 + `Caves` 地下）：`cave_entrance` / `cave_exit` 落水洞传送、跨分片玩家完整状态（三围/背包/装备/科技/体温）原子迁移与防复制保护
-    - [ ] 洞穴核心规则：恒暗/洞穴光照、荧光果（`lightbulb`）与提灯（`lantern`）、洞穴理智衰减、地震落石、洞穴生物（蝙蝠/穴居猴/深渊蠕虫基础行为）
-    - [ ] 全生产路径性能再审计（按 v0.4 §6/§7 铁律）：基于真实玩法 Tick 路径重跑 1–20 线程扩展与 20k/70k/200k 容量矩阵，优化空间查询/批处理内核并公布真实最新上限与云端零独显 Linux 静态 ELF 一致性证据
-    - [ ] `tools/v09_e2e_verify.py` 地表→进洞→洞穴生存→回地表→冷重启实机 E2E + 视觉核验 + 零上下文盲审 → 打勾并 `git push private`
+- [x] **Stage 5 (`v0.9-caves-shards-scale`) — 洞穴多层分片实机迁移 + 全生产路径性能与长稳复测**
+  - **状态**：已完成并验收结项 · Tag: `v0.9-caves-shards-scale` · 报告：[docs/V09_REPORT.md](docs/V09_REPORT.md) · 规格：[docs/V09_SPEC.md](docs/V09_SPEC.md) · 实机预览：[opendst_v09_preview.png](docs/screenshots/opendst_v09_preview.png)
+  - **已交付核验**：
+    - [x] 实机双分片服务端（`Master` 地表 + `Caves` 地下，`v09_caves_master` / `v09_caves_under`）：纯 Rust `HMAC-SHA256` + 128 位反重放窗口 + OS 熵口令 + 对端地址钉死 IPC；`cave_entrance` / `cave_exit` 两阶段 WAL 原子迁移（`PendingOut` 原子冻结锁 + 双分片启动对账恢复 + 防 `CommittedOut` 后脑裂回滚），`duplicate_item_uids=0`、`max_simultaneous_shards=1`、Schema v7 双分片协调存档与冷重启双摘要逐位一致
+    - [x] 洞穴核心规则（`crates/opendst-sim/src/caves.rs`，**72 >= 33** 项官方常量 + **7/7** 洞穴地皮全绿）：恒暗与落水洞光束、荧光果（`flower_cave`/`lightbulb`）与提灯（`lantern` 468s）/矿工帽光照与燃料独立持久化、洞穴理智衰减差异（`-83` vs `-833`）、确定性地震落石、洞穴生物（蝙蝠/深渊蠕虫/穴居猴/兔人）
+    - [x] 全生产路径性能再审计（按 v0.4 §6/§7 严格分表，Windows [v09_scale_windows.json](docs/bench/v09_scale_windows.json) 与 Cloud A100 Linux [v09_scale_linux_a100.json](docs/bench/v09_scale_linux_a100.json) 独立记账）：本地 Windows `70,000 dense_zone` 从 N5 `321.079 ms (24.33% FAIL)` 降至 **`30.277 ms (0.00% miss PASS，10.60× 提速)`**，达标上限由 `20,000` 升至 **`70,000`**（首个失败档 `200,000`）；Cloud A100 Linux `20,000 dense_zone` `12.444 ms (0% miss PASS，53.6× 提速)`，且 **Windows vs A100 Linux 静态 `musl` ELF 全部 `9/9` 容量格与 `1..20` 线程 128 位状态摘要逐位一致**（已显式标注 `SHORT WINDOW WARNING`）
+    - [x] `tools/v09_e2e_verify.py --round 2` **13/13 PASS**（Master `8369176f...` & Caves `149d6bbc...` 双分片冷重启逐位一致、6 帧实机洞穴迁徙预览 `1.38 MiB` 主控亲眼核验）+ `v08` 9/9 + `v07` 10/10 + `v06` 9/9 + `v05` 8/8 + `261/261` Release 单测 0 警告 + `n0_isolation_audit` **5/5 PASS** + A100 Linux 静态 `musl` ELF 全绿 + 双轮零上下文盲审 **APPROVED（0 P0/P1）**
 
 - [ ] **Stage 6 (`v1.0-vanilla-parity-release`) — 原版核心玩法收官、多角色体系与全量一致性总审**
   - **目标**：补齐多角色特性、核心科技与内容覆盖、完整动画帧播放与小地图 UI，交付纯 Rust 主线 `v1.0` 发布候选版本。
@@ -95,15 +95,15 @@
 | 1 | `day_night_dusk_cycle` | `已测(四季昼/黄昏/夜段表 + 冬至极夜)` | Stage 1 / Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 2 | `hunger_sanity_temperature` | `已测(独立逐玩家三围/体温/冻伤过热/潮湿/隔热防水)` | Stage 1 / Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 3 | `inventory_and_containers` | `已测(15格+8格背囊+头/手/身装备+9格箱子/冰箱+多因子腐烂)` | Stage 1–3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3/v4/v5/v6 多人/Boss/CAS原子恢复)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V08_REPORT.md](docs/V08_REPORT.md) |
-| 5 | `multiplayer_sync` | `已测(10/10矩阵+2-4并发实机UDP多人合击+CAS零复制+双桶泛洪防护)` | Stage 0–4 (v0.8) | [N4_REPORT.md](docs/N4_REPORT.md) / [V08_REPORT.md](docs/V08_REPORT.md) |
-| 6 | `crafting_and_recipes` | `已测(22项含救赎之心; 炼金/魔法待Stage 6)` | Stage 1–4 / Stage 6 | [V08_REPORT.md](docs/V08_REPORT.md) |
-| 7 | `prefab_lifecycle` | `已测(采矿/战斗/科技/烹饪锅/容器/农田/巨兽/复活石; 115项目录已校验)` | Stage 1–4 / Stage 5–6 | [V08_REPORT.md](docs/V08_REPORT.md) |
-| 8 | `combat_and_health` | `已测(武器/护甲溢伤/幽灵复活/巨鹿4000HP合击/理智光环/冰冻催眠)` | Stage 2 & 4 (v0.8) | [V08_REPORT.md](docs/V08_REPORT.md) |
-| 9 | `ai_and_stategraphs` | `已测(蜘蛛/猪人/三类猎犬/巨鹿/熊獾确定性StateGraph; 洞穴生物待Stage 5)` | Stage 2 & 4 / Stage 5 | [V08_REPORT.md](docs/V08_REPORT.md) |
+| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3–v7 双分片协调存档+WAL崩溃对账+float_roundtrip)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
+| 5 | `multiplayer_sync` | `已测(10/10矩阵+2-4并发实机UDP+CAS零复制+双分片HMAC-SHA256 IPC迁徙)` | Stage 0–5 (v0.9) | [N4_REPORT.md](docs/N4_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
+| 6 | `crafting_and_recipes` | `已测(24项含提灯/矿工帽; 炼金/魔法待Stage 6)` | Stage 1–5 / Stage 6 | [V09_REPORT.md](docs/V09_REPORT.md) |
+| 7 | `prefab_lifecycle` | `已测(地表/巨兽/复活石/落水洞/荧光花/洞穴生物; 115项目录全校验)` | Stage 1–5 / Stage 6 | [V09_REPORT.md](docs/V09_REPORT.md) |
+| 8 | `combat_and_health` | `已测(武器/护甲溢伤/幽灵复活/巨鹿4000HP合击/蝙蝠洞穴实战)` | Stage 2, 4–5 | [V08_REPORT.md](docs/V08_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
+| 9 | `ai_and_stategraphs` | `已测(蜘蛛/猪人/猎犬/巨鹿/熊獾/蝙蝠/深渊蠕虫/穴居猴/兔人确定性StateGraph)` | Stage 2, 4–5 (v0.9) | [V08_REPORT.md](docs/V08_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
 | 10 | `farming_and_cooking` | `已测(烹饪锅6配方+烤制+基础农田播种/浇水/施肥/生长)` | Stage 2–3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 11 | `worldgen` | `已测(v0.7纯Rust 7群系大陆/5环海洋/道路/1000种子Linux零错压测)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 12 | `tiles_and_biomes` | `已测(76/76官方GROUND地皮ID+通行性/1.3x道路移速+迷雾小地图)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 13 | `seasons_and_weather` | `已测(秋冬春夏轮转/降雨潮湿/雨伞防水/范围雷击/冬帽保暖)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
+| 12 | `tiles_and_biomes` | `已测(76/76官方GROUND地皮ID+7种洞穴地皮+迷雾小地图)` | Stage 3 & 5 (v0.9) | [V07_REPORT.md](docs/V07_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
+| 13 | `seasons_and_weather` | `已测(秋冬春夏轮转/降雨潮湿/雨伞防水/范围雷击/洞穴温湿缩放)` | Stage 3 & 5 (v0.9) | [V07_REPORT.md](docs/V07_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
 | 14 | `bosses_and_raids` | `已测(周期猎犬潮+巨鹿4000HP多人实机击杀+熊獾单测+复活+CAS箱子)` | Stage 4 (v0.8) | [V08_REPORT.md](docs/V08_REPORT.md) |
-| 15 | `caves_and_shards` | `未测` | Stage 5 (v0.9) | 地表↔洞穴实机双分片迁移待实现 |
+| 15 | `caves_and_shards` | `已测(双进程Master↔Caves两阶段WAL原子迁徙+提灯/荧光果/地震/蝙蝠+70k达标)` | Stage 5 (v0.9) | [V09_REPORT.md](docs/V09_REPORT.md) |

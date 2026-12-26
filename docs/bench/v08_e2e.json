@@ -1,9 +1,9 @@
 {
   "schema": "opendst_v08_e2e_v1",
-  "round_header": "Round 2 | 2026-12-26 03:58",
+  "round_header": "Round 4 | 2026-12-26 05:10",
   "ports": {
-    "server_1": 53258,
-    "server_2": 50260
+    "server_1": 54213,
+    "server_2": 51114
   },
   "time_scale": 8.0,
   "seed": 1337,
@@ -96,10 +96,9 @@
       "chest_version": 7,
       "day": 22,
       "hounds_killed": 9,
-      "hp": 88.0,
-      "hunger": 105.54035949707031,
+      "hp": 64.0,
+      "hunger": 101.66559600830078,
       "inventory": {
-        "armorwood": 1,
         "cutgrass": 6,
         "deerclops_eyeball": 1,
         "meat": 8,
@@ -135,7 +134,7 @@
       "04_deerclops_coop_raid": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\04_deerclops_coop_raid.png",
       "05_revival_and_boss_kill": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\05_revival_and_boss_kill.png"
     },
-    "world_digest": "de907642461a8300fc0e6a60c61b25cb",
+    "world_digest": "280f86af595c17b29c621820906e682e",
     "exit_code": 0
   },
   "playthrough_p2": {
@@ -151,7 +150,7 @@
     "final_state": {
       "day": 22,
       "hp": 62.0,
-      "hunger": 121.99768829345703,
+      "hunger": 118.1229248046875,
       "sanity": 0.0
     },
     "ok": true,
@@ -172,10 +171,9 @@
       "chest_version": 7,
       "day": 22,
       "hounds_killed": 9,
-      "hp": 88.0,
-      "hunger": 105.54035949707031,
+      "hp": 64.0,
+      "hunger": 101.66559600830078,
       "inventory": {
-        "armorwood": 1,
         "cutgrass": 6,
         "deerclops_eyeball": 1,
         "meat": 8,
@@ -188,24 +186,24 @@
     },
     "ok": true,
     "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\06_reconnected_v08.png",
-    "world_digest": "de907642461a8300fc0e6a60c61b25cb",
+    "world_digest": "280f86af595c17b29c621820906e682e",
     "exit_code": 0
   },
   "save_check": {
     "ok": true,
-    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v08_save_yo5w9vnk",
+    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v08_save__g016r9s",
     "committed_count": 1,
     "tmp_leftover_count": 0,
     "tmp_leftovers": [],
     "odsv_versions": [
-      6
+      7
     ],
     "files": [
       {
         "name": "day1_save.odsv",
-        "bytes": 14513,
-        "sha256": "812ad1333d058c44a4d310c990238af60d86bd2f3d159455d9f8f9e5bba8e662",
-        "odsv_version": 6
+        "bytes": 14505,
+        "sha256": "d9a95e48cd1e9d43992af5018367153a537e6404973c2e5238d52301b3772ddb",
+        "odsv_version": 7
       }
     ]
   },
@@ -238,37 +236,37 @@
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "ab957160c7887c388c5c59e6ad7e8c49cbc9d236967c79ae3ee2d57f7beb281d"
+      "sha256": "53ff9b16a06d7c82bd82eaed60c6d09c344235268cb49799f34b96cbb5827526"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\04_deerclops_coop_raid.png",
       "valid": true,
-      "bytes": 1158667,
+      "bytes": 1158612,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "d2ae13b7a2bf689a0b7e5f4a32f5000d075b752d9010c9134efa9a3bba1eb5dd"
+      "sha256": "2dfdf5bfdb715468a5aa7b47a2ce7eb31a2e665142a4f0637d8bb3f4a1d30cb3"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\05_revival_and_boss_kill.png",
       "valid": true,
-      "bytes": 1241464,
+      "bytes": 1240111,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "83a13f68433cd450eb124b2c5e4626517b60c61948201915369856cc8b474e89"
+      "sha256": "b3fc5d0e0a04c86f2fa92fd491c844912eba55cd3a3b3f6504ff3db67e17ff8c"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\06_reconnected_v08.png",
       "valid": true,
-      "bytes": 1236960,
+      "bytes": 1234940,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "6b4d2b6b6cb0f79f7144d6095691762cf355291d5db48e06a5db73aff72bf167"
+      "sha256": "04ac53efc4dd43452e474bbf029663026ca8a66c81107a5c05a7ded208a4feae"
     }
   ],
   "preview": {
@@ -277,10 +275,10 @@
     "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v08_preview.png",
     "width": 1968,
     "height": 834,
-    "bytes": 1911041,
+    "bytes": 1910452,
     "max_bytes": 2097152,
-    "watermark": "Round 2 | 2026-12-26 03:58",
-    "sha256": "bf42928bbbe74ae5724ba57534528510623d2aa3f4eeb0c7c34c3b1e27ea2df7"
+    "watermark": "Round 4 | 2026-12-26 05:10",
+    "sha256": "ee7e29480e3ee5a402d24fe159dea9aa151c2756e08cb150f87560117ce4e958"
   },
   "oracle_tuning": {
     "ok": true,
@@ -332,18 +330,18 @@
     },
     "restart_parity": {
       "ok": true,
-      "pre_world_digest": "de907642461a8300fc0e6a60c61b25cb",
-      "post_world_digest": "de907642461a8300fc0e6a60c61b25cb",
+      "pre_world_digest": "280f86af595c17b29c621820906e682e",
+      "post_world_digest": "280f86af595c17b29c621820906e682e",
       "digest_match": true,
       "checked_fields": {
         "hp": {
-          "pre": 88.0,
-          "post": 88.0,
+          "pre": 64.0,
+          "post": 64.0,
           "ok": true
         },
         "hunger": {
-          "pre": 105.54035949707031,
-          "post": 105.54035949707031,
+          "pre": 101.66559600830078,
+          "post": 101.66559600830078,
           "ok": true
         },
         "sanity": {
@@ -396,7 +394,6 @@
         },
         "inventory": {
           "pre": {
-            "armorwood": 1,
             "cutgrass": 6,
             "deerclops_eyeball": 1,
             "meat": 8,
@@ -404,7 +401,6 @@
             "torch": 1
           },
           "post": {
-            "armorwood": 1,
             "cutgrass": 6,
             "deerclops_eyeball": 1,
             "meat": 8,
@@ -422,7 +418,7 @@
       "all_valid": true,
       "distinct_sha256_count": 6
     },
-    "preview_bytes": 1911041,
+    "preview_bytes": 1910452,
     "max_preview_bytes": 2097152,
     "parity_ledger": [
       {

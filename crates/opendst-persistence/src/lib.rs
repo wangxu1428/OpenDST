@@ -27,8 +27,10 @@ pub const LEGACY_PERSISTENCE_SCHEMA_VERSION: u32 = 1;
 pub const SNAPSHOT_HEADER_SIZE: usize = 24;
 /// Magic bytes for the Day-1 survival save format.
 pub const SURVIVAL_MAGIC: [u8; 4] = *b"ODSV";
-/// Current Day-1/v0.6/v0.7/v0.8 survival save schema (`ODSV` v6).
-pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 6;
+/// Current Day-1/v0.6/v0.7/v0.8/v0.9 survival save schema (`ODSV` v7).
+pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 7;
+/// Previous Stage 4 (v0.8) survival save schema (`ODSV` v6).
+pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6: u32 = 6;
 /// Previous Stage 3 (v0.7) survival save schema (`ODSV` v5).
 pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5: u32 = 5;
 /// Previous v0.6 survival save schema (`ODSV` v4).
@@ -567,6 +569,7 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
     }
     let schema_version = u32::from_le_bytes(bytes[4..8].try_into().expect("fixed header range"));
     if schema_version != SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION
@@ -605,6 +608,8 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
         world.survival_digest_v4()
     } else if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5 {
         world.survival_digest_v5()
+    } else if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6 {
+        world.survival_digest_v6()
     } else {
         world.survival_digest()
     };
@@ -2262,7 +2267,10 @@ mod tests {
         assert_eq!(written_digest, expected_digest);
         let raw = fs::read(&path).unwrap();
         assert_eq!(&raw[..4], b"ODSV");
-        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 6);
+        assert_eq!(
+            u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        );
 
         let restored = load_day1_save_verified(&path).unwrap();
         assert_eq!(restored, world);
@@ -2284,5 +2292,114 @@ mod tests {
         assert!(bad_dmg.validate_invariants().is_err());
 
         remove_day1_test_files(&path);
+    }
+
+    fn encode_legacy_day1_v6(world: &Day1World) -> Vec<u8> {
+        let payload = serde_json::to_vec(world).unwrap();
+        let payload_len = u32::try_from(payload.len()).unwrap();
+        let digest = world.survival_digest_v6();
+        let mut bytes = Vec::with_capacity(SURVIVAL_HEADER_SIZE + payload.len());
+        bytes.extend_from_slice(&SURVIVAL_MAGIC);
+        bytes.extend_from_slice(&LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6.to_le_bytes());
+        bytes.extend_from_slice(&world.tick.to_le_bytes());
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(&payload_len.to_le_bytes());
+        bytes.extend_from_slice(&crc32_of(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    #[test]
+    fn day1_save_loads_real_legacy_v6_file() {
+        let path = day1_test_path("legacy-v6");
+        remove_day1_test_files(&path);
+        let mut legacy_world = Day1World::new_v08_raid_coop(1337);
+        legacy_world.step_tick(1.0 / 30.0, 8.0, &[]);
+        let bytes = encode_legacy_day1_v6(&legacy_world);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6
+        );
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = load_day1_save_verified(&path).unwrap();
+        assert_eq!(loaded.tick, legacy_world.tick);
+        assert_eq!(loaded.seed, legacy_world.seed);
+        assert_eq!(loaded.survival_digest_v6(), legacy_world.survival_digest_v6());
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn v09_caves_dual_shard_schema_v7_roundtrip_and_invariant_validation() {
+        use opendst_sim::survival::SurvivalCommand;
+
+        let path_m = day1_test_path("v09-master-v7");
+        let path_c = day1_test_path("v09-caves-v7");
+        remove_day1_test_files(&path_m);
+        remove_day1_test_files(&path_c);
+
+        let mut master = Day1World::new_v09_caves_master(1337);
+        let mut caves = Day1World::new_v09_caves_under(1337);
+        master.step_tick(1.0 / 30.0, 8.0, &[]);
+        let payload = master
+            .v09_export_player_migration_payload(
+                0,
+                1,
+                opendst_world::ShardKind::Caves,
+                101,
+                0xABCD_1234,
+            )
+            .expect("export migration payload");
+        master.v09_remove_migrated_player(payload.player_id, 1);
+        caves
+            .v09_import_player_migration_payload(&payload, 101)
+            .expect("import migration payload");
+        caves.step_tick(
+            1.0 / 30.0,
+            8.0,
+            &[SurvivalCommand::CaveLightAction {
+                player_slot: 0,
+                action: 0,
+                slot: 0,
+            }],
+        );
+
+        for (path, world) in [(&path_m, &master), (&path_c, &caves)] {
+            let expected = world.survival_digest();
+            let written = write_day1_save_atomic(path, world).unwrap();
+            assert_eq!(written, expected);
+            let raw = fs::read(path).unwrap();
+            assert_eq!(&raw[..4], b"ODSV");
+            assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 7);
+            let restored = load_day1_save_verified(path).unwrap();
+            assert_eq!(restored, *world);
+            assert_eq!(restored.survival_digest(), expected);
+            assert_eq!(restored.v09_duplicate_item_uid_count(), 0);
+        }
+
+        let mut broken = caves.clone();
+        broken.v09 = None;
+        let (bad_bytes, _) = encode_day1_save(&broken).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&bad_bytes),
+            Err(PersistenceError::InvalidWorldState(_))
+        ));
+
+        remove_day1_test_files(&path_m);
+        remove_day1_test_files(&path_c);
+    }
+
+    #[test]
+    fn v09_caves_odsv_v7_float_roundtrip_bit_exact_across_ticks() {
+        // Guards against serde_json f64/f32 ULP drift (e.g., sim_time_s at tick 6 & 7).
+        let mut world = Day1World::new_v09_caves_under(1337);
+        for tick in 1..=20 {
+            world.step_tick(1.0 / 30.0, 8.0, &[]);
+            let (bytes, digest) = encode_day1_save(&world).unwrap();
+            let (restored, got_digest) = decode_day1_save_verified(&bytes)
+                .unwrap_or_else(|e| panic!("v09 caves tick {tick} roundtrip failed: {e}"));
+            assert_eq!(got_digest, digest, "tick {tick} digest parity");
+            assert_eq!(restored, world, "tick {tick} exact state parity");
+        }
     }
 }

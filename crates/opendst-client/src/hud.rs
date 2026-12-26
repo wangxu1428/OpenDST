@@ -1,5 +1,5 @@
 pub use crate::types::HudVertex;
-use crate::types::{GameplayHudState, HudStats, V07HudState, V08RaidHudState};
+use crate::types::{GameplayHudState, HudStats, V07HudState, V08RaidHudState, V09CaveHudState};
 
 /// 精简内置 5x7 清晰像素字模（高位在左，0 外部字体依赖）
 fn glyph_rows(ch: char) -> [u8; 7] {
@@ -156,6 +156,14 @@ fn item_code(item: u8) -> &'static str {
         51 => "REV",
         52 => "RGM",
         53 => "BGM",
+        54 => "BLB",
+        55 => "LNT",
+        56 => "MHT",
+        57 => "BWG",
+        58 => "GNO",
+        59 => "WML",
+        60 => "NTR",
+        61 => "MBL",
         _ => "---",
     }
 }
@@ -662,9 +670,233 @@ fn push_v08_overlays(
     }
 }
 
+fn push_v09_overlays(out: &mut Vec<HudVertex>, gp: &GameplayHudState, v09: &V09CaveHudState, vw: f32, vh: f32) {
+    // Subtle quake edge warning bars when rumble or active quake is occurring.
+    if v09.quake_phase >= 1 {
+        let edge_col = if v09.quake_phase >= 2 {
+            [0.98, 0.34, 0.16, 0.36]
+        } else {
+            [0.98, 0.72, 0.24, 0.24]
+        };
+        push_rect(out, 0.0, 0.0, vw, 6.0, vw, vh, edge_col);
+        push_rect(out, 0.0, vh - 6.0, vw, 6.0, vw, vh, edge_col);
+        push_rect(out, 0.0, 0.0, 6.0, vh, vw, vh, edge_col);
+        push_rect(out, vw - 6.0, 0.0, 6.0, vh, vw, vh, edge_col);
+    }
+
+    // 1. Right-hand Stage 5 Dual-Shard & Caves Status Panel
+    let panel_w = 324.0;
+    let panel_x = (vw - panel_w - 14.0).max(14.0);
+    push_panel(out, panel_x, 14.0, panel_w, 354.0, vw, vh);
+    let bx = panel_x + 12.0;
+    let bar_w = panel_w - 28.0;
+
+    let (shard_badge, shard_col) = if v09.shard_kind == 1 {
+        (format!("SHARD: CAVES ({}) | EP:{}", v09.shard_id, v09.migration_epoch), [0.56, 0.84, 1.0, 1.0])
+    } else {
+        (format!("SHARD: MASTER ({}) | EP:{}", v09.shard_id, v09.migration_epoch), [0.50, 0.96, 0.66, 1.0])
+    };
+    push_text(out, &shard_badge, bx, 23.0, 1.48, vw, vh, shard_col);
+
+    push_bar(out, "HP", gp.hp, gp.max_hp, bx, 45.0, bar_w, vw, vh, [0.85, 0.20, 0.18, 1.0]);
+    push_bar(out, "HUNGER", gp.hunger, gp.max_hunger, bx, 71.0, bar_w, vw, vh, [0.90, 0.60, 0.16, 1.0]);
+    push_bar(out, "SANITY", gp.sanity, gp.max_sanity, bx, 97.0, bar_w, vw, vh, [0.36, 0.55, 0.94, 1.0]);
+
+    let amb_c = v09.ambient_temp_c_x10 as f32 * 0.1;
+    let body_c = v09.player_temp_c_x10 as f32 * 0.1;
+    push_text(
+        out,
+        &format!("DAY {} [{}] | AMB:{:+.0}C WET:{}%", gp.day_count, phase_name(gp.phase), amb_c, v09.wetness_u8),
+        bx,
+        124.0,
+        1.22,
+        vw,
+        vh,
+        [0.92, 0.88, 0.72, 1.0],
+    );
+    push_text(
+        out,
+        &format!("BODY:{:+.1}C | SAN:{:+.2}/S | CH:{}", body_c, v09.sanity_rate_x1000 as f32 / 1000.0, gp.charlie_hits),
+        bx,
+        144.0,
+        1.22,
+        vw,
+        vh,
+        if gp.charlie_hits == 0 { [0.68, 0.96, 0.76, 1.0] } else { [1.0, 0.25, 0.25, 1.0] },
+    );
+
+    // Lantern / Light fuel gauge
+    let lantern_state = if v09.lantern_lit {
+        "LIT"
+    } else if v09.lantern_equipped {
+        "OFF"
+    } else if v09.miner_hat_lit {
+        "MHAT"
+    } else {
+        "NONE"
+    };
+    let active_fuel = if v09.lantern_equipped || v09.lantern_fuel_s > 0.0 {
+        v09.lantern_fuel_s
+    } else {
+        v09.miner_hat_fuel_s
+    };
+    let light_tag = if v09.in_cave_light || gp.in_light { "IN LIGHT" } else { "DARKNESS" };
+    let light_col = if v09.lantern_lit || v09.miner_hat_lit {
+        [1.0, 0.88, 0.42, 1.0]
+    } else if v09.in_cave_light || gp.in_light {
+        [0.64, 0.94, 0.82, 1.0]
+    } else {
+        [1.0, 0.34, 0.28, 1.0]
+    };
+    push_text(
+        out,
+        &format!("LANTERN: {:.0}S [{}] | {}", active_fuel, lantern_state, light_tag),
+        bx,
+        167.0,
+        1.24,
+        vw,
+        vh,
+        light_col,
+    );
+    let fuel_frac = (active_fuel / 468.0).clamp(0.0, 1.0);
+    push_rect(out, bx, 182.0, bar_w, 8.0, vw, vh, [0.14, 0.15, 0.18, 1.0]);
+    push_rect(
+        out,
+        bx,
+        182.0,
+        bar_w * fuel_frac,
+        8.0,
+        vw,
+        vh,
+        if v09.lantern_lit { [1.0, 0.82, 0.28, 1.0] } else { [0.52, 0.62, 0.72, 1.0] },
+    );
+
+    let (quake_label, quake_col) = match v09.quake_phase {
+        1 => ("QUAKE: RUMBLE!", [1.0, 0.78, 0.28, 1.0]),
+        2 => ("QUAKE: QUAKING!", [1.0, 0.34, 0.24, 1.0]),
+        _ => ("QUAKE: IDLE", [0.74, 0.82, 0.88, 1.0]),
+    };
+    push_text(
+        out,
+        &format!("{quake_label} | Q:{} DRP:{}", v09.quake_count, v09.quake_drops_spawned),
+        bx,
+        200.0,
+        1.24,
+        vw,
+        vh,
+        quake_col,
+    );
+
+    push_text(
+        out,
+        &format!("BULBS:{} | BATS ALIVE:{} KILLED:{}", v09.lightbulbs_picked, v09.bats_alive, v09.bats_killed),
+        bx,
+        222.0,
+        1.22,
+        vw,
+        vh,
+        [0.88, 0.94, 0.68, 1.0],
+    );
+
+    let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
+    push_text(out, &armor_text, bx, 244.0, 1.22, vw, vh, armor_color);
+
+    let ledger_col = if v09.duplicate_item_uids == 0 && v09.max_simultaneous_shards <= 1 && v09.rollback_errors == 0 {
+        [0.44, 0.96, 0.66, 1.0]
+    } else {
+        [1.0, 0.28, 0.28, 1.0]
+    };
+    push_text(
+        out,
+        &format!(
+            "ITEMS:{} | DUP:{} | HASH:{}",
+            v09.item_count_total, v09.duplicate_item_uids, v09.item_conservation_hash_short
+        ),
+        bx,
+        266.0,
+        1.22,
+        vw,
+        vh,
+        ledger_col,
+    );
+    push_text(
+        out,
+        &format!(
+            "SHARDS:{} | MIG:{} | CHARLIE:{}",
+            v09.max_simultaneous_shards, v09.migrations_completed, gp.charlie_hits
+        ),
+        bx,
+        288.0,
+        1.22,
+        vw,
+        vh,
+        [0.72, 0.88, 0.98, 1.0],
+    );
+    let peer_str = if v09.peer_save_ack_ok {
+        "PEER: SAVED V7 OK"
+    } else if v09.peer_connected {
+        "PEER: IPC LINKED"
+    } else {
+        "PEER: SYNCING"
+    };
+    push_text(
+        out,
+        &format!(
+            "{peer_str} | BEAM:{}",
+            if v09.sinkhole_beam_active { "ON" } else { "OFF" }
+        ),
+        bx,
+        310.0,
+        1.22,
+        vw,
+        vh,
+        if v09.peer_connected { [0.54, 0.96, 0.72, 1.0] } else { [0.98, 0.78, 0.36, 1.0] },
+    );
+    push_text(
+        out,
+        &format!(
+            "HND:{}({}) | HED:{}({})",
+            item_code(gp.hands_item),
+            gp.hands_uses,
+            item_code(v09.head_item),
+            v09.head_uses
+        ),
+        bx,
+        332.0,
+        1.22,
+        vw,
+        vh,
+        [0.98, 0.86, 0.54, 1.0],
+    );
+
+    // 2. Top-Center Active Earthquake Alert Banner
+    if v09.quake_phase >= 1 {
+        let qbanner = if v09.quake_phase >= 2 {
+            "EARTHQUAKE ACTIVE - FALLING CAVE DEBRIS!"
+        } else {
+            "EARTHQUAKE RUMBLE WARNING!"
+        };
+        let qw = qbanner.len() as f32 * 9.0 + 28.0;
+        let qx = ((vw - qw) * 0.5).max(14.0);
+        push_panel(out, qx, 96.0, qw, 30.0, vw, vh);
+        push_text(out, qbanner, qx + 14.0, 106.0, 1.5, vw, vh, quake_col);
+    }
+
+    // 3. Reconnect Dual-Shard Schema v7 Banner
+    if v09.reconnected_banner {
+        let banner = "RECONNECTED - DUAL-SHARD SCHEMA V7 VERIFIED";
+        let bw = banner.len() as f32 * 9.0 + 28.0;
+        let rx = ((vw - bw) * 0.5).max(14.0);
+        push_panel(out, rx, 146.0, bw, 32.0, vw, vh);
+        push_text(out, banner, rx + 14.0, 156.0, 1.5, vw, vh, [0.36, 0.98, 0.62, 1.0]);
+    }
+}
+
 fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, vh: f32) {
     let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
-    if let Some(v08) = &gp.v08 {
+    if let Some(v09) = &gp.v09 {
+        push_v09_overlays(out, gp, v09, vw, vh);
+    } else if let Some(v08) = &gp.v08 {
         push_v08_overlays(out, gp, v08, vw, vh);
     } else if let Some(v07) = &gp.v07 {
         push_v07_overlays(out, gp, v07, vw, vh);
@@ -750,7 +982,7 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
     let slot_w = 44.0;
     let gap = 3.0;
     let equip_w = 90.0;
-    let head_extra = if gp.v07.is_some() { equip_w + 4.0 } else { 0.0 };
+    let head_extra = if gp.v07.is_some() || gp.v09.is_some() { equip_w + 4.0 } else { 0.0 };
     let total_w = 15.0 * slot_w + 14.0 * gap + 6.0 + head_extra + equip_w + 4.0 + equip_w;
     let start_x = ((vw - total_w) * 0.5).max(8.0);
     let y = vh - 72.0;
@@ -768,6 +1000,11 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
         push_panel(out, eq_x, y, equip_w, 56.0, vw, vh);
         push_text(out, &format!("HED:{}", item_code(v07.head_item)), eq_x + 6.0, y + 11.0, 1.25, vw, vh, [0.58, 0.88, 1.0, 1.0]);
         push_text(out, &format!("USE {}", v07.head_uses), eq_x + 6.0, y + 34.0, 1.2, vw, vh, [0.91, 0.93, 0.97, 1.0]);
+        eq_x += equip_w + 4.0;
+    } else if let Some(v09) = &gp.v09 {
+        push_panel(out, eq_x, y, equip_w, 56.0, vw, vh);
+        push_text(out, &format!("HED:{}", item_code(v09.head_item)), eq_x + 6.0, y + 11.0, 1.25, vw, vh, [0.58, 0.88, 1.0, 1.0]);
+        push_text(out, &format!("USE {}", v09.head_uses), eq_x + 6.0, y + 34.0, 1.2, vw, vh, [0.91, 0.93, 0.97, 1.0]);
         eq_x += equip_w + 4.0;
     }
     let hands_x = eq_x;
@@ -792,6 +1029,10 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
         9 => "[NEED PICKAXE TO MINE]",
         10 => "[SPACE] HARVEST COOKPOT",
         13 => "[SPACE] HAUNT TOUCH STONE",
+        15 => "[SPACE] ENTER CAVE SINKHOLE",
+        16 => "[SPACE] EXIT CAVE TO FOREST",
+        17 => "[SPACE] PICK LIGHTBULB",
+        18 => "[SPACE] MINE CAVE-IN BOULDER",
         _ => "",
     };
     if !prompt.is_empty() {
@@ -816,7 +1057,9 @@ pub fn build_hud_vertices(stats: &HudStats, viewport_w: u32, viewport_h: u32) ->
     let mut out = Vec::with_capacity(6144);
 
     let safe_label: String = stats.world_label.chars().map(|c| if c.is_ascii() { c } else { '_' }).take(28).collect();
-    let engine_ver = if stats.gameplay.as_ref().is_some_and(|g| g.v08.is_some()) {
+    let engine_ver = if stats.gameplay.as_ref().is_some_and(|g| g.v09.is_some()) {
+        "V0.9"
+    } else if stats.gameplay.as_ref().is_some_and(|g| g.v08.is_some()) {
         "V0.8"
     } else if stats.gameplay.as_ref().is_some_and(|g| g.v07.is_some()) {
         "V0.7"

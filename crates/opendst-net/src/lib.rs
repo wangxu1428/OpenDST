@@ -8,11 +8,12 @@ pub mod queue;
 pub mod impairment;
 
 pub use protocol::{
-    decode_packet, encode_packet, AoiDeltaSnapshot, ClientHello, ClientInput, NetError,
-    PacketHeader, PacketKind, PlayerHudSnapshot, QuantizedEntityNetState, RaidStatusSnapshot,
-    SaveAck, ServerWelcome, ENTITY_NET_SIZE,
+    decode_packet, encode_packet, AoiDeltaSnapshot, CaveStatusSnapshot, ClientHello, ClientInput,
+    ClientShardJoin, NetError, PacketHeader, PacketKind, PlayerHudSnapshot,
+    QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerWelcome, ShardRedirect,
+    ShardTransferAck, CAVE_STATUS_SNAPSHOT_SIZE, CLIENT_SHARD_JOIN_SIZE, ENTITY_NET_SIZE,
     FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE, MAX_AOI_ENTITIES_PER_SNAPSHOT,
-    MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION,
+    MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION, SHARD_REDIRECT_SIZE, SHARD_TRANSFER_ACK_SIZE,
 };
 pub use transport::{
     ClientTransport, DeliveryMode, PeerId, ServerTransport, TransportError, TransportEvent,
@@ -48,7 +49,138 @@ mod tests {
             let _ = ClientCommandPacket::decode(&bytes);
             let _ = AoiDeltaFrame::decode(&bytes);
             let _ = RaidStatusSnapshot::decode(&bytes);
+            let _ = ShardRedirect::decode(&bytes);
+            let _ = ClientShardJoin::decode(&bytes);
+            let _ = ShardTransferAck::decode(&bytes);
+            let _ = CaveStatusSnapshot::decode(&bytes);
         }
+    }
+
+    #[test]
+    fn v09_shard_and_cave_packets_roundtrip_and_reject_bad_bounds() {
+        assert!(PacketKind::from_u8(3).is_err(), "PacketKind 3 must stay strictly rejected");
+        let redirect = ShardRedirect {
+            target_ip: [127, 0, 0, 1],
+            target_port: 41234,
+            target_shard_id: 1,
+            target_shard_kind: 1,
+            target_portal_id: 101,
+            player_id: 7,
+            transfer_id: 42,
+            migration_epoch: 1,
+            one_time_ticket: 0xDEAD_BEEF_CAFE_BABE,
+            item_conservation_hash: [0x11; 16],
+        };
+        let rp = redirect.encode();
+        assert_eq!(rp.len(), SHARD_REDIRECT_SIZE);
+        let pkt = encode_packet(PacketKind::ShardRedirect, 1, 10, &rp).unwrap();
+        let (hdr, body) = decode_packet(&pkt).unwrap();
+        assert_eq!(hdr.kind, PacketKind::ShardRedirect);
+        assert_eq!(ShardRedirect::decode(body).unwrap(), redirect);
+        let mut bad_redir = redirect;
+        bad_redir.target_port = 0;
+        assert!(ShardRedirect::decode(&bad_redir.encode()).is_err());
+
+        let join = ClientShardJoin {
+            player_id: 7,
+            transfer_id: 42,
+            migration_epoch: 1,
+            one_time_ticket: 0xDEAD_BEEF_CAFE_BABE,
+        };
+        let jp = join.encode();
+        assert_eq!(jp.len(), CLIENT_SHARD_JOIN_SIZE);
+        let pkt = encode_packet(PacketKind::ClientShardJoin, 2, 11, &jp).unwrap();
+        let (hdr, body) = decode_packet(&pkt).unwrap();
+        assert_eq!(hdr.kind, PacketKind::ClientShardJoin);
+        assert_eq!(ClientShardJoin::decode(body).unwrap(), join);
+
+        let ack = ShardTransferAck {
+            accepted: true,
+            shard_id: 1,
+            shard_kind: 1,
+            player_slot: 0,
+            player_id: 7,
+            transfer_id: 42,
+            migration_epoch: 1,
+            item_conservation_hash: [0x11; 16],
+            world_digest: [0x22; 16],
+        };
+        let ap = ack.encode();
+        assert_eq!(ap.len(), SHARD_TRANSFER_ACK_SIZE);
+        let pkt = encode_packet(PacketKind::ShardTransferAck, 3, 12, &ap).unwrap();
+        let (hdr, body) = decode_packet(&pkt).unwrap();
+        assert_eq!(hdr.kind, PacketKind::ShardTransferAck);
+        assert_eq!(ShardTransferAck::decode(body).unwrap(), ack);
+
+        let cave = CaveStatusSnapshot {
+            server_tick: 120,
+            shard_id: 1,
+            shard_kind: 1,
+            migration_epoch: 1,
+            migrations_completed: 1,
+            active_portal_id: 101,
+            sinkhole_beam_active: true,
+            in_cave_light: true,
+            lantern_equipped: true,
+            lantern_lit: true,
+            lantern_fuel_s: 420.5,
+            miner_hat_equipped: false,
+            miner_hat_lit: false,
+            miner_hat_fuel_s: 0.0,
+            wormlight_remaining_s: 0.0,
+            quake_phase: 2,
+            quake_count: 1,
+            quake_drops_spawned: 4,
+            lightbulbs_picked: 2,
+            bats_alive: 1,
+            bats_killed: 1,
+            sanity_rate_x1000: -83,
+            item_count_total: 14,
+            duplicate_item_uids: 0,
+            max_simultaneous_shards: 1,
+            rollback_errors: 0,
+            item_conservation_hash: [0x33; 16],
+            peer_world_digest: [0x44; 16],
+            peer_save_ack_ok: true,
+            peer_connected: true,
+        };
+        let cp = cave.encode();
+        assert_eq!(cp.len(), CAVE_STATUS_SNAPSHOT_SIZE);
+        let pkt = encode_packet(PacketKind::CaveStatusSnapshot, 4, 120, &cp).unwrap();
+        let (hdr, body) = decode_packet(&pkt).unwrap();
+        assert_eq!(hdr.kind, PacketKind::CaveStatusSnapshot);
+        assert_eq!(CaveStatusSnapshot::decode(body).unwrap(), cave);
+
+        let mut bad_cave = cave.clone();
+        bad_cave.lantern_fuel_s = f32::NAN;
+        assert!(CaveStatusSnapshot::decode(&bad_cave.encode()).is_err());
+
+        let use_portal = ClientCommandPacket {
+            client_seq: 10,
+            client_tick: 120,
+            kind: NetCommandKind::UsePortal { portal_id: 101 },
+        };
+        assert_eq!(ClientCommandPacket::decode(&use_portal.encode()).unwrap(), use_portal);
+        let light_cmd = ClientCommandPacket {
+            client_seq: 11,
+            client_tick: 120,
+            kind: NetCommandKind::CaveLightAction { action: 1, slot: 255 },
+        };
+        assert_eq!(ClientCommandPacket::decode(&light_cmd.encode()).unwrap(), light_cmd);
+        let mut validator = InputValidator::new(8);
+        assert!(validator.validate(use_portal, 120).is_ok());
+        assert!(validator.validate(light_cmd, 120).is_ok());
+        assert_eq!(
+            validator.validate(
+                ClientCommandPacket {
+                    client_seq: 12,
+                    client_tick: 120,
+                    kind: NetCommandKind::CaveLightAction { action: 3, slot: 0 },
+                },
+                120
+            ),
+            Err(CommandRejectReason::InvalidBounds)
+        );
     }
 
     #[test]

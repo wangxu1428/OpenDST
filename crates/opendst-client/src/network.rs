@@ -6,13 +6,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use opendst_net::{
-    decode_packet, encode_packet, AoiDeltaFrame, AoiDeltaSnapshot, ClientCommandPacket, ClientHello,
-    ClientTransport, DeliveryMode, InputValidator, NetCommandKind, PacketKind, PlayerHudSnapshot,
-    QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerTransport, ServerWelcome,
+    decode_packet, encode_packet, AoiDeltaFrame, AoiDeltaSnapshot, CaveStatusSnapshot,
+    ClientCommandPacket, ClientHello, ClientShardJoin, ClientTransport, DeliveryMode,
+    InputValidator, NetCommandKind, PacketKind, PlayerHudSnapshot, QuantizedEntityNetState,
+    RaidStatusSnapshot, SaveAck, ServerTransport, ServerWelcome, ShardRedirect, ShardTransferAck,
     TransportEvent, UdpClientTransport, UdpServerTransport,
 };
 use opendst_persistence::BoundedSurvivalSaveWriter;
-use opendst_sim::data::{v06_tuning_entries, v07_tuning_entries, v08_tuning_entries};
+use opendst_sim::data::{
+    v06_tuning_entries, v07_tuning_entries, v08_tuning_entries, v09_tuning_entries,
+};
 use opendst_sim::survival::{
     biome_bit_for_tile, tuning, CraftRecipe, Day1World, ItemKind, SurvivalCommand,
 };
@@ -31,6 +34,7 @@ use crate::renderer::WgpuRenderer;
 use crate::scene::WorldScene;
 use crate::types::{
     CameraMode, GameplayHudState, HudStats, HudVertex, TimeOfDay, V07HudState, V08RaidHudState,
+    V09CaveHudState,
 };
 
 pub struct NetworkClient {
@@ -39,9 +43,13 @@ pub struct NetworkClient {
     pub client_replica: BTreeMap<u32, QuantizedEntityNetState>,
     pub last_hud: Option<PlayerHudSnapshot>,
     pub last_raid: Option<RaidStatusSnapshot>,
+    pub last_cave: Option<CaveStatusSnapshot>,
+    pub last_redirect: Option<ShardRedirect>,
+    pub last_transfer_ack: Option<ShardTransferAck>,
     pub last_save_ack: Option<SaveAck>,
     tick_hud_history: BTreeMap<u32, PlayerHudSnapshot>,
     tick_raid_history: BTreeMap<u32, RaidStatusSnapshot>,
+    tick_cave_history: BTreeMap<u32, CaveStatusSnapshot>,
     tick_replica_history: BTreeMap<u32, BTreeMap<u32, QuantizedEntityNetState>>,
     replica_tick: Option<u32>,
     replica_ready: bool,
@@ -61,9 +69,13 @@ impl NetworkClient {
             client_replica: BTreeMap::new(),
             last_hud: None,
             last_raid: None,
+            last_cave: None,
+            last_redirect: None,
+            last_transfer_ack: None,
             last_save_ack: None,
             tick_hud_history: BTreeMap::new(),
             tick_raid_history: BTreeMap::new(),
+            tick_cave_history: BTreeMap::new(),
             tick_replica_history: BTreeMap::new(),
             replica_tick: None,
             replica_ready: false,
@@ -86,6 +98,64 @@ impl NetworkClient {
             thread::sleep(Duration::from_millis(4));
         }
         Err(format!("timed out waiting for live server welcome and initial world snapshot at {addr}"))
+    }
+
+    pub fn connect_shard_join(
+        addr: &str,
+        join: &ClientShardJoin,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let transport = UdpClientTransport::connect(addr).map_err(|error| error.to_string())?;
+        let mut client = Self {
+            transport,
+            welcome: None,
+            client_replica: BTreeMap::new(),
+            last_hud: None,
+            last_raid: None,
+            last_cave: None,
+            last_redirect: None,
+            last_transfer_ack: None,
+            last_save_ack: None,
+            tick_hud_history: BTreeMap::new(),
+            tick_raid_history: BTreeMap::new(),
+            tick_cave_history: BTreeMap::new(),
+            tick_replica_history: BTreeMap::new(),
+            replica_tick: None,
+            replica_ready: false,
+            pending_aoi_tick: None,
+            pending_aoi_chunk_count: 0,
+            pending_aoi_frames: BTreeMap::new(),
+            command_seq: 1,
+            packet_seq: 1,
+        };
+        let join_payload = join.encode();
+        client.send_packet(PacketKind::ClientShardJoin, 0, &join_payload)?;
+        let mut last_send = Instant::now();
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            client.pump()?;
+            if let Some(ack) = client.last_transfer_ack {
+                if !ack.accepted {
+                    return Err(format!(
+                        "target shard {addr} rejected ClientShardJoin transfer_id={} epoch={}",
+                        ack.transfer_id, ack.migration_epoch
+                    ));
+                }
+                if client.replica_ready
+                    && client.last_hud.is_some()
+                    && client.last_cave.is_some()
+                {
+                    return Ok(client);
+                }
+            } else if last_send.elapsed() >= Duration::from_millis(120) {
+                client.send_packet(PacketKind::ClientShardJoin, 0, &join_payload)?;
+                last_send = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        Err(format!(
+            "timed out waiting for ShardTransferAck and initial cave/master snapshot at {addr}"
+        ))
     }
 
     fn send_packet(&mut self, kind: PacketKind, tick: u32, payload: &[u8]) -> Result<(), String> {
@@ -195,6 +265,24 @@ impl NetworkClient {
                     PacketKind::SaveAck => {
                         self.last_save_ack = Some(SaveAck::decode(body).map_err(|error| error.to_string())?);
                     }
+                    PacketKind::ShardRedirect => {
+                        self.last_redirect = Some(ShardRedirect::decode(body).map_err(|error| error.to_string())?);
+                    }
+                    PacketKind::ShardTransferAck => {
+                        self.last_transfer_ack = Some(ShardTransferAck::decode(body).map_err(|error| error.to_string())?);
+                    }
+                    PacketKind::CaveStatusSnapshot => {
+                        let snapshot = CaveStatusSnapshot::decode(body).map_err(|error| error.to_string())?;
+                        self.tick_cave_history.insert(snapshot.server_tick, snapshot.clone());
+                        while self.tick_cave_history.len() > 32 {
+                            if let Some(&oldest) = self.tick_cave_history.keys().next() {
+                                self.tick_cave_history.remove(&oldest);
+                            }
+                        }
+                        if self.last_cave.as_ref().is_none_or(|current| snapshot.server_tick >= current.server_tick) {
+                            self.last_cave = Some(snapshot);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -254,7 +342,55 @@ pub fn gameplay_hud(snapshot: &PlayerHudSnapshot) -> GameplayHudState {
         kills: snapshot.kills,
         v07: None,
         v08: None,
+        v09: None,
     }
+}
+
+pub fn gameplay_hud_v09(
+    snapshot: &PlayerHudSnapshot,
+    cave: &CaveStatusSnapshot,
+    reconnected_banner: bool,
+) -> GameplayHudState {
+    let mut base = gameplay_hud(snapshot);
+    let hash_hex = hex_digest(&cave.item_conservation_hash);
+    let short_hash = hash_hex.chars().take(8).collect::<String>().to_ascii_uppercase();
+    base.v09 = Some(V09CaveHudState {
+        shard_id: cave.shard_id,
+        shard_kind: cave.shard_kind,
+        migration_epoch: cave.migration_epoch,
+        migrations_completed: cave.migrations_completed,
+        active_portal_id: cave.active_portal_id,
+        sinkhole_beam_active: cave.sinkhole_beam_active,
+        in_cave_light: cave.in_cave_light,
+        lantern_equipped: cave.lantern_equipped,
+        lantern_lit: cave.lantern_lit,
+        lantern_fuel_s: cave.lantern_fuel_s,
+        miner_hat_equipped: cave.miner_hat_equipped,
+        miner_hat_lit: cave.miner_hat_lit,
+        miner_hat_fuel_s: cave.miner_hat_fuel_s,
+        wormlight_remaining_s: cave.wormlight_remaining_s,
+        quake_phase: cave.quake_phase,
+        quake_count: cave.quake_count,
+        quake_drops_spawned: cave.quake_drops_spawned,
+        lightbulbs_picked: cave.lightbulbs_picked,
+        bats_alive: cave.bats_alive,
+        bats_killed: cave.bats_killed,
+        sanity_rate_x1000: cave.sanity_rate_x1000,
+        item_count_total: cave.item_count_total,
+        duplicate_item_uids: cave.duplicate_item_uids,
+        max_simultaneous_shards: cave.max_simultaneous_shards,
+        rollback_errors: cave.rollback_errors,
+        item_conservation_hash_short: short_hash,
+        peer_connected: cave.peer_connected,
+        peer_save_ack_ok: cave.peer_save_ack_ok,
+        head_item: snapshot.head_item,
+        head_uses: snapshot.head_uses,
+        ambient_temp_c_x10: snapshot.ambient_temp_c_x10,
+        player_temp_c_x10: snapshot.player_temp_c_x10,
+        wetness_u8: snapshot.wetness_u8,
+        reconnected_banner,
+    });
+    base
 }
 
 pub fn gameplay_hud_v08(
@@ -4257,6 +4393,1009 @@ pub fn run_v08_reconnect_check(addr: &str, screenshot_out: &Path) -> Result<serd
     Ok(serde_json::json!({
         "ok": true,
         "world_digest": world_digest,
+        "final_state": state,
+        "screenshot": screenshot_out.display().to_string(),
+    }))
+}
+
+fn v09_player_light(hud: &PlayerHudSnapshot, cave: &CaveStatusSnapshot) -> Option<(f32, [f32; 3], f32)> {
+    if cave.lantern_lit && cave.lantern_fuel_s > 0.0 {
+        Some((10.5, [1.0, 0.80, 0.36], 1.15))
+    } else if cave.miner_hat_lit && cave.miner_hat_fuel_s > 0.0 {
+        Some((11.5, [1.0, 0.88, 0.62], 1.15))
+    } else if hud.hands_item == ItemKind::Torch as u8 && hud.hands_uses > 0 {
+        Some((8.0, [1.0, 0.58, 0.22], 0.95))
+    } else if cave.wormlight_remaining_s > 0.0 {
+        Some((6.5, [0.85, 0.92, 0.48], 0.85))
+    } else {
+        None
+    }
+}
+
+fn capture_v09_frame(
+    hud: &PlayerHudSnapshot,
+    cave: &CaveStatusSnapshot,
+    replica: &BTreeMap<u32, QuantizedEntityNetState>,
+    scene: &mut WorldScene,
+    camera: &mut DstCamera,
+    renderer: &mut WgpuRenderer,
+    path: &Path,
+    label: &str,
+    focus: (f32, f32),
+    reconnected_banner: bool,
+) -> Result<(), String> {
+    camera.target_x = focus.0;
+    camera.target_z = focus.1;
+    scene.set_cave_mood(cave.shard_kind == 1);
+    scene.set_player_light(v09_player_light(hud, cave));
+    scene.sync_from_net_entities(replica);
+    let time = if cave.shard_kind == 1 {
+        TimeOfDay::Night
+    } else {
+        phase_time(hud.phase)
+    };
+    let packet = scene.build_frame_packet(
+        camera,
+        1280.0 / 720.0,
+        time,
+        hud.server_tick as f32 / 30.0,
+        CameraMode::Base,
+    );
+    let uploads = scene.drain_pending_sprite_textures();
+    if !uploads.is_empty() {
+        renderer.upload_sprite_textures(&uploads);
+    }
+    let stats = HudStats {
+        fps: 0.0,
+        p1_low_fps: 0.0,
+        frame_ms: 0.0,
+        visible_entities: packet.visible_entities,
+        total_entities: packet.total_entities,
+        draw_calls: 0,
+        triangles: 0,
+        heading_deg: camera.heading_deg,
+        zoom: camera.distance,
+        time_of_day: time,
+        world_label: label.to_string(),
+        gameplay: Some(gameplay_hud_v09(hud, cave, reconnected_banner)),
+    };
+    let (rgba, _, _) = renderer.render_headless_rgba(&packet, &stats)?;
+    save_rgba_png(rgba, 1280, 720, path)
+}
+
+fn v09_item_name(code: u8) -> String {
+    let name = ItemKind::from_u8(code).prefab_name();
+    if name.is_empty() {
+        format!("item_{code}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn v09_full_inventory_counts(hud: &PlayerHudSnapshot) -> BTreeMap<String, u32> {
+    let mut out = BTreeMap::new();
+    for &(code, count) in &hud.slots {
+        if code != 0 && count > 0 {
+            *out.entry(v09_item_name(code)).or_insert(0) += u32::from(count);
+        }
+    }
+    if hud.hands_item != 0 {
+        *out.entry(v09_item_name(hud.hands_item)).or_insert(0) += 1;
+    }
+    if hud.body_item != 0 {
+        *out.entry(v09_item_name(hud.body_item)).or_insert(0) += 1;
+    }
+    if hud.head_item != 0 {
+        *out.entry(v09_item_name(hud.head_item)).or_insert(0) += 1;
+    }
+    out
+}
+
+fn v09_record_inventory_delta(
+    prev: &mut BTreeMap<String, u32>,
+    cur: &BTreeMap<String, u32>,
+    acquired: &mut BTreeMap<String, u32>,
+    consumed: &mut BTreeMap<String, u32>,
+) {
+    let mut keys = std::collections::BTreeSet::new();
+    for k in prev.keys() {
+        keys.insert(k.clone());
+    }
+    for k in cur.keys() {
+        keys.insert(k.clone());
+    }
+    for k in keys {
+        let p = prev.get(&k).copied().unwrap_or(0);
+        let c = cur.get(&k).copied().unwrap_or(0);
+        if c > p {
+            *acquired.entry(k).or_insert(0) += c - p;
+        } else if p > c {
+            *consumed.entry(k).or_insert(0) += p - c;
+        }
+    }
+    *prev = cur.clone();
+}
+
+fn v09_final_state(hud: &PlayerHudSnapshot, cave: &CaveStatusSnapshot) -> serde_json::Value {
+    let inv = v09_full_inventory_counts(hud);
+    serde_json::json!({
+        "hp": hud.health,
+        "hunger": hud.hunger,
+        "sanity": hud.sanity,
+        "day": hud.day_count,
+        "hands_item": hud.hands_item,
+        "head_item": hud.head_item,
+        "body_item": hud.body_item,
+        "tech_tier": hud.tech_tier,
+        "prototyped_mask": hud.prototyped_mask,
+        "migration_epoch": cave.migration_epoch,
+        "charlie_hits": hud.charlie_hits,
+        "inventory_counts": inv,
+    })
+}
+
+fn v09_check_cave_invariants(
+    cave: &CaveStatusSnapshot,
+    max_shards_seen: &mut u8,
+    max_dup_uids: &mut u16,
+    max_rollback_errs: &mut u16,
+) -> Result<(), String> {
+    *max_shards_seen = (*max_shards_seen).max(cave.max_simultaneous_shards);
+    *max_dup_uids = (*max_dup_uids).max(cave.duplicate_item_uids);
+    *max_rollback_errs = (*max_rollback_errs).max(cave.rollback_errors);
+    if cave.duplicate_item_uids != 0 {
+        return Err(format!(
+            "v0.9 invariant breach: duplicate_item_uids={} on shard {}",
+            cave.duplicate_item_uids, cave.shard_id
+        ));
+    }
+    if cave.max_simultaneous_shards > 1 {
+        return Err(format!(
+            "v0.9 invariant breach: max_simultaneous_shards={} on shard {}",
+            cave.max_simultaneous_shards, cave.shard_id
+        ));
+    }
+    if cave.rollback_errors != 0 {
+        return Err(format!(
+            "v0.9 invariant breach: rollback_errors={} on shard {}",
+            cave.rollback_errors, cave.shard_id
+        ));
+    }
+    Ok(())
+}
+
+fn v09_format_redirect_addr(redir: &ShardRedirect) -> String {
+    format!(
+        "{}.{}.{}.{}:{}",
+        redir.target_ip[0], redir.target_ip[1], redir.target_ip[2], redir.target_ip[3], redir.target_port
+    )
+}
+
+fn wait_for_v09_save_ack(
+    client: &mut NetworkClient,
+    timeout: Duration,
+) -> Result<
+    (
+        SaveAck,
+        PlayerHudSnapshot,
+        CaveStatusSnapshot,
+        BTreeMap<u32, QuantizedEntityNetState>,
+        [u8; 16],
+    ),
+    String,
+> {
+    client.last_save_ack = None;
+    client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+    client.send_command(NetCommandKind::RequestSave)?;
+    let deadline = Instant::now() + timeout;
+    let mut saved_pair: Option<(
+        SaveAck,
+        PlayerHudSnapshot,
+        CaveStatusSnapshot,
+        BTreeMap<u32, QuantizedEntityNetState>,
+    )> = None;
+    let mut peer_save_ok = false;
+    let mut peer_caves_digest = [0u8; 16];
+
+    while Instant::now() < deadline {
+        client.pump()?;
+        if let Some(cave) = client.last_cave.as_ref() {
+            if cave.peer_save_ack_ok && cave.peer_world_digest != [0u8; 16] {
+                peer_save_ok = true;
+                peer_caves_digest = cave.peer_world_digest;
+            }
+        }
+        if saved_pair.is_none() {
+            if let Some(ack) = client.last_save_ack {
+                if !ack.saved_ok {
+                    return Err("Master shard reported SaveAck saved_ok=false".into());
+                }
+                if let (Some(hud), Some(cave), Some(replica)) = (
+                    client.tick_hud_history.get(&ack.server_tick),
+                    client.tick_cave_history.get(&ack.server_tick),
+                    client.tick_replica_history.get(&ack.server_tick),
+                ) {
+                    if hud.world_digest == ack.world_digest {
+                        saved_pair = Some((ack, hud.clone(), cave.clone(), replica.clone()));
+                    }
+                }
+            }
+        }
+        if let Some((ack, hud, mut cave, replica)) = saved_pair.clone() {
+            if peer_save_ok {
+                cave.peer_save_ack_ok = true;
+                cave.peer_world_digest = peer_caves_digest;
+                return Ok((ack, hud, cave, replica, peer_caves_digest));
+            }
+        }
+        thread::sleep(Duration::from_millis(6));
+    }
+    Err(format!(
+        "timed out waiting for coordinated dual-shard SaveAck (master_saved={}, peer_save_ok={})",
+        saved_pair.is_some(),
+        peer_save_ok
+    ))
+}
+
+pub fn run_v09_shard_e2e(addr: &str, screenshots_dir: &Path) -> Result<serde_json::Value, String> {
+    std::fs::create_dir_all(screenshots_dir)
+        .map_err(|error| format!("create v0.9 screenshot directory: {error}"))?;
+
+    let mut master = NetworkClient::connect(addr, "opendst-v09-p0", Duration::from_secs(15))?;
+    let mut max_shards_seen = 1u8;
+    let mut max_dup_uids = 0u16;
+    let mut max_rollback_errs = 0u16;
+
+    // Wait for Master <-> Caves IPC link to come online.
+    let ipc_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < ipc_deadline {
+        master.pump()?;
+        if let Some(cave) = master.last_cave.as_ref() {
+            v09_check_cave_invariants(cave, &mut max_shards_seen, &mut max_dup_uids, &mut max_rollback_errs)?;
+            if cave.peer_connected {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    if !master.last_cave.as_ref().is_some_and(|c| c.peer_connected) {
+        return Err("Master shard did not report peer_connected IPC link to Caves shard".into());
+    }
+
+    let mut master_scene = WorldScene::build_v09_master_scene(None);
+    let mut caves_scene = WorldScene::build_v09_caves_scene(None);
+    let mut camera = DstCamera::new(2.5, 0.0);
+    camera.set_mode_immediate(CameraMode::Base, (2.5, 0.0), master_scene.world_span);
+    camera.set_heading_immediate(42.0);
+    camera.set_distance_immediate(22.0);
+    let mut renderer = WgpuRenderer::new_headless(1280, 720)?;
+    let master_ground = master_scene.take_ground_textures();
+    let _caves_ground = caves_scene.take_ground_textures();
+    renderer.upload_ground_textures(&master_ground);
+    renderer.upload_terrain_mesh(master_scene.terrain_vertices());
+
+    // 1. Walk near Forest cave_entrance (6, 0), capture 01_forest_sinkhole.png, snapshot pre-migration inventory.
+    let walk_deadline = Instant::now() + Duration::from_secs(12);
+    let mut last_move = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < walk_deadline {
+        master.pump()?;
+        if last_move.elapsed() >= Duration::from_millis(30) {
+            last_move = Instant::now();
+            if move_towards_v08(&mut master, 4.4, 0.0, 0.7)? {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(6));
+    }
+    master.pump_for(Duration::from_millis(80))?;
+    let shot1 = screenshots_dir.join("01_forest_sinkhole.png");
+    let pre_enter_forest = {
+        let hud = master.last_hud.as_ref().ok_or("Master HUD missing at shot1")?.clone();
+        let cave = master.last_cave.as_ref().ok_or("Master CaveStatus missing at shot1")?.clone();
+        v09_check_cave_invariants(&cave, &mut max_shards_seen, &mut max_dup_uids, &mut max_rollback_errs)?;
+        if hud.charlie_hits != 0 {
+            return Err(format!("unexpected charlie_hits={} on Master before descent", hud.charlie_hits));
+        }
+        capture_v09_frame(
+            &hud,
+            &cave,
+            &master.client_replica,
+            &mut master_scene,
+            &mut camera,
+            &mut renderer,
+            &shot1,
+            "V09_FOREST_SINKHOLE",
+            (3.6, 0.0),
+            false,
+        )?;
+        v09_full_inventory_counts(&hud)
+    };
+
+    // 2. Trigger UsePortal(1) -> receive ShardRedirect(16) -> connect to Caves via ClientShardJoin(17) -> ShardTransferAck(18)!
+    let mut epochs: Vec<u64> = Vec::new();
+    let redir_c = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last_portal = Instant::now() - Duration::from_secs(1);
+        while Instant::now() < deadline && master.last_redirect.is_none() {
+            master.pump()?;
+            if last_portal.elapsed() >= Duration::from_millis(120) {
+                let _ = move_towards_v08(&mut master, 5.2, 0.0, 1.5);
+                master.send_command(NetCommandKind::UsePortal { portal_id: 1 })?;
+                last_portal = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        master
+            .last_redirect
+            .ok_or_else(|| "timed out waiting for ShardRedirect from Master to Caves".to_string())?
+    };
+    if redir_c.target_shard_kind != 1 || redir_c.migration_epoch < 1 {
+        return Err(format!(
+            "invalid Master->Caves ShardRedirect: kind={} epoch={}",
+            redir_c.target_shard_kind, redir_c.migration_epoch
+        ));
+    }
+    let _ = master.disconnect();
+
+    let caves_addr = v09_format_redirect_addr(&redir_c);
+    let join_c = ClientShardJoin {
+        player_id: redir_c.player_id,
+        transfer_id: redir_c.transfer_id,
+        migration_epoch: redir_c.migration_epoch,
+        one_time_ticket: redir_c.one_time_ticket,
+    };
+    let mut caves = NetworkClient::connect_shard_join(&caves_addr, &join_c, Duration::from_secs(12))?;
+    let ack_c = caves
+        .last_transfer_ack
+        .ok_or_else(|| "missing ShardTransferAck from Caves".to_string())?;
+    if !ack_c.accepted || ack_c.shard_kind != 1 || ack_c.item_conservation_hash != redir_c.item_conservation_hash {
+        return Err("Caves ShardTransferAck failed acceptance or item_conservation_hash parity".into());
+    }
+    epochs.push(ack_c.migration_epoch);
+
+    // Verify ZERO item duplication/loss immediately across the Master -> Caves shard boundary!
+    let mut cur_inv = {
+        let hud = caves.last_hud.as_ref().ok_or("Caves HUD missing on arrival")?;
+        let cave = caves.last_cave.as_ref().ok_or("Caves status missing on arrival")?;
+        v09_check_cave_invariants(cave, &mut max_shards_seen, &mut max_dup_uids, &mut max_rollback_errs)?;
+        let inv = v09_full_inventory_counts(hud);
+        if inv != pre_enter_forest {
+            return Err(format!(
+                "Master->Caves migration inventory mismatch! pre={pre_enter_forest:?} post={inv:?}"
+            ));
+        }
+        inv
+    };
+    let mut acquired: BTreeMap<String, u32> = BTreeMap::new();
+    let mut consumed: BTreeMap<String, u32> = BTreeMap::new();
+
+    // Switch Vulkan terrain mesh to pure-Rust procedural subterranean cave tiles!
+    renderer.upload_terrain_mesh(caves_scene.terrain_vertices());
+
+    // Wait briefly (~0.6s) so sinkhole daylight cone activates (`CAVE_LIGHT_WAKE_TIME = 4.0s`), then capture 02_caves_arrival_dark.png.
+    let beam_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < beam_deadline {
+        caves.pump()?;
+        if let Some(hud) = caves.last_hud.as_ref() {
+            if hud.charlie_hits != 0 {
+                return Err(format!("charlie_hits={} during cave arrival", hud.charlie_hits));
+            }
+            let snap_inv = v09_full_inventory_counts(hud);
+            v09_record_inventory_delta(&mut cur_inv, &snap_inv, &mut acquired, &mut consumed);
+        }
+        if caves.last_cave.as_ref().is_some_and(|c| c.sinkhole_beam_active) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    let shot2 = screenshots_dir.join("02_caves_arrival_dark.png");
+    let arrival_sanity = {
+        let hud = caves.last_hud.as_ref().ok_or("Caves HUD missing at shot2")?.clone();
+        let cave = caves.last_cave.as_ref().ok_or("Caves status missing at shot2")?.clone();
+        v09_check_cave_invariants(&cave, &mut max_shards_seen, &mut max_dup_uids, &mut max_rollback_errs)?;
+        camera.set_heading_immediate(28.0);
+        camera.set_distance_immediate(23.0);
+        capture_v09_frame(
+            &hud,
+            &cave,
+            &caves.client_replica,
+            &mut caves_scene,
+            &mut camera,
+            &mut renderer,
+            &shot2,
+            "V09_CAVES_ARRIVAL_DARK",
+            (0.5, 0.5),
+            false,
+        )?;
+        hud.sanity
+    };
+
+    // 3. Walk to flower_cave #2 at (-5.5, 3.5) (3 bulbs, safely west of the eastern bat),
+    //    pick >= 2 lightbulbs, walk near researchlab (-3.5, -2.5), craft & equip Lantern (CraftRecipe=23),
+    //    verify lantern_lit + in_cave_light + sanity_rate_x1000 == -83, capture 03_lantern_lightbulbs.png!
+    let pick_deadline = Instant::now() + Duration::from_secs(16);
+    let mut last_act = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < pick_deadline {
+        caves.pump()?;
+        if let Some(hud) = caves.last_hud.as_ref() {
+            if hud.charlie_hits != 0 {
+                return Err(format!("charlie_hits={} while picking lightbulbs", hud.charlie_hits));
+            }
+            let snap_inv = v09_full_inventory_counts(hud);
+            v09_record_inventory_delta(&mut cur_inv, &snap_inv, &mut acquired, &mut consumed);
+        }
+        if let Some(cave) = caves.last_cave.as_ref() {
+            v09_check_cave_invariants(cave, &mut max_shards_seen, &mut max_dup_uids, &mut max_rollback_errs)?;
+            if cave.lightbulbs_picked >= 2 {
+                break;
+            }
+        }
+        if last_act.elapsed() >= Duration::from_millis(60) {
+            last_act = Instant::now();
+            if move_towards_v08(&mut caves, -5.5, 3.5, 1.6)? {
+                caves.send_command(NetCommandKind::SmartAction)?;
+            }
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    if !caves.last_cave.as_ref().is_some_and(|c| c.lightbulbs_picked >= 2) {
+        return Err("failed to pick >= 2 lightbulbs from flower_cave".into());
+    }
+
+    let craft_deadline = Instant::now() + Duration::from_secs(16);
+    let mut crafted_lantern = false;
+    let mut equipped_lantern = false;
+    let mut last_craft = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < craft_deadline {
+        caves.pump()?;
+        let Some(hud) = caves.last_hud.clone() else {
+            thread::sleep(Duration::from_millis(6));
+            continue;
+        };
+        if hud.charlie_hits != 0 {
+            return Err(format!("charlie_hits={} while crafting/equipping Lantern", hud.charlie_hits));
+        }
+        let snap_inv = v09_full_inventory_counts(&hud);
+        v09_record_inventory_delta(&mut cur_inv, &snap_inv, &mut acquired, &mut consumed);
+        let Some(cave) = caves.last_cave.clone() else {
+            thread::sleep(Duration::from_millis(6));
+            continue;
+        };
+        v09_check_cave_invariants(&cave, &mut max_shards_seen, &mut max_dup_uids, &mut max_rollback_errs)?;
+        if cave.lantern_equipped && cave.lantern_lit && cave.lantern_fuel_s > 0.0 && cave.in_cave_light {
+            equipped_lantern = true;
+            break;
+        }
+        if last_craft.elapsed() >= Duration::from_millis(90) {
+            last_craft = Instant::now();
+            if let Some(lslot) = find_item_slot(&hud, ItemKind::Lantern as u8) {
+                crafted_lantern = true;
+                caves.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                caves.send_command(NetCommandKind::UseItem { slot: lslot })?;
+            } else if hud.hands_item == ItemKind::Lantern as u8 {
+                crafted_lantern = true;
+                if !cave.lantern_lit {
+                    caves.send_command(NetCommandKind::CaveLightAction { action: 0, slot: 0 })?;
+                }
+            } else if move_towards_v08(&mut caves, -3.0, -2.0, 1.4)? && hud.tech_tier >= 1 && !crafted_lantern {
+                caves.send_command(NetCommandKind::CraftRecipe {
+                    recipe_id: CraftRecipe::Lantern as u8,
+                })?;
+            }
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    if !equipped_lantern {
+        return Err("failed to craft, equip, and light Lantern in Caves".into());
+    }
+
+    // Verify lit cave sanity drain (`SANITY_NIGHT_LIGHT = -5/60 => -83` m/s) AND capture 03_lantern_lightbulbs.png!
+    let mut lit_sanity_rate_ok = false;
+    let mut sanity_drained = false;
+    let lit_check_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < lit_check_deadline {
+        caves.pump()?;
+        if let (Some(hud), Some(cave)) = (caves.last_hud.as_ref(), caves.last_cave.as_ref()) {
+            let snap_inv = v09_full_inventory_counts(hud);
+            v09_record_inventory_delta(&mut cur_inv, &snap_inv, &mut acquired, &mut consumed);
+            if cave.lantern_lit && cave.in_cave_light && cave.sanity_rate_x1000 == -83 {
+                lit_sanity_rate_ok = true;
+            }
+            if hud.sanity < arrival_sanity {
+                sanity_drained = true;
+            }
+            if lit_sanity_rate_ok && sanity_drained {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(12));
+    }
+    let shot3 = screenshots_dir.join("03_lantern_lightbulbs.png");
+    {
+        let hud = caves.last_hud.as_ref().ok_or("Caves HUD missing at shot3")?.clone();
+        let cave = caves.last_cave.as_ref().ok_or("Caves status missing at shot3")?.clone();
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        camera.set_heading_immediate(54.0);
+        camera.set_distance_immediate(20.0);
+        capture_v09_frame(
+            &hud,
+            &cave,
+            &caves.client_replica,
+            &mut caves_scene,
+            &mut camera,
+            &mut renderer,
+            &shot3,
+            "V09_LANTERN_LIGHTBULBS",
+            (px, pz),
+            false,
+        )?;
+    }
+
+    // 4. Engage & slay cave Bat (prefab_id=91) while staying zero-Charlie AND observe deterministic earthquake!
+    let shot4 = screenshots_dir.join("04_bat_combat_quake.png");
+    let mut shot4_taken = false;
+    let mut bat_encountered = false;
+    let mut dark_sanity_rate_verified = false;
+    let combat_deadline = Instant::now() + Duration::from_secs(32);
+    let mut last_cmd = Instant::now() - Duration::from_secs(1);
+    let mut spear_swap_at: Option<Instant> = None;
+
+    while Instant::now() < combat_deadline {
+        caves.pump()?;
+        let (Some(hud), Some(cave)) = (caves.last_hud.clone(), caves.last_cave.clone()) else {
+            thread::sleep(Duration::from_millis(6));
+            continue;
+        };
+        if hud.charlie_hits != 0 {
+            return Err(format!("charlie_hits={} during cave combat/quake", hud.charlie_hits));
+        }
+        v09_check_cave_invariants(&cave, &mut max_shards_seen, &mut max_dup_uids, &mut max_rollback_errs)?;
+        let snap_inv = v09_full_inventory_counts(&hud);
+        v09_record_inventory_delta(&mut cur_inv, &snap_inv, &mut acquired, &mut consumed);
+
+        if cave.sanity_rate_x1000 == -833 {
+            dark_sanity_rate_verified = true;
+        }
+        let quake_ok = cave.quake_count >= 1 && cave.quake_drops_spawned >= 1;
+        let bat_ok = cave.bats_killed >= 1;
+
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        let nearest_bat = caves
+            .client_replica
+            .values()
+            .filter(|e| e.prefab_id == 91)
+            .min_by(|a, b| {
+                let (ax, az) = QuantizedEntityNetState::to_world_pos(a.x_q16, a.z_q16);
+                let (bx, bz) = QuantizedEntityNetState::to_world_pos(b.x_q16, b.z_q16);
+                (ax - px)
+                    .hypot(az - pz)
+                    .total_cmp(&(bx - px).hypot(bz - pz))
+                    .then_with(|| a.entity_id.cmp(&b.entity_id))
+            })
+            .copied();
+
+        if nearest_bat.is_some() {
+            bat_encountered = true;
+        }
+
+        // Capture shot4 right in the eastern cavern during active Bat combat + Quake/Debris!
+        if !shot4_taken
+            && (cave.quake_phase >= 1 || cave.quake_count >= 1)
+            && nearest_bat.is_some_and(|b| {
+                let (bx, bz) = QuantizedEntityNetState::to_world_pos(b.x_q16, b.z_q16);
+                (bx - px).hypot(bz - pz) <= 5.5
+            })
+        {
+            camera.set_heading_immediate(18.0);
+            camera.set_distance_immediate(21.0);
+            let focus = if let Some(b) = nearest_bat {
+                let (bx, bz) = QuantizedEntityNetState::to_world_pos(b.x_q16, b.z_q16);
+                ((px + bx) * 0.5, (pz + bz) * 0.5)
+            } else {
+                (px, pz)
+            };
+            capture_v09_frame(
+                &hud,
+                &cave,
+                &caves.client_replica,
+                &mut caves_scene,
+                &mut camera,
+                &mut renderer,
+                &shot4,
+                "V09_BAT_COMBAT_QUAKE",
+                focus,
+                false,
+            )?;
+            shot4_taken = true;
+        }
+
+        if bat_ok && quake_ok && hud.hands_item == ItemKind::Lantern as u8 && cave.lantern_lit {
+            break;
+        }
+
+        if last_cmd.elapsed() >= Duration::from_millis(35) {
+            last_cmd = Instant::now();
+            // Safety guard: if darkness warning appears or we held Spear too long without light, immediately re-equip Lantern!
+            let spear_too_long = spear_swap_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(320));
+            if (hud.charlie_warning || (!cave.in_cave_light && spear_too_long))
+                && hud.hands_item != ItemKind::Lantern as u8
+            {
+                if let Some(lslot) = find_item_slot(&hud, ItemKind::Lantern as u8) {
+                    caves.send_command(NetCommandKind::UseItem { slot: lslot })?;
+                    spear_swap_at = None;
+                }
+            } else if !bat_ok {
+                if let Some(bat) = nearest_bat {
+                    let (bx, bz) = QuantizedEntityNetState::to_world_pos(bat.x_q16, bat.z_q16);
+                    let dist = (bx - px).hypot(bz - pz);
+                    if dist > 2.4 {
+                        // Approach while holding lit Lantern so Charlie can never strike!
+                        if hud.hands_item != ItemKind::Lantern as u8 {
+                            if let Some(lslot) = find_item_slot(&hud, ItemKind::Lantern as u8) {
+                                caves.send_command(NetCommandKind::UseItem { slot: lslot })?;
+                                spear_swap_at = None;
+                            }
+                        } else if !cave.lantern_lit {
+                            caves.send_command(NetCommandKind::CaveLightAction { action: 0, slot: 0 })?;
+                        }
+                        let _ = move_towards_v08(&mut caves, bx, bz, 2.2);
+                    } else {
+                        caves.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                        if hud.hands_item != ItemKind::Spear as u8 {
+                            if let Some(sslot) = find_item_slot(&hud, ItemKind::Spear as u8) {
+                                caves.send_command(NetCommandKind::UseItem { slot: sslot })?;
+                                spear_swap_at = Some(Instant::now());
+                            }
+                        } else {
+                            caves.send_command(NetCommandKind::AttackEntity {
+                                target_raw: u64::from(bat.entity_id),
+                            })?;
+                        }
+                    }
+                } else {
+                    // Walk toward BatCave at (12, 0) while keeping Lantern lit.
+                    if hud.hands_item != ItemKind::Lantern as u8 {
+                        if let Some(lslot) = find_item_slot(&hud, ItemKind::Lantern as u8) {
+                            caves.send_command(NetCommandKind::UseItem { slot: lslot })?;
+                            spear_swap_at = None;
+                        }
+                    }
+                    let _ = move_towards_v08(&mut caves, 10.0, 0.5, 1.8);
+                }
+            } else {
+                // Bat slain! Re-equip lit Lantern and wait safely for earthquake drops if still pending.
+                if hud.hands_item != ItemKind::Lantern as u8 {
+                    if let Some(lslot) = find_item_slot(&hud, ItemKind::Lantern as u8) {
+                        caves.send_command(NetCommandKind::UseItem { slot: lslot })?;
+                        spear_swap_at = None;
+                    }
+                } else if !cave.lantern_lit {
+                    caves.send_command(NetCommandKind::CaveLightAction { action: 0, slot: 0 })?;
+                } else {
+                    let _ = move_towards_v08(&mut caves, 1.5, 0.0, 1.2);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(6));
+    }
+    let caves_summary = caves
+        .last_cave
+        .clone()
+        .ok_or_else(|| "Caves status missing after combat/quake".to_string())?;
+    if caves_summary.bats_killed < 1 {
+        return Err("failed to kill >= 1 bat in Caves".into());
+    }
+    if caves_summary.quake_count < 1 || caves_summary.quake_drops_spawned < 1 {
+        return Err(format!(
+            "deterministic earthquake did not trigger in time (count={}, drops={})",
+            caves_summary.quake_count, caves_summary.quake_drops_spawned
+        ));
+    }
+    if !shot4_taken {
+        let hud = caves.last_hud.as_ref().ok_or("Caves HUD missing for fallback shot4")?.clone();
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        camera.set_heading_immediate(18.0);
+        camera.set_distance_immediate(21.0);
+        capture_v09_frame(
+            &hud,
+            &caves_summary,
+            &caves.client_replica,
+            &mut caves_scene,
+            &mut camera,
+            &mut renderer,
+            &shot4,
+            "V09_BAT_COMBAT_QUAKE",
+            (px, pz),
+            false,
+        )?;
+    }
+
+    // 5. Return to cave_exit (0, 0), trigger UsePortal(101) -> ShardRedirect back to Master -> ClientShardJoin -> ShardTransferAck!
+    let return_walk_deadline = Instant::now() + Duration::from_secs(14);
+    let mut last_ret_move = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < return_walk_deadline {
+        caves.pump()?;
+        if let Some(hud) = caves.last_hud.as_ref() {
+            if hud.charlie_hits != 0 {
+                return Err(format!("charlie_hits={} returning to cave_exit", hud.charlie_hits));
+            }
+            let snap_inv = v09_full_inventory_counts(hud);
+            v09_record_inventory_delta(&mut cur_inv, &snap_inv, &mut acquired, &mut consumed);
+        }
+        if last_ret_move.elapsed() >= Duration::from_millis(30) {
+            last_ret_move = Instant::now();
+            if move_towards_v08(&mut caves, 0.0, 0.0, 1.2)? {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(6));
+    }
+
+    let final_cave_lightbulbs = caves.last_cave.as_ref().map_or(0, |c| c.lightbulbs_picked);
+    let final_cave_bats_killed = caves.last_cave.as_ref().map_or(0, |c| c.bats_killed);
+    let final_cave_quake_count = caves.last_cave.as_ref().map_or(0, |c| c.quake_count);
+    let final_cave_quake_drops = caves.last_cave.as_ref().map_or(0, |c| c.quake_drops_spawned);
+
+    let pre_exit_caves = {
+        let hud = caves.last_hud.as_ref().ok_or("Caves HUD missing before exit")?;
+        let inv = v09_full_inventory_counts(hud);
+        v09_record_inventory_delta(&mut cur_inv, &inv, &mut acquired, &mut consumed);
+        inv
+    };
+
+    let redir_m = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last_portal = Instant::now() - Duration::from_secs(1);
+        while Instant::now() < deadline && caves.last_redirect.is_none() {
+            caves.pump()?;
+            if last_portal.elapsed() >= Duration::from_millis(120) {
+                let _ = move_towards_v08(&mut caves, 0.0, 0.0, 1.5);
+                caves.send_command(NetCommandKind::UsePortal { portal_id: 101 })?;
+                last_portal = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        caves
+            .last_redirect
+            .ok_or_else(|| "timed out waiting for ShardRedirect from Caves back to Master".to_string())?
+    };
+    if redir_m.target_shard_kind != 0 || redir_m.migration_epoch <= ack_c.migration_epoch {
+        return Err(format!(
+            "invalid Caves->Master ShardRedirect: kind={} epoch={}",
+            redir_m.target_shard_kind, redir_m.migration_epoch
+        ));
+    }
+    let _ = caves.disconnect();
+
+    let master_return_addr = v09_format_redirect_addr(&redir_m);
+    let join_m = ClientShardJoin {
+        player_id: redir_m.player_id,
+        transfer_id: redir_m.transfer_id,
+        migration_epoch: redir_m.migration_epoch,
+        one_time_ticket: redir_m.one_time_ticket,
+    };
+    let mut master_ret = NetworkClient::connect_shard_join(&master_return_addr, &join_m, Duration::from_secs(12))?;
+    let ack_m = master_ret
+        .last_transfer_ack
+        .ok_or_else(|| "missing Master return ShardTransferAck".to_string())?;
+    if !ack_m.accepted || ack_m.shard_kind != 0 || ack_m.item_conservation_hash != redir_m.item_conservation_hash {
+        return Err("Master return ShardTransferAck failed acceptance or item_conservation_hash parity".into());
+    }
+    epochs.push(ack_m.migration_epoch);
+
+    // Coordinated dual-shard Schema v7 save on BOTH Master & Caves!
+    let (save_ack, saved_hud, saved_cave, saved_replica, saved_caves_digest) =
+        wait_for_v09_save_ack(&mut master_ret, Duration::from_secs(12))?;
+    v09_check_cave_invariants(&saved_cave, &mut max_shards_seen, &mut max_dup_uids, &mut max_rollback_errs)?;
+    if saved_hud.charlie_hits != 0 {
+        return Err(format!("charlie_hits={} on Master return save", saved_hud.charlie_hits));
+    }
+
+    let post_return_forest = v09_full_inventory_counts(&saved_hud);
+    if post_return_forest != pre_exit_caves {
+        return Err(format!(
+            "Caves->Master return migration inventory mismatch! pre_exit={pre_exit_caves:?} post_return={post_return_forest:?}"
+        ));
+    }
+
+    // Switch Vulkan terrain back to Forest clearing and capture 05_forest_return_save.png!
+    renderer.upload_terrain_mesh(master_scene.terrain_vertices());
+    let shot5 = screenshots_dir.join("05_forest_return_save.png");
+    let (rx, rz) = QuantizedEntityNetState::to_world_pos(saved_hud.player_x_q16, saved_hud.player_z_q16);
+    camera.set_heading_immediate(68.0);
+    camera.set_distance_immediate(22.0);
+    capture_v09_frame(
+        &saved_hud,
+        &saved_cave,
+        &saved_replica,
+        &mut master_scene,
+        &mut camera,
+        &mut renderer,
+        &shot5,
+        "V09_FOREST_RETURN_SAVE",
+        (rx, rz),
+        false,
+    )?;
+
+    let master_digest_hex = hex_digest(&save_ack.world_digest);
+    let caves_digest_hex = hex_digest(&saved_caves_digest);
+    let state = v09_final_state(&saved_hud, &saved_cave);
+    let _ = master_ret.disconnect();
+
+    let engine_tuning: serde_json::Map<String, serde_json::Value> = v09_tuning_entries()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+        .collect();
+    let cave_tiles_map: serde_json::Map<String, serde_json::Value> =
+        opendst_sim::caves::cave_tiles::v09_cave_tile_entries()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect();
+    let dup_uids_vec: Vec<u64> = if max_dup_uids == 0 {
+        Vec::new()
+    } else {
+        (0..u64::from(max_dup_uids)).collect()
+    };
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "save_ack_master": save_ack.saved_ok,
+        "save_ack_caves": saved_cave.peer_save_ack_ok,
+        "master_world_digest": master_digest_hex,
+        "caves_world_digest": caves_digest_hex,
+        "shard_digests": {
+            "master": master_digest_hex,
+            "caves": caves_digest_hex,
+        },
+        "migration": {
+            "entered_cave": true,
+            "exited_cave": true,
+            "migration_count": epochs.len(),
+            "epochs": epochs,
+            "active_shard_after": "master",
+            "rollback_errors": max_rollback_errs,
+            "player_on_both_shards": max_shards_seen > 1,
+        },
+        "cave_survival": {
+            "lightbulb_picked": final_cave_lightbulbs,
+            "lantern_equipped": equipped_lantern,
+            "lantern_lit_in_cave": equipped_lantern,
+            "sanity_drain_verified": lit_sanity_rate_ok && sanity_drained,
+            "dark_sanity_rate_observed": dark_sanity_rate_verified,
+            "bats_killed": final_cave_bats_killed,
+            "bat_encountered": bat_encountered || final_cave_bats_killed >= 1,
+            "earthquake_observed": final_cave_quake_count >= 1 && final_cave_quake_drops >= 1,
+            "quake_count": final_cave_quake_count,
+            "quake_drops_spawned": final_cave_quake_drops,
+            "charlie_hits": saved_hud.charlie_hits,
+        },
+        "item_ledger": {
+            "pre_enter_forest": pre_enter_forest,
+            "acquired": acquired,
+            "consumed": consumed,
+            "post_return_forest": post_return_forest,
+            "duplicate_item_uids": dup_uids_vec,
+            "max_simultaneous_shards_for_player": max_shards_seen,
+            "conservation_hash": hex_digest(&saved_cave.item_conservation_hash),
+        },
+        "final_state": state,
+        "engine_tuning": engine_tuning,
+        "cave_tiles": cave_tiles_map,
+        "screenshots": {
+            "01_forest_sinkhole": shot1.display().to_string(),
+            "02_caves_arrival_dark": shot2.display().to_string(),
+            "03_lantern_lightbulbs": shot3.display().to_string(),
+            "04_bat_combat_quake": shot4.display().to_string(),
+            "05_forest_return_save": shot5.display().to_string(),
+        }
+    }))
+}
+
+pub fn run_v09_reconnect_check(addr: &str, screenshot_out: &Path) -> Result<serde_json::Value, String> {
+    if let Some(parent) = screenshot_out.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create v0.9 reconnect screenshot directory: {error}"))?;
+    }
+    let mut client = NetworkClient::connect(addr, "opendst-v09-reconnect", Duration::from_secs(12))?;
+    let initial_tick = client
+        .last_hud
+        .as_ref()
+        .ok_or_else(|| "restored Master #2 omitted initial PlayerHudSnapshot".to_string())?
+        .server_tick;
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        client.pump()?;
+        let has_peer_digest = client
+            .last_cave
+            .as_ref()
+            .is_some_and(|c| c.peer_connected && c.peer_world_digest != [0u8; 16]);
+        if client.tick_cave_history.contains_key(&initial_tick) && has_peer_digest {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    let hud = client
+        .tick_hud_history
+        .get(&initial_tick)
+        .cloned()
+        .or_else(|| client.last_hud.clone())
+        .ok_or_else(|| "restored Master #2 omitted exact-tick HUD snapshot".to_string())?;
+    let mut cave = client
+        .tick_cave_history
+        .get(&hud.server_tick)
+        .cloned()
+        .or_else(|| client.last_cave.clone())
+        .ok_or_else(|| "restored Master #2 omitted CaveStatusSnapshot".to_string())?;
+    if cave.peer_world_digest == [0u8; 16] {
+        if let Some(latest) = client.last_cave.as_ref() {
+            if latest.peer_world_digest != [0u8; 16] {
+                cave.peer_world_digest = latest.peer_world_digest;
+                cave.peer_connected = latest.peer_connected;
+            }
+        }
+    }
+    if cave.peer_world_digest == [0u8; 16] {
+        return Err("restored Master #2 did not receive peer_world_digest from cold-restarted Caves #2".into());
+    }
+    if cave.duplicate_item_uids != 0 || cave.max_simultaneous_shards > 1 {
+        return Err(format!(
+            "restored dual-shard invariant failure: dup={} max_shards={}",
+            cave.duplicate_item_uids, cave.max_simultaneous_shards
+        ));
+    }
+
+    let replica = client
+        .tick_replica_history
+        .get(&hud.server_tick)
+        .cloned()
+        .unwrap_or_else(|| client.client_replica.clone());
+
+    let mut scene = WorldScene::build_v09_master_scene(None);
+    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+    let mut camera = DstCamera::new(px, pz);
+    camera.set_mode_immediate(CameraMode::Base, (px, pz), scene.world_span);
+    camera.set_heading_immediate(118.0);
+    camera.set_distance_immediate(22.0);
+    let mut renderer = WgpuRenderer::new_headless(1280, 720)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+
+    capture_v09_frame(
+        &hud,
+        &cave,
+        &replica,
+        &mut scene,
+        &mut camera,
+        &mut renderer,
+        screenshot_out,
+        "V09_RECONNECTED_DUAL_SHARD",
+        (px, pz),
+        true,
+    )?;
+
+    let master_digest_hex = hex_digest(&hud.world_digest);
+    let caves_digest_hex = hex_digest(&cave.peer_world_digest);
+    let post_reconnect = v09_full_inventory_counts(&hud);
+    let state = v09_final_state(&hud, &cave);
+    let _ = client.disconnect();
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "master_world_digest": master_digest_hex,
+        "caves_world_digest": caves_digest_hex,
+        "shard_digests": {
+            "master": master_digest_hex,
+            "caves": caves_digest_hex,
+        },
+        "item_ledger": {
+            "post_reconnect": post_reconnect,
+            "duplicate_item_uids": Vec::<u64>::new(),
+            "max_simultaneous_shards_for_player": cave.max_simultaneous_shards,
+            "conservation_hash": hex_digest(&cave.item_conservation_hash),
+        },
         "final_state": state,
         "screenshot": screenshot_out.display().to_string(),
     }))

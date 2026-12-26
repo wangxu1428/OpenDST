@@ -5598,6 +5598,11 @@ mod live_tests {
             hybrid_ticks: 14_400,
             hybrid_seed: None,
             hybrid_json_out: None,
+            hybrid_mp_e2e: false,
+            hybrid_bench_spatial: false,
+            data_root: None,
+            queries: 3000,
+            json_out: None,
         }
     }
 

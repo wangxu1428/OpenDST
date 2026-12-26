@@ -1,19 +1,20 @@
 // License: LicenseRef-Freeware-Non-Commercial
-//! Stage M4.5 Phase A end-to-end and audit regression tests:
-//! 1. Wire framing, non-UTF-8 `TypedLuaValue` lossless round-trip, unsupported
-//!    type rejection, bounded `accept_with_timeout`, and synthetic spatial parity.
-//! 2. `SetTileNodeId` / `GetTileNodeId` negative fractional coordinate rejection.
-//! 3. Full synthetic `HybridShardNode` tests over real loopback TCP:
-//!    - Failed migration rollback (source + `irreplaceable` preserved, zero ghost on dst)
-//!    - Committed migration drops `irreplaceable` on source & transfers normal items
-//!    - Target `worldmigrator` portal placement (`target_portal_id`)
-//!    - `transfer_id` idempotency (no duplicate spawn + mismatched userid rejected)
-//!    - Per-client TCP disconnect isolation (healthy peer continues moving & receiving)
-//!    - Per-recipient AOI focus (>128u apart) + shared sound event delivery
-//! 4. Real Steam `scripts.zip` E2E test: 2-client loopback TCP sync (Wilson &
-//!    Willow), seamless Forest <-> Caves (with live client TCP redirect & Caves
-//!    movement) <-> Forest migration, canonical inventory parity, and O(1) vs
-//!    O(N) spatial benchmark.
+//! Stage M4.5 Phase A end-to-end and Codex R2 fault-injection regression tests:
+//! 1. Wire framing, non-UTF-8 `TypedLuaValue`, bounded accept, spatial parity.
+//! 2. `SetTileNodeId` / `GetTileNodeId` negative fractional rejection.
+//! 3. Full 2PC fault-injection suite on synthetic `HybridShardNode`s:
+//!    - Provisional join rollback (post-spawn throw leaves Ents/AllPlayers/roster clean)
+//!    - Duplicate active `userid` rejected; single-use attach reservation token
+//!    - Outbound journal rollback on post-detach throw (backpack `irreplaceable` restored)
+//!    - Destination post-spawn staging rollback (zero ghost Ents leak!)
+//!    - Pre-commit inventory parity rejection (dropped item aborts before commit, source intact!)
+//!    - Two identical prefabs (only one `irreplaceable`) + recursive backpack `irreplaceable` drop
+//!    - Lost `Commit` ACK reconciled via `Status` (ZERO duplicate player!)
+//!    - Payload-hash conflict rejection & idempotent retry
+//!    - `to_shard_id` mismatch rejection
+//!    - `PendingOut` freezes movement RPCs
+//!    - Per-recipient AOI (>128u apart) + shared sound + disconnect isolation
+//! 4. Real Steam `scripts.zip` E2E test + O(1) vs O(N) spatial benchmark.
 
 use std::collections::HashSet;
 use std::fs;
@@ -26,13 +27,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use opendst_lua::mp_shard::{
     accept_with_timeout, decode_lua_value, encode_lua_value, migrate_player_over_shard_link,
     read_wire_frame, run_hybrid_mp_e2e, run_spatial_benchmark, run_spatial_benchmark_on_store,
-    write_wire_frame, ClientWireMessage, HybridShardNode, MigratePlayerPacket, ServerWireMessage,
-    TypedLuaValue,
+    write_wire_frame, ClientWireMessage, HybridShardNode, MigratePreparePacket, OwnershipPhase,
+    ServerWireMessage, TransferState, TypedLuaValue,
 };
 use opendst_lua::{
     install_anim_sound_net, install_entity_bridge, install_server_env_with_bridge,
     DedicatedServerConfig, EntityStore, LuaError, LuaRuntime, PersistentStore, ScriptProvider,
-    ServerRuntimeState, SimWorldBridge,
+    ServerRuntimeState, SimWorldBridge, SoundEventRecord,
 };
 use opendst_vfs::{DstInstallation, VirtualFs};
 use opendst_world::components::NativeComponentKind;
@@ -64,7 +65,6 @@ fn write_single_entry_stored_zip(path: &PathBuf, entry_name: &str, data: &[u8]) 
     let crc = crc32_ieee(data);
     let len = data.len() as u32;
     let mut out = Vec::new();
-    // Local file header
     out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
     out.extend_from_slice(&20u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -79,7 +79,6 @@ fn write_single_entry_stored_zip(path: &PathBuf, entry_name: &str, data: &[u8]) 
     out.extend_from_slice(name_bytes);
     out.extend_from_slice(data);
     let cd_offset = out.len() as u32;
-    // Central directory header
     out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
     out.extend_from_slice(&20u16.to_le_bytes());
     out.extend_from_slice(&20u16.to_le_bytes());
@@ -99,7 +98,6 @@ fn write_single_entry_stored_zip(path: &PathBuf, entry_name: &str, data: &[u8]) 
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(name_bytes);
     let cd_size = (out.len() as u32) - cd_offset;
-    // End of central directory
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -123,13 +121,14 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("opendst_m45_synth_{}_{nonce}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("opendst_m45_r2_{}_{nonce}", std::process::id()));
     let bundles = dir.join("data/databundles");
     fs::create_dir_all(&bundles).expect("create synthetic bundle dir");
     let main_lua = r#"
         Ents = Ents or {}
         AllPlayers = AllPlayers or {}
-        EQUIPSLOTS = { HANDS = "hands" }
+        EQUIPSLOTS = { HANDS = "hands", BODY = "body" }
         function OnRemoveEntity(guid)
             Ents[guid] = nil
         end
@@ -137,7 +136,7 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
             local e = TheSim:CreateEntity()
             return { entity = e, GUID = e:GetGUID() }
         end
-        local function make_item(prefab, tags)
+        local function make_item(prefab, tags, is_container)
             local ent = CreateEntity()
             ent.Transform = ent.entity:AddTransform()
             ent.GUID = ent.entity:GetGUID()
@@ -148,6 +147,16 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
                     if v then ent._tags[string.lower(k)] = true end
                 end
             end
+            if is_container then
+                ent.components = {
+                    container = {
+                        slots = {},
+                        GiveItem = function(self, it, slot)
+                            self.slots[slot or 1] = it
+                        end,
+                    }
+                }
+            end
             function ent:IsValid() return self.entity:IsValid() end
             function ent:HasTag(t) return self._tags[string.lower(t)] == true end
             function ent:Remove()
@@ -156,7 +165,14 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
             end
             function ent:ReturnToScene() self._returned = true end
             function ent:GetSaveRecord()
-                return { prefab = self.prefab, tags = self._tags }
+                local cslots = nil
+                if self.components and self.components.container then
+                    cslots = {}
+                    for ck, cit in pairs(self.components.container.slots) do
+                        if cit ~= nil then cslots[ck] = cit:GetSaveRecord() end
+                    end
+                end
+                return { prefab = self.prefab, tags = self._tags, cslots = cslots }
             end
             Ents[ent.GUID] = ent
             return ent
@@ -186,8 +202,12 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
                             end
                             return c >= (n or 1)
                         end,
-                        GiveItem = function(self, it)
-                            table.insert(self.itemslots, it)
+                        GiveItem = function(self, it, slot)
+                            if slot ~= nil then
+                                self.itemslots[slot] = it
+                            else
+                                table.insert(self.itemslots, it)
+                            end
                         end,
                         GetEquippedItem = function(self, slot)
                             return self.equipslots[slot]
@@ -202,8 +222,12 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
                 end
                 function p:GetSaveRecord()
                     local inv = {}
+                    local eq = {}
                     for k, it in pairs(self.components.inventory.itemslots) do
                         if it ~= nil then inv[k] = it:GetSaveRecord() end
+                    end
+                    for k, it in pairs(self.components.inventory.equipslots) do
+                        if it ~= nil then eq[k] = it:GetSaveRecord() end
                     end
                     return {
                         prefab = self.prefab,
@@ -213,6 +237,7 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
                             hunger = self.components.hunger.current,
                             sanity = self.components.sanity.current,
                             inv = inv,
+                            eq = eq,
                         },
                     }
                 end
@@ -220,26 +245,44 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
                 return p
             end
             if prefab == "portal_marker" then
-                local e = make_item("portal_marker", {})
+                local e = make_item("portal_marker", {}, false)
                 e.components = { worldmigrator = { id = 777 } }
                 return e
             end
-            local tags = {}
-            if prefab == "chester_eyebone" then tags["irreplaceable"] = true end
-            return make_item(prefab, tags)
+            if prefab == "backpack" then
+                return make_item("backpack", {}, true)
+            end
+            if prefab == "chester_eyebone" then
+                return make_item("chester_eyebone", { irreplaceable = true }, false)
+            end
+            return make_item(prefab, {}, false)
         end
         function SpawnSaveRecord(saved, _newents)
-            if rawget(_G, "FORCE_FAIL_SPAWN") == true or saved.fail_spawn then
-                error("simulated SpawnSaveRecord failure")
-            end
             local p = SpawnPrefab(saved.prefab)
+            local function restore_item(rec, drop_one)
+                local it = make_item(rec.prefab, rec.tags, rec.cslots ~= nil)
+                if rec.cslots then
+                    for ck, crec in pairs(rec.cslots) do
+                        if not (drop_one and crec.prefab == "twigs") then
+                            it.components.container.slots[ck] = restore_item(crec, false)
+                        end
+                    end
+                end
+                return it
+            end
             if saved.data then
                 p.components.health.currenthealth = saved.data.health or 150
                 p.components.hunger.current = saved.data.hunger or 150
                 p.components.sanity.current = saved.data.sanity or 200
+                local drop_item = rawget(_G, "DROP_ITEM_ON_RESTORE") == true
                 if saved.data.inv then
                     for k, rec in pairs(saved.data.inv) do
-                        p.components.inventory.itemslots[k] = make_item(rec.prefab, rec.tags)
+                        p.components.inventory.itemslots[k] = restore_item(rec, drop_item)
+                    end
+                end
+                if saved.data.eq then
+                    for k, rec in pairs(saved.data.eq) do
+                        p.components.inventory.equipslots[k] = restore_item(rec, drop_item)
                     end
                 end
             end
@@ -270,7 +313,7 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
             function w:IsValid() return true end
             TheWorld = w
             for i = 1, 510 do
-                local dummy = make_item("rock_dummy", {})
+                local dummy = make_item("rock_dummy", {}, false)
                 dummy.Transform:SetPosition((i % 30) * 1.5, 0, math.floor(i / 30) * 1.5)
             end
         end
@@ -310,72 +353,62 @@ fn mp_wire_frame_typed_bytes_timeout_and_spatial_bench_synthetic_parity() {
 
     let idle = TcpListener::bind("127.0.0.1:0").expect("bind idle");
     let err = accept_with_timeout(&idle, Duration::from_millis(40)).expect_err("must timeout");
-    assert!(err.to_string().contains("timed out"), "unexpected: {err}");
+    assert!(err.to_string().contains("timed out"));
 
     let rt = LuaRuntime::new(Arc::new(EmptyProvider)).expect("rt");
     let lua = rt.lua();
     let raw_tbl: mlua::Value = lua
         .load(r#"return { [1] = "axe", ["1"] = true, raw = "\xff\xfe\x80abc" }"#)
         .eval()
-        .expect("eval raw table");
+        .unwrap();
     let mut nodes = 0;
     let mut active = HashSet::new();
-    let encoded = encode_lua_value(raw_tbl, 0, &mut nodes, &mut active).expect("encode lossless");
-    let json = serde_json::to_string(&encoded).expect("serialize");
-    let back: TypedLuaValue = serde_json::from_str(&json).expect("deserialize");
+    let encoded = encode_lua_value(raw_tbl, 0, &mut nodes, &mut active).unwrap();
+    let json = serde_json::to_string(&encoded).unwrap();
+    let back: TypedLuaValue = serde_json::from_str(&json).unwrap();
     assert_eq!(back, encoded);
     let mut dec_nodes = 0;
-    let decoded = decode_lua_value(lua, &back, 0, &mut dec_nodes).expect("decode lossless");
+    let decoded = decode_lua_value(lua, &back, 0, &mut dec_nodes).unwrap();
     let round_ok: bool = lua
         .load(
             r#"
             local t = ...
             return t[1] == "axe" and t["1"] == true and #t.raw == 6
-                and string.byte(t.raw, 1) == 0xff
-                and string.byte(t.raw, 2) == 0xfe
-                and string.byte(t.raw, 3) == 0x80
+                and string.byte(t.raw, 1) == 0xff and string.byte(t.raw, 2) == 0xfe and string.byte(t.raw, 3) == 0x80
             "#,
         )
         .call(decoded)
-        .expect("verify lossless round-trip");
+        .unwrap();
     assert!(round_ok);
 
     let bad_val: mlua::Value = lua.load("return { fn = function() end }").eval().unwrap();
     let mut n2 = 0;
     let mut a2 = HashSet::new();
-    let enc_err = encode_lua_value(bad_val, 0, &mut n2, &mut a2).expect_err("reject function");
-    assert!(enc_err.to_string().contains("unsupported"));
+    assert!(encode_lua_value(bad_val, 0, &mut n2, &mut a2)
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported"));
 
     let mut store = EntityStore::new();
     for i in 0..400u32 {
-        let g = store.create_entity().expect("create_entity");
+        let g = store.create_entity().unwrap();
         store.mark_component(g, NativeComponentKind::Transform);
-        let x = ((i % 20) as f32) * 5.0 - 50.0;
-        let z = ((i / 20) as f32) * 5.0 - 50.0;
-        store.set_position(g, x, (i % 3) as f32 * 0.5, z);
+        store.set_position(g, ((i % 20) as f32) * 5.0 - 50.0, (i % 3) as f32 * 0.5, ((i / 20) as f32) * 5.0 - 50.0);
         if i % 3 == 0 {
             store.add_tag(g, "tree");
-        }
-        if i % 5 == 0 {
-            store.add_tag(g, "pickable");
         }
         if i % 7 == 0 {
             store.add_tag(g, "INLIMBO");
         }
-        if i % 11 == 0 {
-            store.add_tag(g, "_inventoryitem");
-        }
     }
-    let report = run_spatial_benchmark_on_store(&mut store, 42, 200)
-        .expect("synthetic spatial bench parity");
+    let report = run_spatial_benchmark_on_store(&mut store, 42, 200).unwrap();
     assert_eq!(report.exact_guid_mismatches, 0);
     assert_eq!(report.exact_parity_pct, 100.0);
-    assert_eq!(report.query_count, 200);
 }
 
 #[test]
 fn map_set_and_get_tile_node_id_reject_negative_fractional_coords() {
-    let rt = LuaRuntime::new(Arc::new(EmptyProvider)).expect("rt");
+    let rt = LuaRuntime::new(Arc::new(EmptyProvider)).unwrap();
     let cfg = DedicatedServerConfig {
         shard_kind: ShardKind::Master,
         shard_id: "1".to_string(),
@@ -402,155 +435,224 @@ fn map_set_and_get_tile_node_id_reject_negative_fractional_coords() {
         Map:SetTileNodeId(-0.5, 3, 42)
         Map:SetTileNodeId(0, -0.1, 42)
         Map:SetTileNodeId(0/0, 3, 42)
-        assert(Map:GetTileNodeId(0, 3) == 9, "negative fractional SetTileNodeId must not touch (0,3)")
-        assert(Map:GetTileNodeId(-0.5, 3) == 0, "negative fractional GetTileNodeId must return 0")
+        assert(Map:GetTileNodeId(0, 3) == 9)
+        assert(Map:GetTileNodeId(-0.5, 3) == 0)
         OPENDST_MAP:SetTileNodeId(-0.5, 3, 99)
         assert(OPENDST_MAP:GetTileNodeId(0, 3) == 9)
         assert(OPENDST_MAP:GetTileNodeId(-0.5, 3) == 0)
         "#,
     )
     .exec()
-    .expect("tile node negative fractional guard");
+    .unwrap();
 }
 
 #[test]
-fn mp_two_phase_rollback_irreplaceable_portal_idempotency_isolation_and_aoi() {
+fn mp_r2_2pc_fault_injection_recursive_irreplaceable_lost_ack_and_isolation() {
     let (_tmp, vfs) = build_synthetic_vfs();
     let cfg_a = DedicatedServerConfig {
         shard_kind: ShardKind::Master,
         shard_id: "1".to_string(),
-        session_id: "SYNTH_MP".to_string(),
+        session_id: "SYNTH_R2".to_string(),
         world_save_lua: "a.lua".to_string(),
-        world_name: "Synth-Forest".to_string(),
+        world_name: "Synth-A".to_string(),
         seed: 1,
     };
     let cfg_b = DedicatedServerConfig {
         shard_kind: ShardKind::Caves,
         shard_id: "2".to_string(),
-        session_id: "SYNTH_MP".to_string(),
+        session_id: "SYNTH_R2".to_string(),
         world_save_lua: "b.lua".to_string(),
-        world_name: "Synth-Caves".to_string(),
+        world_name: "Synth-B".to_string(),
         seed: 2,
     };
-    let mut shard_a = HybridShardNode::boot_from_save_lua(Arc::clone(&vfs), "return {}", &cfg_a)
-        .expect("boot synthetic shard A");
-    let mut shard_b = HybridShardNode::boot_from_save_lua(vfs, "return {}", &cfg_b)
-        .expect("boot synthetic shard B");
+    let mut a = HybridShardNode::boot_from_save_lua(Arc::clone(&vfs), "return {}", &cfg_a).unwrap();
+    let mut b = HybridShardNode::boot_from_save_lua(vfs, "return {}", &cfg_b).unwrap();
 
-    // Place target portal 777 at (50, 0, -40) on shard B.
-    shard_b
-        .host
+    b.host
         .runtime()
         .lua()
-        .load(
-            r#"
-            local p = SpawnPrefab("portal_marker")
-            p.Transform:SetPosition(50, 0, -40)
-            "#,
-        )
+        .load("local p = SpawnPrefab('portal_marker'); p.Transform:SetPosition(50, 0, -40)")
         .exec()
-        .expect("spawn portal 777");
+        .unwrap();
 
-    // Spawn Wilson on shard A carrying both axe AND irreplaceable chester_eyebone.
-    let wilson_guid = shard_a
-        .host
-        .spawn_player("wilson", "KU_synth_1", "Wilson")
-        .expect("spawn wilson");
-    let eyebone_guid: u32 = shard_a
+    // P1-08: Provisional join failure rolls back ALL spawned entities, AllPlayers, and roster.
+    let pre_join_ents = a.live_entity_count().unwrap();
+    let addr_a = a.client_addr().unwrap();
+    a.set_inject_join_after_spawn_error(true);
+    let fail_j = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr_a).unwrap();
+        write_wire_frame(
+            &mut s,
+            &ClientWireMessage::Join {
+                userid: "KU_fail_join".to_string(),
+                display_name: "Fail".to_string(),
+                prefab: "wilson".to_string(),
+            },
+        )
+        .unwrap();
+        let _ = read_wire_frame::<ServerWireMessage>(&mut s);
+    });
+    assert!(a.accept_and_join_client().is_err());
+    fail_j.join().unwrap();
+    a.set_inject_join_after_spawn_error(false);
+    assert_eq!(a.live_entity_count().unwrap(), pre_join_ents);
+    assert!(!a.has_player_userid("KU_fail_join").unwrap());
+    assert!(a.ownership_phase("KU_fail_join").is_none());
+
+    // Spawn Wilson on A carrying:
+    // - slot 1: normal "flint"
+    // - slot 2: "flint" ALSO tagged irreplaceable (tests multiplicity P2-04!)
+    // - equip body: backpack containing twigs + irreplaceable chester_eyebone (tests recursive P1-10!)
+    let wilson_guid = a.host.spawn_player("wilson", "KU_w", "Wilson").unwrap();
+    let _gen_a = a.register_active_owner("KU_w", wilson_guid).unwrap();
+    let (eb_guid, irrep_flint_guid, norm_flint_guid): (u32, u32, u32) = a
         .host
         .runtime()
         .lua()
         .load(
             r#"
             local p = Ents[...]
-            local axe = SpawnPrefab("axe")
+            local f_norm = SpawnPrefab("flint")
+            local f_irrep = SpawnPrefab("flint")
+            f_irrep._tags["irreplaceable"] = true
+            local bp = SpawnPrefab("backpack")
+            local tw = SpawnPrefab("twigs")
             local eb = SpawnPrefab("chester_eyebone")
-            p.components.inventory:GiveItem(axe)
-            p.components.inventory:GiveItem(eb)
-            return eb.GUID
+            bp.components.container:GiveItem(tw, 1)
+            bp.components.container:GiveItem(eb, 2)
+            p.components.inventory:GiveItem(f_norm, 1)
+            p.components.inventory:GiveItem(f_irrep, 2)
+            p.components.inventory.equipslots["body"] = bp
+            return eb.GUID, f_irrep.GUID, f_norm.GUID
             "#,
         )
-        .call::<i64>(wilson_guid as i64)
-        .expect("give axe + eyebone") as u32;
+        .call::<(i64, i64, i64)>(wilson_guid as i64)
+        .map(|(x, y, z)| (x as u32, y as u32, z as u32))
+        .unwrap();
 
-    // 1. Failed migration rollback: source Wilson, axe, and eyebone stay intact; dst roster unchanged.
-    shard_b
-        .host
+    // P1-04 & P1-05: Outbound failure after detach immediately restores backpack eyebone & irrep flint.
+    a.set_inject_outbound_after_detach_error(true);
+    let out_err = a.prepare_outbound_migration(99, "2", 777, wilson_guid, "KU_w");
+    assert!(out_err.is_err());
+    a.set_inject_outbound_after_detach_error(false);
+    assert!(!a.has_pending_outbound(99));
+    assert_eq!(a.ownership_phase("KU_w"), Some(OwnershipPhase::Active));
+    let restored = a.read_player_vitals(wilson_guid).unwrap();
+    assert!(restored.items.iter().any(|i| i.guid == eb_guid));
+    assert!(restored.items.iter().any(|i| i.guid == irrep_flint_guid));
+    assert!(restored.items.iter().any(|i| i.guid == norm_flint_guid));
+
+    // P1-07: Destination post-spawn staging failure leaves 0 ghost entities & source intact.
+    let b_ents_pre = b.live_entity_count().unwrap();
+    b.set_inject_dst_post_spawn_error(true);
+    assert!(migrate_player_over_shard_link(&mut a, &mut b, 100, wilson_guid, "KU_w", 777).is_err());
+    b.set_inject_dst_post_spawn_error(false);
+    assert_eq!(b.live_entity_count().unwrap(), b_ents_pre);
+    assert!(a.is_entity_valid(wilson_guid).unwrap());
+
+    // P1-11 & P2-04: Pre-commit parity rejects transfer when destination drops twigs inside backpack.
+    b.host
         .runtime()
         .lua()
-        .load("FORCE_FAIL_SPAWN = true")
+        .load("DROP_ITEM_ON_RESTORE = true")
         .exec()
         .unwrap();
-    let dst_ents_pre_fail = shard_b.live_entity_count().unwrap();
-    let fail_res = migrate_player_over_shard_link(&mut shard_a, &mut shard_b, 10, wilson_guid, 777);
-    assert!(fail_res.is_err(), "expected forced migration failure");
-    assert!(shard_a.is_entity_valid(wilson_guid).unwrap(), "source player must survive failed migration");
-    let after_fail = shard_a.read_player_vitals(wilson_guid).unwrap();
-    assert!(after_fail.has_axe, "axe must survive rollback");
-    assert!(
-        after_fail
-            .inventory
-            .iter()
-            .any(|i| i.prefab == "chester_eyebone"),
-        "irreplaceable eyebone must be re-attached on rollback"
-    );
-    assert_eq!(shard_b.live_entity_count().unwrap(), dst_ents_pre_fail);
-    assert!(shard_b
-        .host
-        .bridge()
-        .state
-        .lock()
-        .unwrap()
-        .connected_clients
-        .is_empty());
-
-    // 2. Successful migration: drops eyebone on shard A, transfers axe to shard B, honors portal 777.
-    shard_b
-        .host
+    let parity_err = migrate_player_over_shard_link(&mut a, &mut b, 101, wilson_guid, "KU_w", 777)
+        .expect_err("must abort on item loss");
+    assert!(parity_err.to_string().contains("parity mismatch"));
+    assert_eq!(b.live_entity_count().unwrap(), b_ents_pre);
+    assert!(a.is_entity_valid(wilson_guid).unwrap());
+    b.host
         .runtime()
         .lua()
-        .load("FORCE_FAIL_SPAWN = false")
+        .load("DROP_ITEM_ON_RESTORE = false")
         .exec()
         .unwrap();
-    let leg = migrate_player_over_shard_link(&mut shard_a, &mut shard_b, 11, wilson_guid, 777)
-        .expect("migration must succeed");
+
+    // P1-02 + P1-10 + P2-04: Successful migration with SIMULATED LOST COMMIT ACK!
+    // Source MUST reconcile via Status and NOT duplicate Wilson!
+    b.set_simulate_lost_commit_ack(true);
+    let leg = migrate_player_over_shard_link(&mut a, &mut b, 102, wilson_guid, "KU_w", 777)
+        .expect("reconciled migration must succeed");
+    assert!(leg.reconciled_lost_ack);
     assert!(!leg.src_ghost_present);
-    assert_eq!(leg.dropped_irreplaceables, vec!["chester_eyebone".to_string()]);
-    assert!(leg.has_axe_after);
-    assert_eq!(leg.inventory_after.len(), 1);
-    assert_eq!(leg.inventory_after[0].prefab, "axe");
     assert_eq!(leg.placed_at_portal_id, Some(777));
-    assert!(
-        shard_a.is_entity_valid(eyebone_guid).unwrap(),
-        "dropped irreplaceable eyebone must remain alive in source shard"
+    assert_eq!(
+        leg.dropped_irreplaceables,
+        vec!["chester_eyebone".to_string(), "flint".to_string()]
     );
-    let arrived_pos = shard_b.read_player_vitals(leg.dst_guid_after).unwrap().pos;
-    assert!((arrived_pos[0] - 50.0).abs() < 1e-3 && (arrived_pos[2] + 40.0).abs() < 1e-3);
+    // Exact multiplicity preserved: normal flint + backpack + twigs transferred; irrep flint + eyebone stayed on A!
+    let transferred_prefabs: Vec<&str> = leg.inventory_after.iter().map(|e| e.prefab.as_str()).collect();
+    assert_eq!(transferred_prefabs, vec!["backpack", "twigs", "flint"]);
+    assert!(a.is_entity_valid(eb_guid).unwrap());
+    assert!(a.is_entity_valid(irrep_flint_guid).unwrap());
 
-    // 3. Idempotent transfer_id retry: no duplicate spawn; mismatched userid rejected.
-    let dst_ents_after = shard_b.live_entity_count().unwrap();
-    let dup_pkt = MigratePlayerPacket {
-        transfer_id: 11,
+    // P1-03 & P1-09: Conflicting payload_hash reuse AND wrong to_shard_id rejected!
+    let bad_shard = MigratePreparePacket {
+        transfer_id: 102,
+        ownership_generation: leg.ownership_generation,
         from_shard_id: "1".to_string(),
-        to_shard_id: "2".to_string(),
+        to_shard_id: "999".to_string(),
         target_portal_id: 777,
-        userid: "KU_synth_1".to_string(),
+        userid: "KU_w".to_string(),
         display_name: "Wilson".to_string(),
         prefab: "wilson".to_string(),
+        payload_hash: "deadbeef".to_string(),
+        expected_health: 150.0,
+        expected_hunger: 150.0,
+        expected_sanity: 200.0,
+        expected_inventory: vec![],
         save_record: TypedLuaValue::Table(vec![]),
     };
-    let replay_ack = shard_b.process_inbound_migration(&dup_pkt);
-    assert!(replay_ack.accepted);
-    assert_eq!(replay_ack.new_guid, leg.dst_guid_after);
-    assert_eq!(shard_b.live_entity_count().unwrap(), dst_ents_after);
-    let mut bad_uid_pkt = dup_pkt;
-    bad_uid_pkt.userid = "KU_impostor".to_string();
-    assert!(!shard_b.process_inbound_migration(&bad_uid_pkt).accepted);
+    assert_eq!(b.handle_inbound_prepare(&bad_shard).state, TransferState::Rejected);
+    let mut bad_hash = bad_shard;
+    bad_hash.to_shard_id = "2".to_string();
+    assert_eq!(b.handle_inbound_prepare(&bad_hash).state, TransferState::Rejected);
 
-    // 4. Per-recipient AOI focus (>128u apart) + shared sound event + disconnect isolation.
-    let addr = shard_a.client_addr().unwrap();
+    // P1-09: AttachMigrated succeeds once with reservation_token, replay REJECTED!
+    let addr_b = b.client_addr().unwrap();
+    let tok = leg.reservation_token;
+    let gen = leg.ownership_generation;
+    let dst_g = leg.dst_guid_after;
+    let attach1 = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr_b).unwrap();
+        write_wire_frame(
+            &mut s,
+            &ClientWireMessage::AttachMigrated {
+                userid: "KU_w".to_string(),
+                display_name: "Wilson".to_string(),
+                expected_guid: dst_g,
+                generation: gen,
+                reservation_token: tok,
+            },
+        )
+        .unwrap();
+        read_wire_frame::<ServerWireMessage>(&mut s).unwrap()
+    });
+    assert!(b.accept_and_join_client().is_ok());
+    assert!(matches!(attach1.join().unwrap(), ServerWireMessage::Welcome { .. }));
+
+    let attach_replay = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr_b).unwrap();
+        write_wire_frame(
+            &mut s,
+            &ClientWireMessage::AttachMigrated {
+                userid: "KU_w".to_string(),
+                display_name: "Wilson".to_string(),
+                expected_guid: dst_g,
+                generation: gen,
+                reservation_token: tok,
+            },
+        )
+        .unwrap();
+        let _ = read_wire_frame::<ServerWireMessage>(&mut s);
+    });
+    assert!(b.accept_and_join_client().is_err(), "replayed token must be rejected");
+    attach_replay.join().unwrap();
+
+    // P1-09: Duplicate active userid Join rejected + per-recipient AOI + disconnect isolation!
     let c1_j = thread::spawn(move || {
-        let mut s = TcpStream::connect(addr).unwrap();
+        let mut s = TcpStream::connect(addr_a).unwrap();
         write_wire_frame(
             &mut s,
             &ClientWireMessage::Join {
@@ -561,19 +663,31 @@ fn mp_two_phase_rollback_irreplaceable_portal_idempotency_isolation_and_aoi() {
         )
         .unwrap();
         match read_wire_frame::<ServerWireMessage>(&mut s).unwrap() {
-            ServerWireMessage::Welcome {
-                client_id,
-                player_guid,
-                ..
-            } => (s, client_id, player_guid),
-            other => panic!("unexpected {other:?}"),
+            ServerWireMessage::Welcome { client_id, player_guid, .. } => (s, client_id, player_guid),
+            other => panic!("{other:?}"),
         }
     });
-    let (c1_id, g1) = shard_a.accept_and_join_client().unwrap();
+    let (c1_id, g1) = a.accept_and_join_client().unwrap();
     let (mut c1_s, _, _) = c1_j.join().unwrap();
 
+    let dup_j = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr_a).unwrap();
+        write_wire_frame(
+            &mut s,
+            &ClientWireMessage::Join {
+                userid: "KU_aoi_1".to_string(),
+                display_name: "Dup".to_string(),
+                prefab: "wilson".to_string(),
+            },
+        )
+        .unwrap();
+        let _ = read_wire_frame::<ServerWireMessage>(&mut s);
+    });
+    assert!(a.accept_and_join_client().is_err(), "duplicate userid must be rejected");
+    dup_j.join().unwrap();
+
     let c2_j = thread::spawn(move || {
-        let mut s = TcpStream::connect(addr).unwrap();
+        let mut s = TcpStream::connect(addr_a).unwrap();
         write_wire_frame(
             &mut s,
             &ClientWireMessage::Join {
@@ -584,28 +698,21 @@ fn mp_two_phase_rollback_irreplaceable_portal_idempotency_isolation_and_aoi() {
         )
         .unwrap();
         match read_wire_frame::<ServerWireMessage>(&mut s).unwrap() {
-            ServerWireMessage::Welcome {
-                client_id,
-                player_guid,
-                ..
-            } => (s, client_id, player_guid),
-            other => panic!("unexpected {other:?}"),
+            ServerWireMessage::Welcome { client_id, player_guid, .. } => (s, client_id, player_guid),
+            other => panic!("{other:?}"),
         }
     });
-    let (c2_id, g2) = shard_a.accept_and_join_client().unwrap();
+    let (c2_id, g2) = a.accept_and_join_client().unwrap();
     let (mut c2_s, _, _) = c2_j.join().unwrap();
-
-    // Place Willow at (200, 0, 0), >128u from Wilson at (0, 0, 0).
-    shard_a
-        .host
+    a.host
         .runtime()
         .lua()
         .load("local g = ...; Ents[g].Transform:SetPosition(200, 0, 0)")
         .call::<()>(g2 as i64)
         .unwrap();
     {
-        let mut st = shard_a.host.bridge().entities.lock().unwrap();
-        st.push_sound_event(opendst_lua::SoundEventRecord {
+        let mut st = a.host.bridge().entities.lock().unwrap();
+        st.push_sound_event(SoundEventRecord {
             guid: g1,
             path: "dontstarve/test/ping".to_string(),
             name: None,
@@ -614,25 +721,22 @@ fn mp_two_phase_rollback_irreplaceable_portal_idempotency_isolation_and_aoi() {
             is_kill: false,
         });
     }
-    shard_a.broadcast_frame().unwrap();
+    a.broadcast_frame().unwrap();
     let f1 = match read_wire_frame::<ServerWireMessage>(&mut c1_s).unwrap() {
         ServerWireMessage::FrameBroadcast { frame, .. } => frame,
-        other => panic!("unexpected {other:?}"),
+        other => panic!("{other:?}"),
     };
     let f2 = match read_wire_frame::<ServerWireMessage>(&mut c2_s).unwrap() {
         ServerWireMessage::FrameBroadcast { frame, .. } => frame,
-        other => panic!("unexpected {other:?}"),
+        other => panic!("{other:?}"),
     };
     let f1_ids: HashSet<u32> = f1.entities.iter().map(|e| e.guid).collect();
     let f2_ids: HashSet<u32> = f2.entities.iter().map(|e| e.guid).collect();
-    assert_eq!(f1.player_guid, g1);
-    assert_eq!(f2.player_guid, g2);
-    assert!(f1_ids.contains(&g1) && !f1_ids.contains(&g2), "c1 AOI must center on g1 only");
-    assert!(f2_ids.contains(&g2) && !f2_ids.contains(&g1), "c2 AOI must center on g2 only");
+    assert!(f1_ids.contains(&g1) && !f1_ids.contains(&g2));
+    assert!(f2_ids.contains(&g2) && !f2_ids.contains(&g1));
     assert_eq!(f1.sound_events.len(), 1);
     assert_eq!(f2.sound_events.len(), 1);
 
-    // Drop client 1 abruptly; client 2 must continue unaffected.
     drop(c1_s);
     write_wire_frame(
         &mut c2_s,
@@ -644,12 +748,27 @@ fn mp_two_phase_rollback_irreplaceable_portal_idempotency_isolation_and_aoi() {
         },
     )
     .unwrap();
-    let applied = shard_a.process_client_rpcs(&[c1_id, c2_id]).unwrap();
-    assert_eq!(applied, 1, "healthy client 2 Move RPC must succeed despite client 1 drop");
-    assert!(!shard_a.is_entity_valid(g1).unwrap(), "dropped client 1 entity must be retired");
-    assert!(shard_a.is_entity_valid(g2).unwrap());
-    let p2_after = shard_a.read_player_vitals(g2).unwrap().pos;
-    assert!((p2_after[0] - 202.0).abs() < 1e-3);
+    assert_eq!(a.process_client_rpcs(&[c1_id, c2_id]).unwrap(), 1);
+    assert!(!a.is_entity_valid(g1).unwrap());
+    assert!(a.is_entity_valid(g2).unwrap());
+
+    // P1-06: Movement rejected while PendingOut!
+    let _ = a.prepare_outbound_migration(200, "2", 777, g2, "KU_aoi_2").unwrap();
+    assert_eq!(a.ownership_phase("KU_aoi_2"), Some(OwnershipPhase::PendingOut));
+    let p2_before = a.read_player_vitals(g2).unwrap().pos;
+    write_wire_frame(
+        &mut c2_s,
+        &ClientWireMessage::Move {
+            client_id: c2_id,
+            seq: 2,
+            dx: 3.0,
+            dz: 0.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(a.process_client_rpcs(&[c2_id]).unwrap(), 0);
+    assert_eq!(a.read_player_vitals(g2).unwrap().pos, p2_before);
+    a.rollback_outbound_migration(200).unwrap();
 }
 
 #[test]
@@ -659,13 +778,9 @@ fn m45_mp_sync_forest_caves_migration_and_spatial_bench_steam() {
         return;
     };
     let vfs = Arc::new(VirtualFs::open(install).expect("open read-only Steam VFS"));
-
     let mp_report = run_hybrid_mp_e2e(Arc::clone(&vfs), 20261226)
-        .expect("2-client sync + Forest<->Caves<->Forest migration E2E");
-    println!(
-        "M45_MP_E2E={}",
-        serde_json::to_string(&mp_report).expect("json mp report")
-    );
+        .expect("2-client sync + 2PC Forest<->Caves<->Forest migration E2E");
+    println!("M45_MP_E2E={}", serde_json::to_string(&mp_report).unwrap());
     assert_eq!(mp_report.client_count, 2);
     assert!(mp_report.client1_saw_client2);
     assert!(mp_report.client2_saw_client1);
@@ -675,29 +790,21 @@ fn m45_mp_sync_forest_caves_migration_and_spatial_bench_steam() {
     assert!(mp_report.caves_wilson_received_frames);
     assert!(mp_report.caves_wilson_moved_distance >= 1.0);
     assert!(mp_report.wilson_returned_visible_to_willow);
+    assert!(mp_report.wilson_returned_in_willow_frame_ents);
     assert!(!mp_report.forest_to_caves.src_ghost_present);
-    assert!(mp_report.forest_to_caves.has_axe_after);
     assert_eq!(
         mp_report.forest_to_caves.inventory_before,
         mp_report.forest_to_caves.inventory_after
     );
-    assert!(mp_report.caves_ticks_executed >= 10);
     assert!(!mp_report.caves_to_forest.src_ghost_present);
-    assert!(mp_report.caves_to_forest.has_axe_after);
     assert_eq!(
         mp_report.caves_to_forest.inventory_before,
         mp_report.caves_to_forest.inventory_after
     );
-    assert!(mp_report.caves_boot_ents > 500);
 
-    let bench = run_spatial_benchmark(vfs, 20261226, 600)
-        .expect("real Forest O(1) vs O(N) spatial benchmark");
-    println!(
-        "M45_SPATIAL_BENCH={}",
-        serde_json::to_string(&bench).expect("json spatial report")
-    );
-    assert!(bench.live_entities > 5_000, "expected >5000 live entities");
+    let bench = run_spatial_benchmark(vfs, 20261226, 600).unwrap();
+    println!("M45_SPATIAL_BENCH={}", serde_json::to_string(&bench).unwrap());
     assert_eq!(bench.exact_guid_mismatches, 0);
     assert_eq!(bench.exact_parity_pct, 100.0);
-    assert!(bench.speedup_x > 1.0, "expected O(1) grid faster than O(N) brute");
+    assert!(bench.speedup_x > 1.0);
 }

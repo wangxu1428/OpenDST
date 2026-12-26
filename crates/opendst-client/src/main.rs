@@ -1110,6 +1110,8 @@ struct InteractiveApp {
     hybrid_fev_router: Option<opendst_client::fev_audio::FevAudioRouter>,
     hybrid_ui: Option<opendst_client::ui_runtime::HybridUiBridge>,
     hybrid_last_draw_list: Option<opendst_lua::UiDrawList>,
+    hybrid_pending_evict_atlases: Vec<u32>,
+    hybrid_pending_evict_anims: Vec<u32>,
     hybrid_ime_enabled: bool,
     hybrid_last_tick_at: Instant,
     hybrid_last_cam_send: Instant,
@@ -1621,11 +1623,17 @@ impl ApplicationHandler for InteractiveApp {
                         .as_ref()
                         .map(|r| r.size())
                         .unwrap_or((self.width, self.height));
-                    let _ = sim.send_ui_input(
+                    if let Err(e) = sim.send_ui_input(
                         vw as f32,
                         vh as f32,
                         opendst_lua::UiInputEvent::Scroll { delta_y: y },
-                    );
+                    ) {
+                        eprintln!("[OpenDST] hybrid-live Scroll send error: {e}");
+                    }
+                    // P1-02: Consume scroll when official UI captures it (never zoom camera simultaneously).
+                    if sim.ui_capture_state().captures_scroll {
+                        return;
+                    }
                 }
                 if self.ui.screen == ClientScreen::InGame && self.ui.world_map.open {
                     self.ui.handle_scroll(y);
@@ -1724,8 +1732,8 @@ impl ApplicationHandler for InteractiveApp {
                                 }
                             }
                         }
-                        // Suppress gameplay/camera/Quit shortcuts while official TextEdit is focused.
-                        if text_edit_active {
+                        // P1-02: Suppress gameplay/camera/Quit shortcuts & clear held movement keys when UI captures keyboard.
+                        if text_edit_active || sim.ui_capture_state().captures_keyboard {
                             self.keys_held = [false; 4];
                             return;
                         }
@@ -2101,44 +2109,76 @@ impl ApplicationHandler for InteractiveApp {
                         world_label: self.scene.world_label.clone(),
                         gameplay,
                     };
-                    let hybrid_batch = if let (Some(ref sim), Some(ref mut ui_bridge)) =
-                        (&self.hybrid_sim, &mut self.hybrid_ui)
-                    {
-                        let ime_now = sim.is_ui_text_edit_active();
-                        if ime_now != self.hybrid_ime_enabled {
-                            if let Some(ref win) = self.window {
-                                win.set_ime_allowed(ime_now);
+                    let (hybrid_batch, active_atlases, active_anims) =
+                        if let (Some(ref sim), Some(ref mut ui_bridge)) =
+                            (&self.hybrid_sim, &mut self.hybrid_ui)
+                        {
+                            let cap = sim.ui_capture_state();
+                            let ime_now = cap.captures_keyboard;
+                            if ime_now {
+                                self.keys_held = [false; 4];
                             }
-                            self.hybrid_ime_enabled = ime_now;
-                        }
-                        if let Some(dl) = sim.latest_ui_draw_list() {
-                            self.hybrid_last_draw_list = Some(dl);
-                        }
-                        self.hybrid_last_draw_list.as_ref().map(|dl| {
-                            let frame = ui_bridge.compile_draw_list(dl, w, h, &[]);
-                            let _ = r.upload_ui_batch_resources(
-                                &frame.batch,
-                                &frame.evicted_atlas_ids,
-                                ui_bridge.font(),
-                            );
-                            for extra_font in ui_bridge.extra_fonts() {
-                                let _ = r.upload_ui_font_if_needed(extra_font);
+                            if ime_now != self.hybrid_ime_enabled {
+                                if let Some(ref win) = self.window {
+                                    win.set_ime_allowed(ime_now);
+                                }
+                                self.hybrid_ime_enabled = ime_now;
                             }
-                            let _ = r.upload_ui_anim_textures(&frame.anim_uploads);
-                            let safe_evict: Vec<u32> = frame
-                                .anim_evicted_ids
-                                .iter()
-                                .copied()
-                                .filter(|id| !frame.active_anim_tex_ids.contains(id))
+                            // P1-04: Distinguish valid empty draw list from transient lock contention.
+                            match sim.poll_ui_draw_list() {
+                                opendst_client::hybrid_runner::UiSnapshotPoll::Updated(dl) => {
+                                    self.hybrid_last_draw_list = if dl.commands.is_empty() {
+                                        None
+                                    } else {
+                                        Some(dl)
+                                    };
+                                }
+                                opendst_client::hybrid_runner::UiSnapshotPoll::Contended => {}
+                            }
+                            if let Some(dl) = self.hybrid_last_draw_list.as_ref() {
+                                let frame = ui_bridge.compile_draw_list(dl, w, h, &[]);
+                                let _ = r.upload_ui_batch_resources(
+                                    &frame.batch,
+                                    &frame.evicted_atlas_ids,
+                                    ui_bridge.font(),
+                                );
+                                for extra_font in ui_bridge.extra_fonts() {
+                                    let _ = r.upload_ui_font_if_needed(extra_font);
+                                }
+                                let _ = r.upload_ui_anim_textures(&frame.anim_uploads);
+                                self.hybrid_pending_evict_atlases
+                                    .extend_from_slice(&frame.evicted_atlas_ids);
+                                self.hybrid_pending_evict_anims
+                                    .extend_from_slice(&frame.anim_evicted_ids);
+                                let atlas_ids: std::collections::HashSet<u32> =
+                                    frame.batch.retained_atlases.keys().copied().collect();
+                                (
+                                    Some(frame.batch),
+                                    atlas_ids,
+                                    frame.active_anim_tex_ids,
+                                )
+                            } else {
+                                (None, std::collections::HashSet::new(), std::collections::HashSet::new())
+                            }
+                        } else {
+                            (None, std::collections::HashSet::new(), std::collections::HashSet::new())
+                        };
+                    let render_res = if self.hybrid_sim.is_some() {
+                        let res = r.render_to_surface_with_ui_batch(&pkt, &hud, hybrid_batch.as_ref());
+                        // P1-06 / P1-07: Retire deferred GPU textures strictly AFTER queue.submit().
+                        if !self.hybrid_pending_evict_atlases.is_empty() {
+                            let evict = std::mem::take(&mut self.hybrid_pending_evict_atlases);
+                            r.retire_ui_atlas_textures(&evict, &active_atlases);
+                        }
+                        if !self.hybrid_pending_evict_anims.is_empty() {
+                            let safe_evict: Vec<u32> = self
+                                .hybrid_pending_evict_anims
+                                .drain(..)
+                                .filter(|id| !active_anims.contains(id))
                                 .collect();
                             r.remove_ui_anim_textures(&safe_evict);
-                            frame.batch
-                        })
-                    } else {
-                        None
-                    };
-                    let render_res = if self.hybrid_sim.is_some() {
-                        r.render_to_surface_with_ui_batch(&pkt, &hud, hybrid_batch.as_ref())
+                        }
+                        res
                     } else {
                         let ui_opt = if self.use_v20_ui {
                             self.last_ui_layout = build_ui_layout(&self.ui, w, h, Some(&self.icons));
@@ -2868,6 +2908,8 @@ fn main() {
         hybrid_fev_router,
         hybrid_ui,
         hybrid_last_draw_list: None,
+        hybrid_pending_evict_atlases: Vec::new(),
+        hybrid_pending_evict_anims: Vec::new(),
         hybrid_ime_enabled: false,
         hybrid_last_tick_at: Instant::now(),
         hybrid_last_cam_send: Instant::now() - Duration::from_millis(33),

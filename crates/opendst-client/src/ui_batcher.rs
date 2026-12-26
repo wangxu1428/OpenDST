@@ -2317,17 +2317,37 @@ impl UiSoftwareRasterizer {
                 let tint = tri[0].color;
                 let chnl_mask = tri[0].chnl_mask;
                 let mask_sum = chnl_mask[0] + chnl_mask[1] + chnl_mask[2] + chnl_mask[3];
+                // Normalize winding to CCW (positive area) for top-left edge ownership rule
+                // so a quad's shared diagonal is rasterized strictly ONCE (P2-09).
+                let (ea, eb, ec) = if area > 0.0 { (p0, p1, p2) } else { (p0, p2, p1) };
+                let is_top_left = |u: [f32; 2], v: [f32; 2]| -> bool {
+                    let dy = v[1] - u[1];
+                    let dx = v[0] - u[0];
+                    (dy < 0.0) || (dy == 0.0 && dx < 0.0)
+                };
+                let tl0 = is_top_left(eb, ec);
+                let tl1 = is_top_left(ec, ea);
+                let tl2 = is_top_left(ea, eb);
                 for py in start_y..end_y {
                     let cy = py as f32 + 0.5;
                     for px in start_x..end_x {
                         let cx = px as f32 + 0.5;
                         let p = [cx, cy];
-                        let w0 = edge_fn(p1, p2, p) * inv_area;
-                        let w1 = edge_fn(p2, p0, p) * inv_area;
-                        let w2 = edge_fn(p0, p1, p) * inv_area;
-                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                        let e0 = edge_fn(eb, ec, p);
+                        let e1 = edge_fn(ec, ea, p);
+                        let e2 = edge_fn(ea, eb, p);
+                        let in0 = e0 > 0.0 || (e0 == 0.0 && tl0);
+                        let in1 = e1 > 0.0 || (e1 == 0.0 && tl1);
+                        let in2 = e2 > 0.0 || (e2 == 0.0 && tl2);
+                        if !(in0 && in1 && in2) {
                             continue;
                         }
+                        let (w0, w1, w2) = if area > 0.0 {
+                            (e0 * inv_area, e1 * inv_area, e2 * inv_area)
+                        } else {
+                            let inv_abs = -inv_area;
+                            (e0 * inv_abs, e2 * inv_abs, e1 * inv_abs)
+                        };
                         let u = tri[0].uv[0] * w0 + tri[1].uv[0] * w1 + tri[2].uv[0] * w2;
                         let v = tri[0].uv[1] * w0 + tri[1].uv[1] * w1 + tri[2].uv[1] * w2;
                         let raw_sample = match tex_ref {
@@ -3177,11 +3197,11 @@ kerning first=65 second=86 amount=-2
             None,
         )
         .expect("checked chnl raster");
-        assert!(written >= 4, "expected >= 4 pixel writes for 2x2 quad, got {written}");
+        assert_eq!(written, 4, "top-left rule must rasterize 2x2 quad diagonal strictly once");
         for py in 0..2usize {
             for px in 0..2usize {
-                let a = rgba[(py * 4 + px) * 4 + 3] as i32;
-                assert!(a > 100 && a < 220, "expected green chnl coverage at ({px},{py}), got alpha={a}");
+                let a = rgba[(py * 4 + px) * 4 + 3];
+                assert_eq!(a, 128, "expected exact green chnl coverage 128 at ({px},{py}), got {a}");
             }
         }
 

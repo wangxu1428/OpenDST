@@ -3431,13 +3431,13 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                             } else {
                                 None
                             };
-                            let img = g
-                                .ensure_node(guid)
-                                .image
-                                .get_or_insert_with(|| ImageWidgetNode {
-                                    clickable: true,
-                                    ..ImageWidgetNode::default()
-                                });
+                            let Some(__n) = g.get_mut(guid) else {
+                                return None;
+                            };
+                            let img = __n.image.get_or_insert_with(|| ImageWidgetNode {
+                                clickable: true,
+                                ..ImageWidgetNode::default()
+                            });
                             img.atlas = a.clone();
                             img.texture = t.clone();
                             if !img.explicit_size {
@@ -3484,7 +3484,9 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
             let guid = extract_guid(&self_val)?;
             let m = mode.unwrap_or(0);
             with_ui_graph_mut(lua, |g| {
-                g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).blend_mode = m;
+                if let Some(__n) = g.get_mut(guid) {
+                        __n.image.get_or_insert_with(ImageWidgetNode::default).blend_mode = m;
+                    }
             })?;
             Ok(())
         })?,
@@ -3505,13 +3507,13 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .size = [wf, hf];
                 }
                 with_live_ui_graph_mut(lua, &e, guid, |g| {
-                    let img = g
-                        .ensure_node(guid)
-                        .image
-                        .get_or_insert_with(|| ImageWidgetNode {
-                            clickable: true,
-                            ..ImageWidgetNode::default()
-                        });
+                    let Some(__n) = g.get_mut(guid) else {
+                        return;
+                    };
+                    let img = __n.image.get_or_insert_with(|| ImageWidgetNode {
+                        clickable: true,
+                        ..ImageWidgetNode::default()
+                    });
                     img.size = [wf.max(0.0), hf.max(0.0)];
                     img.explicit_size = true;
                 })?;
@@ -3540,8 +3542,10 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                             .tint = [rc, gc, bc, ac];
                     }
                     with_ui_graph_mut(lua, |g| {
-                        g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).tint =
+                        if let Some(__n) = g.get_mut(guid) {
+                        __n.image.get_or_insert_with(ImageWidgetNode::default).tint =
                             [rc, gc, bc, ac];
+                    }
                     })?;
                     Ok(())
                 },
@@ -3557,7 +3561,9 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
             let guid = extract_guid(&self_val)?;
             let eff = effect.unwrap_or_default();
             with_ui_graph_mut(lua, |g| {
-                g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).effect = eff;
+                if let Some(__n) = g.get_mut(guid) {
+                        __n.image.get_or_insert_with(ImageWidgetNode::default).effect = eff;
+                    }
             })?;
             Ok(())
         })?,
@@ -3575,8 +3581,10 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .h_align = anchor;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).h_align =
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.image.get_or_insert_with(ImageWidgetNode::default).h_align =
                         anchor;
+                    }
                 })?;
                 Ok(())
             })?,
@@ -3590,7 +3598,7 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
             let guid = extract_guid(&self_val)?;
             let c = clickable.unwrap_or(false);
             with_ui_graph_mut(lua, |g| {
-                let node = g.ensure_node(guid);
+                let Some(node) = g.get_mut(guid) else { return; };
                 node.image.get_or_insert_with(ImageWidgetNode::default).clickable = c;
                 if !c {
                     node.clickable = false;
@@ -3611,8 +3619,10 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                 return Ok(());
             };
             with_ui_graph_mut(lua, |g| {
-                g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).uv_scale =
+                if let Some(__n) = g.get_mut(guid) {
+                        __n.image.get_or_insert_with(ImageWidgetNode::default).uv_scale =
                     [uf, vf];
+                    }
             })?;
             Ok(())
         })?,
@@ -3629,8 +3639,10 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .v_align = anchor;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).v_align =
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.image.get_or_insert_with(ImageWidgetNode::default).v_align =
                         anchor;
+                    }
                 })?;
                 Ok(())
             })?,
@@ -3889,10 +3901,11 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             let guid = extract_guid(&self_val)?;
             let en = enable.unwrap_or(false);
             with_ui_graph_mut(lua, |g| {
-                g.ensure_node(guid)
-                    .text
+                if let Some(__n) = g.get_mut(guid) {
+                        __n.text
                     .get_or_insert_with(TextWidgetNode::default)
                     .enable_word_wrap = en;
+                    }
             })?;
             Ok(())
         })?,
@@ -3909,8 +3922,10 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         .h_align = anchor;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).h_align =
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.text.get_or_insert_with(TextWidgetNode::default).h_align =
                         anchor;
+                    }
                 })?;
                 Ok(())
             })?,
@@ -3928,8 +3943,10 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         .h_align = anchor;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).h_align =
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.text.get_or_insert_with(TextWidgetNode::default).h_align =
                         anchor;
+                    }
                 })?;
                 Ok(())
             })?,
@@ -3951,10 +3968,11 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         .region = [wf.max(0.0), hf.max(0.0)];
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid)
-                        .text
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.text
                         .get_or_insert_with(TextWidgetNode::default)
                         .region_size = Some([wf.max(0.0), hf.max(0.0)]);
+                    }
                 })?;
                 Ok(())
             })?,
@@ -3973,8 +3991,10 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                     r.text_widget.get_or_insert_with(TextWidgetData::default).size = sf.max(0.0);
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).size_pt =
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.text.get_or_insert_with(TextWidgetNode::default).size_pt =
                         sf.max(0.0);
+                    }
                 })?;
                 Ok(())
             })?,
@@ -3992,8 +4012,10 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         .v_align = anchor;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).v_align =
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.text.get_or_insert_with(TextWidgetNode::default).v_align =
                         anchor;
+                    }
                 })?;
                 Ok(())
             })?,
@@ -4011,8 +4033,10 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         .v_align = anchor;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).v_align =
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.text.get_or_insert_with(TextWidgetNode::default).v_align =
                         anchor;
+                    }
                 })?;
                 Ok(())
             })?,
@@ -4031,7 +4055,8 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         r.text_widget.get_or_insert_with(TextWidgetData::default).text = t.clone();
                     }
                     with_ui_graph_mut(lua, |g| {
-                        let node = g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default);
+                        let Some(__rec) = g.get_mut(guid) else { return; };
+                    let node = __rec.text.get_or_insert_with(TextWidgetNode::default);
                         node.text = t;
                         node.max_width = mw;
                     })?;
@@ -4059,7 +4084,8 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         r.text_widget.get_or_insert_with(TextWidgetData::default).text = t.clone();
                     }
                     with_ui_graph_mut(lua, |g| {
-                        let node = g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default);
+                        let Some(__rec) = g.get_mut(guid) else { return; };
+                    let node = __rec.text.get_or_insert_with(TextWidgetNode::default);
                         node.text = t;
                         node.enable_word_wrap = true;
                         node.max_width = mw;
@@ -4094,7 +4120,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                             .pos = [x, y, z];
                     }
                     with_ui_graph_mut(lua, |g| {
-                        g.ensure_node(guid).transform.position = [x, y, z];
+                        if let Some(__n) = g.get_mut(guid) {
+                        __n.transform.position = [x, y, z];
+                    }
                     })?;
                     Ok(())
                 },
@@ -4166,7 +4194,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .rotation = rv;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).transform.rotation_deg = rv;
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.transform.rotation_deg = rv;
+                    }
                 })?;
                 Ok(())
             })?,
@@ -4192,7 +4222,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                             .scale = [sx, sy, sz];
                     }
                     with_ui_graph_mut(lua, |g| {
-                        g.ensure_node(guid).transform.scale = [sx, sy, sz];
+                        if let Some(__n) = g.get_mut(guid) {
+                        __n.transform.scale = [sx, sy, sz];
+                    }
                     })?;
                     Ok(())
                 },
@@ -4255,7 +4287,7 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .facing = facing;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    if let Some(a) = g.ensure_node(guid).ui_anim.as_mut() {
+                    if let Some(a) = g.get_mut(guid).and_then(|n| n.ui_anim.as_mut()) {
                         a.facing = facing;
                     }
                 })?;
@@ -4275,7 +4307,8 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .h_anchor = anchor;
                 }
                 with_live_ui_graph_mut(lua, &e, guid, |g| {
-                    let t = &mut g.ensure_node(guid).transform;
+                    let Some(__rec) = g.get_mut(guid) else { return; };
+                    let t = &mut __rec.transform;
                     t.h_anchor = anchor;
                     t.has_h_anchor = true;
                 })?;
@@ -4289,7 +4322,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
             let guid = extract_guid(&self_val)?;
             let val = finite_f32(max_scale).filter(|v| *v > 0.0);
             with_ui_graph_mut(lua, |g| {
-                g.ensure_node(guid).transform.max_prop_upscale = val;
+                if let Some(__n) = g.get_mut(guid) {
+                        __n.transform.max_prop_upscale = val;
+                    }
             })?;
             Ok(())
         })?,
@@ -4306,7 +4341,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .scale_mode = mode;
                 }
                 with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).transform.scale_mode = mode;
+                    if let Some(__n) = g.get_mut(guid) {
+                        __n.transform.scale_mode = mode;
+                    }
                 })?;
                 Ok(())
             })?,
@@ -4333,7 +4370,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                 None
             };
             with_ui_graph_mut(lua, |g| {
-                g.ensure_node(guid).transform.local_scissor = rect;
+                if let Some(__n) = g.get_mut(guid) {
+                        __n.transform.local_scissor = rect;
+                    }
             })?;
             Ok(())
         })?,
@@ -4350,7 +4389,8 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .v_anchor = anchor;
                 }
                 with_live_ui_graph_mut(lua, &e, guid, |g| {
-                    let t = &mut g.ensure_node(guid).transform;
+                    let Some(__rec) = g.get_mut(guid) else { return; };
+                    let t = &mut __rec.transform;
                     t.v_anchor = anchor;
                     t.has_v_anchor = true;
                 })?;

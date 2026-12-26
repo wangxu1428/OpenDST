@@ -158,6 +158,7 @@ pub struct AnimStateData {
     pub looping: bool,
     pub queue: VecDeque<(String, bool)>,
     pub time_sec: f32,
+    pub percent: Option<f32>,
     pub duration_sec: f32,
     pub num_frames: u32,
     pub delta_time_mult: f32,
@@ -205,6 +206,7 @@ impl Default for AnimStateData {
             looping: false,
             queue: VecDeque::new(),
             time_sec: 0.0,
+            percent: None,
             duration_sec: DEFAULT_ANIM_DURATION_SEC,
             num_frames: 20,
             delta_time_mult: 1.0,
@@ -1325,7 +1327,7 @@ impl EntityStore {
                 self.active_anims.remove(&guid);
                 continue;
             };
-            if anim.paused || anim.done || (sim_paused && !anim.animate_while_paused) {
+            if anim.paused || anim.done || anim.percent.is_some() || (sim_paused && !anim.animate_while_paused) {
                 if anim.done {
                     self.active_anims.remove(&guid);
                 }
@@ -1348,6 +1350,7 @@ impl EntityStore {
                     anim.current_anim = next_name;
                     anim.looping = next_loop;
                     anim.time_sec = 0.0;
+                    anim.percent = None;
                     anim.done = false;
                 } else if anim.looping {
                     anim.time_sec %= dur;

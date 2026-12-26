@@ -972,6 +972,14 @@ pub struct EvaluatedLayerQuad {
     pub layer_idx: usize,
 }
 
+/// Explicit classification of how a requested animation clip resolved (P2-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipResolutionKind {
+    Exact,
+    FacingVariant,
+    SemanticFallback,
+}
+
 /// Full frame evaluation output including sorted quads, hit-test bounds, and playback metadata.
 #[derive(Debug, Clone)]
 pub struct EvaluatedSkeleton {
@@ -1567,6 +1575,42 @@ impl SkeletonCache {
         hidden_layers: &[Arc<str>],
         tint: [f32; 4],
     ) -> Option<(EvaluatedSkeleton, u32)> {
+        self.eval_live_anim_detailed(
+            evaluator,
+            prefab,
+            bank,
+            build,
+            skin_build,
+            anim,
+            time_sec,
+            looping,
+            facing,
+            override_symbols,
+            hidden_symbols,
+            hidden_layers,
+            tint,
+        )
+        .map(|(ev, swaps, _kind)| (ev, swaps))
+    }
+
+    /// Evaluates a live animation returning `(EvaluatedSkeleton, swaps, ClipResolutionKind)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_live_anim_detailed(
+        &mut self,
+        evaluator: &SkeletonEvaluator,
+        prefab: &str,
+        bank: &str,
+        build: &str,
+        skin_build: Option<&str>,
+        anim: &str,
+        time_sec: f32,
+        looping: bool,
+        facing: FacingDir,
+        override_symbols: &[(Arc<str>, Arc<str>, Arc<str>)],
+        hidden_symbols: &[Arc<str>],
+        hidden_layers: &[Arc<str>],
+        tint: [f32; 4],
+    ) -> Option<(EvaluatedSkeleton, u32, ClipResolutionKind)> {
         let base_build_id = skin_build
             .filter(|s| !s.trim().is_empty())
             .and_then(|s| self.resolve_live_build(s, &[]))
@@ -1608,7 +1652,7 @@ impl SkeletonCache {
         }
 
         let mut loaded_banks: Vec<Arc<KleiAnimBank>> = Vec::with_capacity(bank_candidates.len());
-        let mut chosen: Option<(Arc<KleiAnimBank>, String)> = None;
+        let mut chosen: Option<(Arc<KleiAnimBank>, String, ClipResolutionKind)> = None;
         let requested_anim = anim.trim();
         let req_loop = format!("{requested_anim}_loop");
 
@@ -1620,12 +1664,13 @@ impl SkeletonCache {
             if !requested_anim.is_empty() {
                 if let Some((clip, _)) = find_clip_for_facing(&bank_arc, requested_anim, facing) {
                     let clip_name = clip.name.clone();
-                    chosen = Some((bank_arc, clip_name));
+                    let kind = classify_clip_resolution(requested_anim, &clip_name);
+                    chosen = Some((bank_arc, clip_name, kind));
                     break;
                 }
                 if let Some((clip, _)) = find_clip_for_facing(&bank_arc, &req_loop, facing) {
                     let clip_name = clip.name.clone();
-                    chosen = Some((bank_arc, clip_name));
+                    chosen = Some((bank_arc, clip_name, ClipResolutionKind::SemanticFallback));
                     break;
                 }
             }
@@ -1636,7 +1681,11 @@ impl SkeletonCache {
             for fallback_clip in ["idle_loop", "idle"] {
                 for bank_arc in &loaded_banks {
                     if let Some((clip, _)) = find_clip_for_facing(bank_arc, fallback_clip, facing) {
-                        chosen = Some((Arc::clone(bank_arc), clip.name.clone()));
+                        chosen = Some((
+                            Arc::clone(bank_arc),
+                            clip.name.clone(),
+                            ClipResolutionKind::SemanticFallback,
+                        ));
                         break;
                     }
                 }
@@ -1650,12 +1699,16 @@ impl SkeletonCache {
         if chosen.is_none() {
             if let Some(bank_arc) = loaded_banks.first() {
                 if let Some(clip) = bank_arc.clips.first() {
-                    chosen = Some((Arc::clone(bank_arc), clip.name.clone()));
+                    chosen = Some((
+                        Arc::clone(bank_arc),
+                        clip.name.clone(),
+                        ClipResolutionKind::SemanticFallback,
+                    ));
                 }
             }
         }
 
-        let (bank_arc, clip_name) = chosen?;
+        let (bank_arc, clip_name, resolution_kind) = chosen?;
         let clip = bank_arc.clips.iter().find(|c| c.name == clip_name)?;
 
         let mut overrides = SymbolOverrideMap::new();
@@ -1691,7 +1744,13 @@ impl SkeletonCache {
             &overrides,
             tint,
         );
-        Some((evaluated, swaps_applied))
+        Some((evaluated, swaps_applied, resolution_kind))
+    }
+
+    /// Resolves authoritative build texture IDs owned by `build` / `bank` so callers can pin
+    /// textures incrementally before loading the next build (P1-07).
+    pub fn pin_build_textures_for_eval(&mut self, tex_id: u32) {
+        self.pinned_ui_tex_ids.insert(tex_id);
     }
 
     /// Load a complete [`AnimPackage`] pairing one build zip with one or more animation bank zips.
@@ -1862,6 +1921,22 @@ pub fn transform_affine_2x3(
 #[inline]
 fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// Classifies whether `resolved` is an exact match, a facing suffix variant,
+/// or a semantic fallback for `requested` (P2-04).
+pub fn classify_clip_resolution(requested: &str, resolved: &str) -> ClipResolutionKind {
+    let req = requested.trim().to_ascii_lowercase();
+    let res = resolved.trim().to_ascii_lowercase();
+    if req == res {
+        return ClipResolutionKind::Exact;
+    }
+    for sfx in ["_down", "_up", "_side", "_left", "_right"] {
+        if res == format!("{req}{sfx}") {
+            return ClipResolutionKind::FacingVariant;
+        }
+    }
+    ClipResolutionKind::SemanticFallback
 }
 
 /// Select the best matching clip in `bank` for `requested_name` and `facing`, returning

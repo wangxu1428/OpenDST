@@ -776,3 +776,240 @@ fn official_steam_scripts_ui_widgets_e2e() {
     let handles = get_ui_bridge_handles(lua).expect("handles");
     assert_eq!(handles.graph.lock().unwrap().len(), 0);
 }
+
+#[test]
+fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
+    let install = match DstInstallation::discover() {
+        Ok(i) => i,
+        Err(_) => return,
+    };
+    let vfs = Arc::new(VirtualFs::open(install).expect("open vfs"));
+    let rt = make_test_runtime(vfs);
+    let lua = rt.lua();
+
+    // Minimal official globals matching bootstrap_official_ui_lua.
+    lua.load(
+        r#"
+        rawset(_G, "TheInputProxy", { FlushInput = function() end })
+        rawset(_G, "ClickMouseoverSoundReduction", function() return 1 end)
+        rawset(_G, "LanguageTranslator", { defaultlang = "en" })
+        rawset(_G, "Profile", { GetUseThreadedRenderer = function() return false end, GetMovementPredictionEnabled = function() return false end, GetIntegratedBackpack = function() return false end, GetHUDSize = function() return 5 end })
+        TheFrontEnd.PlaySound = function() end
+        TheFrontEnd.DoHoverSound = function() end
+        TheFrontEnd.GetSound = function() return { PlaySound = function() end, KillSound = function() end } end
+        TheFrontEnd.StartUpdatingWidget = function() end
+        TheFrontEnd.StopUpdatingWidget = function() end
+        TheFrontEnd.LockFocus = function() end
+        TheFrontEnd.ClearFocus = function() end
+        TheFrontEnd.IsControlsDisabled = function() return false end
+        TheFrontEnd.GetFadeLevel = function() return 0 end
+        TheFrontEnd.GetProportionalHUDScale = function() return 1 end
+        TheFrontEnd.GetHUDScale = function() return 1 end
+        TheFrontEnd.GetCraftingMenuScale = function() return 1 end
+        TheFrontEnd.tracking_mouse = true
+        TheInput.IsControlPressed = function() return false end
+        TheInput.ResolveVirtualControls = function(self, c) return c end
+        TheInput.IsKeyDown = function() return false end
+        TheInput.IsPasteKey = function() return false end
+        TheInput.ControllerAttached = function() return false end
+        TheInput.GetLocalizedControl = function() return "" end
+        TheInput.GetHUDEntityUnderMouse = function() return nil end
+        TheInput.GetScreenPosition = function() return Vector3(400, 225, 0) end
+        TheInput.AddTextInputHandler = function() return { Remove = function() end } end
+        TheInput.AddKeyHandler = function() return { Remove = function() end } end
+        TheInput.AddControlHandler = function() return { Remove = function() end } end
+        TheInput.AddMouseButtonHandler = function() return { Remove = function() end } end
+        TheInput.AddMoveHandler = function() return { Remove = function() end } end
+        TheInput.EnableDebugToggle = function() end
+        TheInput.PlatformIsLinux = function() return false end
+        TheSim.SetUIRoot = function() end
+        TheSim.GetScreenSize = function() return TheFrontEnd:GetScreenSize() end
+        function ValidateLineNumber() end
+        function IsDebug() return false end
+        function dprint() end
+        function CheckVersion() return true end
+        require "class"
+        require "constants"
+        require "vector3"
+        require "mathutil"
+        require "util"
+        require "strings"
+        require "fonts"
+        package.loaded["widgets/wordpredictionwidget"] = Class(function(self)
+            self.OnTextInput = function() return false end
+            self.OnRawKey = function() return false end
+            self.Show = function() end
+            self.Hide = function() end
+            self.Dismiss = function() end
+            self.IsMouseOver = function() return false end
+            self.SetWordPredictionWidget = function() end
+        end)
+        local orig_create = CreateEntity
+        CreateEntity = function(name)
+            local inst = orig_create(name)
+            local oa = inst.AddComponent
+            inst.AddComponent = function(self, c)
+                if c == "uianim" then
+                    self.components.uianim = { MoveTo = function() end, ScaleTo = function() end, TintTo = function() end, CancelMoveTo = function() end, CancelScaleTo = function() end, CancelTintTo = function() end, UpdateWhilePaused = function() end, OnUpdate = function() end }
+                    return self.components.uianim
+                end
+                return oa(self, c)
+            end
+            inst.DoStaticTaskInTime = function() return { Cancel = function() end } end
+            inst.DoStaticPeriodicTask = function() return { Cancel = function() end } end
+            inst.StartUpdatingComponent = function() end
+            inst.StopUpdatingComponent = function() end
+            inst.StartWallUpdatingComponent = function() end
+            inst.StopWallUpdatingComponent = function() end
+            inst.UpdateWhilePaused = function() end
+            inst.RemoveAllEventCallbacks = function() end
+            inst.StopAllTimers = function() end
+            inst.StopUpdating = function() end
+            inst.CancelAllPendingTasks = function() end
+            return inst
+        end
+        "#,
+    )
+    .exec()
+    .expect("bootstrap globals");
+
+    opendst_lua::install_shared_client_ui_router(lua).expect("install shared router");
+
+    lua.load(
+        r#"
+        local Screen = require "widgets/screen"
+        local TextEdit = require "widgets/textedit"
+        local Image = require "widgets/image"
+        local Text = require "widgets/text"
+        local UIAnim = require "widgets/uianim"
+        local screen = Screen("Test")
+        local te = screen:AddChild(TextEdit(CHATFONT, 24, ""))
+        te:SetForceEdit(true)
+        rawset(_G, "_commits", 0)
+        rawset(_G, "_committed", "")
+        te.OnTextEntered = function(s)
+            rawset(_G, "_commits", rawget(_G, "_commits") + 1)
+            rawset(_G, "_committed", s)
+        end
+        te:SetEditing(true)
+        rawset(_G, "_opendst_active_text_edit", te)
+        rawset(_G, "_te", te)
+
+        -- Stale handle test across ALL 5 widget components (P1-05).
+        local stale_e = CreateEntity("stale")
+        stale_e.entity:AddUITransform()
+        stale_e.entity:AddImageWidget()
+        stale_e.entity:AddTextWidget()
+        stale_e.entity:AddTextEditWidget()
+        stale_e.entity:AddUIAnim()
+        rawset(_G, "_stale_e", stale_e)
+        "#,
+    )
+    .exec()
+    .expect("setup TextEdit");
+
+    let handles = get_ui_bridge_handles(lua).expect("handles");
+    let focused_after_set_editing = handles.graph.lock().unwrap().focused_text_edit;
+    println!("DIAG focused_after_set_editing={focused_after_set_editing:?}");
+
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::TextInput("你好DST".to_string())).expect("text");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::Key { key: KEY_BACKSPACE, down }).expect("bs");
+    }
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::TextInput("!".to_string())).expect("excl");
+    let f_before_enter = handles.graph.lock().unwrap().focused_text_edit;
+    let (ed_before, acc_before, ca_val): (bool, bool, i64) = lua
+        .load("return _G._te.editing == true, _G._te.enable_accept_control == true, CONTROL_ACCEPT or -1")
+        .eval()
+        .expect("diag");
+    println!("DIAG before_enter: focused={f_before_enter:?} editing={ed_before} enable_accept={acc_before} CONTROL_ACCEPT={ca_val}");
+
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::Key { key: KEY_ENTER, down }).expect("enter");
+    }
+    let (commits, committed, live): (i64, String, String) = lua
+        .load("return rawget(_G, '_commits'), rawget(_G, '_committed'), _G._te:GetString()")
+        .eval()
+        .expect("read");
+    println!("DIAG after_enter: commits={commits} committed={committed:?} live={live:?}");
+
+    // Stale handle resurrection check across ALL 5 components.
+    lua.load(
+        r#"
+        local s = rawget(_G, "_stale_e")
+        local g = s.GUID
+        s:Remove()
+        s.UITransform:SetPosition(10, 20, 0)
+        s.ImageWidget:SetTexture("images/ui.xml", "bg_plain.tex")
+        s.TextWidget:SetString("resurrected?")
+        s.TextEditWidget:SetEditing(true)
+        s.UIAnim:PlayAnimation("effigy_idle", true)
+        rawset(_G, "_stale_guid", g)
+        "#,
+    )
+    .exec()
+    .expect("call stale setters");
+    let stale_guid: u32 = lua.load("return rawget(_G, '_stale_guid')").eval().unwrap();
+    assert!(handles.graph.lock().unwrap().get(stale_guid).is_none(), "stale handle must NOT resurrect any of the 5 components");
+    assert_eq!(commits, 1);
+    assert_eq!(committed, "你好DS!");
+
+    // Exact Panel 1->2->3 mirror: play_btn click + hidden/shown TextEdit + SetRegionSize!
+    lua.load(
+        r#"
+        local Screen = require "widgets/screen"
+        local ImageButton = require "widgets/imagebutton"
+        local TextEdit = require "widgets/textedit"
+        local s2 = Screen("Mirror")
+        s2:SetHAnchor(ANCHOR_MIDDLE)
+        s2:SetVAnchor(ANCHOR_MIDDLE)
+        s2:SetScaleMode(SCALEMODE_NONE)
+        TheFrontEnd:PushScreen(s2)
+        local btn = s2:AddChild(ImageButton("images/ui.xml", "button_large.tex", "button_large_over.tex", "button_large_disabled.tex"))
+        btn:SetPosition(-105, 10, 0)
+        btn.image:SetSize(250, 82)
+        local te2 = s2:AddChild(TextEdit(CHATFONT, 30, ""))
+        te2:SetPosition(0, -10, 0)
+        te2:SetRegionSize(480, 56)
+        te2:SetColour(0.98, 0.95, 0.80, 1)
+        te2:SetForceEdit(true)
+        te2:Hide()
+        rawset(_G, "_m_clicks", 0)
+        rawset(_G, "_m_commits", 0)
+        rawset(_G, "_m_text", "")
+        btn:SetOnClick(function() rawset(_G, "_m_clicks", rawget(_G, "_m_clicks") + 1) end)
+        te2.OnTextEntered = function(str)
+            rawset(_G, "_m_commits", rawget(_G, "_m_commits") + 1)
+            rawset(_G, "_m_text", str)
+        end
+        rawset(_G, "_m_btn", btn)
+        rawset(_G, "_m_te2", te2)
+        "#,
+    )
+    .exec()
+    .expect("mirror setup");
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 295.0, y: 215.0 }).expect("mv");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::MouseButton { button: 1000, down, x: 295.0, y: 215.0 }).expect("clk");
+    }
+    lua.load("_G._m_btn:Hide(); _G._m_te2:Show(); _G._m_te2:SetEditing(true); rawset(_G, '_opendst_active_text_edit', _G._m_te2)").exec().expect("prep p3");
+    let f2 = handles.graph.lock().unwrap().focused_text_edit;
+    let d2: (bool, bool, bool, i64, String) = lua
+        .load("return _G._m_te2.editing == true, _G._m_te2.enable_accept_control == true, _G._m_te2:IsEnabled() == true, rawget(_G, 'CONTROL_ACCEPT') or -1, tostring(_G._m_te2.inst.TextEditWidget)")
+        .eval()
+        .expect("d2");
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::TextInput("你好DST".to_string())).expect("t");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::Key { key: KEY_BACKSPACE, down }).expect("bs");
+    }
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::TextInput("!".to_string())).expect("ex");
+    let f2_pre_enter = handles.graph.lock().unwrap().focused_text_edit;
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::Key { key: KEY_ENTER, down }).expect("en");
+    }
+    let (mc, mt, mb, mcl): (i64, String, String, i64) = lua
+        .load("return rawget(_G, '_m_commits'), rawget(_G, '_m_text'), _G._m_te2:GetString(), rawget(_G, '_m_clicks')")
+        .eval()
+        .expect("mr");
+    assert!(mc == 1 && mt == "你好DS!", "MIRROR FAILED: f2={f2:?} f2_pre_enter={f2_pre_enter:?} d2={d2:?} mc={mc} mt={mt:?} mb={mb:?} mcl={mcl}");
+}

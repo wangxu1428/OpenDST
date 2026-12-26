@@ -781,6 +781,19 @@ pub fn set_client_frontend_mode(lua: &Lua, is_dedicated: bool) -> mlua::Result<(
                     Ok(tbl)
                 })?,
             )?;
+            let g_sz = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetScreenSize",
+                lua.create_function(move |_, _self: Value| {
+                    let [vw, vh] = g_sz
+                        .lock()
+                        .map_err(|_| {
+                            mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                        })?
+                        .viewport;
+                    Ok((vw as f64, vh as f64))
+                })?,
+            )?;
         }
     }
     Ok(())

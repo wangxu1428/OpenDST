@@ -38,11 +38,11 @@ pub use snapshot::{
 };
 pub use ui_widgets::{
     dispatch_ui_input, dispatch_ui_input_with_viewport, ensure_ui_bridge_handles,
-    export_ui_draw_list, get_ui_bridge_handles, hit_test_ui, FontRegistry, HAnchor,
-    ImageWidgetNode, ScaleMode, ScissorRect, TextEditWidgetNode, TextWidgetNode, UiAnimNode,
-    UiBridgeHandles, UiDrawCmd, UiDrawList, UiInputEvent, UiInputQueue, UiNodeRecord,
-    UiTransformNode, UiWidgetGraph, VAnchor, DST_UI_HEIGHT, DST_UI_WIDTH, KEY_BACKSPACE,
-    KEY_ENTER, KEY_ESCAPE,
+    export_ui_draw_list, get_ui_bridge_handles, hit_test_ui, install_shared_client_ui_router,
+    query_ui_capture_state, FontRegistry, HAnchor, ImageWidgetNode, ScaleMode, ScissorRect,
+    TextEditWidgetNode, TextWidgetNode, UiAnimNode, UiBridgeHandles, UiCaptureState, UiDrawCmd,
+    UiDrawList, UiInputEvent, UiInputQueue, UiNodeRecord, UiTransformNode, UiWidgetGraph, VAnchor,
+    DST_UI_HEIGHT, DST_UI_WIDTH, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE,
 };
 pub use worldgen_env::{WorldGenConfig, WorldGenOutput, WorldGenPreset};
 pub use worldsim::{install_worldsim, WorldSimHandle};

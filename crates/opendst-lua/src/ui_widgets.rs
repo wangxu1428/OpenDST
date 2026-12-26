@@ -840,6 +840,7 @@ impl UiWidgetGraph {
         build: String,
         anim: String,
         time_sec: f32,
+        percent: Option<f32>,
         looping: bool,
         mult_colour: [f32; 4],
         add_colour: [f32; 4],
@@ -857,6 +858,7 @@ impl UiWidgetGraph {
         target.build = build;
         target.anim = anim;
         target.time_sec = finite_or(time_sec, 0.0).max(0.0);
+        target.percent = percent.map(|p| finite_or(p, 0.0).clamp(0.0, 1.0));
         target.looping = looping;
         target.mult_colour = mult_colour;
         target.add_colour = add_colour;
@@ -1407,7 +1409,8 @@ impl UiWidgetGraph {
                 VAnchor::Bottom => (0.0, h),
             };
 
-            if local_x >= x_min && local_x < x_max && local_y >= y_min && local_y < y_max {
+            // Half-open in top-left screen coordinates: include top edge (y_max), exclude bottom (y_min).
+            if local_x >= x_min && local_x < x_max && local_y > y_min && local_y <= y_max {
                 return Some(node.guid);
             }
         }
@@ -2079,6 +2082,152 @@ pub struct UiBridgeHandles {
     pub entities: Arc<Mutex<EntityStore>>,
 }
 
+/// Authoritative capture state published by the client UI runtime (P1-02).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiCaptureState {
+    pub captures_keyboard: bool,
+    pub captures_pointer: bool,
+    pub captures_scroll: bool,
+}
+
+/// Computes authoritative UI capture flags from the live retained `UiWidgetGraph`.
+pub fn query_ui_capture_state(lua: &Lua) -> UiCaptureState {
+    let Some(handles) = get_ui_bridge_handles(lua) else {
+        return UiCaptureState::default();
+    };
+    let Ok(g) = handles.graph.try_lock() else {
+        return UiCaptureState::default();
+    };
+    let has_text_edit = g.focused_text_edit.is_some();
+    let [vp_w, vp_h] = g.viewport;
+    let [mx, my] = g.mouse_pos;
+    let pointer_over_ui = g.hit_test(vp_w, vp_h, mx, my).is_some();
+    UiCaptureState {
+        captures_keyboard: has_text_edit,
+        captures_pointer: pointer_over_ui,
+        captures_scroll: pointer_over_ui,
+    }
+}
+
+/// Installs the single shared production client frontend & input router used
+/// identically by `--hybrid-live` and `--verify-ui-e2e` (P1-01).
+pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
+    let Some(handles) = get_ui_bridge_handles(lua) else {
+        return Ok(());
+    };
+    crate::server_env::set_client_frontend_mode(lua, false)?;
+    ensure_the_input_hit_test(lua, &handles.graph)?;
+    let globals = lua.globals();
+    let ti: Table = match globals.get::<Table>("TheInput") {
+        Ok(t) => t,
+        Err(_) => {
+            let t = lua.create_table()?;
+            globals.set("TheInput", t.clone())?;
+            t
+        }
+    };
+    // Route mouse/key/text/control through TheSim:GetEntitiesAtScreenPoint and real widget methods
+    // (zero hardcoded GUIDs, zero monkey-patching in verifier!).
+    let router_chunk = r#"
+        local ti = rawget(_G, "TheInput")
+        local function top_widget_at_dst_pt(dx, dy)
+            local hits = TheSim:GetEntitiesAtScreenPoint(dx, dy)
+            if hits and hits[1] and hits[1].widget then
+                local w = hits[1].widget
+                if w.parent and w.parent.OnControl then
+                    return w.parent
+                end
+                return w
+            end
+            return nil
+        end
+        if rawget(_G, "_opendst_hover_widget") == nil then
+            rawset(_G, "_opendst_hover_widget", false)
+        end
+        ti.OnMouseMove = function(self, x, y)
+            local _, vh = TheSim:GetScreenSize()
+            local target = top_widget_at_dst_pt(x, vh - y)
+            local prev = rawget(_G, "_opendst_hover_widget")
+            if prev == false then prev = nil end
+            if target ~= prev then
+                if prev ~= nil and prev.OnLoseFocus then prev:OnLoseFocus() end
+                rawset(_G, "_opendst_hover_widget", target or false)
+                if target ~= nil and target.OnGainFocus then target:OnGainFocus() end
+            end
+        end
+        ti.OnMouseButton = function(self, button, down, x, y)
+            local _, vh = TheSim:GetScreenSize()
+            local target = top_widget_at_dst_pt(x, vh - y)
+            if target ~= nil and target.OnControl then
+                if target.SetFocus then target:SetFocus() end
+                target:OnControl(rawget(_G, "CONTROL_ACCEPT") or 29, down)
+            end
+        end
+        ti.OnText = function(self, text)
+            local fe = rawget(_G, "TheFrontEnd")
+            local target = rawget(_G, "_opendst_active_text_edit")
+            if target == nil and fe ~= nil and fe.focus_widget ~= nil then
+                target = fe.focus_widget
+            end
+            if target ~= nil and target.OnTextInput then
+                target:OnTextInput(text)
+            end
+        end
+        ti.OnRawKey = function(self, key, down)
+            local target = rawget(_G, "_opendst_active_text_edit")
+            if target ~= nil and target.OnRawKey then
+                target:OnRawKey(key, down)
+            end
+        end
+        ti.OnControl = function(self, control, down, analog)
+            local target = rawget(_G, "_opendst_active_text_edit")
+            if target ~= nil and target.editing and target.OnControl then
+                target:OnControl(control, down)
+            end
+        end
+    "#;
+    lua.load(router_chunk).exec()?;
+    // Re-bind TheFrontEnd:SetForceProcessTextInput after scripts/main.lua replaces
+    // TheFrontEnd with Klei's Lua FrontEnd() instance (main.lua:327), chaining onto
+    // any existing Lua method so self.textProcessorWidget & self.forceProcessText stay intact.
+    if let Ok(fe) = globals.get::<Table>("TheFrontEnd") {
+        let orig_sfpti: Option<Function> = fe.get::<Value>("SetForceProcessTextInput").ok().and_then(|v| match v {
+            Value::Function(f) => Some(f),
+            _ => None,
+        });
+        let g_fe = Arc::clone(&handles.graph);
+        fe.set(
+            "SetForceProcessTextInput",
+            lua.create_function(
+                move |lua, (fe_self, take_focus, widget): (Value, bool, Value)| {
+                    if let Some(ref orig) = orig_sfpti {
+                        orig.call::<()>((fe_self, take_focus, widget.clone()))?;
+                    }
+                    let (guid, active_val) = if take_focus {
+                        let g_opt = if let Value::Table(ref wt) = widget {
+                            if let Ok(Value::Table(inst)) = wt.get::<Value>("inst") {
+                                extract_ui_guid(&Value::Table(inst)).ok()
+                            } else {
+                                extract_ui_guid(&Value::Table(wt.clone())).ok()
+                            }
+                        } else {
+                            None
+                        };
+                        (g_opt, widget)
+                    } else {
+                        (None, Value::Nil)
+                    };
+                    lock_graph(&g_fe)?.focus_text_edit(guid);
+                    let _ = lua.globals().raw_set("_opendst_active_text_edit", active_val);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    let _ = ti;
+    Ok(())
+}
+
 /// Ensures per-Lua-state [`UiBridgeHandles`] exist in `lua.app_data` and returns a clone.
 pub fn ensure_ui_bridge_handles(
     lua: &Lua,
@@ -2128,6 +2277,7 @@ fn sync_entity_anims(handles: &UiBridgeHandles) -> mlua::Result<()> {
                     anim.build.clone(),
                     anim.current_anim.clone(),
                     anim.time_sec,
+                    anim.percent,
                     anim.looping,
                     anim.mult_colour,
                     anim.add_colour,
@@ -2151,6 +2301,7 @@ fn sync_entity_anims(handles: &UiBridgeHandles) -> mlua::Result<()> {
         build,
         anim,
         time_sec,
+        percent,
         looping,
         mult_colour,
         add_colour,
@@ -2167,6 +2318,7 @@ fn sync_entity_anims(handles: &UiBridgeHandles) -> mlua::Result<()> {
             build,
             anim,
             time_sec,
+            percent,
             looping,
             mult_colour,
             add_colour,
@@ -2243,7 +2395,38 @@ pub fn dispatch_ui_input_with_viewport(
         }
         apply_event_to_graph(&mut g, &event, vp_w, vp_h, !defer_to_lua)
     };
+    let te_focused_before = {
+        let graph_focused = lock_graph(&handles.graph)?.focused_text_edit.is_some();
+        let lua_editing = lua
+            .globals()
+            .raw_get::<Value>("_opendst_active_text_edit")
+            .ok()
+            .and_then(|v| match v {
+                Value::Table(t) => t.get::<bool>("editing").ok(),
+                _ => None,
+            })
+            .unwrap_or(false);
+        graph_focused || lua_editing
+    };
     invoke_lua_input_callback(lua, &event, hit)?;
+    // P1-01: Shared production Enter -> CONTROL_ACCEPT (1) translation used identically
+    // by BOTH --hybrid-live window input AND --verify-ui-e2e when a TextEdit is active.
+    if let UiInputEvent::Key { key, down } = &event {
+        if *key == KEY_ENTER && te_focused_before {
+            let ctrl_accept: i32 = lua
+                .globals()
+                .get::<i32>("CONTROL_ACCEPT")
+                .unwrap_or(29);
+            invoke_lua_input_callback(
+                lua,
+                &UiInputEvent::Control {
+                    control: ctrl_accept,
+                    down: *down,
+                },
+                hit,
+            )?;
+        }
+    }
     Ok(hit)
 }
 
@@ -2422,8 +2605,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, editing): (Value, bool)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default);
                 if editing {
@@ -2444,8 +2627,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, limit): (Value, i64)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                let te = guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                let te = __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default);
                 te.max_length = limit.max(0) as usize;
@@ -2460,8 +2643,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, allow): (Value, bool)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .allow_newline = allow;
@@ -2476,8 +2659,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, allow): (Value, bool)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .allow_newline = allow;
@@ -2492,8 +2675,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, force): (Value, bool)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .force_edit = force;
@@ -2508,8 +2691,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, force): (Value, bool)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .force_upper_case = force;
@@ -2524,8 +2707,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, masked): (Value, bool)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .password_mask = masked;
@@ -2540,8 +2723,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, filter): (Value, Option<String>)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .pass_filter = filter;
@@ -2556,8 +2739,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, filter): (Value, Option<String>)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .pass_filter = filter;
@@ -2572,10 +2755,10 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, text): (Value, String)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
+                let Some(__node) = guard.get_mut(guid) else { return Ok(false); };
                 let mut accepted = false;
                 {
-                    let te = guard
-                        .ensure_node(guid)
+                    let te = __node
                         .text_edit
                         .get_or_insert_with(TextEditWidgetNode::default);
                     for ch in text.chars() {
@@ -2591,22 +2774,34 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
         let g = Arc::clone(graph);
         proto.set(
             "OnKeyDown",
-            lua.create_function(move |_, (self_val, key): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, key): (Value, i32)| {
                 let guid = extract_ui_guid(&self_val)?;
+                let lua_handles_enter = lua
+                    .globals()
+                    .get::<Table>("TheInput")
+                    .ok()
+                    .and_then(|ti| ti.get::<Value>("OnControl").ok())
+                    .is_some_and(|v| matches!(v, Value::Function(_)));
                 let mut guard = lock_graph(&g)?;
+                let Some(__node) = guard.get_mut(guid) else { return Ok(false); };
                 let mut handled = false;
                 let mut clear_focus = false;
                 {
-                    let te = guard
-                        .ensure_node(guid)
+                    let te = __node
                         .text_edit
                         .get_or_insert_with(TextEditWidgetNode::default);
                     if key == KEY_BACKSPACE {
                         handled = te.handle_backspace();
                     } else if key == KEY_ENTER {
-                        handled = te.handle_enter();
-                        if !te.editing {
-                            clear_focus = true;
+                        // When the shared production input router dispatches CONTROL_ACCEPT to Lua,
+                        // let Lua's TextEdit:OnControl(CONTROL_ACCEPT, false) commit via OnProcess().
+                        if lua_handles_enter && !te.allow_newline {
+                            handled = true;
+                        } else {
+                            handled = te.handle_enter();
+                            if !te.editing {
+                                clear_focus = true;
+                            }
                         }
                     } else if key == KEY_ESCAPE {
                         te.editing = false;
@@ -2633,11 +2828,17 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, (self_val, pos): (Value, i64)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                let te = __node
                     .text_edit
-                    .get_or_insert_with(TextEditWidgetNode::default)
-                    .set_cursor_pos(pos.max(0) as usize);
+                    .get_or_insert_with(TextEditWidgetNode::default);
+                let byte_idx = te
+                    .text
+                    .char_indices()
+                    .nth(pos.max(0) as usize)
+                    .map(|(i, _)| i)
+                    .unwrap_or(te.text.len());
+                te.set_cursor_pos(byte_idx);
                 Ok(())
             })?,
         )?;
@@ -2668,7 +2869,11 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
                 Ok(guard
                     .get(guid)
                     .and_then(|n| n.text_edit.as_ref())
-                    .map(|te| te.cursor_pos as i64)
+                    .map(|te| {
+                        te.text[..te.cursor_pos.min(te.text.len())]
+                            .chars()
+                            .count() as i64
+                    })
                     .unwrap_or(0))
             })?,
         )?;
@@ -2684,8 +2889,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, self_val: Value| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                Ok(guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(false); };
+                Ok(__node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .handle_backspace())
@@ -2699,8 +2904,8 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             lua.create_function(move |_, self_val: Value| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                let handled = guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(false); };
+                let handled = __node
                     .text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .handle_enter();
@@ -2726,7 +2931,11 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
                 Ok(guard
                     .get(guid)
                     .and_then(|n| n.text_edit.as_ref())
-                    .map(|te| te.cursor_pos as i64)
+                    .map(|te| {
+                        te.text[..te.cursor_pos.min(te.text.len())]
+                            .chars()
+                            .count() as i64
+                    })
                     .unwrap_or(0))
             })?,
         )?;
@@ -2745,8 +2954,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
             lua.create_function(move |_, (self_val, bank): (Value, String)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .bank = bank;
@@ -2761,8 +2970,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
             lua.create_function(move |_, (self_val, build): (Value, String)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .build = build;
@@ -2778,13 +2987,16 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                 move |_, (self_val, anim, looping): (Value, String, Option<bool>)| {
                     let guid = extract_ui_guid(&self_val)?;
                     let mut guard = lock_graph(&g)?;
-                    let node = guard
-                        .ensure_node(guid)
-                        .ui_anim
-                        .get_or_insert_with(UiAnimNode::default);
+                    let Some(rec) = guard.get_mut(guid) else {
+                        return Ok(());
+                    };
+                    let node = rec.ui_anim.get_or_insert_with(UiAnimNode::default);
                     node.anim = anim;
                     node.looping = looping.unwrap_or(false);
                     node.time_sec = 0.0;
+                    node.percent = None;
+                    node.done = false;
+                    node.queue.clear();
                     Ok(())
                 },
             )?,
@@ -2800,8 +3012,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                     return Ok(());
                 };
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .time_sec = t.max(0.0);
@@ -2825,8 +3037,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                         return Ok(());
                     };
                     let mut guard = lock_graph(&g)?;
-                    guard
-                        .ensure_node(guid)
+                    let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                         .ui_anim
                         .get_or_insert_with(UiAnimNode::default)
                         .mult_colour = [r, gr, b, a];
@@ -2843,8 +3055,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                 move |_, (self_val, symbol, build, override_sym): (Value, String, String, String)| {
                     let guid = extract_ui_guid(&self_val)?;
                     let mut guard = lock_graph(&g)?;
-                    guard
-                        .ensure_node(guid)
+                    let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                         .ui_anim
                         .get_or_insert_with(UiAnimNode::default)
                         .override_symbol(symbol, build, override_sym);
@@ -2860,8 +3072,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
             lua.create_function(move |_, (self_val, symbol): (Value, String)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .clear_override_symbol(&symbol);
@@ -2884,8 +3096,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                     return Ok(());
                 };
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .scissor = Some(ScissorRect::new(x, y, w, h).to_array());
@@ -2903,8 +3115,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                     return Ok(());
                 };
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .size = [w.max(0.0), h.max(0.0)];
@@ -2919,8 +3131,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
             lua.create_function(move |_, (self_val, clickable): (Value, bool)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .clickable = clickable;
@@ -2936,8 +3148,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                 move |_, (self_val, anim, looping): (Value, String, Option<bool>)| {
                     let guid = extract_ui_guid(&self_val)?;
                     let mut guard = lock_graph(&g)?;
-                    guard
-                        .ensure_node(guid)
+                    let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                         .ui_anim
                         .get_or_insert_with(UiAnimNode::default)
                         .queue
@@ -3007,8 +3219,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                         return Ok(());
                     };
                     let mut guard = lock_graph(&g)?;
-                    guard
-                        .ensure_node(guid)
+                    let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                         .ui_anim
                         .get_or_insert_with(UiAnimNode::default)
                         .add_colour = [r, gr, b, a];
@@ -3024,8 +3236,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
             lua.create_function(move |_, (self_val, facing): (Value, i32)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
+                let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                     .ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .facing = facing;
@@ -3048,8 +3260,8 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                         return Ok(());
                     };
                     let mut guard = lock_graph(&g)?;
-                    guard
-                        .ensure_node(guid)
+                    let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
+                __node
                         .ui_anim
                         .get_or_insert_with(UiAnimNode::default)
                         .scale = [sx, sy, sz];
@@ -3304,21 +3516,23 @@ fn install_frontend_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua
         let g = Arc::clone(graph);
         fe.set(
             "SetForceProcessTextInput",
-            lua.create_function(move |_, (_self, take_focus, widget): (Value, bool, Value)| {
-                let guid = if take_focus {
-                    if let Value::Table(wt) = widget {
-                        if let Ok(Value::Table(inst)) = wt.raw_get::<Value>("inst") {
+            lua.create_function(move |lua, (_self, take_focus, widget): (Value, bool, Value)| {
+                let (guid, active_val) = if take_focus {
+                    let g_opt = if let Value::Table(ref wt) = widget {
+                        if let Ok(Value::Table(inst)) = wt.get::<Value>("inst") {
                             extract_ui_guid(&Value::Table(inst)).ok()
                         } else {
-                            extract_ui_guid(&Value::Table(wt)).ok()
+                            extract_ui_guid(&Value::Table(wt.clone())).ok()
                         }
                     } else {
                         None
-                    }
+                    };
+                    (g_opt, widget)
                 } else {
-                    None
+                    (None, Value::Nil)
                 };
                 lock_graph(&g)?.focus_text_edit(guid);
+                let _ = lua.globals().raw_set("_opendst_active_text_edit", active_val);
                 Ok(())
             })?,
         )?;
@@ -3906,5 +4120,15 @@ mod tests {
         );
         assert!(g.remove_node(99));
         assert!(g.get_mut(99).is_none());
+    }
+
+    #[test]
+    fn utf8_text_edit_char_count_matches_multibyte_input() {
+        let mut te = TextEditWidgetNode::default();
+        te.set_text("你好");
+        assert_eq!(te.char_len(), 2);
+        assert!(te.handle_backspace());
+        assert_eq!(te.text, "你");
+        assert_eq!(te.char_len(), 1);
     }
 }

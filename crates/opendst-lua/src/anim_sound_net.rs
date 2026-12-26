@@ -200,6 +200,7 @@ fn start_anim_clip(store: &mut EntityStore, guid: u32, name: String, looping: bo
         anim.looping = looping;
         anim.queue.clear();
         anim.time_sec = 0.0;
+        anim.percent = None;
         anim.done = false;
         anim.paused = false;
         if !anim.duration_sec.is_finite() || anim.duration_sec <= 1e-4 {
@@ -591,6 +592,7 @@ fn install_anim_state(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                 };
                 let nf = a.num_frames.max(1) as f32;
                 let t = (f / nf) * dur;
+                a.percent = None;
                 if a.looping {
                     a.time_sec = t % dur;
                     a.done = false;
@@ -637,6 +639,7 @@ fn install_anim_state(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                     DEFAULT_ANIM_DURATION_SEC
                 };
                 a.time_sec = pct * dur;
+                a.percent = Some(pct);
                 a.done = !a.looping && pct >= 1.0;
                 let active = !a.done;
                 store.set_anim_active(guid, active);

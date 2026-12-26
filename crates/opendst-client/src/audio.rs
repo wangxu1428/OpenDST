@@ -263,6 +263,16 @@ enum MixerCmd {
         gain: f32,
         clip: Option<DecodedClip>,
     },
+    PlayPcmClip {
+        clip: Arc<[f32]>,
+        volume: f32,
+        source_xz: (f32, f32),
+        named_key: Option<(u32, String)>,
+    },
+    StopNamedVoice {
+        guid: u32,
+        name: String,
+    },
     SetMuted(bool),
     SetVolumes(VolumeControls),
     SetListener((f32, f32)),
@@ -339,6 +349,7 @@ enum VoiceSource {
 
 struct Voice {
     source: VoiceSource,
+    named_key: Option<(u32, String)>,
     age_samples: u32,
     max_samples: u32,
     gain_l: f32,
@@ -419,6 +430,7 @@ impl MixerCore {
 
         let voice = Voice {
             source,
+            named_key: None,
             age_samples: 0,
             max_samples,
             gain_l,
@@ -440,6 +452,82 @@ impl MixerCore {
         }
         self.voices.push(voice);
         outcome
+    }
+
+    fn spawn_pcm_clip(
+        &mut self,
+        clip: Arc<[f32]>,
+        volume: f32,
+        source_xz: (f32, f32),
+        named_key: Option<(u32, String)>,
+    ) -> SpawnOutcome {
+        if clip.len() < 2 {
+            return SpawnOutcome::Culled;
+        }
+        let safe_vol = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            return SpawnOutcome::Culled;
+        };
+        if safe_vol <= 0.0 {
+            return SpawnOutcome::Culled;
+        }
+        let safe_listener = sanitize_xz(self.listener_xz, (0.0, 0.0));
+        let safe_source = sanitize_xz(source_xz, safe_listener);
+        let (gain_l, gain_r) = compute_pan_gains(safe_source, safe_listener, safe_vol);
+        if !gain_l.is_finite() || !gain_r.is_finite() || gain_l + gain_r <= 0.001 {
+            return SpawnOutcome::Culled;
+        }
+
+        if let Some(ref key) = named_key {
+            self.voices.retain(|v| v.named_key.as_ref() != Some(key));
+        }
+
+        let seed = self
+            .next_seed
+            .wrapping_mul(0xD134_2543_DE82_EF95)
+            .wrapping_add(0x1405_7B7E_F767_814F);
+        self.next_seed = self.next_seed.wrapping_add(1);
+
+        let frames = (clip.len() / 2)
+            .max(1)
+            .min((SAMPLE_RATE as usize).saturating_mul(30)) as u32;
+        let voice = Voice {
+            source: VoiceSource::PcmStereo {
+                samples_stereo: clip,
+                frame_cursor: 0,
+            },
+            named_key,
+            age_samples: 0,
+            max_samples: frames,
+            gain_l,
+            gain_r,
+            phase: 0.0,
+            rng: seed | 1,
+        };
+
+        if self.voices.len() >= MAX_VOICES {
+            if let Some((idx, _)) = self
+                .voices
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, v)| v.age_samples)
+            {
+                self.voices.swap_remove(idx);
+            }
+        }
+        self.voices.push(voice);
+        SpawnOutcome::Pcm
+    }
+
+    fn stop_named_voice(&mut self, guid: u32, name: &str) -> bool {
+        let before = self.voices.len();
+        self.voices.retain(|v| {
+            !v.named_key
+                .as_ref()
+                .is_some_and(|(g, n)| *g == guid && n == name)
+        });
+        self.voices.len() < before
     }
 
     fn mix_into(&mut self, out_interleaved: &mut [i16]) -> (u64, usize) {
@@ -511,6 +599,8 @@ impl MixerCore {
     }
 }
 
+pub use crate::fev_audio::FevAudioStats;
+
 /// Real-time client audio engine with optional WinMM playback and deterministic headless mixing.
 pub struct AudioEngine {
     shared: Arc<SharedTelemetry>,
@@ -520,6 +610,7 @@ pub struct AudioEngine {
     catalog: Vec<AudioCatalogEntry>,
     decoded_clips: PcmLruCache,
     bank_index: HashMap<String, BankIndexEntry>,
+    fev_stats: Option<FevAudioStats>,
     listener_xz: (f32, f32),
     muted: bool,
 }
@@ -549,6 +640,7 @@ impl AudioEngine {
             catalog: Vec::new(),
             decoded_clips: PcmLruCache::new(MAX_LRU_CLIPS, MAX_LRU_PCM_BYTES),
             bank_index: HashMap::new(),
+            fev_stats: None,
             listener_xz: (0.0, 0.0),
             muted,
         }
@@ -564,6 +656,7 @@ impl AudioEngine {
             catalog: Vec::new(),
             decoded_clips: PcmLruCache::new(MAX_LRU_CLIPS, MAX_LRU_PCM_BYTES),
             bank_index: HashMap::new(),
+            fev_stats: None,
             listener_xz: (0.0, 0.0),
             muted,
         }
@@ -747,6 +840,85 @@ impl AudioEngine {
 
     pub fn play_ui_click(&mut self) {
         self.play_foley(FoleyKind::UiClick, self.listener_xz, self.listener_xz, 0.7);
+    }
+
+    /// Queue a decoded 44.1 kHz interleaved stereo PCM clip with spatial panning and
+    /// an optional `(entity_guid, sound_name)` handle for targeted stopping.
+    ///
+    /// Works identically in both live threaded (`winmm`) and synchronous `new_headless` modes.
+    pub fn play_decoded_pcm_spatial(
+        &mut self,
+        clip: Arc<[f32]>,
+        volume: f32,
+        source_xz: (f32, f32),
+        named_key: Option<(u32, String)>,
+    ) -> bool {
+        if clip.len() < 2 || !volume.is_finite() {
+            return false;
+        }
+        let safe_vol = volume.clamp(0.0, 2.0);
+        if safe_vol <= 0.0 {
+            return false;
+        }
+        let safe_listener = sanitize_xz(self.listener_xz, (0.0, 0.0));
+        let safe_source = sanitize_xz(source_xz, safe_listener);
+
+        if let Some(core) = &mut self.offline_core {
+            let outcome = core.spawn_pcm_clip(clip, safe_vol, safe_source, named_key);
+            self.shared.record_spawn(outcome);
+            self.shared
+                .active_voices
+                .store(core.voices.len(), Ordering::Relaxed);
+            return outcome != SpawnOutcome::Culled;
+        }
+        if let Some(tx) = &self.tx {
+            let (gl, gr) = compute_pan_gains(safe_source, safe_listener, safe_vol);
+            if !gl.is_finite() || !gr.is_finite() || gl + gr <= 0.001 {
+                return false;
+            }
+            return tx
+                .send(MixerCmd::PlayPcmClip {
+                    clip,
+                    volume: safe_vol,
+                    source_xz: safe_source,
+                    named_key,
+                })
+                .is_ok();
+        }
+        false
+    }
+
+    /// Stop any active voice associated with `(guid, name)`.
+    ///
+    /// Returns `true` if a voice was stopped synchronously (headless mode) or the stop command
+    /// was enqueued (live threaded mode).
+    pub fn stop_named_voice(&mut self, guid: u32, name: &str) -> bool {
+        if let Some(core) = &mut self.offline_core {
+            let stopped = core.stop_named_voice(guid, name);
+            self.shared
+                .active_voices
+                .store(core.voices.len(), Ordering::Relaxed);
+            return stopped;
+        }
+        if let Some(tx) = &self.tx {
+            return tx
+                .send(MixerCmd::StopNamedVoice {
+                    guid,
+                    name: name.to_owned(),
+                })
+                .is_ok();
+        }
+        false
+    }
+
+    /// Attach or refresh a snapshot of `.fev` event router statistics for HUD/telemetry hooks.
+    pub fn set_fev_audio_stats(&mut self, stats: FevAudioStats) {
+        self.fev_stats = Some(stats);
+    }
+
+    /// Latest attached `.fev` event router statistics snapshot, if any.
+    pub fn fev_audio_stats(&self) -> Option<&FevAudioStats> {
+        self.fev_stats.as_ref()
     }
 
     /// Ingest simulation `AudioEvent` hooks (emitted deterministically by `opendst_sim`).
@@ -942,7 +1114,7 @@ fn sanitize_pcm_sample(s: f32) -> f32 {
 }
 
 /// Resample interleaved `f32` PCM into 44.1 kHz interleaved stereo (`L, R`).
-fn resample_to_44k_stereo(pcm: &[f32], src_channels: u16, src_rate: u32) -> Vec<f32> {
+pub(crate) fn resample_to_44k_stereo(pcm: &[f32], src_channels: u16, src_rate: u32) -> Vec<f32> {
     let ch = usize::from(src_channels);
     if ch == 0 || src_rate == 0 || pcm.is_empty() {
         return Vec::new();
@@ -993,11 +1165,21 @@ fn resample_to_44k_stereo(pcm: &[f32], src_channels: u16, src_rate: u32) -> Vec<
     out
 }
 
+fn sanitize_xz(xz: (f32, f32), fallback: (f32, f32)) -> (f32, f32) {
+    if xz.0.is_finite() && xz.1.is_finite() {
+        xz
+    } else if fallback.0.is_finite() && fallback.1.is_finite() {
+        fallback
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 fn compute_pan_gains(world_xz: (f32, f32), listener_xz: (f32, f32), gain: f32) -> (f32, f32) {
     let dx = world_xz.0 - listener_xz.0;
     let dz = world_xz.1 - listener_xz.1;
     let dist = (dx * dx + dz * dz).sqrt();
-    if dist > MAX_AUDIBLE_DIST {
+    if !dist.is_finite() || dist > MAX_AUDIBLE_DIST {
         return (0.0, 0.0);
     }
     let atten = (1.0 / (1.0 + (dist / DIST_HALF_SCALE).powi(2))) * gain.clamp(0.0, 2.0);
@@ -1195,6 +1377,27 @@ fn mixer_thread_main(rx: Receiver<MixerCmd>, shared: Arc<SharedTelemetry>, initi
                 }) => {
                     let outcome = core.spawn_voice(kind, world_xz, listener_xz, gain, clip);
                     shared.record_spawn(outcome);
+                    shared
+                        .active_voices
+                        .store(core.voices.len(), Ordering::Relaxed);
+                }
+                Ok(MixerCmd::PlayPcmClip {
+                    clip,
+                    volume,
+                    source_xz,
+                    named_key,
+                }) => {
+                    let outcome = core.spawn_pcm_clip(clip, volume, source_xz, named_key);
+                    shared.record_spawn(outcome);
+                    shared
+                        .active_voices
+                        .store(core.voices.len(), Ordering::Relaxed);
+                }
+                Ok(MixerCmd::StopNamedVoice { guid, name }) => {
+                    core.stop_named_voice(guid, &name);
+                    shared
+                        .active_voices
+                        .store(core.voices.len(), Ordering::Relaxed);
                 }
                 Ok(MixerCmd::SetMuted(m)) => {
                     core.muted = m;

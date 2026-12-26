@@ -42,6 +42,8 @@ pub struct WorldScene {
     total_raw_entities: usize,
     query_buf: Vec<u32>,
     procedural_sprites: bool,
+    cave_mood: bool,
+    player_light_override: Option<(f32, [f32; 3], f32)>,
 }
 
 impl WorldScene {
@@ -169,6 +171,8 @@ impl WorldScene {
             total_raw_entities,
             query_buf: Vec::with_capacity(2048),
             procedural_sprites: false,
+            cave_mood: false,
+            player_light_override: None,
         }
     }
 
@@ -224,6 +228,8 @@ impl WorldScene {
             total_raw_entities: 0,
             query_buf: Vec::with_capacity(2048),
             procedural_sprites: vfs.is_none(),
+            cave_mood: false,
+            player_light_override: None,
         }
     }
 
@@ -289,6 +295,8 @@ impl WorldScene {
             total_raw_entities: 0,
             query_buf: Vec::with_capacity(2048),
             procedural_sprites: vfs.is_none(),
+            cave_mood: false,
+            player_light_override: None,
         }
     }
 
@@ -355,8 +363,142 @@ impl WorldScene {
             total_raw_entities: 0,
             query_buf: Vec::with_capacity(2048),
             procedural_sprites: vfs.is_none(),
+            cave_mood: false,
+            player_light_override: None,
         };
         (scene, server_map, (sx, sz))
+    }
+
+    /// Builds the Stage 5 (`v09_caves_master`) forest sinkhole clearing scene using pure-Rust
+    /// procedural ground textures (ZERO Klei `.tex` ground assets).
+    pub fn build_v09_master_scene(dst_dir: Option<&Path>) -> Self {
+        let installation = dst_dir
+            .and_then(|path| DstInstallation::from_root(path).ok())
+            .or_else(|| if dst_dir.is_none() { DstInstallation::discover().ok() } else { None });
+        let vfs = installation
+            .and_then(|install| VirtualFs::open(install).ok())
+            .map(Arc::new);
+        let ground_textures = fallback_ground_textures();
+        let mut tiles = vec![0u16; 60 * 60];
+        let mut tile_id_to_name = HashMap::new();
+        tile_id_to_name.insert(0, "GRASS".to_string());
+        tile_id_to_name.insert(1, "FOREST".to_string());
+        tile_id_to_name.insert(2, "DIRT".to_string());
+        tile_id_to_name.insert(3, "ROCKY".to_string());
+        tile_id_to_name.insert(4, "SINKHOLE".to_string());
+        for z in 0..60 {
+            for x in 0..60 {
+                let wx = (x as f32 - 30.0) * 4.0;
+                let wz = (z as f32 - 30.0) * 4.0;
+                let sinkhole_dist = (wx - 6.0).hypot(wz);
+                let center_dist = wx.hypot(wz);
+                let tid = if sinkhole_dist < 4.5 {
+                    4
+                } else if sinkhole_dist < 9.5 {
+                    3
+                } else if center_dist < 11.0 {
+                    2
+                } else if center_dist > 52.0 || (x * 13 + z * 7) % 11 < 4 {
+                    1
+                } else {
+                    0
+                };
+                tiles[z * 60 + x] = tid;
+            }
+        }
+        let map = WorldMapData {
+            width: 60,
+            height: 60,
+            tile_scale: 4.0,
+            tiles,
+            tile_id_to_name,
+            entities: Vec::new(),
+            seed: Some(1337),
+            world_name: "OPENDST_V09_MASTER_SINKHOLE".to_string(),
+        };
+        let sprites = vfs
+            .clone()
+            .map_or_else(SpriteLibrary::fallback, SpriteLibrary::new);
+        Self {
+            world_label: "V09_MASTER_SINKHOLE".to_string(),
+            world_span: 240.0,
+            default_focus: (2.5, 0.0),
+            terrain_vertices: build_terrain_mesh(&map),
+            ground_textures,
+            entities: Vec::new(),
+            spatial: SpatialGrid2D::new(8.0),
+            sprites,
+            total_raw_entities: 0,
+            query_buf: Vec::with_capacity(2048),
+            procedural_sprites: vfs.is_none(),
+            cave_mood: false,
+            player_light_override: None,
+        }
+    }
+
+    /// Builds the Stage 5 (`v09_caves_under`) subterranean cave shard scene using official DST
+    /// cave `GROUND` tile IDs (`CAVE=13`, `FUNGUS=14`, `SINKHOLE=15`, `UNDERROCK=16`, `MUD=17`,
+    /// `FUNGUSRED=24`, `FUNGUSGREEN=25`) with pure-Rust procedural ground textures (ZERO Klei
+    /// `.tex` ground assets) and subterranean darkness lighting mood.
+    pub fn build_v09_caves_scene(dst_dir: Option<&Path>) -> Self {
+        use opendst_sim::caves::cave_tiles;
+        use opendst_sim::survival::Day1World;
+
+        let installation = dst_dir
+            .and_then(|path| DstInstallation::from_root(path).ok())
+            .or_else(|| if dst_dir.is_none() { DstInstallation::discover().ok() } else { None });
+        let vfs = installation
+            .and_then(|install| VirtualFs::open(install).ok())
+            .map(Arc::new);
+        let ground_textures = fallback_ground_textures();
+        let mut tiles = vec![cave_tiles::CAVE; 60 * 60];
+        let mut tile_id_to_name = HashMap::new();
+        for (name, id) in cave_tiles::v09_cave_tile_entries() {
+            tile_id_to_name.insert(id, name.to_string());
+        }
+        for z in 0..60 {
+            for x in 0..60 {
+                let wx = (x as f32 - 30.0 + 0.5) * 4.0;
+                let wz = (z as f32 - 30.0 + 0.5) * 4.0;
+                tiles[z * 60 + x] = Day1World::cave_tile_at(wx, wz);
+            }
+        }
+        let map = WorldMapData {
+            width: 60,
+            height: 60,
+            tile_scale: 4.0,
+            tiles,
+            tile_id_to_name,
+            entities: Vec::new(),
+            seed: Some(1337),
+            world_name: "OPENDST_V09_CAVES_UNDER".to_string(),
+        };
+        let sprites = vfs
+            .clone()
+            .map_or_else(SpriteLibrary::fallback, SpriteLibrary::new);
+        Self {
+            world_label: "V09_CAVES_UNDER".to_string(),
+            world_span: 240.0,
+            default_focus: (0.0, 0.0),
+            terrain_vertices: build_terrain_mesh(&map),
+            ground_textures,
+            entities: Vec::new(),
+            spatial: SpatialGrid2D::new(8.0),
+            sprites,
+            total_raw_entities: 0,
+            query_buf: Vec::with_capacity(2048),
+            procedural_sprites: vfs.is_none(),
+            cave_mood: true,
+            player_light_override: None,
+        }
+    }
+
+    pub fn set_player_light(&mut self, light: Option<(f32, [f32; 3], f32)>) {
+        self.player_light_override = light;
+    }
+
+    pub fn set_cave_mood(&mut self, cave_mood: bool) {
+        self.cave_mood = cave_mood;
     }
 
     pub fn sync_from_net_entities(&mut self, entities: &BTreeMap<u32, QuantizedEntityNetState>) {
@@ -370,7 +512,7 @@ impl WorldScene {
             let facing = state.sg_and_facing & 0x03;
             let phase_offset = (state.entity_id.wrapping_mul(2654435761) % 1000) as f32 * 0.01
                 + facing as f32 * 0.001;
-            let depleted = anim_state == 3 && matches!(key, "sapling" | "grass" | "berrybush");
+            let depleted = anim_state == 3 && matches!(key, "sapling" | "grass" | "berrybush" | "flower_cave");
             let is_fire = matches!(key, "campfire" | "firepit");
             let extinguished = anim_state == 7 && key == "campfire";
             let lit = is_fire && (4..=6).contains(&anim_state);
@@ -384,6 +526,14 @@ impl WorldScene {
                 [1.18, 0.86, 0.72, 1.0]
             } else if key == "icehound" {
                 [0.80, 0.96, 1.16, 1.0]
+            } else if key == "cave_exit" && (4..=6).contains(&anim_state) {
+                [0.86, 0.96, 1.15, 1.0]
+            } else if key == "flower_cave" && (4..=6).contains(&anim_state) {
+                [1.15, 1.18, 0.84, 1.0]
+            } else if key == "ground_lantern" {
+                [1.25, 1.12, 0.68, 1.0]
+            } else if key == "quake_falling_debris" {
+                [1.10, 0.76, 0.56, 1.0]
             } else if lit {
                 [1.3, 0.72, 0.34, 1.0]
             } else if cooking {
@@ -403,15 +553,32 @@ impl WorldScene {
                 1.14
             } else if key == "deerclops" || key == "bearger" {
                 1.08
+            } else if key == "cave_entrance" || key == "cave_exit" {
+                1.12
             } else {
                 1.0
             };
-            let light = if lit {
+            let light = if key == "wilson" {
+                self.player_light_override
+            } else if lit {
                 let frac = (state.hp_pct as f32 / 100.0).clamp(0.15, 1.0);
                 let base_radius = if key == "firepit" { 13.5 } else { 11.0 };
                 Some((base_radius + frac * 4.5, [1.0, 0.54, 0.22], 0.48 + frac * 0.48))
             } else if cooking {
                 Some((6.5, [1.0, 0.62, 0.24], 0.55))
+            } else if key == "cave_exit" && (4..=6).contains(&anim_state) {
+                // Visible cool-blue sinkhole daylight cone pouring down around cave_exit
+                Some((9.5, [0.58, 0.78, 1.0], 1.05))
+            } else if key == "flower_cave" && (4..=6).contains(&anim_state) {
+                Some((6.5, [0.70, 0.90, 0.46], 0.80))
+            } else if key == "ground_lantern" {
+                Some((10.5, [1.0, 0.82, 0.40], 1.15))
+            } else if key == "worm" && (4..=6).contains(&anim_state) {
+                Some((7.0, [0.96, 0.95, 0.52], 1.0))
+            } else if key == "lightbulb" {
+                Some((5.0, [0.86, 0.96, 0.58], 0.85))
+            } else if key == "wormlight" {
+                Some((6.5, [0.95, 0.96, 0.58], 1.05))
             } else if key == "ghost_player" {
                 Some((5.5, [0.68, 0.88, 1.0], 0.55))
             } else if key == "firehound" {
@@ -433,6 +600,9 @@ impl WorldScene {
                     | "spider" | "pigman" | "hound" | "firehound" | "icehound"
                     | "deerclops" | "bearger" | "resurrectionstone"
                     | "treasurechest" | "icebox" | "farm_plot"
+                    | "cave_entrance" | "cave_exit" | "flower_cave" | "batcave"
+                    | "cavein_boulder" | "bat" | "worm" | "monkey"
+                    | "ground_lantern" | "quake_falling_debris"
             );
             self.spatial.insert(index, x, z, if is_major { 1 } else { 2 });
             self.entities.push(SceneEntity {
@@ -609,7 +779,13 @@ impl WorldScene {
         anim_time_sec: f32,
         mode: CameraMode,
     ) -> FrameRenderPacket {
-        let (ambient_rgb, _sun_rgb, sun_dir, shadow_alpha, clear_color) = time_of_day.lighting_params();
+        let (mut ambient_rgb, _sun_rgb, sun_dir, mut shadow_alpha, mut clear_color) =
+            time_of_day.lighting_params();
+        if self.cave_mood {
+            ambient_rgb = [0.16, 0.19, 0.27];
+            shadow_alpha = 0.26;
+            clear_color = [0.015, 0.02, 0.035];
+        }
         let eye = camera.eye_position();
         let cam_right = camera.camera_right();
         let cam_forward = (Vec3::new(camera.target_x, 0.0, camera.target_z) - eye).normalize_or_zero();
@@ -848,6 +1024,24 @@ pub fn prefab_name(prefab_id: u16) -> Option<&'static str> {
         75 => Some("bearger"),
         76 => Some("resurrectionstone"),
         77 => Some("ghost_player"),
+        78 => Some("lightbulb"),
+        79 => Some("lantern"),
+        80 => Some("minerhat"),
+        81 => Some("batwing"),
+        82 => Some("guano"),
+        83 => Some("wormlight"),
+        84 => Some("nitre"),
+        85 => Some("marble"),
+        86 => Some("cave_entrance"),
+        87 => Some("cave_exit"),
+        88 => Some("flower_cave"),
+        89 => Some("batcave"),
+        90 => Some("cavein_boulder"),
+        91 => Some("bat"),
+        92 => Some("worm"),
+        93 => Some("monkey"),
+        94 => Some("ground_lantern"),
+        95 => Some("quake_falling_debris"),
         _ => None,
     }
 }
@@ -907,6 +1101,20 @@ fn fallback_prefab_tint(key: &str) -> [f32; 4] {
         "bearger" => [0.34, 0.30, 0.28, 1.0],
         "resurrectionstone" => [0.68, 0.72, 0.78, 1.0],
         "ghost_player" => [0.76, 0.92, 1.0, 0.68],
+        "lightbulb" | "flower_cave" => [0.84, 0.96, 0.56, 1.0],
+        "lantern" | "ground_lantern" => [1.0, 0.88, 0.46, 1.0],
+        "minerhat" => [0.96, 0.90, 0.60, 1.0],
+        "batwing" => [0.48, 0.28, 0.46, 1.0],
+        "guano" => [0.86, 0.84, 0.78, 1.0],
+        "wormlight" => [0.94, 0.95, 0.52, 1.0],
+        "nitre" => [0.90, 0.88, 0.64, 1.0],
+        "marble" => [0.90, 0.92, 0.94, 1.0],
+        "cave_entrance" | "cave_exit" => [0.46, 0.52, 0.56, 1.0],
+        "batcave" | "cavein_boulder" => [0.42, 0.40, 0.44, 1.0],
+        "bat" => [0.36, 0.26, 0.44, 1.0],
+        "worm" => [0.58, 0.28, 0.48, 1.0],
+        "monkey" => [0.54, 0.40, 0.30, 1.0],
+        "quake_falling_debris" => [0.76, 0.52, 0.38, 1.0],
         _ => [0.85, 0.85, 0.85, 1.0],
     }
 }

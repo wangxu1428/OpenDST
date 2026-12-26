@@ -1,7 +1,7 @@
 {
   "schema": "opendst.v07_e2e.v1",
-  "round": 4,
-  "header": "Round 4 | 2026-12-26 04:01",
+  "round": 6,
+  "header": "Round 6 | 2026-12-26 05:13",
   "passed": true,
   "checks": {
     "client_e2e_ok": true,
@@ -15,24 +15,24 @@
     "screenshots_distinct_sha256": true,
     "preview_within_limit": true
   },
-  "server_port_1": 54194,
-  "server_port_2": 54195,
+  "server_port_1": 51116,
+  "server_port_2": 51117,
   "seed": 1337,
   "time_scale": 8.0,
   "save_dir": {
     "ok": true,
     "committed_count": 1,
     "schema_versions": [
-      6
+      7
     ],
     "expected_schema_version": 5,
     "schema_ok": true,
     "files": [
       {
         "name": "day1_save.odsv",
-        "size_bytes": 60926,
+        "size_bytes": 60925,
         "magic": "ODSV",
-        "schema_version": 6
+        "schema_version": 7
       }
     ]
   },
@@ -40,8 +40,8 @@
     "ok": true,
     "digest_present": true,
     "digest_match": true,
-    "pre_digest": "1cceadf9eaa4fe468cf4df3535045c1e",
-    "post_digest": "1cceadf9eaa4fe468cf4df3535045c1e",
+    "pre_digest": "6722da4c740c0cec6492aa0ae77ef7cf",
+    "post_digest": "6722da4c740c0cec6492aa0ae77ef7cf",
     "checks": {
       "hp": true,
       "hunger": true,
@@ -968,56 +968,56 @@
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\02_road_and_coast.png",
       "name": "02_road_and_coast.png",
       "ok": true,
-      "size_bytes": 714508,
+      "size_bytes": 714806,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "236a45fd8b42d8e2128524092bd93906e2a03bb594f61ca6203b5eeb88cfc2ee"
+      "sha256": "d59d72919cf8c198e8004080a7e5801c8e662cdb5347f1397ce7c10d6a8fc5cf"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\03_winter_freeze_warm.png",
       "name": "03_winter_freeze_warm.png",
       "ok": true,
-      "size_bytes": 847756,
+      "size_bytes": 843200,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "bbaf0a0c15021cf757f971f13f41515f94b164be372137ec19504bb583680a49"
+      "sha256": "e32257ffd981f0d19a7237ab0e88d352a4c7639ad7ff29705a431fa6861f654b"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\04_spring_rain_umbrella.png",
       "name": "04_spring_rain_umbrella.png",
       "ok": true,
-      "size_bytes": 843190,
+      "size_bytes": 842753,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "becd8ce8b3df7dba2a20cba1bb5c313c78d27f7f690b2ae21e19d04ac24e1da4"
+      "sha256": "f08fc2e1624d46f40cef1cfc60558da9cc0cb09344ebb81f8cccea639e727b6b"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\05_containers_and_farm.png",
       "name": "05_containers_and_farm.png",
       "ok": true,
-      "size_bytes": 756124,
+      "size_bytes": 755388,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "97333527e3a53c3c8b68dc26c37ca4abe8fab30f96c7154682502ce78fdfaa20"
+      "sha256": "2890c3ce7f1b51f26c8c907e2e25ab3a69e4c8e2817ee565a6fb0a6fc7126c8f"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\06_reconnected_v07.png",
       "name": "06_reconnected_v07.png",
       "ok": true,
-      "size_bytes": 768183,
+      "size_bytes": 769108,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "f4176ed7753f09964603c89240a282ef078505fe52a19b01ad51b4dd62348cc6"
+      "sha256": "019245fe4107d1a0a48d6cc72dd663e3db4f3e084ca2ee1ba300de2b7b3e8f75"
     }
   ],
   "duplicate_screenshot_pairs": [],
@@ -1027,10 +1027,10 @@
     "backend": "pillow",
     "width": 1960,
     "height": 842,
-    "size_bytes": 1634015,
+    "size_bytes": 1633193,
     "max_bytes": 2097152,
-    "header": "OpenDST v0.7 E2E  |  Round 4 | 2026-12-26 04:01",
-    "sha256": "29f0e5113eb1e62eea94eb622568ebc8c88e3fb494225263d8fc33d03b81f96c"
+    "header": "OpenDST v0.7 E2E  |  Round 6 | 2026-12-26 05:13",
+    "sha256": "53d8232a8c2f4f50680006a93a47e8b0187678682365865089e19415ea097db8"
   },
   "e2e_raw": {
     "charlie_hits": 0,
@@ -1217,7 +1217,7 @@
       "hands_item": 37,
       "head_item": 33,
       "hp": 130.0,
-      "hunger": 34.70866775512695,
+      "hunger": 34.20865249633789,
       "inventory": [
         {
           "count": 1,
@@ -1290,7 +1290,7 @@
           "kind": "item_13"
         }
       ],
-      "player_temp_c": 16.4,
+      "player_temp_c": 16.5,
       "rain_rate": 0.8627450980392157,
       "sanity": 200.0,
       "season": 2,
@@ -1318,7 +1318,7 @@
     },
     "ok": true,
     "save_ack": true,
-    "save_ack_digest": "1cceadf9eaa4fe468cf4df3535045c1e",
+    "save_ack_digest": "6722da4c740c0cec6492aa0ae77ef7cf",
     "save_ack_received": true,
     "screenshots": {
       "01_biomes_worldgen": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\01_biomes_worldgen.png",
@@ -1327,7 +1327,7 @@
       "04_spring_rain_umbrella": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\04_spring_rain_umbrella.png",
       "05_containers_and_farm": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\05_containers_and_farm.png"
     },
-    "world_digest": "1cceadf9eaa4fe468cf4df3535045c1e",
+    "world_digest": "6722da4c740c0cec6492aa0ae77ef7cf",
     "world_tile_ids": {
       "ABYSS_NOISE": 124,
       "ARCHIVE": 45,
@@ -1422,7 +1422,7 @@
       "hands_item": 37,
       "head_item": 33,
       "hp": 130.0,
-      "hunger": 34.70866775512695,
+      "hunger": 34.20865249633789,
       "inventory": [
         {
           "count": 1,
@@ -1495,7 +1495,7 @@
           "kind": "item_13"
         }
       ],
-      "player_temp_c": 16.4,
+      "player_temp_c": 16.5,
       "rain_rate": 0.8627450980392157,
       "sanity": 200.0,
       "season": 2,
@@ -1510,7 +1510,7 @@
     },
     "ok": true,
     "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\06_reconnected_v07.png",
-    "world_digest": "1cceadf9eaa4fe468cf4df3535045c1e"
+    "world_digest": "6722da4c740c0cec6492aa0ae77ef7cf"
   },
   "unimplemented_subsystems": [
     {

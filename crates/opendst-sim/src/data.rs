@@ -516,6 +516,39 @@ pub fn item_def(kind: ItemKind) -> ItemDef {
                 uses: crate::climate::tuning::UMBRELLA_USES as u16,
             });
         }
+        I::Lightbulb => {
+            def.food = Some(FoodDef {
+                health: tuning::HEALING_TINY,
+                hunger: tuning::CALORIES_TINY,
+                sanity: 0.0,
+                perish_time_s: Some(tuning::PERISH_FAST),
+                tags: FoodTags::NONE,
+            });
+        }
+        I::Wormlight => {
+            def.food = Some(FoodDef {
+                health: tuning::HEALING_MEDSMALL,
+                hunger: tuning::CALORIES_MED,
+                sanity: -tuning::SANITY_SMALL,
+                perish_time_s: Some(tuning::PERISH_MED),
+                tags: FoodTags {
+                    fruit: 1.0,
+                    ..FoodTags::NONE
+                },
+            });
+        }
+        I::BatWing => {
+            def.food = Some(FoodDef {
+                health: tuning::HEALING_SMALL,
+                hunger: tuning::CALORIES_SMALL,
+                sanity: -tuning::SANITY_SMALL,
+                perish_time_s: Some(tuning::PERISH_FAST),
+                tags: FoodTags {
+                    meat: 0.5,
+                    ..FoodTags::NONE
+                },
+            });
+        }
         I::None
         | I::Twigs
         | I::CutGrass
@@ -547,7 +580,12 @@ pub fn item_def(kind: ItemKind) -> ItemDef {
         | I::BeargerFur
         | I::Reviver
         | I::RedGem
-        | I::BlueGem => {}
+        | I::BlueGem
+        | I::Lantern
+        | I::MinerHat
+        | I::Guano
+        | I::Nitre
+        | I::Marble => {}
     }
     def
 }
@@ -664,6 +702,13 @@ pub fn v08_tuning_entries() -> Vec<(&'static str, f64)> {
     crate::bosses::v08_oracle_tuning_entries()
 }
 
+/// Returns all 72 verified official Steam DST Stage 5 cave oracle tuning constants from
+/// [`crate::caves::v09_tuning_entries`] matching `docs/V09_SPEC.md` §1 and
+/// `tools/v09_e2e_verify.py` (strictly excluding non-oracle engine defaults).
+pub fn v09_tuning_entries() -> Vec<(&'static str, f64)> {
+    crate::caves::v09_tuning_entries()
+}
+
 pub fn evaluate_crockpot(ingredients: [ItemKind; 4]) -> (ItemKind, f32) {
     use ItemKind as I;
 
@@ -754,6 +799,45 @@ mod tests {
         assert!(values.contains(&("REVIVE_CORPSE_ACTION_TIME", 6.0)));
         assert!(values.contains(&("SANITY_AURA_SEACH_RANGE", 20.0)));
         assert!(values.contains(&("FREEZING_KILL_TIME", 120.0)));
+    }
+
+    #[test]
+    fn v09_tuning_table_exports_72_unique_finite_stage5_oracle_keys() {
+        let values = v09_tuning_entries();
+        assert!(
+            values.len() >= 33,
+            "expected >= 33 Stage 5 oracle constants, got {}",
+            values.len()
+        );
+        assert_eq!(values.len(), 72, "expected exact 72 Stage 5 oracle constants");
+        let mut seen = std::collections::HashSet::new();
+        for &(key, val) in &values {
+            assert!(seen.insert(key), "duplicate Stage 5 oracle key {key}");
+            assert!(val.is_finite(), "non-finite value for Stage 5 key {key}: {val}");
+        }
+        assert_eq!(seen.len(), 72);
+        assert!(values.contains(&("LANTERN_LIGHTTIME", 468.0)));
+        assert!(values.contains(&("MINERHAT_LIGHTTIME", 468.0)));
+        assert!(values.contains(&("BAT_HEALTH", 50.0)));
+        assert!(values.contains(&("WORM_HEALTH", 900.0)));
+        assert!(values.contains(&("MONKEY_HEALTH", 125.0)));
+        assert!(values.contains(&("CAVES_TEMP_MULT", 0.6)));
+        assert!(values.contains(&("CAVE_LIGHT_WAKE_TIME", 4.0)));
+        for forbidden in [
+            "LIGHTBULB_LIGHTTIME",
+            "PERISH_CAVE_LIGHT_MULT",
+            "QUAKING_COOLDOWN",
+            "QUAKING_TIME",
+            "QUAKE_DURATION",
+            "WORM_WALK_SPEED",
+            "MONKEY_WALK_SPEED",
+            "MONKEY_RUN_SPEED",
+        ] {
+            assert!(
+                !seen.contains(forbidden),
+                "non-oracle engine default {forbidden} must not appear in v09_tuning_entries()"
+            );
+        }
     }
 
     #[test]

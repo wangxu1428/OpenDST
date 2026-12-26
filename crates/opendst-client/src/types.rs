@@ -195,6 +195,44 @@ pub struct V08RaidHudState {
 }
 
 #[derive(Debug, Clone)]
+pub struct V09CaveHudState {
+    pub shard_id: u16,
+    pub shard_kind: u8,
+    pub migration_epoch: u64,
+    pub migrations_completed: u32,
+    pub active_portal_id: u32,
+    pub sinkhole_beam_active: bool,
+    pub in_cave_light: bool,
+    pub lantern_equipped: bool,
+    pub lantern_lit: bool,
+    pub lantern_fuel_s: f32,
+    pub miner_hat_equipped: bool,
+    pub miner_hat_lit: bool,
+    pub miner_hat_fuel_s: f32,
+    pub wormlight_remaining_s: f32,
+    pub quake_phase: u8,
+    pub quake_count: u32,
+    pub quake_drops_spawned: u32,
+    pub lightbulbs_picked: u32,
+    pub bats_alive: u16,
+    pub bats_killed: u16,
+    pub sanity_rate_x1000: i16,
+    pub item_count_total: u16,
+    pub duplicate_item_uids: u16,
+    pub max_simultaneous_shards: u8,
+    pub rollback_errors: u16,
+    pub item_conservation_hash_short: String,
+    pub peer_connected: bool,
+    pub peer_save_ack_ok: bool,
+    pub head_item: u8,
+    pub head_uses: u16,
+    pub ambient_temp_c_x10: i16,
+    pub player_temp_c_x10: i16,
+    pub wetness_u8: u8,
+    pub reconnected_banner: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct GameplayHudState {
     pub hp: f32,
     pub max_hp: f32,
@@ -223,6 +261,7 @@ pub struct GameplayHudState {
     pub kills: u16,
     pub v07: Option<V07HudState>,
     pub v08: Option<V08RaidHudState>,
+    pub v09: Option<V09CaveHudState>,
 }
 
 /// 每帧由 Scene 构建、交给 wgpu Renderer 绘制的完整只读数据包

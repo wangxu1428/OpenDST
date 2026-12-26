@@ -53,6 +53,10 @@ pub enum PacketKind {
     PlayerHudSnapshot = 13,
     SaveAck = 14,
     RaidStatusSnapshot = 15,
+    ShardRedirect = 16,
+    ClientShardJoin = 17,
+    ShardTransferAck = 18,
+    CaveStatusSnapshot = 19,
 }
 
 impl PacketKind {
@@ -72,6 +76,10 @@ impl PacketKind {
             13 => Ok(Self::PlayerHudSnapshot),
             14 => Ok(Self::SaveAck),
             15 => Ok(Self::RaidStatusSnapshot),
+            16 => Ok(Self::ShardRedirect),
+            17 => Ok(Self::ClientShardJoin),
+            18 => Ok(Self::ShardTransferAck),
+            19 => Ok(Self::CaveStatusSnapshot),
             other => Err(NetError::UnknownPacketKind(other)),
         }
     }
@@ -649,6 +657,316 @@ impl RaidStatusSnapshot {
             last_cas_op_id: u32::from_le_bytes(data[90..94].try_into().unwrap()),
             last_cas_accepted: last_cas_accepted_raw == 1,
             last_cas_conflict_reason,
+        })
+    }
+}
+
+pub const SHARD_REDIRECT_SIZE: usize = 61;
+
+/// Stage 5 (`v0.9`) server -> client atomic shard redirect (`PacketKind::ShardRedirect = 16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardRedirect {
+    pub target_ip: [u8; 4],
+    pub target_port: u16,
+    pub target_shard_id: u16,
+    pub target_shard_kind: u8,
+    pub target_portal_id: u32,
+    pub player_id: u64,
+    pub transfer_id: u64,
+    pub migration_epoch: u64,
+    pub one_time_ticket: u64,
+    pub item_conservation_hash: [u8; 16],
+}
+
+impl ShardRedirect {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SHARD_REDIRECT_SIZE);
+        out.extend_from_slice(&self.target_ip);
+        out.extend_from_slice(&self.target_port.to_le_bytes());
+        out.extend_from_slice(&self.target_shard_id.to_le_bytes());
+        out.push(self.target_shard_kind);
+        out.extend_from_slice(&self.target_portal_id.to_le_bytes());
+        out.extend_from_slice(&self.player_id.to_le_bytes());
+        out.extend_from_slice(&self.transfer_id.to_le_bytes());
+        out.extend_from_slice(&self.migration_epoch.to_le_bytes());
+        out.extend_from_slice(&self.one_time_ticket.to_le_bytes());
+        out.extend_from_slice(&self.item_conservation_hash);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != SHARD_REDIRECT_SIZE {
+            return Err(NetError::BadPayload("invalid ShardRedirect length".into()));
+        }
+        let target_ip: [u8; 4] = data[0..4].try_into().unwrap();
+        let target_port = u16::from_le_bytes([data[4], data[5]]);
+        let target_shard_id = u16::from_le_bytes([data[6], data[7]]);
+        let target_shard_kind = data[8];
+        let target_portal_id = u32::from_le_bytes(data[9..13].try_into().unwrap());
+        let player_id = u64::from_le_bytes(data[13..21].try_into().unwrap());
+        let transfer_id = u64::from_le_bytes(data[21..29].try_into().unwrap());
+        let migration_epoch = u64::from_le_bytes(data[29..37].try_into().unwrap());
+        let one_time_ticket = u64::from_le_bytes(data[37..45].try_into().unwrap());
+        let mut item_conservation_hash = [0u8; 16];
+        item_conservation_hash.copy_from_slice(&data[45..61]);
+        if target_port == 0 || target_shard_kind > 1 || transfer_id == 0 || migration_epoch == 0 {
+            return Err(NetError::BadPayload("out-of-range ShardRedirect field".into()));
+        }
+        Ok(Self {
+            target_ip,
+            target_port,
+            target_shard_id,
+            target_shard_kind,
+            target_portal_id,
+            player_id,
+            transfer_id,
+            migration_epoch,
+            one_time_ticket,
+            item_conservation_hash,
+        })
+    }
+}
+
+pub const CLIENT_SHARD_JOIN_SIZE: usize = 32;
+
+/// Stage 5 (`v0.9`) client -> target shard join handshake (`PacketKind::ClientShardJoin = 17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientShardJoin {
+    pub player_id: u64,
+    pub transfer_id: u64,
+    pub migration_epoch: u64,
+    pub one_time_ticket: u64,
+}
+
+impl ClientShardJoin {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(CLIENT_SHARD_JOIN_SIZE);
+        out.extend_from_slice(&self.player_id.to_le_bytes());
+        out.extend_from_slice(&self.transfer_id.to_le_bytes());
+        out.extend_from_slice(&self.migration_epoch.to_le_bytes());
+        out.extend_from_slice(&self.one_time_ticket.to_le_bytes());
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != CLIENT_SHARD_JOIN_SIZE {
+            return Err(NetError::BadPayload("invalid ClientShardJoin length".into()));
+        }
+        let player_id = u64::from_le_bytes(data[0..8].try_into().unwrap());
+        let transfer_id = u64::from_le_bytes(data[8..16].try_into().unwrap());
+        let migration_epoch = u64::from_le_bytes(data[16..24].try_into().unwrap());
+        let one_time_ticket = u64::from_le_bytes(data[24..32].try_into().unwrap());
+        if transfer_id == 0 || migration_epoch == 0 {
+            return Err(NetError::BadPayload("out-of-range ClientShardJoin field".into()));
+        }
+        Ok(Self {
+            player_id,
+            transfer_id,
+            migration_epoch,
+            one_time_ticket,
+        })
+    }
+}
+
+pub const SHARD_TRANSFER_ACK_SIZE: usize = 64;
+
+/// Stage 5 (`v0.9`) target shard -> client migration confirmation (`PacketKind::ShardTransferAck = 18`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardTransferAck {
+    pub accepted: bool,
+    pub shard_id: u16,
+    pub shard_kind: u8,
+    pub player_slot: u32,
+    pub player_id: u64,
+    pub transfer_id: u64,
+    pub migration_epoch: u64,
+    pub item_conservation_hash: [u8; 16],
+    pub world_digest: [u8; 16],
+}
+
+impl ShardTransferAck {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SHARD_TRANSFER_ACK_SIZE);
+        out.push(u8::from(self.accepted));
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
+        out.push(self.shard_kind);
+        out.extend_from_slice(&self.player_slot.to_le_bytes());
+        out.extend_from_slice(&self.player_id.to_le_bytes());
+        out.extend_from_slice(&self.transfer_id.to_le_bytes());
+        out.extend_from_slice(&self.migration_epoch.to_le_bytes());
+        out.extend_from_slice(&self.item_conservation_hash);
+        out.extend_from_slice(&self.world_digest);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != SHARD_TRANSFER_ACK_SIZE {
+            return Err(NetError::BadPayload("invalid ShardTransferAck length".into()));
+        }
+        let accepted_raw = data[0];
+        let shard_id = u16::from_le_bytes([data[1], data[2]]);
+        let shard_kind = data[3];
+        if accepted_raw > 1 || shard_kind > 1 {
+            return Err(NetError::BadPayload("out-of-range ShardTransferAck field".into()));
+        }
+        let mut item_conservation_hash = [0u8; 16];
+        item_conservation_hash.copy_from_slice(&data[32..48]);
+        let mut world_digest = [0u8; 16];
+        world_digest.copy_from_slice(&data[48..64]);
+        Ok(Self {
+            accepted: accepted_raw == 1,
+            shard_id,
+            shard_kind,
+            player_slot: u32::from_le_bytes(data[4..8].try_into().unwrap()),
+            player_id: u64::from_le_bytes(data[8..16].try_into().unwrap()),
+            transfer_id: u64::from_le_bytes(data[16..24].try_into().unwrap()),
+            migration_epoch: u64::from_le_bytes(data[24..32].try_into().unwrap()),
+            item_conservation_hash,
+            world_digest,
+        })
+    }
+}
+
+pub const CAVE_STATUS_SNAPSHOT_SIZE: usize = 101;
+
+/// Stage 5 (`v0.9`) compact dual-shard & cave survival status snapshot
+/// (`PacketKind::CaveStatusSnapshot = 19`). Leaves `PlayerHudSnapshot` (153B) and
+/// `RaidStatusSnapshot` (96B) strictly untouched for full backward compatibility.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaveStatusSnapshot {
+    pub server_tick: u32,
+    pub shard_id: u16,
+    pub shard_kind: u8,
+    pub migration_epoch: u64,
+    pub migrations_completed: u32,
+    pub active_portal_id: u32,
+    pub sinkhole_beam_active: bool,
+    pub in_cave_light: bool,
+    pub lantern_equipped: bool,
+    pub lantern_lit: bool,
+    pub lantern_fuel_s: f32,
+    pub miner_hat_equipped: bool,
+    pub miner_hat_lit: bool,
+    pub miner_hat_fuel_s: f32,
+    pub wormlight_remaining_s: f32,
+    pub quake_phase: u8,
+    pub quake_count: u32,
+    pub quake_drops_spawned: u32,
+    pub lightbulbs_picked: u32,
+    pub bats_alive: u16,
+    pub bats_killed: u16,
+    pub sanity_rate_x1000: i16,
+    pub item_count_total: u16,
+    pub duplicate_item_uids: u16,
+    pub max_simultaneous_shards: u8,
+    pub rollback_errors: u16,
+    pub item_conservation_hash: [u8; 16],
+    pub peer_world_digest: [u8; 16],
+    pub peer_save_ack_ok: bool,
+    pub peer_connected: bool,
+}
+
+impl CaveStatusSnapshot {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(CAVE_STATUS_SNAPSHOT_SIZE);
+        out.extend_from_slice(&self.server_tick.to_le_bytes());
+        out.extend_from_slice(&self.shard_id.to_le_bytes());
+        out.push(self.shard_kind);
+        out.extend_from_slice(&self.migration_epoch.to_le_bytes());
+        out.extend_from_slice(&self.migrations_completed.to_le_bytes());
+        out.extend_from_slice(&self.active_portal_id.to_le_bytes());
+        out.push(u8::from(self.sinkhole_beam_active));
+        out.push(u8::from(self.in_cave_light));
+        out.push(u8::from(self.lantern_equipped));
+        out.push(u8::from(self.lantern_lit));
+        out.extend_from_slice(&self.lantern_fuel_s.to_le_bytes());
+        out.push(u8::from(self.miner_hat_equipped));
+        out.push(u8::from(self.miner_hat_lit));
+        out.extend_from_slice(&self.miner_hat_fuel_s.to_le_bytes());
+        out.extend_from_slice(&self.wormlight_remaining_s.to_le_bytes());
+        out.push(self.quake_phase);
+        out.extend_from_slice(&self.quake_count.to_le_bytes());
+        out.extend_from_slice(&self.quake_drops_spawned.to_le_bytes());
+        out.extend_from_slice(&self.lightbulbs_picked.to_le_bytes());
+        out.extend_from_slice(&self.bats_alive.to_le_bytes());
+        out.extend_from_slice(&self.bats_killed.to_le_bytes());
+        out.extend_from_slice(&self.sanity_rate_x1000.to_le_bytes());
+        out.extend_from_slice(&self.item_count_total.to_le_bytes());
+        out.extend_from_slice(&self.duplicate_item_uids.to_le_bytes());
+        out.push(self.max_simultaneous_shards);
+        out.extend_from_slice(&self.rollback_errors.to_le_bytes());
+        out.extend_from_slice(&self.item_conservation_hash);
+        out.extend_from_slice(&self.peer_world_digest);
+        out.push(u8::from(self.peer_save_ack_ok));
+        out.push(u8::from(self.peer_connected));
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != CAVE_STATUS_SNAPSHOT_SIZE {
+            return Err(NetError::BadPayload(
+                "invalid CaveStatusSnapshot length".into(),
+            ));
+        }
+        let shard_kind = data[6];
+        let bool_flags = [
+            data[23], data[24], data[25], data[26], data[31], data[32], data[99], data[100],
+        ];
+        if shard_kind > 1 || bool_flags.into_iter().any(|b| b > 1) {
+            return Err(NetError::BadPayload(
+                "invalid CaveStatusSnapshot shard_kind or flags".into(),
+            ));
+        }
+        let lantern_fuel_s = f32::from_le_bytes(data[27..31].try_into().unwrap());
+        let miner_hat_fuel_s = f32::from_le_bytes(data[33..37].try_into().unwrap());
+        let wormlight_remaining_s = f32::from_le_bytes(data[37..41].try_into().unwrap());
+        let quake_phase = data[41];
+        let max_simultaneous_shards = data[64];
+        if ![lantern_fuel_s, miner_hat_fuel_s, wormlight_remaining_s]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0)
+            || quake_phase > 2
+            || max_simultaneous_shards > 4
+        {
+            return Err(NetError::BadPayload(
+                "out-of-range CaveStatusSnapshot field".into(),
+            ));
+        }
+        let mut item_conservation_hash = [0u8; 16];
+        item_conservation_hash.copy_from_slice(&data[67..83]);
+        let mut peer_world_digest = [0u8; 16];
+        peer_world_digest.copy_from_slice(&data[83..99]);
+        Ok(Self {
+            server_tick: u32::from_le_bytes(data[0..4].try_into().unwrap()),
+            shard_id: u16::from_le_bytes([data[4], data[5]]),
+            shard_kind,
+            migration_epoch: u64::from_le_bytes(data[7..15].try_into().unwrap()),
+            migrations_completed: u32::from_le_bytes(data[15..19].try_into().unwrap()),
+            active_portal_id: u32::from_le_bytes(data[19..23].try_into().unwrap()),
+            sinkhole_beam_active: data[23] == 1,
+            in_cave_light: data[24] == 1,
+            lantern_equipped: data[25] == 1,
+            lantern_lit: data[26] == 1,
+            lantern_fuel_s,
+            miner_hat_equipped: data[31] == 1,
+            miner_hat_lit: data[32] == 1,
+            miner_hat_fuel_s,
+            wormlight_remaining_s,
+            quake_phase,
+            quake_count: u32::from_le_bytes(data[42..46].try_into().unwrap()),
+            quake_drops_spawned: u32::from_le_bytes(data[46..50].try_into().unwrap()),
+            lightbulbs_picked: u32::from_le_bytes(data[50..54].try_into().unwrap()),
+            bats_alive: u16::from_le_bytes([data[54], data[55]]),
+            bats_killed: u16::from_le_bytes([data[56], data[57]]),
+            sanity_rate_x1000: i16::from_le_bytes([data[58], data[59]]),
+            item_count_total: u16::from_le_bytes([data[60], data[61]]),
+            duplicate_item_uids: u16::from_le_bytes([data[62], data[63]]),
+            max_simultaneous_shards,
+            rollback_errors: u16::from_le_bytes([data[65], data[66]]),
+            item_conservation_hash,
+            peer_world_digest,
+            peer_save_ack_ok: data[99] == 1,
+            peer_connected: data[100] == 1,
         })
     }
 }

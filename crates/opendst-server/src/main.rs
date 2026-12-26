@@ -5,6 +5,7 @@
 //! read-only VFS asset mounting.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,11 +13,12 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use opendst_net::{
     decode_packet, encode_packet, AoiConfig, AoiDeltaFrame, AoiSelfState, BoundedOutboundQueue,
-    ClientCommandPacket, ClientReconnect, ClientSessionState, ClientTransport, ClientAoiTracker,
-    ClientHello, DeliveryMode, EntityNetSnapshot, InputValidator, LinkImpairmentConfig,
-    NetCommandKind, PacketKind, PeerId, QuantizedEntityNetState, RaidStatusSnapshot,
-    ServerReconnectAck, PlayerHudSnapshot, SaveAck, ServerTransport, ServerWelcome, SessionToken,
-    SimulatedNetworkHub, TransportEvent, UdpClientTransport, UdpServerTransport,
+    CaveStatusSnapshot, ClientAoiTracker, ClientCommandPacket, ClientHello, ClientReconnect,
+    ClientSessionState, ClientShardJoin, ClientTransport, DeliveryMode, EntityNetSnapshot,
+    InputValidator, LinkImpairmentConfig, NetCommandKind, PacketKind, PeerId, PlayerHudSnapshot,
+    QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerReconnectAck, ServerTransport,
+    ServerWelcome, SessionToken, ShardRedirect, ShardTransferAck, SimulatedNetworkHub,
+    TransportEvent, UdpClientTransport, UdpServerTransport,
 };
 use opendst_persistence::{
     capture_snapshot, combined_snapshot_digest, encode_snapshot, load_day1_save_verified,
@@ -26,9 +28,9 @@ use opendst_persistence::{
     LEGACY_PERSISTENCE_SCHEMA_VERSION, PERSISTENCE_SCHEMA_VERSION,
 };
 use opendst_sim::{
-    build_thread_pool, compute_world_digest, ShardManager, ShardTickReport, SimEngine,
-    CraftRecipe, Day1World, SimCommand, SurvivalCommand, SurvivalScenario, ThreadBudget,
-    TickOutcome,
+    build_thread_pool, compute_world_digest, v09_player_id_to_slot, CraftRecipe, Day1World,
+    DigestHasher, ShardManager, ShardTickReport, ShardWalRecord, ShardWalState, SimCommand,
+    SimEngine, SurvivalCommand, SurvivalScenario, ThreadBudget, TickOutcome,
 };
 use opendst_vfs::{DstInstallation, VirtualFs};
 use opendst_world::{
@@ -36,7 +38,7 @@ use opendst_world::{
     WorldState,
 };
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,9 +59,24 @@ struct Cli {
     /// Directory for Day-1 save and resume data.
     #[arg(long)]
     save_dir: Option<PathBuf>,
-    /// Restore the Day-1 world from save-dir before serving.
-    #[arg(long)]
+    /// Restore the Day-1 / shard world from save-dir before serving.
+    #[arg(long, alias = "resume-shard")]
     resume_day1: bool,
+    /// Stage 5 (`v0.9`) dual-shard role (`master` or `caves`).
+    #[arg(long, value_enum)]
+    shard_role: Option<ShardRole>,
+    /// Stage 5 (`v0.9`) numeric shard ID (default 0 for master, 1 for caves).
+    #[arg(long)]
+    shard_id: Option<u16>,
+    /// Stage 5 (`v0.9`) shard IPC address (`127.0.0.1:<port>`; master binds, caves connects).
+    #[arg(long)]
+    shard_ipc: Option<String>,
+    /// Stage 5 (`v0.9`) peer shard client-facing UDP address (`127.0.0.1:<port>`).
+    #[arg(long)]
+    peer_shard: Option<String>,
+    /// Optional hex authentication token for shard IPC (mandatory for non-loopback IPC).
+    #[arg(long)]
+    shard_token: Option<String>,
     /// Scale Day-1 world time while retaining the 30 Hz network tick.
     #[arg(long, default_value_t = 1.0)]
     time_scale: f32,
@@ -114,6 +131,12 @@ struct Cli {
     /// Verify persistence schema v1->v2 migration and v2->v1 rollback parity.
     #[arg(long)]
     verify_schema_migration: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ShardRole {
+    Master,
+    Caves,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1751,6 +1774,641 @@ fn day1_raid_status_snapshot(world: &Day1World, player_slot: u32) -> Option<Raid
     })
 }
 
+const SHARD_IPC_MAGIC: [u8; 4] = *b"ODSI";
+// Wire header: magic (4B) + seq (8B LE) + HMAC-SHA256 (32B) = 44 bytes (zero plaintext token).
+const SHARD_IPC_HEADER_LEN: usize = 44;
+const SHARD_COMMIT_ACK_TTL: Duration = Duration::from_secs(10);
+const SHARD_OUTBOUND_COMMITTED_TTL: Duration = Duration::from_secs(15);
+const SHARD_COMMITTED_INBOUND_TTL: Duration = Duration::from_secs(60);
+const SHARD_PEER_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ShardIpcMessage {
+    Hello {
+        shard_id: u16,
+        shard_kind: u8,
+        serve_port: u16,
+        world_digest: [u8; 16],
+    },
+    HelloAck {
+        shard_id: u16,
+        shard_kind: u8,
+        serve_port: u16,
+        world_digest: [u8; 16],
+    },
+    DigestSync {
+        shard_id: u16,
+        tick: u64,
+        world_digest: [u8; 16],
+    },
+    TransferPrepare {
+        transfer_id: u64,
+        payload: opendst_sim::caves::PlayerMigrationPayload,
+    },
+    TransferPrepared {
+        transfer_id: u64,
+        accepted: bool,
+        reason: Option<String>,
+    },
+    TransferCommitAck {
+        transfer_id: u64,
+        player_id: u64,
+        migration_epoch: u64,
+        world_digest: [u8; 16],
+    },
+    TransferCommitConfirmed {
+        transfer_id: u64,
+    },
+    TransferRollback {
+        transfer_id: u64,
+        reason: String,
+    },
+    WalReconcileQuery {
+        transfer_id: u64,
+        player_id: u64,
+        migration_epoch: u64,
+    },
+    WalReconcileReply {
+        transfer_id: u64,
+        committed_in: bool,
+    },
+    PeerSaveRequest {
+        request_id: u64,
+    },
+    PeerSaveAck {
+        request_id: u64,
+        saved_ok: bool,
+        server_tick: u64,
+        world_digest: [u8; 16],
+    },
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 (zero external crate dependencies).
+fn sha256(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((input.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k0 = [0u8; 64];
+    if key.len() > 64 {
+        let digest = sha256(key);
+        k0[..32].copy_from_slice(&digest);
+    } else {
+        k0[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for byte in k0 {
+        inner.push(byte ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256(&inner);
+
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        outer[i] = k0[i] ^ 0x5c;
+    }
+    outer[64..96].copy_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+/// Constant-time 32-byte MAC comparison.
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn ipc_compute_mac(auth_key: &[u8; 32], seq: u64, payload: &[u8]) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(12 + payload.len());
+    msg.extend_from_slice(&SHARD_IPC_MAGIC);
+    msg.extend_from_slice(&seq.to_le_bytes());
+    msg.extend_from_slice(payload);
+    hmac_sha256(auth_key, &msg)
+}
+
+#[cfg(windows)]
+fn os_random_bytes_32() -> Result<[u8; 32], String> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut buf = [0u8; 32];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(format!("BCryptGenRandom failed with NTSTATUS 0x{status:08x}"));
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn os_random_bytes_32() -> Result<[u8; 32], String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed to open /dev/urandom: {e}"))?;
+    let mut buf = [0u8; 32];
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("failed to read 32 bytes from /dev/urandom: {e}"))?;
+    Ok(buf)
+}
+
+fn derive_shard_auth_key(cli: &Cli) -> Result<[u8; 32], String> {
+    if let Some(tok) = cli.shard_token.as_deref() {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            return Err("--shard-token must not be empty".into());
+        }
+        let mut material = Vec::with_capacity(32 + trimmed.len());
+        material.extend_from_slice(b"opendst-v09-shard-ipc-key-v2:");
+        material.extend_from_slice(trimmed.as_bytes());
+        Ok(sha256(&material))
+    } else {
+        let entropy = os_random_bytes_32()?;
+        let mut material = Vec::with_capacity(64);
+        material.extend_from_slice(b"opendst-v09-shard-ipc-ephemeral-v2:");
+        material.extend_from_slice(&entropy);
+        Ok(sha256(&material))
+    }
+}
+
+#[derive(Default)]
+struct IpcReplayWindow {
+    highest_seq: u64,
+    seen_mask: u128,
+}
+
+impl IpcReplayWindow {
+    fn check_and_accept(&mut self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            if shift >= 128 {
+                self.seen_mask = 1;
+            } else {
+                self.seen_mask = (self.seen_mask << shift) | 1;
+            }
+            self.highest_seq = seq;
+            true
+        } else {
+            let diff = self.highest_seq - seq;
+            if diff >= 128 {
+                return false;
+            }
+            let bit = 1u128 << diff;
+            if (self.seen_mask & bit) != 0 {
+                return false;
+            }
+            self.seen_mask |= bit;
+            true
+        }
+    }
+}
+
+struct ShardIpcLink {
+    role: ShardRole,
+    socket: UdpSocket,
+    auth_key: [u8; 32],
+    local_only: bool,
+    peer_ipc_addr: Option<SocketAddr>,
+    next_tx_seq: std::sync::atomic::AtomicU64,
+    replay_window: IpcReplayWindow,
+    last_hello_sent: Instant,
+    last_digest_sent: Instant,
+    last_sent_digest: [u8; 16],
+}
+
+impl ShardIpcLink {
+    fn open(role: ShardRole, ipc_addr_str: &str, cli: &Cli) -> Result<Self, String> {
+        let ipc_addr: SocketAddr = ipc_addr_str
+            .parse()
+            .map_err(|e| format!("invalid --shard-ipc address {ipc_addr_str:?}: {e}"))?;
+        let local_only = ipc_addr.ip().is_loopback();
+        if !local_only && cli.shard_token.is_none() {
+            return Err("non-loopback --shard-ipc requires explicit --shard-token".into());
+        }
+        let auth_key = derive_shard_auth_key(cli)?;
+        let (socket, peer_ipc_addr) = match role {
+            ShardRole::Master => {
+                let s = UdpSocket::bind(ipc_addr)
+                    .map_err(|e| format!("failed to bind master shard IPC at {ipc_addr}: {e}"))?;
+                (s, None)
+            }
+            ShardRole::Caves => {
+                let bind_ip: IpAddr = if ipc_addr.is_ipv6() {
+                    IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                } else {
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                };
+                let s = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
+                    .map_err(|e| format!("failed to bind caves ephemeral IPC socket: {e}"))?;
+                (s, Some(ipc_addr))
+            }
+        };
+        socket
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to set shard IPC nonblocking: {e}"))?;
+        Ok(Self {
+            role,
+            socket,
+            auth_key,
+            local_only,
+            peer_ipc_addr,
+            next_tx_seq: std::sync::atomic::AtomicU64::new(1),
+            replay_window: IpcReplayWindow::default(),
+            last_hello_sent: Instant::now() - Duration::from_secs(10),
+            last_digest_sent: Instant::now() - Duration::from_secs(10),
+            last_sent_digest: [0u8; 16],
+        })
+    }
+
+    fn encode_frame(&self, seq: u64, msg: &ShardIpcMessage) -> Result<Vec<u8>, String> {
+        let payload = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+        let mac = ipc_compute_mac(&self.auth_key, seq, &payload);
+        let mut frame = Vec::with_capacity(SHARD_IPC_HEADER_LEN + payload.len());
+        frame.extend_from_slice(&SHARD_IPC_MAGIC);
+        frame.extend_from_slice(&seq.to_le_bytes());
+        frame.extend_from_slice(&mac);
+        frame.extend_from_slice(&payload);
+        Ok(frame)
+    }
+
+    fn send_to(&self, addr: SocketAddr, msg: &ShardIpcMessage) -> Result<(), String> {
+        let seq = self
+            .next_tx_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let frame = self.encode_frame(seq, msg)?;
+        self.socket
+            .send_to(&frame, addr)
+            .map_err(|e| format!("shard IPC send_to({addr}) failed: {e}"))?;
+        Ok(())
+    }
+
+    fn send_peer(&self, msg: &ShardIpcMessage) -> Result<(), String> {
+        let addr = self
+            .peer_ipc_addr
+            .ok_or_else(|| "shard IPC peer_ipc_addr is not pinned yet".to_string())?;
+        self.send_to(addr, msg)
+    }
+
+    fn poll(&mut self) -> Vec<(SocketAddr, ShardIpcMessage)> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 65536];
+        while let Ok((len, src)) = self.socket.recv_from(&mut buf) {
+            if self.local_only && !src.ip().is_loopback() {
+                log::warn!("rejecting non-loopback shard IPC packet from {src}");
+                continue;
+            }
+            if let Some(pinned) = self.peer_ipc_addr {
+                if src != pinned {
+                    log::warn!("rejecting shard IPC packet from unpinned peer {src} (pinned {pinned})");
+                    continue;
+                }
+            }
+            if len < SHARD_IPC_HEADER_LEN || buf[..4] != SHARD_IPC_MAGIC {
+                continue;
+            }
+            let seq = u64::from_le_bytes(buf[4..12].try_into().unwrap());
+            if seq == 0 {
+                log::warn!("rejecting shard IPC packet with zero seq from {src}");
+                continue;
+            }
+            let got_mac: [u8; 32] = buf[12..44].try_into().unwrap();
+            let body = &buf[SHARD_IPC_HEADER_LEN..len];
+            let expected_mac = ipc_compute_mac(&self.auth_key, seq, body);
+            if !ct_eq_32(&got_mac, &expected_mac) {
+                log::warn!("rejecting shard IPC packet with invalid HMAC from {src}");
+                continue;
+            }
+            if !self.replay_window.check_and_accept(seq) {
+                log::warn!("rejecting replayed/stale shard IPC packet seq={seq} from {src}");
+                continue;
+            }
+            let Ok(msg) = serde_json::from_slice::<ShardIpcMessage>(body) else {
+                log::warn!("rejecting malformed shard IPC JSON body from {src}");
+                continue;
+            };
+            if self.peer_ipc_addr.is_none() {
+                if matches!(msg, ShardIpcMessage::Hello { .. }) {
+                    self.peer_ipc_addr = Some(src);
+                } else {
+                    log::warn!("rejecting non-Hello shard IPC message from unpinned peer {src}");
+                    continue;
+                }
+            }
+            out.push((src, msg));
+        }
+        out
+    }
+}
+
+struct OutboundTransfer {
+    peer_id: PeerId,
+    payload: opendst_sim::caves::PlayerMigrationPayload,
+    started_at: Instant,
+    last_prepare_sent: Instant,
+    prepared_ok: bool,
+    prepared_at: Option<Instant>,
+    redirect: Option<ShardRedirect>,
+    last_redirect_sent: Instant,
+}
+
+struct PendingCommitAck {
+    player_id: u64,
+    migration_epoch: u64,
+    world_digest: [u8; 16],
+    started_at: Instant,
+    last_sent: Instant,
+}
+
+struct CommittedInboundTransfer {
+    ack: ShardTransferAck,
+    one_time_ticket: u64,
+    peer_id: PeerId,
+    committed_at: Instant,
+}
+
+struct PendingCoordinatedSave {
+    requests: Vec<PeerId>,
+    requires_peer: bool,
+    peer_req_id: Option<u64>,
+    local_done: Option<(bool, [u8; 16])>,
+    peer_done: Option<bool>,
+    started_at: Instant,
+}
+
+struct LiveShardRuntime {
+    local_serve_port: u16,
+    ipc: Option<ShardIpcLink>,
+    peer_public_addr: Option<SocketAddr>,
+    peer_connected: bool,
+    peer_world_digest: [u8; 16],
+    peer_save_ack_ok: bool,
+    next_transfer_id: u64,
+    next_save_req_id: u64,
+    outbound: HashMap<u64, OutboundTransfer>,
+    staging_inbound: HashMap<u64, opendst_sim::caves::PlayerMigrationPayload>,
+    committed_inbound: HashMap<u64, CommittedInboundTransfer>,
+    pending_commit_acks: HashMap<u64, PendingCommitAck>,
+    pending_wal_reconcile: HashMap<u64, (ShardWalRecord, Instant)>,
+    pending_peer_save_ack: Option<(u64, Vec<u64>)>, // (save_tick, coalesced request_ids)
+    last_completed_peer_save: Option<(u64, bool, u64, [u8; 16])>, // (request_id, saved_ok, server_tick, digest)
+    in_flight_peer_save_req: Option<(u64, Instant)>,
+}
+
+impl LiveShardRuntime {
+    fn new(
+        cli: &Cli,
+        local_serve_port: u16,
+        scenario: SurvivalScenario,
+        pending_reconcile: Vec<ShardWalRecord>,
+    ) -> Result<Self, String> {
+        let role = cli.shard_role.unwrap_or(match scenario {
+            SurvivalScenario::V09CavesUnder => ShardRole::Caves,
+            _ => ShardRole::Master,
+        });
+        let ipc = match cli.shard_ipc.as_deref() {
+            Some(addr) => Some(ShardIpcLink::open(role, addr, cli)?),
+            None => None,
+        };
+        let peer_public_addr = match cli.peer_shard.as_deref() {
+            Some(addr) => {
+                let parsed = addr
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --peer-shard address {addr:?}: {e}"))?;
+                if !parsed.is_ipv4() {
+                    return Err(format!(
+                        "unsupported IPv6 --peer-shard address {addr:?}; ShardRedirect requires an IPv4 address"
+                    ));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        let next_transfer_id = match role {
+            ShardRole::Master => 1,
+            ShardRole::Caves => 1_000_001,
+        };
+        let stale_now = Instant::now() - Duration::from_secs(10);
+        let mut pending_wal_reconcile = HashMap::new();
+        for rec in pending_reconcile {
+            pending_wal_reconcile.insert(rec.transfer_id, (rec, stale_now));
+        }
+        Ok(Self {
+            local_serve_port,
+            ipc,
+            peer_public_addr,
+            peer_connected: false,
+            peer_world_digest: [0u8; 16],
+            peer_save_ack_ok: false,
+            next_transfer_id,
+            next_save_req_id: 1,
+            outbound: HashMap::new(),
+            staging_inbound: HashMap::new(),
+            committed_inbound: HashMap::new(),
+            pending_commit_acks: HashMap::new(),
+            pending_wal_reconcile,
+            pending_peer_save_ack: None,
+            last_completed_peer_save: None,
+            in_flight_peer_save_req: None,
+        })
+    }
+
+    fn allocate_transfer_id(&mut self) -> u64 {
+        let id = self.next_transfer_id;
+        self.next_transfer_id = self.next_transfer_id.saturating_add(1);
+        id
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct MigrationWalFile {
+    entries: Vec<ShardWalRecord>,
+}
+
+fn write_migration_wal_json(save_dir: &Path, world: &Day1World) -> Result<(), String> {
+    let Some(v09) = &world.v09 else {
+        return Ok(());
+    };
+    let bytes = serde_json::to_vec_pretty(&MigrationWalFile {
+        entries: v09.wal_entries.clone(),
+    })
+    .map_err(|e| format!("failed to serialize migration_wal.json: {e}"))?;
+    std::fs::create_dir_all(save_dir)
+        .map_err(|e| format!("failed to create save dir {save_dir:?}: {e}"))?;
+    let wal_path = save_dir.join("migration_wal.json");
+    let tmp_path = save_dir.join(format!("migration_wal.{}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("failed to create {tmp_path:?}: {e}"))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("failed to write {tmp_path:?}: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to fsync {tmp_path:?}: {e}"))?;
+        drop(f);
+        std::fs::rename(&tmp_path, &wal_path)
+            .map_err(|e| format!("failed to rename {tmp_path:?} -> {wal_path:?}: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn read_migration_wal_json(save_dir: &Path) -> Result<Option<Vec<ShardWalRecord>>, String> {
+    let wal_path = save_dir.join("migration_wal.json");
+    if !wal_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&wal_path)
+        .map_err(|e| format!("failed to read {wal_path:?}: {e}"))?;
+    let parsed: MigrationWalFile = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("failed to parse {wal_path:?}: {e}"))?;
+    Ok(Some(parsed.entries))
+}
+
+fn persist_wal_logged(save_dir: Option<&Path>, world: &Day1World, context: &str) {
+    if let Some(dir) = save_dir {
+        if let Err(err) = write_migration_wal_json(dir, world) {
+            log::error!("WAL persistence failed ({context}): {err}");
+        }
+    }
+}
+
+fn log_ipc_err(res: Result<(), String>, context: &str) {
+    if let Err(err) = res {
+        log::warn!("shard IPC send failed ({context}): {err}");
+    }
+}
+
+fn day1_cave_status_snapshot(
+    world: &Day1World,
+    player_slot: u32,
+    shard_rt: &LiveShardRuntime,
+) -> Option<CaveStatusSnapshot> {
+    let f = world.v09_hud_fields(player_slot)?;
+    Some(CaveStatusSnapshot {
+        server_tick: world.tick as u32,
+        shard_id: f.shard_id,
+        shard_kind: f.shard_kind,
+        migration_epoch: f.migration_epoch,
+        migrations_completed: f.migrations_completed,
+        active_portal_id: f.active_portal_id,
+        sinkhole_beam_active: f.sinkhole_beam_active,
+        in_cave_light: f.in_cave_light,
+        lantern_equipped: f.lantern_equipped,
+        lantern_lit: f.lantern_lit,
+        lantern_fuel_s: f.lantern_fuel_s,
+        miner_hat_equipped: f.miner_hat_equipped,
+        miner_hat_lit: f.miner_hat_lit,
+        miner_hat_fuel_s: f.miner_hat_fuel_s,
+        wormlight_remaining_s: f.wormlight_remaining_s,
+        quake_phase: f.quake_phase,
+        quake_count: f.quake_count,
+        quake_drops_spawned: f.quake_drops_spawned,
+        lightbulbs_picked: f.lightbulbs_picked,
+        bats_alive: f.bats_alive,
+        bats_killed: f.bats_killed,
+        sanity_rate_x1000: f.sanity_rate_x1000,
+        item_count_total: f.item_count_total,
+        duplicate_item_uids: f.duplicate_item_uids,
+        max_simultaneous_shards: f.max_simultaneous_shards,
+        rollback_errors: f.rollback_errors,
+        item_conservation_hash: f.item_conservation_hash,
+        peer_world_digest: shard_rt.peer_world_digest,
+        peer_save_ack_ok: shard_rt.peer_save_ack_ok,
+        peer_connected: shard_rt.peer_connected,
+    })
+}
+
 fn day1_entity_candidates(world: &Day1World) -> Vec<EntityNetSnapshot> {
     world
         .iter_net_entities()
@@ -1774,6 +2432,7 @@ fn send_day1_snapshots(
     peer_id: PeerId,
     peer: &mut LivePeer,
     world: &Day1World,
+    shard_rt: &LiveShardRuntime,
 ) -> Result<(), String> {
     if peer.outbound.take_baseline_invalidated() {
         peer.tracker.invalidate_baseline();
@@ -1795,6 +2454,16 @@ fn send_day1_snapshots(
             tick as u16,
             tick,
             &raid.encode(),
+        )
+        .map_err(|error| error.to_string())?;
+        queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
+    }
+    if let Some(cave) = day1_cave_status_snapshot(world, peer.player_slot, shard_rt) {
+        let packet = encode_packet(
+            PacketKind::CaveStatusSnapshot,
+            tick as u16,
+            tick,
+            &cave.encode(),
         )
         .map_err(|error| error.to_string())?;
         queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
@@ -1841,6 +2510,7 @@ fn send_day1_welcome(
     peer_id: PeerId,
     peer: &mut LivePeer,
     world: &Day1World,
+    shard_rt: &LiveShardRuntime,
 ) -> Result<(), String> {
     let (world_w, world_h) = world
         .v07
@@ -1868,7 +2538,7 @@ fn send_day1_welcome(
         DeliveryMode::ReliableOrdered,
         world.tick as u32,
     )?;
-    send_day1_snapshots(server, peer_id, peer, world)
+    send_day1_snapshots(server, peer_id, peer, world, shard_rt)
 }
 
 fn map_day1_command(
@@ -1968,6 +2638,12 @@ fn map_day1_command(
                 target_slot,
             })
         }
+        NetCommandKind::UsePortal { portal_id } => {
+            Some(SurvivalCommand::UsePortal { player_slot, portal_id })
+        }
+        NetCommandKind::CaveLightAction { action, slot } => {
+            Some(SurvivalCommand::CaveLightAction { player_slot, action, slot })
+        }
         NetCommandKind::HarvestResource { .. }
         | NetCommandKind::ChatPing { .. }
         | NetCommandKind::RequestSave => None,
@@ -1986,6 +2662,14 @@ fn run_live_day1_server_inner(
     cli: &Cli,
     ready: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
 ) -> Result<(), String> {
+    run_live_day1_server_with_stop(cli, ready, None)
+}
+
+fn run_live_day1_server_with_stop(
+    cli: &Cli,
+    ready: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
+    stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), String> {
     let address = cli
         .serve
         .as_deref()
@@ -1995,16 +2679,37 @@ fn run_live_day1_server_inner(
         && scenario != "v06_survival"
         && scenario != "v07_world"
         && scenario != "v08_raid_coop"
+        && scenario != "v09_caves_master"
+        && scenario != "v09_caves_under"
     {
         return Err(format!(
-            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, or v08_raid_coop"
+            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, v08_raid_coop, v09_caves_master, or v09_caves_under"
         ));
     }
     if cli.resume_day1 && cli.save_dir.is_none() {
         return Err("--resume-day1 requires --save-dir".into());
     }
-    let world = if cli.resume_day1 {
-        load_day1_world(cli.save_dir.as_deref().expect("checked above"))?
+    let mut pending_reconcile = Vec::new();
+    let mut world = if cli.resume_day1 {
+        let dir = cli.save_dir.as_deref().expect("checked above");
+        let mut loaded = load_day1_world(dir)?;
+        let wal_replayed = match read_migration_wal_json(dir)? {
+            Some(entries) => loaded.v09_merge_wal_entries(&entries),
+            None => 0,
+        };
+        let has_peer_ipc = cli.shard_ipc.is_some();
+        let (recovered, reconcile) = loaded.v09_prepare_boot_wal_recovery(has_peer_ipc);
+        pending_reconcile = reconcile;
+        if recovered > 0 || wal_replayed > 0 {
+            write_migration_wal_json(dir, &loaded)?;
+            opendst_persistence::write_day1_save_atomic(day1_save_path(dir), &loaded)
+                .map_err(|e| format!("failed to persist boot WAL recovery save: {e}"))?;
+        }
+        loaded
+    } else if scenario == "v09_caves_master" {
+        Day1World::new_v09_caves_master(cli.seed)
+    } else if scenario == "v09_caves_under" {
+        Day1World::new_v09_caves_under(cli.seed)
     } else if scenario == "v08_raid_coop" {
         Day1World::new_v08_raid_coop(cli.seed)
     } else if scenario == "v07_world" {
@@ -2014,44 +2719,879 @@ fn run_live_day1_server_inner(
     } else {
         Day1World::new_day1_clearing(cli.seed)
     };
+    if let (Some(sid), Some(v09)) = (cli.shard_id, world.v09.as_mut()) {
+        v09.shard_id = sid;
+    }
     let server = UdpServerTransport::bind(address)
         .map_err(|error| format!("failed to bind UDP server at {address}: {error}"))?;
     let local_addr = server.local_addr().map_err(|error| error.to_string())?;
+    let shard_rt = LiveShardRuntime::new(cli, local_addr.port(), world.scenario, pending_reconcile)?;
     eprintln!("opendst-server listening on {local_addr}");
     if let Some(ready) = ready {
         ready
             .send(local_addr)
             .map_err(|error| format!("failed to publish live UDP address: {error}"))?;
     }
-    run_live_day1_server_transport(cli, server, world)
+    run_live_day1_server_transport(cli, server, world, shard_rt, stop_flag)
 }
 
 fn run_live_day1_server_transport(
     cli: &Cli,
     mut server: UdpServerTransport,
     mut world: Day1World,
+    mut shard_rt: LiveShardRuntime,
+    stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
     let save_writer = BoundedSurvivalSaveWriter::new();
-    let mut pending_save_completions: HashMap<u64, Vec<PeerId>> = HashMap::new();
+    let mut pending_save_completions: HashMap<u64, PendingCoordinatedSave> = HashMap::new();
     let mut peers: HashMap<PeerId, LivePeer> = HashMap::new();
     let mut commands: Vec<(u32, u32, u32, SurvivalCommand)> = Vec::new();
     let mut save_requested_by = Vec::new();
     let mut next_tick = Instant::now();
     loop {
         for completion in save_writer.drain_completions() {
-            let Some(requests) = pending_save_completions.remove(&completion.server_tick) else { continue; };
+            if let Some((save_tick, req_ids)) = shard_rt.pending_peer_save_ack.take() {
+                if completion.server_tick == save_tick {
+                    persist_wal_logged(cli.save_dir.as_deref(), &world, "peer_save_completion");
+                    if let Some(&last_rid) = req_ids.last() {
+                        shard_rt.last_completed_peer_save = Some((
+                            last_rid,
+                            completion.saved_ok,
+                            completion.server_tick,
+                            completion.world_digest,
+                        ));
+                    }
+                    if let Some(ipc) = shard_rt.ipc.as_ref() {
+                        for req_id in req_ids {
+                            log_ipc_err(
+                                ipc.send_peer(&ShardIpcMessage::PeerSaveAck {
+                                    request_id: req_id,
+                                    saved_ok: completion.saved_ok,
+                                    server_tick: completion.server_tick,
+                                    world_digest: completion.world_digest,
+                                }),
+                                "PeerSaveAck",
+                            );
+                        }
+                    }
+                } else {
+                    shard_rt.pending_peer_save_ack = Some((save_tick, req_ids));
+                }
+            }
             if !completion.saved_ok {
                 let reason = completion.error.as_deref().unwrap_or("unknown error");
                 log::error!("Day-1 save request failed at tick {}: {reason}", completion.server_tick);
+            } else {
+                persist_wal_logged(cli.save_dir.as_deref(), &world, "local_save_completion");
             }
-            let ack = SaveAck {
-                server_tick: completion.server_tick as u32,
-                saved_ok: completion.saved_ok,
-                world_digest: completion.world_digest,
+            let ready_to_ack = if let Some(entry) = pending_save_completions.get_mut(&completion.server_tick) {
+                entry.local_done = Some((completion.saved_ok, completion.world_digest));
+                !entry.requires_peer || entry.peer_done.is_some()
+            } else {
+                false
             };
-            send_day1_save_ack(&mut server, &mut peers, &requests, ack);
+            if ready_to_ack {
+                if let Some(entry) = pending_save_completions.remove(&completion.server_tick) {
+                    let (local_ok, digest) = entry.local_done.unwrap_or((false, world.survival_digest()));
+                    let peer_ok = if entry.requires_peer {
+                        entry.peer_done.unwrap_or(false)
+                    } else {
+                        true
+                    };
+                    let ack = SaveAck {
+                        server_tick: completion.server_tick as u32,
+                        saved_ok: local_ok && peer_ok,
+                        world_digest: digest,
+                    };
+                    send_day1_save_ack(&mut server, &mut peers, &entry.requests, ack);
+                }
+            }
         }
-        if cli.max_ticks.is_some_and(|limit| world.tick >= limit) && pending_save_completions.is_empty() {
+
+        // Enforce bounded timeout fallback for coordinated dual-shard saves if peer fails/disconnects.
+        let mut timed_out_saves = Vec::new();
+        for (&save_tick, entry) in &mut pending_save_completions {
+            if entry.requires_peer
+                && entry.peer_done.is_none()
+                && entry.started_at.elapsed() >= SHARD_PEER_SAVE_TIMEOUT
+            {
+                log::warn!(
+                    "coordinated dual-shard save at tick {save_tick} timed out waiting for PeerSaveAck"
+                );
+                entry.peer_done = Some(false);
+                if entry
+                    .peer_req_id
+                    .is_some_and(|rid| shard_rt.in_flight_peer_save_req.is_some_and(|(r, _)| r == rid))
+                {
+                    shard_rt.in_flight_peer_save_req = None;
+                }
+                shard_rt.peer_save_ack_ok = false;
+                if entry.local_done.is_some() {
+                    timed_out_saves.push(save_tick);
+                }
+            }
+        }
+        for save_tick in timed_out_saves {
+            if let Some(entry) = pending_save_completions.remove(&save_tick) {
+                let (_, digest) = entry.local_done.unwrap_or((false, world.survival_digest()));
+                let ack = SaveAck {
+                    server_tick: save_tick as u32,
+                    saved_ok: false,
+                    world_digest: digest,
+                };
+                send_day1_save_ack(&mut server, &mut peers, &entry.requests, ack);
+            }
+        }
+
+        // Poll & drive Stage 5 (`v0.9`) dual-shard IPC even when 0 clients are attached.
+        if shard_rt.ipc.is_some() {
+            let now = Instant::now();
+            let my_digest = world.survival_digest();
+            let my_shard_id = world.v09.as_ref().map_or(0, |v| v.shard_id);
+            let my_shard_kind = world
+                .v09
+                .as_ref()
+                .map_or(0, |v| opendst_sim::caves::shard_kind_code(v.shard_kind));
+            if let Some(ipc) = shard_rt.ipc.as_mut() {
+                if ipc.role == ShardRole::Caves
+                    && (!shard_rt.peer_connected
+                        || ipc.last_hello_sent.elapsed() >= Duration::from_millis(500))
+                {
+                    if ipc.last_hello_sent.elapsed() >= Duration::from_millis(40) {
+                        log_ipc_err(
+                            ipc.send_peer(&ShardIpcMessage::Hello {
+                                shard_id: my_shard_id,
+                                shard_kind: my_shard_kind,
+                                serve_port: shard_rt.local_serve_port,
+                                world_digest: my_digest,
+                            }),
+                            "Hello",
+                        );
+                        ipc.last_hello_sent = now;
+                    }
+                }
+                if shard_rt.peer_connected
+                    && (ipc.last_sent_digest != my_digest
+                        || ipc.last_digest_sent.elapsed() >= Duration::from_millis(250))
+                {
+                    log_ipc_err(
+                        ipc.send_peer(&ShardIpcMessage::DigestSync {
+                            shard_id: my_shard_id,
+                            tick: world.tick,
+                            world_digest: my_digest,
+                        }),
+                        "DigestSync",
+                    );
+                    ipc.last_sent_digest = my_digest;
+                    ipc.last_digest_sent = now;
+                }
+            }
+
+            // Drive boot WAL reconciliation queries once peer IPC is connected.
+            if shard_rt.peer_connected {
+                for (&tid, (rec, last_sent)) in &mut shard_rt.pending_wal_reconcile {
+                    if last_sent.elapsed() >= Duration::from_millis(80) {
+                        if let Some(ipc) = shard_rt.ipc.as_ref() {
+                            log_ipc_err(
+                                ipc.send_peer(&ShardIpcMessage::WalReconcileQuery {
+                                    transfer_id: tid,
+                                    player_id: rec.player_id,
+                                    migration_epoch: rec.migration_epoch,
+                                }),
+                                "WalReconcileQuery",
+                            );
+                        }
+                        *last_sent = now;
+                    }
+                }
+            }
+
+            // Retransmit pending TransferCommitAck until confirmed or bounded TTL expiry.
+            let mut expired_commit_acks = Vec::new();
+            for (&tid, ack) in &mut shard_rt.pending_commit_acks {
+                if ack.started_at.elapsed() >= SHARD_COMMIT_ACK_TTL {
+                    expired_commit_acks.push(tid);
+                } else if ack.last_sent.elapsed() >= Duration::from_millis(120) {
+                    if let Some(ipc) = shard_rt.ipc.as_ref() {
+                        log_ipc_err(
+                            ipc.send_peer(&ShardIpcMessage::TransferCommitAck {
+                                transfer_id: tid,
+                                player_id: ack.player_id,
+                                migration_epoch: ack.migration_epoch,
+                                world_digest: ack.world_digest,
+                            }),
+                            "TransferCommitAck retry",
+                        );
+                    }
+                    ack.last_sent = now;
+                }
+            }
+            for tid in expired_commit_acks {
+                shard_rt.pending_commit_acks.remove(&tid);
+            }
+
+            // Expire old committed_inbound entries past bounded retention TTL.
+            shard_rt
+                .committed_inbound
+                .retain(|_, rec| rec.committed_at.elapsed() < SHARD_COMMITTED_INBOUND_TTL);
+
+            // Retransmit in-flight PeerSaveRequest if needed.
+            if let Some((req_id, last_sent)) = shard_rt.in_flight_peer_save_req {
+                if last_sent.elapsed() >= Duration::from_millis(120) {
+                    if let Some(ipc) = shard_rt.ipc.as_ref() {
+                        log_ipc_err(
+                            ipc.send_peer(&ShardIpcMessage::PeerSaveRequest {
+                                request_id: req_id,
+                            }),
+                            "PeerSaveRequest retry",
+                        );
+                    }
+                    shard_rt.in_flight_peer_save_req = Some((req_id, now));
+                }
+            }
+
+            // Retransmit pending TransferPrepare, timeout-rollback cleanly, and expire stale CommittedOut entries.
+            let mut timed_out_transfers = Vec::new();
+            let mut expired_committed_outbound = Vec::new();
+            for (&tid, ob) in &mut shard_rt.outbound {
+                if !ob.prepared_ok {
+                    if ob.started_at.elapsed() >= Duration::from_secs(3) {
+                        timed_out_transfers.push(tid);
+                    } else if ob.last_prepare_sent.elapsed() >= Duration::from_millis(100) {
+                        if let Some(ipc) = shard_rt.ipc.as_ref() {
+                            log_ipc_err(
+                                ipc.send_peer(&ShardIpcMessage::TransferPrepare {
+                                    transfer_id: tid,
+                                    payload: ob.payload.clone(),
+                                }),
+                                "TransferPrepare retry",
+                            );
+                        }
+                        ob.last_prepare_sent = now;
+                    }
+                } else if ob
+                    .prepared_at
+                    .is_some_and(|t| t.elapsed() >= SHARD_OUTBOUND_COMMITTED_TTL)
+                {
+                    expired_committed_outbound.push(tid);
+                } else if let Some(redir) = ob.redirect {
+                    if ob.last_redirect_sent.elapsed() >= Duration::from_millis(200) {
+                        if let Some(peer) = peers.get_mut(&ob.peer_id) {
+                            if let Ok(pkt) = encode_packet(
+                                PacketKind::ShardRedirect,
+                                tid as u16,
+                                world.tick as u32,
+                                &redir.encode(),
+                            ) {
+                                let _ = queue_live_packet(
+                                    &mut server,
+                                    ob.peer_id,
+                                    peer,
+                                    pkt,
+                                    DeliveryMode::ReliableOrdered,
+                                    world.tick as u32,
+                                );
+                            }
+                        }
+                        ob.last_redirect_sent = now;
+                    }
+                }
+            }
+            for tid in expired_committed_outbound {
+                shard_rt.outbound.remove(&tid);
+            }
+            for tid in timed_out_transfers {
+                if let Some(ob) = shard_rt.outbound.remove(&tid) {
+                    if let Err(err) = world.v09_rollback_pending_out_player(
+                        ob.payload.player_id,
+                        Some(&ob.payload),
+                    ) {
+                        log::error!("timeout rollback failed for transfer {tid}: {err}");
+                    }
+                    world.v09_record_wal(ShardWalRecord {
+                        transfer_id: tid,
+                        player_id: ob.payload.player_id,
+                        migration_epoch: ob.payload.migration_epoch,
+                        source_shard: my_shard_id,
+                        target_shard: opendst_sim::caves::shard_kind_code(ob.payload.target_shard) as u16,
+                        state: ShardWalState::RolledBack,
+                        item_conservation_hash: ob.payload.item_conservation_hash.to_hex(),
+                        tick: world.tick,
+                        payload: None,
+                    });
+                    persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_timeout_rollback");
+                }
+            }
+
+            let incoming = shard_rt
+                .ipc
+                .as_mut()
+                .map(ShardIpcLink::poll)
+                .unwrap_or_default();
+            for (src_addr, msg) in incoming {
+                match msg {
+                    ShardIpcMessage::Hello { world_digest, .. } => {
+                        // Peer addr is already pinned inside ShardIpcLink::poll (never overwrite).
+                        if let Some(ipc) = shard_rt.ipc.as_ref() {
+                            log_ipc_err(
+                                ipc.send_to(
+                                    src_addr,
+                                    &ShardIpcMessage::HelloAck {
+                                        shard_id: my_shard_id,
+                                        shard_kind: my_shard_kind,
+                                        serve_port: shard_rt.local_serve_port,
+                                        world_digest: my_digest,
+                                    },
+                                ),
+                                "HelloAck",
+                            );
+                        }
+                        shard_rt.peer_connected = true;
+                        shard_rt.peer_world_digest = world_digest;
+                    }
+                    ShardIpcMessage::HelloAck { world_digest, .. } => {
+                        shard_rt.peer_connected = true;
+                        shard_rt.peer_world_digest = world_digest;
+                    }
+                    ShardIpcMessage::DigestSync { world_digest, .. } => {
+                        shard_rt.peer_connected = true;
+                        shard_rt.peer_world_digest = world_digest;
+                    }
+                    ShardIpcMessage::TransferPrepare { transfer_id, payload } => {
+                        let local_shard_kind = world.v09.as_ref().map(|v| v.shard_kind);
+                        let accepted = if shard_rt.staging_inbound.contains_key(&transfer_id)
+                            || shard_rt.committed_inbound.contains_key(&transfer_id)
+                        {
+                            Ok(())
+                        } else if local_shard_kind != Some(payload.target_shard) {
+                            Err(format!(
+                                "target_shard mismatch: payload targets {:?} but local is {:?}",
+                                payload.target_shard, local_shard_kind
+                            ))
+                        } else if payload.one_time_ticket == 0 {
+                            Err("one_time_ticket must be non-zero".into())
+                        } else if let Err(e) = payload.verify_item_conservation() {
+                            Err(format!("conservation failed: {e}"))
+                        } else if let Some(player_slot) = v09_player_id_to_slot(payload.player_id) {
+                            let already_active =
+                                world.players.iter().any(|p| p.player_slot == player_slot);
+                            let last_epoch = world
+                                .v09
+                                .as_ref()
+                                .and_then(|v| v.migration_epoch_by_player.get(&payload.player_id).copied())
+                                .unwrap_or(0);
+                            if already_active {
+                                Err("player already active on target shard".into())
+                            } else if payload.migration_epoch <= last_epoch {
+                                Err(format!(
+                                    "stale epoch {} <= {last_epoch}",
+                                    payload.migration_epoch
+                                ))
+                            } else {
+                                world.v09_record_wal(ShardWalRecord {
+                                    transfer_id,
+                                    player_id: payload.player_id,
+                                    migration_epoch: payload.migration_epoch,
+                                    source_shard: opendst_sim::caves::shard_kind_code(
+                                        payload.source_shard,
+                                    ) as u16,
+                                    target_shard: my_shard_id,
+                                    state: ShardWalState::Staging,
+                                    item_conservation_hash: payload
+                                        .item_conservation_hash
+                                        .to_hex(),
+                                    tick: world.tick,
+                                    payload: Some(payload.clone()),
+                                });
+                                persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_prepare_staging");
+                                shard_rt.staging_inbound.insert(transfer_id, payload);
+                                Ok(())
+                            }
+                        } else {
+                            Err(format!("invalid player_id {}", payload.player_id))
+                        };
+                        if let Some(ipc) = shard_rt.ipc.as_ref() {
+                            log_ipc_err(
+                                ipc.send_to(
+                                    src_addr,
+                                    &ShardIpcMessage::TransferPrepared {
+                                        transfer_id,
+                                        accepted: accepted.is_ok(),
+                                        reason: accepted.err(),
+                                    },
+                                ),
+                                "TransferPrepared",
+                            );
+                        }
+                    }
+                    ShardIpcMessage::TransferPrepared {
+                        transfer_id,
+                        accepted,
+                        reason,
+                    } => {
+                        if accepted {
+                            if let Some(ob) = shard_rt.outbound.get_mut(&transfer_id) {
+                                if !ob.prepared_ok {
+                                    let target_shard_id =
+                                        opendst_sim::caves::shard_kind_code(ob.payload.target_shard)
+                                            as u16;
+                                    world.v09_remove_migrated_player(
+                                        ob.payload.player_id,
+                                        target_shard_id,
+                                    );
+                                    if let Some(departed_slot) = v09_player_id_to_slot(ob.payload.player_id) {
+                                        commands.retain(|&(_, pslot, _, _)| pslot != departed_slot);
+                                    }
+                                    world.v09_record_wal(ShardWalRecord {
+                                        transfer_id,
+                                        player_id: ob.payload.player_id,
+                                        migration_epoch: ob.payload.migration_epoch,
+                                        source_shard: my_shard_id,
+                                        target_shard: target_shard_id,
+                                        state: ShardWalState::CommittedOut,
+                                        item_conservation_hash: ob
+                                            .payload
+                                            .item_conservation_hash
+                                            .to_hex(),
+                                        tick: world.tick,
+                                        payload: None,
+                                    });
+                                    persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_committed_out");
+                                    let Some(target_addr) = shard_rt.peer_public_addr else {
+                                        log::error!("missing IPv4 --peer-shard for transfer {transfer_id}");
+                                        continue;
+                                    };
+                                    let IpAddr::V4(v4) = target_addr.ip() else {
+                                        log::error!("non-IPv4 --peer-shard rejected for transfer {transfer_id}");
+                                        continue;
+                                    };
+                                    let target_ip = v4.octets();
+                                    let mut hash_bytes = [0u8; 16];
+                                    hash_bytes[..8]
+                                        .copy_from_slice(&ob.payload.item_conservation_hash.lo.to_le_bytes());
+                                    hash_bytes[8..]
+                                        .copy_from_slice(&ob.payload.item_conservation_hash.hi.to_le_bytes());
+                                    let redir = ShardRedirect {
+                                        target_ip,
+                                        target_port: target_addr.port(),
+                                        target_shard_id,
+                                        target_shard_kind: target_shard_id as u8,
+                                        target_portal_id: ob.payload.target_portal_id,
+                                        player_id: ob.payload.player_id,
+                                        transfer_id,
+                                        migration_epoch: ob.payload.migration_epoch,
+                                        one_time_ticket: ob.payload.one_time_ticket,
+                                        item_conservation_hash: hash_bytes,
+                                    };
+                                    let now_ok = Instant::now();
+                                    ob.prepared_ok = true;
+                                    ob.prepared_at = Some(now_ok);
+                                    ob.redirect = Some(redir);
+                                    ob.last_redirect_sent = now_ok;
+                                    if let Some(peer) = peers.get_mut(&ob.peer_id) {
+                                        if let Ok(pkt) = encode_packet(
+                                            PacketKind::ShardRedirect,
+                                            transfer_id as u16,
+                                            world.tick as u32,
+                                            &redir.encode(),
+                                        ) {
+                                            let _ = queue_live_packet(
+                                                &mut server,
+                                                ob.peer_id,
+                                                peer,
+                                                pkt,
+                                                DeliveryMode::ReliableOrdered,
+                                                world.tick as u32,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(ob) = shard_rt.outbound.remove(&transfer_id) {
+                            log::warn!(
+                                "shard transfer {transfer_id} rejected by target: {:?}",
+                                reason
+                            );
+                            if let Err(err) = world.v09_rollback_pending_out_player(
+                                ob.payload.player_id,
+                                Some(&ob.payload),
+                            ) {
+                                log::error!("rejection rollback failed for transfer {transfer_id}: {err}");
+                            }
+                            world.v09_record_wal(ShardWalRecord {
+                                transfer_id,
+                                player_id: ob.payload.player_id,
+                                migration_epoch: ob.payload.migration_epoch,
+                                source_shard: my_shard_id,
+                                target_shard: opendst_sim::caves::shard_kind_code(
+                                    ob.payload.target_shard,
+                                ) as u16,
+                                state: ShardWalState::RolledBack,
+                                item_conservation_hash: ob
+                                    .payload
+                                    .item_conservation_hash
+                                    .to_hex(),
+                                tick: world.tick,
+                                payload: None,
+                            });
+                            persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_rejected_rollback");
+                        }
+                    }
+                    ShardIpcMessage::TransferCommitAck {
+                        transfer_id,
+                        player_id,
+                        migration_epoch,
+                        world_digest,
+                    } => {
+                        shard_rt.peer_world_digest = world_digest;
+                        if let Some(v09) = world.v09.as_mut() {
+                            v09.migration_epoch_by_player
+                                .entry(player_id)
+                                .and_modify(|e| *e = (*e).max(migration_epoch))
+                                .or_insert(migration_epoch);
+                        }
+                        if let Some(ob) = shard_rt.outbound.remove(&transfer_id) {
+                            peers.remove(&ob.peer_id);
+                            let _ = server.disconnect(ob.peer_id);
+                        }
+                        if let Some(ipc) = shard_rt.ipc.as_ref() {
+                            log_ipc_err(
+                                ipc.send_to(
+                                    src_addr,
+                                    &ShardIpcMessage::TransferCommitConfirmed { transfer_id },
+                                ),
+                                "TransferCommitConfirmed",
+                            );
+                        }
+                    }
+                    ShardIpcMessage::TransferCommitConfirmed { transfer_id } => {
+                        shard_rt.pending_commit_acks.remove(&transfer_id);
+                    }
+                    ShardIpcMessage::TransferRollback { transfer_id, reason } => {
+                        if let Some(staged) = shard_rt.staging_inbound.remove(&transfer_id) {
+                            world.v09_record_wal(ShardWalRecord {
+                                transfer_id,
+                                player_id: staged.player_id,
+                                migration_epoch: staged.migration_epoch,
+                                source_shard: opendst_sim::caves::shard_kind_code(
+                                    staged.source_shard,
+                                ) as u16,
+                                target_shard: my_shard_id,
+                                state: ShardWalState::RolledBack,
+                                item_conservation_hash: staged.item_conservation_hash.to_hex(),
+                                tick: world.tick,
+                                payload: None,
+                            });
+                            persist_wal_logged(cli.save_dir.as_deref(), &world, "staging_rollback");
+                        }
+                        let already_committed_out = world.v09.as_ref().is_some_and(|v| {
+                            v.wal_entries.iter().any(|r| {
+                                r.transfer_id == transfer_id
+                                    && r.state == ShardWalState::CommittedOut
+                            })
+                        });
+                        if let Some(ob) = shard_rt.outbound.get(&transfer_id) {
+                            if ob.prepared_ok || already_committed_out {
+                                log::warn!(
+                                    "ignoring late TransferRollback for transfer_id={transfer_id} after CommittedOut (reason={reason:?})"
+                                );
+                                continue;
+                            }
+                        } else if already_committed_out {
+                            log::warn!(
+                                "ignoring late TransferRollback for already CommittedOut transfer_id={transfer_id} (reason={reason:?})"
+                            );
+                            continue;
+                        }
+                        if let Some(ob) = shard_rt.outbound.remove(&transfer_id) {
+                            if let Err(err) = world.v09_rollback_pending_out_player(
+                                ob.payload.player_id,
+                                Some(&ob.payload),
+                            ) {
+                                log::error!("TransferRollback failed for transfer_id={transfer_id}: {err}");
+                            }
+                            world.v09_record_wal(ShardWalRecord {
+                                transfer_id,
+                                player_id: ob.payload.player_id,
+                                migration_epoch: ob.payload.migration_epoch,
+                                source_shard: my_shard_id,
+                                target_shard: opendst_sim::caves::shard_kind_code(
+                                    ob.payload.target_shard,
+                                ) as u16,
+                                state: ShardWalState::RolledBack,
+                                item_conservation_hash: ob
+                                    .payload
+                                    .item_conservation_hash
+                                    .to_hex(),
+                                tick: world.tick,
+                                payload: None,
+                            });
+                            persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_rollback");
+                        }
+                    }
+                    ShardIpcMessage::WalReconcileQuery {
+                        transfer_id,
+                        player_id,
+                        migration_epoch,
+                    } => {
+                        let wal_committed_in = world.v09.as_ref().is_some_and(|v| {
+                            v.wal_entries.iter().any(|r| {
+                                r.transfer_id == transfer_id
+                                    && r.state == ShardWalState::CommittedIn
+                            })
+                        });
+                        let active_at_epoch = v09_player_id_to_slot(player_id).is_some_and(|slot| {
+                            world.players.iter().any(|p| p.player_slot == slot)
+                                && world
+                                    .v09
+                                    .as_ref()
+                                    .and_then(|v| v.migration_epoch_by_player.get(&player_id).copied())
+                                    .unwrap_or(0)
+                                    >= migration_epoch
+                        });
+                        let committed_in = wal_committed_in
+                            || shard_rt.committed_inbound.contains_key(&transfer_id)
+                            || active_at_epoch;
+                        if !committed_in {
+                            // Purge any uncommitted Staging entry so a late client cannot promote it
+                            // after source rolls back!
+                            if let Some(staged) = shard_rt.staging_inbound.remove(&transfer_id) {
+                                world.v09_record_wal(ShardWalRecord {
+                                    transfer_id,
+                                    player_id: staged.player_id,
+                                    migration_epoch: staged.migration_epoch,
+                                    source_shard: opendst_sim::caves::shard_kind_code(
+                                        staged.source_shard,
+                                    ) as u16,
+                                    target_shard: my_shard_id,
+                                    state: ShardWalState::RolledBack,
+                                    item_conservation_hash: staged
+                                        .item_conservation_hash
+                                        .to_hex(),
+                                    tick: world.tick,
+                                    payload: None,
+                                });
+                                persist_wal_logged(
+                                    cli.save_dir.as_deref(),
+                                    &world,
+                                    "wal_reconcile_purge_staging",
+                                );
+                            }
+                        }
+                        if let Some(ipc) = shard_rt.ipc.as_ref() {
+                            log_ipc_err(
+                                ipc.send_to(
+                                    src_addr,
+                                    &ShardIpcMessage::WalReconcileReply {
+                                        transfer_id,
+                                        committed_in,
+                                    },
+                                ),
+                                "WalReconcileReply",
+                            );
+                        }
+                    }
+                    ShardIpcMessage::WalReconcileReply {
+                        transfer_id,
+                        committed_in,
+                    } => {
+                        if let Some((rec, _)) = shard_rt.pending_wal_reconcile.remove(&transfer_id) {
+                            if committed_in {
+                                if let Some(v09) = world.v09.as_mut() {
+                                    v09.migration_epoch_by_player
+                                        .entry(rec.player_id)
+                                        .and_modify(|e| *e = (*e).max(rec.migration_epoch))
+                                        .or_insert(rec.migration_epoch);
+                                }
+                                world.v09_remove_migrated_player(rec.player_id, rec.target_shard);
+                                if let Some(slot) = v09_player_id_to_slot(rec.player_id) {
+                                    commands.retain(|&(_, pslot, _, _)| pslot != slot);
+                                }
+                                world.v09_record_wal(ShardWalRecord {
+                                    transfer_id: rec.transfer_id,
+                                    player_id: rec.player_id,
+                                    migration_epoch: rec.migration_epoch,
+                                    source_shard: rec.source_shard,
+                                    target_shard: rec.target_shard,
+                                    state: ShardWalState::CommittedOut,
+                                    item_conservation_hash: rec.item_conservation_hash,
+                                    tick: world.tick,
+                                    payload: None,
+                                });
+                            } else {
+                                if let Err(err) = world.v09_rollback_pending_out_player(
+                                    rec.player_id,
+                                    rec.payload.as_ref(),
+                                ) {
+                                    log::error!(
+                                        "WAL reconcile rollback failed for transfer_id={transfer_id}: {err}"
+                                    );
+                                }
+                                world.v09_record_wal(ShardWalRecord {
+                                    transfer_id: rec.transfer_id,
+                                    player_id: rec.player_id,
+                                    migration_epoch: rec.migration_epoch,
+                                    source_shard: rec.source_shard,
+                                    target_shard: rec.target_shard,
+                                    state: ShardWalState::RolledBack,
+                                    item_conservation_hash: rec.item_conservation_hash,
+                                    tick: world.tick,
+                                    payload: None,
+                                });
+                            }
+                            if let Some(dir) = cli.save_dir.as_deref() {
+                                persist_wal_logged(Some(dir), &world, "wal_reconcile_reply");
+                                if let Err(err) = opendst_persistence::write_day1_save_atomic(
+                                    day1_save_path(dir),
+                                    &world,
+                                ) {
+                                    log::error!(
+                                        "WAL reconcile atomic save failed for transfer_id={transfer_id}: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ShardIpcMessage::PeerSaveRequest { request_id } => {
+                        if let Some((done_id, saved_ok, server_tick, digest)) =
+                            shard_rt.last_completed_peer_save
+                        {
+                            if done_id == request_id {
+                                if let Some(ipc) = shard_rt.ipc.as_ref() {
+                                    log_ipc_err(
+                                        ipc.send_to(
+                                            src_addr,
+                                            &ShardIpcMessage::PeerSaveAck {
+                                                request_id,
+                                                saved_ok,
+                                                server_tick,
+                                                world_digest: digest,
+                                            },
+                                        ),
+                                        "PeerSaveAck cached duplicate",
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(save_dir) = cli.save_dir.as_deref() {
+                            if let Some((_, ref mut req_ids)) = shard_rt.pending_peer_save_ack {
+                                if !req_ids.contains(&request_id) {
+                                    req_ids.push(request_id);
+                                }
+                            } else {
+                                persist_wal_logged(Some(save_dir), &world, "peer_save_request");
+                                match save_writer.enqueue(day1_save_path(save_dir), &world) {
+                                    Ok(()) => {
+                                        shard_rt.pending_peer_save_ack =
+                                            Some((world.tick, vec![request_id]));
+                                    }
+                                    Err(err) => {
+                                        log::error!("peer save enqueue failed: {err}");
+                                        if let Some(ipc) = shard_rt.ipc.as_ref() {
+                                            log_ipc_err(
+                                                ipc.send_to(
+                                                    src_addr,
+                                                    &ShardIpcMessage::PeerSaveAck {
+                                                        request_id,
+                                                        saved_ok: false,
+                                                        server_tick: world.tick,
+                                                        world_digest: my_digest,
+                                                    },
+                                                ),
+                                                "PeerSaveAck enqueue err",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(ipc) = shard_rt.ipc.as_ref() {
+                            log_ipc_err(
+                                ipc.send_to(
+                                    src_addr,
+                                    &ShardIpcMessage::PeerSaveAck {
+                                        request_id,
+                                        saved_ok: false,
+                                        server_tick: world.tick,
+                                        world_digest: my_digest,
+                                    },
+                                ),
+                                "PeerSaveAck no save_dir",
+                            );
+                        }
+                    }
+                    ShardIpcMessage::PeerSaveAck {
+                        request_id,
+                        saved_ok,
+                        world_digest,
+                        ..
+                    } => {
+                        if shard_rt
+                            .in_flight_peer_save_req
+                            .is_some_and(|(rid, _)| rid == request_id)
+                        {
+                            shard_rt.in_flight_peer_save_req = None;
+                        }
+                        shard_rt.peer_save_ack_ok = saved_ok;
+                        shard_rt.peer_world_digest = world_digest;
+                        for (&pid, peer) in &mut peers {
+                            if let Some(cave) =
+                                day1_cave_status_snapshot(&world, peer.player_slot, &shard_rt)
+                            {
+                                if let Ok(pkt) = encode_packet(
+                                    PacketKind::CaveStatusSnapshot,
+                                    world.tick as u16,
+                                    world.tick as u32,
+                                    &cave.encode(),
+                                ) {
+                                    let _ = queue_live_packet(
+                                        &mut server,
+                                        pid,
+                                        peer,
+                                        pkt,
+                                        DeliveryMode::ReliableOrdered,
+                                        world.tick as u32,
+                                    );
+                                }
+                            }
+                        }
+                        let mut ready_ticks = Vec::new();
+                        for (&save_tick, entry) in &mut pending_save_completions {
+                            if entry.peer_req_id == Some(request_id) {
+                                entry.peer_done = Some(saved_ok);
+                                if entry.local_done.is_some() {
+                                    ready_ticks.push(save_tick);
+                                }
+                            }
+                        }
+                        for save_tick in ready_ticks {
+                            if let Some(entry) = pending_save_completions.remove(&save_tick) {
+                                let (local_ok, digest) =
+                                    entry.local_done.unwrap_or((false, world.survival_digest()));
+                                let ack = SaveAck {
+                                    server_tick: save_tick as u32,
+                                    saved_ok: local_ok && saved_ok,
+                                    world_digest: digest,
+                                };
+                                send_day1_save_ack(&mut server, &mut peers, &entry.requests, ack);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+            && pending_save_completions.is_empty()
+            && shard_rt.pending_peer_save_ack.is_none()
+        {
+            return Ok(());
+        }
+        if cli.max_ticks.is_some_and(|limit| world.tick >= limit)
+            && pending_save_completions.is_empty()
+            && shard_rt.pending_peer_save_ack.is_none()
+        {
             log::info!("Day-1 live server stopped at tick {}", world.tick);
             return Ok(());
         }
@@ -2077,6 +3617,257 @@ fn run_live_day1_server_transport(
                         }
                     };
                     let (header, body) = decoded;
+                    if header.kind == PacketKind::ClientShardJoin {
+                        let Ok(join) = ClientShardJoin::decode(body) else {
+                            let _ = server.disconnect(peer_id);
+                            continue;
+                        };
+                        let my_shard_id = world.v09.as_ref().map_or(0, |v| v.shard_id);
+                        let my_shard_kind = world
+                            .v09
+                            .as_ref()
+                            .map_or(0, |v| opendst_sim::caves::shard_kind_code(v.shard_kind));
+                        // Idempotent re-ack if client retries ClientShardJoin after promotion,
+                        // including across a brand-new ephemeral UDP port (`peer_id`), validated by
+                        // (transfer_id, player_id, migration_epoch, one_time_ticket).
+                        if let Some(prev) = shard_rt.committed_inbound.get_mut(&join.transfer_id) {
+                            let creds_ok = prev.ack.player_id == join.player_id
+                                && prev.ack.migration_epoch == join.migration_epoch
+                                && prev.one_time_ticket == join.one_time_ticket;
+                            if !creds_ok {
+                                let rej = ShardTransferAck {
+                                    accepted: false,
+                                    shard_id: my_shard_id,
+                                    shard_kind: my_shard_kind,
+                                    player_slot: 0,
+                                    player_id: join.player_id,
+                                    transfer_id: join.transfer_id,
+                                    migration_epoch: join.migration_epoch,
+                                    item_conservation_hash: [0u8; 16],
+                                    world_digest: world.survival_digest(),
+                                };
+                                if let Ok(pkt) = encode_packet(
+                                    PacketKind::ShardTransferAck,
+                                    header.seq,
+                                    world.tick as u32,
+                                    &rej.encode(),
+                                ) {
+                                    let _ = server.send(peer_id, DeliveryMode::ReliableOrdered, &pkt);
+                                }
+                                let _ = server.disconnect(peer_id);
+                                continue;
+                            }
+                            let prev_ack = prev.ack;
+                            if let Some(peer) = peers.get_mut(&peer_id) {
+                                peer.last_seen = Instant::now();
+                                if let Ok(pkt) = encode_packet(
+                                    PacketKind::ShardTransferAck,
+                                    header.seq,
+                                    world.tick as u32,
+                                    &prev_ack.encode(),
+                                ) {
+                                    let _ = queue_live_packet(
+                                        &mut server,
+                                        peer_id,
+                                        peer,
+                                        pkt,
+                                        DeliveryMode::ReliableOrdered,
+                                        world.tick as u32,
+                                    );
+                                }
+                            } else {
+                                let old_peer_id = prev.peer_id;
+                                prev.peer_id = peer_id;
+                                if old_peer_id != peer_id {
+                                    peers.remove(&old_peer_id);
+                                    let _ = server.disconnect(old_peer_id);
+                                }
+                                let mut peer = new_live_peer(prev_ack.player_slot);
+                                let was_empty = peers.is_empty();
+                                server.mark_peer_authenticated(peer_id);
+                                if let Ok(pkt) = encode_packet(
+                                    PacketKind::ShardTransferAck,
+                                    header.seq,
+                                    world.tick as u32,
+                                    &prev_ack.encode(),
+                                ) {
+                                    let _ = queue_live_packet(
+                                        &mut server,
+                                        peer_id,
+                                        &mut peer,
+                                        pkt,
+                                        DeliveryMode::ReliableOrdered,
+                                        world.tick as u32,
+                                    );
+                                }
+                                let _ = send_day1_welcome(
+                                    &mut server,
+                                    peer_id,
+                                    &mut peer,
+                                    &world,
+                                    &shard_rt,
+                                );
+                                peers.insert(peer_id, peer);
+                                if was_empty {
+                                    next_tick = Instant::now() + LIVE_TICK_INTERVAL;
+                                }
+                            }
+                            continue;
+                        }
+                        let valid_staged = shard_rt.staging_inbound.get(&join.transfer_id).is_some_and(
+                            |p| {
+                                p.player_id == join.player_id
+                                    && p.migration_epoch == join.migration_epoch
+                                    && p.one_time_ticket == join.one_time_ticket
+                            },
+                        );
+                        if !valid_staged {
+                            let rej = ShardTransferAck {
+                                accepted: false,
+                                shard_id: my_shard_id,
+                                shard_kind: my_shard_kind,
+                                player_slot: 0,
+                                player_id: join.player_id,
+                                transfer_id: join.transfer_id,
+                                migration_epoch: join.migration_epoch,
+                                item_conservation_hash: [0u8; 16],
+                                world_digest: world.survival_digest(),
+                            };
+                            if let Ok(pkt) = encode_packet(
+                                PacketKind::ShardTransferAck,
+                                header.seq,
+                                world.tick as u32,
+                                &rej.encode(),
+                            ) {
+                                let _ = server.send(peer_id, DeliveryMode::ReliableOrdered, &pkt);
+                            }
+                            let _ = server.disconnect(peer_id);
+                            continue;
+                        }
+                        let payload = shard_rt
+                            .staging_inbound
+                            .remove(&join.transfer_id)
+                            .expect("validated above");
+                        match world.v09_import_player_migration_payload(
+                            &payload,
+                            payload.target_portal_id,
+                        ) {
+                            Ok(slot) => {
+                                commands.retain(|&(_, pslot, _, _)| pslot != slot);
+                                if let Some(v09) = world.v09.as_mut() {
+                                    v09.pending_portal_requests.retain(|&(s, _)| s != slot);
+                                }
+                                world.v09_record_wal(ShardWalRecord {
+                                    transfer_id: join.transfer_id,
+                                    player_id: payload.player_id,
+                                    migration_epoch: payload.migration_epoch,
+                                    source_shard: opendst_sim::caves::shard_kind_code(
+                                        payload.source_shard,
+                                    ) as u16,
+                                    target_shard: my_shard_id,
+                                    state: ShardWalState::CommittedIn,
+                                    item_conservation_hash: payload
+                                        .item_conservation_hash
+                                        .to_hex(),
+                                    tick: world.tick,
+                                    payload: None,
+                                });
+                                persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_committed_in");
+                                if let Some(dir) = cli.save_dir.as_deref() {
+                                    if let Err(err) = opendst_persistence::write_day1_save_atomic(
+                                        day1_save_path(dir),
+                                        &world,
+                                    ) {
+                                        log::error!("durable CommittedIn atomic save failed: {err}");
+                                    }
+                                }
+                                let mut hash_bytes = [0u8; 16];
+                                hash_bytes[..8].copy_from_slice(
+                                    &payload.item_conservation_hash.lo.to_le_bytes(),
+                                );
+                                hash_bytes[8..].copy_from_slice(
+                                    &payload.item_conservation_hash.hi.to_le_bytes(),
+                                );
+                                let digest = world.survival_digest();
+                                let ack = ShardTransferAck {
+                                    accepted: true,
+                                    shard_id: my_shard_id,
+                                    shard_kind: my_shard_kind,
+                                    player_slot: slot,
+                                    player_id: payload.player_id,
+                                    transfer_id: join.transfer_id,
+                                    migration_epoch: payload.migration_epoch,
+                                    item_conservation_hash: hash_bytes,
+                                    world_digest: digest,
+                                };
+                                let now_in = Instant::now();
+                                shard_rt.committed_inbound.insert(
+                                    join.transfer_id,
+                                    CommittedInboundTransfer {
+                                        ack,
+                                        one_time_ticket: payload.one_time_ticket,
+                                        peer_id,
+                                        committed_at: now_in,
+                                    },
+                                );
+                                let mut peer = new_live_peer(slot);
+                                let was_empty = peers.is_empty();
+                                server.mark_peer_authenticated(peer_id);
+                                if let Ok(pkt) = encode_packet(
+                                    PacketKind::ShardTransferAck,
+                                    header.seq,
+                                    world.tick as u32,
+                                    &ack.encode(),
+                                ) {
+                                    let _ = queue_live_packet(
+                                        &mut server,
+                                        peer_id,
+                                        &mut peer,
+                                        pkt,
+                                        DeliveryMode::ReliableOrdered,
+                                        world.tick as u32,
+                                    );
+                                }
+                                let _ = send_day1_welcome(
+                                    &mut server,
+                                    peer_id,
+                                    &mut peer,
+                                    &world,
+                                    &shard_rt,
+                                );
+                                peers.insert(peer_id, peer);
+                                if was_empty {
+                                    next_tick = Instant::now() + LIVE_TICK_INTERVAL;
+                                }
+                                if let Some(ipc) = shard_rt.ipc.as_ref() {
+                                    log_ipc_err(
+                                        ipc.send_peer(&ShardIpcMessage::TransferCommitAck {
+                                            transfer_id: join.transfer_id,
+                                            player_id: payload.player_id,
+                                            migration_epoch: payload.migration_epoch,
+                                            world_digest: digest,
+                                        }),
+                                        "TransferCommitAck",
+                                    );
+                                    shard_rt.pending_commit_acks.insert(
+                                        join.transfer_id,
+                                        PendingCommitAck {
+                                            player_id: payload.player_id,
+                                            migration_epoch: payload.migration_epoch,
+                                            world_digest: digest,
+                                            started_at: now_in,
+                                            last_sent: now_in,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!("ClientShardJoin import failed: {err}");
+                                let _ = server.disconnect(peer_id);
+                            }
+                        }
+                        continue;
+                    }
                     if header.kind == PacketKind::ClientReconnect && !peers.contains_key(&peer_id) {
                         let Ok(request) = ClientReconnect::decode(body) else {
                             let _ = server.disconnect(peer_id);
@@ -2128,7 +3919,7 @@ fn run_live_day1_server_transport(
                             let _ = server.disconnect(peer_id);
                             continue;
                         }
-                        if let Err(err) = send_day1_snapshots(&mut server, peer_id, &mut peer, &world) {
+                        if let Err(err) = send_day1_snapshots(&mut server, peer_id, &mut peer, &world, &shard_rt) {
                             eprintln!("opendst-server: reconnect snapshot send failed for {peer_id:?}: {err}");
                             peers.remove(&peer_id);
                             let _ = server.disconnect(peer_id);
@@ -2157,12 +3948,17 @@ fn run_live_day1_server_transport(
                                 let _ = server.disconnect(peer_id);
                                 continue;
                             }
-                            if !world.players.iter().any(|player| player.player_slot == slot) {
+                            if world.v09.is_some() {
+                                if !world.players.iter().any(|player| player.player_slot == slot) {
+                                    let _ = server.disconnect(peer_id);
+                                    continue;
+                                }
+                            } else if !world.players.iter().any(|player| player.player_slot == slot) {
                                 world.ensure_player(slot);
                             }
                             let mut peer = new_live_peer(slot);
                             let was_empty = peers.is_empty();
-                            if let Err(err) = send_day1_welcome(&mut server, peer_id, &mut peer, &world) {
+                            if let Err(err) = send_day1_welcome(&mut server, peer_id, &mut peer, &world, &shard_rt) {
                                 eprintln!("opendst-server: welcome send failed for {peer_id:?}: {err}");
                                 peers.remove(&peer_id);
                                 let _ = server.disconnect(peer_id);
@@ -2176,7 +3972,7 @@ fn run_live_day1_server_transport(
                         } else {
                             let welcome_res = if let Some(peer) = peers.get_mut(&peer_id) {
                                 peer.last_seen = Instant::now();
-                                send_day1_welcome(&mut server, peer_id, peer, &world)
+                                send_day1_welcome(&mut server, peer_id, peer, &world, &shard_rt)
                             } else {
                                 Ok(())
                             };
@@ -2225,6 +4021,10 @@ fn run_live_day1_server_transport(
                                 let Ok(validated) = peer.validator.validate(command, authoritative_tick) else {
                                     continue;
                                 };
+                                if world.v09_is_player_pending_out(peer.player_slot) {
+                                    // Atomically ignore all incoming commands while locked PendingOut.
+                                    continue;
+                                }
                                 if matches!(validated.kind, NetCommandKind::RequestSave) {
                                     if !save_requested_by.contains(&peer_id) {
                                         save_requested_by.push(peer_id);
@@ -2280,7 +4080,7 @@ fn run_live_day1_server_transport(
                                             peer_send_err = Some(format!("reconnect ack send failed: {err}"));
                                         } else if accepted {
                                             peer.tracker.invalidate_baseline();
-                                            if let Err(err) = send_day1_snapshots(&mut server, peer_id, peer, &world) {
+                                            if let Err(err) = send_day1_snapshots(&mut server, peer_id, peer, &world, &shard_rt) {
                                                 peer_send_err = Some(format!("reconnect snapshot send failed: {err}"));
                                             }
                                         }
@@ -2299,15 +4099,19 @@ fn run_live_day1_server_transport(
                             | PacketKind::AoiEntityDelta
                             | PacketKind::PlayerHudSnapshot
                             | PacketKind::SaveAck
-                            | PacketKind::RaidStatusSnapshot => {}
+                            | PacketKind::RaidStatusSnapshot
+                            | PacketKind::ShardRedirect
+                            | PacketKind::ClientShardJoin
+                            | PacketKind::ShardTransferAck
+                            | PacketKind::CaveStatusSnapshot => {}
                         }
                     }
                     if let Some(err) = peer_send_err {
                         eprintln!("opendst-server: isolating failing peer {peer_id:?}: {err}");
                         peers.remove(&peer_id);
                         save_requested_by.retain(|requested| *requested != peer_id);
-                        for requests in pending_save_completions.values_mut() {
-                            requests.retain(|requested| *requested != peer_id);
+                        for entry in pending_save_completions.values_mut() {
+                            entry.requests.retain(|requested| *requested != peer_id);
                         }
                         let _ = server.disconnect(peer_id);
                         continue;
@@ -2323,9 +4127,13 @@ fn run_live_day1_server_transport(
         disconnect.sort_unstable();
         disconnect.dedup();
         for peer_id in disconnect {
-            peers.remove(&peer_id);
+            if let Some(removed) = peers.remove(&peer_id) {
+                commands.retain(|&(_, pslot, _, _)| pslot != removed.player_slot);
+            }
             save_requested_by.retain(|requested| *requested != peer_id);
-            for requests in pending_save_completions.values_mut() { requests.retain(|requested| *requested != peer_id); }
+            for entry in pending_save_completions.values_mut() {
+                entry.requests.retain(|requested| *requested != peer_id);
+            }
             next_tick = Instant::now() + LIVE_TICK_INTERVAL;
             let _ = server.disconnect(peer_id);
         }
@@ -2348,11 +4156,124 @@ fn run_live_day1_server_transport(
             let tick_commands: Vec<SurvivalCommand> =
                 commands.drain(..).map(|(_, _, _, cmd)| cmd).collect();
             world.step_tick(1.0 / 30.0, cli.time_scale, &tick_commands);
+
+            // Process Stage 5 (`v0.9`) portal migration triggers via two-phase WAL IPC.
+            for (pslot, portal_id) in world.v09_take_pending_portal_requests() {
+                if !shard_rt.peer_connected || shard_rt.ipc.is_none() || shard_rt.peer_public_addr.is_none() {
+                    continue;
+                }
+                let Some((target_shard_id, target_portal_id, target_kind)) =
+                    world.v09_portal_target(portal_id)
+                else {
+                    continue;
+                };
+                let Some((&peer_id, _)) = peers.iter().find(|(_, p)| p.player_slot == pslot) else {
+                    continue;
+                };
+                let player_id = u64::from(pslot) + 1;
+                if shard_rt
+                    .outbound
+                    .values()
+                    .any(|o| o.payload.player_id == player_id)
+                {
+                    continue;
+                }
+                let transfer_id = shard_rt.allocate_transfer_id();
+                let mut th = DigestHasher::new();
+                th.write_u64(world.seed);
+                th.write_u64(transfer_id);
+                th.write_u64(world.tick);
+                th.write_u64(player_id);
+                let ticket = th.finish().lo.max(1);
+                if let Ok(payload) = world.v09_export_player_migration_payload(
+                    pslot,
+                    transfer_id,
+                    target_kind,
+                    target_portal_id,
+                    ticket,
+                ) {
+                    commands.retain(|&(_, s, _, _)| s != pslot);
+                    let my_shard_id = world.v09.as_ref().map_or(0, |v| v.shard_id);
+                    world.v09_record_wal(ShardWalRecord {
+                        transfer_id,
+                        player_id: payload.player_id,
+                        migration_epoch: payload.migration_epoch,
+                        source_shard: my_shard_id,
+                        target_shard: target_shard_id,
+                        state: ShardWalState::PendingOut,
+                        item_conservation_hash: payload.item_conservation_hash.to_hex(),
+                        tick: world.tick,
+                        payload: Some(payload.clone()),
+                    });
+                    persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_pending_out");
+                    if let Some(ipc) = shard_rt.ipc.as_ref() {
+                        log_ipc_err(
+                            ipc.send_peer(&ShardIpcMessage::TransferPrepare {
+                                transfer_id,
+                                payload: payload.clone(),
+                            }),
+                            "TransferPrepare",
+                        );
+                    }
+                    let now_inst = Instant::now();
+                    shard_rt.outbound.insert(
+                        transfer_id,
+                        OutboundTransfer {
+                            peer_id,
+                            payload,
+                            started_at: now_inst,
+                            last_prepare_sent: now_inst,
+                            prepared_ok: false,
+                            prepared_at: None,
+                            redirect: None,
+                            last_redirect_sent: now_inst,
+                        },
+                    );
+                }
+            }
+
             let save_error = if requests.is_empty() {
                 None
             } else if let Some(save_dir) = cli.save_dir.as_deref() {
+                persist_wal_logged(Some(save_dir), &world, "request_save");
+                let dual_shard_mode = world.v09.is_some() && shard_rt.ipc.is_some();
+                let mut peer_req_id = None;
+                let mut peer_done = None;
+                if dual_shard_mode {
+                    if shard_rt.peer_connected {
+                        let req_id = shard_rt.next_save_req_id;
+                        shard_rt.next_save_req_id = shard_rt.next_save_req_id.saturating_add(1);
+                        shard_rt.peer_save_ack_ok = false;
+                        shard_rt.in_flight_peer_save_req = Some((req_id, Instant::now()));
+                        peer_req_id = Some(req_id);
+                        if let Some(ipc) = shard_rt.ipc.as_ref() {
+                            log_ipc_err(
+                                ipc.send_peer(&ShardIpcMessage::PeerSaveRequest {
+                                    request_id: req_id,
+                                }),
+                                "PeerSaveRequest",
+                            );
+                        }
+                    } else {
+                        shard_rt.peer_save_ack_ok = false;
+                        peer_done = Some(false);
+                    }
+                }
                 match save_writer.enqueue(day1_save_path(save_dir), &world) {
-                    Ok(()) => { pending_save_completions.insert(world.tick, requests.clone()); None }
+                    Ok(()) => {
+                        pending_save_completions.insert(
+                            world.tick,
+                            PendingCoordinatedSave {
+                                requests: requests.clone(),
+                                requires_peer: dual_shard_mode,
+                                peer_req_id,
+                                local_done: None,
+                                peer_done,
+                                started_at: Instant::now(),
+                            },
+                        );
+                        None
+                    }
                     Err(error) => Some(error.to_string()),
                 }
             } else {
@@ -2360,7 +4281,7 @@ fn run_live_day1_server_transport(
             };
             let mut failed_peers = Vec::new();
             for (&peer_id, peer) in &mut peers {
-                if let Err(error) = send_day1_snapshots(&mut server, peer_id, peer, &world) {
+                if let Err(error) = send_day1_snapshots(&mut server, peer_id, peer, &world, &shard_rt) {
                     log::warn!("dropping peer {peer_id:?} after snapshot send error: {error}");
                     failed_peers.push(peer_id);
                 }
@@ -2566,6 +4487,11 @@ mod live_tests {
             allow_scenario_commands: false,
             save_dir: Some(save_dir),
             resume_day1: false,
+            shard_role: None,
+            shard_id: None,
+            shard_ipc: None,
+            peer_shard: None,
+            shard_token: None,
             time_scale: 1.0,
             max_ticks: Some(1),
             check_boot: false,
@@ -3295,11 +5221,13 @@ mod live_tests {
         }
         server_thread.join().expect("join v08 server#1").expect("v08 server#1 clean exit");
 
-        // Verify Schema v6 on disk!
+        // Verify Schema >= v6 (current ODSV v7) on disk!
         let save_path = save_dir.join("day1_save.odsv");
-        let raw = fs::read(&save_path).expect("read v08 ODSV v6 file");
+        let raw = fs::read(&save_path).expect("read v08 ODSV file");
         assert_eq!(&raw[..4], b"ODSV");
-        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 6);
+        let odsv_ver = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        assert!(odsv_ver >= 6, "expected ODSV schema >= 6, got {odsv_ver}");
+        assert_eq!(odsv_ver, opendst_persistence::SURVIVAL_PERSISTENCE_SCHEMA_VERSION);
 
         // Cold restart server #2 with --resume-day1 on a fresh port!
         let mut cli2 = test_cli(save_dir.clone());
@@ -3430,5 +5358,1214 @@ mod live_tests {
             v08.last_cas_by_player.get(&1).is_some_and(|c| !c.accepted && c.client_op_id == 2222),
             "peer slot 1 with forged client_tick=0 must NOT preempt peer slot 0"
         );
+    }
+
+    fn alloc_free_udp_addr() -> SocketAddr {
+        let s = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp");
+        s.local_addr().expect("local addr")
+    }
+
+    #[test]
+    fn live_v09_dual_shard_udp_ipc_migration_save_cold_restart_and_crash_rollback() {
+        use opendst_sim::ItemKind;
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "opendst-v09-dual-shard-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let master_dir = base_dir.join("master");
+        let caves_dir = base_dir.join("caves");
+        fs::create_dir_all(&master_dir).unwrap();
+        fs::create_dir_all(&caves_dir).unwrap();
+
+        let m1_addr = alloc_free_udp_addr();
+        let c1_addr = alloc_free_udp_addr();
+        let ipc1_addr = alloc_free_udp_addr();
+
+        let shared_token_1 = "test-v09-phase1-secret-token-a1b2c3d4".to_string();
+        let mut cli_m1 = test_cli(master_dir.clone());
+        cli_m1.serve = Some(m1_addr.to_string());
+        cli_m1.scenario = Some("v09_caves_master".into());
+        cli_m1.shard_role = Some(ShardRole::Master);
+        cli_m1.shard_id = Some(0);
+        cli_m1.shard_ipc = Some(ipc1_addr.to_string());
+        cli_m1.peer_shard = Some(c1_addr.to_string());
+        cli_m1.shard_token = Some(shared_token_1.clone());
+        cli_m1.time_scale = 8.0;
+        cli_m1.max_ticks = None;
+
+        let mut cli_c1 = test_cli(caves_dir.clone());
+        cli_c1.serve = Some(c1_addr.to_string());
+        cli_c1.scenario = Some("v09_caves_under".into());
+        cli_c1.shard_role = Some(ShardRole::Caves);
+        cli_c1.shard_id = Some(1);
+        cli_c1.shard_ipc = Some(ipc1_addr.to_string());
+        cli_c1.peer_shard = Some(m1_addr.to_string());
+        cli_c1.shard_token = Some(shared_token_1);
+        cli_c1.time_scale = 8.0;
+        cli_c1.max_ticks = None;
+
+        let stop1 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop1_m = std::sync::Arc::clone(&stop1);
+        let stop1_c = std::sync::Arc::clone(&stop1);
+        let (m1_tx, m1_rx) = mpsc::channel();
+        let (c1_tx, c1_rx) = mpsc::channel();
+        let m1_thread = thread::spawn(move || run_live_day1_server_with_stop(&cli_m1, Some(m1_tx), Some(stop1_m)));
+        let c1_thread = thread::spawn(move || run_live_day1_server_with_stop(&cli_c1, Some(c1_tx), Some(stop1_c)));
+        let m1_bound = m1_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let c1_bound = c1_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let send_cmd = |client: &mut UdpClientTransport, seq: &mut u32, tick: u32, kind: NetCommandKind| {
+            let cmd = ClientCommandPacket {
+                client_seq: *seq,
+                client_tick: tick,
+                kind,
+            };
+            let pkt = encode_packet(PacketKind::ClientCommand, *seq as u16, tick, &cmd.encode()).unwrap();
+            *seq += 1;
+            client.send(DeliveryMode::ReliableOrdered, &pkt).unwrap();
+        };
+
+        // 1. Connect to Master #1, wait for peer IPC connected, walk to cave_entrance (6,0), UsePortal(1).
+        let mut client = UdpClientTransport::connect(m1_bound).unwrap();
+        let hello = encode_packet(PacketKind::ClientHello, 1, 0, &ClientHello { name: "v09-p0".into() }.encode()).unwrap();
+        client.send(DeliveryMode::ReliableOrdered, &hello).unwrap();
+        let mut seq = 1u32;
+        let mut peer_ready = false;
+        let mut redirect_to_caves: Option<ShardRedirect> = None;
+        let mut last_hud: Option<PlayerHudSnapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && redirect_to_caves.is_none() {
+            for ev in client.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        match hdr.kind {
+                            PacketKind::PlayerHudSnapshot => {
+                                if let Ok(h) = PlayerHudSnapshot::decode(body) {
+                                    last_hud = Some(h);
+                                }
+                            }
+                            PacketKind::CaveStatusSnapshot => {
+                                if let Ok(c) = CaveStatusSnapshot::decode(body) {
+                                    assert_eq!(c.duplicate_item_uids, 0);
+                                    assert_eq!(c.max_simultaneous_shards, 1);
+                                    if c.peer_connected {
+                                        peer_ready = true;
+                                    }
+                                }
+                            }
+                            PacketKind::ShardRedirect => {
+                                redirect_to_caves = Some(ShardRedirect::decode(body).unwrap());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if peer_ready {
+                if let Some(h) = &last_hud {
+                    let (px, _) = QuantizedEntityNetState::to_world_pos(h.player_x_q16, h.player_z_q16);
+                    if px < 4.5 {
+                        send_cmd(&mut client, &mut seq, h.server_tick, NetCommandKind::MoveIntent { x: 1.0, z: 0.0 });
+                    } else {
+                        send_cmd(&mut client, &mut seq, h.server_tick, NetCommandKind::UsePortal { portal_id: 1 });
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        let redir_c = redirect_to_caves.expect("must receive ShardRedirect to Caves");
+        assert_eq!(redir_c.target_port, c1_bound.port());
+        assert_eq!(redir_c.target_shard_id, 1);
+        assert_eq!(redir_c.migration_epoch, 1);
+        let _ = client.disconnect();
+
+        // 2. Connect to Caves #1 with ClientShardJoin, verify ShardTransferAck & zero-Charlie cave arrival,
+        //    then return via cave_exit (portal_id=101) back to Master #1!
+        let mut caves_cli = UdpClientTransport::connect(c1_bound).unwrap();
+        let join_c = ClientShardJoin {
+            player_id: redir_c.player_id,
+            transfer_id: redir_c.transfer_id,
+            migration_epoch: redir_c.migration_epoch,
+            one_time_ticket: redir_c.one_time_ticket,
+        };
+        let join_pkt = encode_packet(PacketKind::ClientShardJoin, 1, 0, &join_c.encode()).unwrap();
+        caves_cli.send(DeliveryMode::ReliableOrdered, &join_pkt).unwrap();
+
+        let mut cseq = 1u32;
+        let mut ack_c: Option<ShardTransferAck> = None;
+        let mut redirect_to_master: Option<ShardRedirect> = None;
+        let mut caves_hud: Option<PlayerHudSnapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && redirect_to_master.is_none() {
+            for ev in caves_cli.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        match hdr.kind {
+                            PacketKind::ShardTransferAck => {
+                                ack_c = Some(ShardTransferAck::decode(body).unwrap());
+                            }
+                            PacketKind::PlayerHudSnapshot => {
+                                if let Ok(h) = PlayerHudSnapshot::decode(body) {
+                                    assert_eq!(h.charlie_hits, 0, "charlie_hits must stay 0 in caves");
+                                    caves_hud = Some(h);
+                                }
+                            }
+                            PacketKind::CaveStatusSnapshot => {
+                                if let Ok(c) = CaveStatusSnapshot::decode(body) {
+                                    assert_eq!(c.shard_id, 1);
+                                    assert_eq!(c.duplicate_item_uids, 0);
+                                    assert_eq!(c.max_simultaneous_shards, 1);
+                                }
+                            }
+                            PacketKind::ShardRedirect => {
+                                redirect_to_master = Some(ShardRedirect::decode(body).unwrap());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if ack_c.is_some() {
+                if let Some(h) = &caves_hud {
+                    if h.server_tick >= 4 {
+                        send_cmd(&mut caves_cli, &mut cseq, h.server_tick, NetCommandKind::UsePortal { portal_id: 101 });
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        let ack_c = ack_c.expect("must receive Caves ShardTransferAck");
+        assert!(ack_c.accepted && ack_c.shard_id == 1 && ack_c.migration_epoch == 1);
+        assert_eq!(ack_c.item_conservation_hash, redir_c.item_conservation_hash);
+        let redir_m = redirect_to_master.expect("must receive ShardRedirect back to Master");
+        assert_eq!(redir_m.target_port, m1_bound.port());
+        assert_eq!(redir_m.target_shard_id, 0);
+        assert_eq!(redir_m.migration_epoch, 2);
+        let _ = caves_cli.disconnect();
+
+        // 3. Rejoin Master #1 with ClientShardJoin, issue coordinated RequestSave, wait for BOTH SaveAck and peer_save_ack_ok!
+        let mut master_cli = UdpClientTransport::connect(m1_bound).unwrap();
+        let join_m = ClientShardJoin {
+            player_id: redir_m.player_id,
+            transfer_id: redir_m.transfer_id,
+            migration_epoch: redir_m.migration_epoch,
+            one_time_ticket: redir_m.one_time_ticket,
+        };
+        let join_m_pkt = encode_packet(PacketKind::ClientShardJoin, 1, 0, &join_m.encode()).unwrap();
+        master_cli.send(DeliveryMode::ReliableOrdered, &join_m_pkt).unwrap();
+
+        let mut mseq = 1u32;
+        let mut ack_m: Option<ShardTransferAck> = None;
+        let mut save_sent = false;
+        let mut master_save_ack: Option<SaveAck> = None;
+        let mut peer_save_ok = false;
+        let mut saved_caves_digest = [0u8; 16];
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !(master_save_ack.is_some() && peer_save_ok) {
+            for ev in master_cli.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        match hdr.kind {
+                            PacketKind::ShardTransferAck => {
+                                ack_m = Some(ShardTransferAck::decode(body).unwrap());
+                            }
+                            PacketKind::SaveAck => {
+                                master_save_ack = Some(SaveAck::decode(body).unwrap());
+                            }
+                            PacketKind::CaveStatusSnapshot => {
+                                if let Ok(c) = CaveStatusSnapshot::decode(body) {
+                                    assert_eq!(c.duplicate_item_uids, 0);
+                                    assert_eq!(c.max_simultaneous_shards, 1);
+                                    if c.peer_save_ack_ok {
+                                        peer_save_ok = true;
+                                        saved_caves_digest = c.peer_world_digest;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if ack_m.is_some() && !save_sent {
+                send_cmd(&mut master_cli, &mut mseq, 50, NetCommandKind::RequestSave);
+                save_sent = true;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        let ack_m = ack_m.expect("must receive Master return ShardTransferAck");
+        assert!(ack_m.accepted && ack_m.shard_id == 0 && ack_m.migration_epoch == 2);
+        let master_save_ack = master_save_ack.expect("must receive Master SaveAck");
+        assert!(master_save_ack.saved_ok);
+        assert!(peer_save_ok, "must receive coordinated Caves peer_save_ack_ok");
+        assert_ne!(saved_caves_digest, [0u8; 16]);
+        let _ = master_cli.disconnect();
+        stop1.store(true, std::sync::atomic::Ordering::Relaxed);
+        m1_thread.join().unwrap().unwrap();
+        c1_thread.join().unwrap().unwrap();
+
+        // Verify persisted Schema v7 ODSV files and clean WAL files on disk right away.
+        for dir in [&master_dir, &caves_dir] {
+            let odsv = fs::read(day1_save_path(dir)).expect("odsv file exists");
+            assert_eq!(&odsv[..4], b"ODSV");
+            assert_eq!(u32::from_le_bytes(odsv[4..8].try_into().unwrap()), 7);
+            let wal_txt = fs::read_to_string(dir.join("migration_wal.json")).expect("wal json exists");
+            assert!(!wal_txt.contains("PendingOut"), "no stuck PendingOut in {dir:?}");
+            assert!(!wal_txt.contains("Staging"), "no stuck Staging in {dir:?}");
+        }
+
+        // Verify saved digests directly from disk match live SaveAck and peer_world_digest.
+        let disk_master = load_day1_world(&master_dir).unwrap();
+        let disk_caves = load_day1_world(&caves_dir).unwrap();
+        assert_eq!(disk_master.survival_digest(), master_save_ack.world_digest);
+        assert_eq!(disk_caves.survival_digest(), saved_caves_digest);
+        assert_eq!(disk_master.players.len(), 1);
+        assert!(disk_caves.players.is_empty());
+        assert_eq!(disk_master.players[0].slots[0].item, ItemKind::Twigs);
+
+        // 4. Cold-restart BOTH Master #2 and Caves #2 on fresh ports with --resume-day1 and prove bit-exact parity!
+        let m2_addr = alloc_free_udp_addr();
+        let c2_addr = alloc_free_udp_addr();
+        let ipc2_addr = alloc_free_udp_addr();
+        let shared_token_2 = "test-v09-phase2-secret-token-e5f60718".to_string();
+        let mut cli_m2 = test_cli(master_dir.clone());
+        cli_m2.serve = Some(m2_addr.to_string());
+        cli_m2.scenario = Some("v09_caves_master".into());
+        cli_m2.resume_day1 = true;
+        cli_m2.shard_role = Some(ShardRole::Master);
+        cli_m2.shard_id = Some(0);
+        cli_m2.shard_ipc = Some(ipc2_addr.to_string());
+        cli_m2.peer_shard = Some(c2_addr.to_string());
+        cli_m2.shard_token = Some(shared_token_2.clone());
+        cli_m2.max_ticks = None;
+
+        let mut cli_c2 = test_cli(caves_dir.clone());
+        cli_c2.serve = Some(c2_addr.to_string());
+        cli_c2.scenario = Some("v09_caves_under".into());
+        cli_c2.resume_day1 = true;
+        cli_c2.shard_role = Some(ShardRole::Caves);
+        cli_c2.shard_id = Some(1);
+        cli_c2.shard_ipc = Some(ipc2_addr.to_string());
+        cli_c2.peer_shard = Some(m2_addr.to_string());
+        cli_c2.shard_token = Some(shared_token_2);
+        cli_c2.max_ticks = None;
+
+        let stop2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2_m = std::sync::Arc::clone(&stop2);
+        let stop2_c = std::sync::Arc::clone(&stop2);
+        let (m2_tx, m2_rx) = mpsc::channel();
+        let (c2_tx, c2_rx) = mpsc::channel();
+        let m2_thread = thread::spawn(move || run_live_day1_server_with_stop(&cli_m2, Some(m2_tx), Some(stop2_m)));
+        let c2_thread = thread::spawn(move || run_live_day1_server_with_stop(&cli_c2, Some(c2_tx), Some(stop2_c)));
+        let m2_bound = m2_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _c2_bound = c2_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Allow Caves #2 -> Master #2 Hello handshake to sync peer_world_digest.
+        thread::sleep(Duration::from_millis(120));
+
+        let mut reconn = UdpClientTransport::connect(m2_bound).unwrap();
+        let hello2 = encode_packet(PacketKind::ClientHello, 1, 0, &ClientHello { name: "v09-reconn".into() }.encode()).unwrap();
+        reconn.send(DeliveryMode::ReliableOrdered, &hello2).unwrap();
+        let mut r_hud: Option<PlayerHudSnapshot> = None;
+        let mut r_cave: Option<CaveStatusSnapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !(r_hud.is_some() && r_cave.as_ref().is_some_and(|c| c.peer_connected)) {
+            for ev in reconn.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        match hdr.kind {
+                            PacketKind::PlayerHudSnapshot => r_hud = PlayerHudSnapshot::decode(body).ok(),
+                            PacketKind::CaveStatusSnapshot => r_cave = CaveStatusSnapshot::decode(body).ok(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rhud = r_hud.expect("Master #2 must send PlayerHudSnapshot");
+        let rcave = r_cave.expect("Master #2 must send CaveStatusSnapshot");
+        assert_eq!(rhud.world_digest, master_save_ack.world_digest, "bit-exact Master cold-restart parity");
+        assert_eq!(rcave.peer_world_digest, saved_caves_digest, "bit-exact Caves cold-restart parity");
+        assert_eq!(rcave.migration_epoch, 2);
+        assert_eq!(rcave.duplicate_item_uids, 0);
+        assert_eq!(rcave.max_simultaneous_shards, 1);
+        let _ = reconn.disconnect();
+
+        // 5. Crash-rollback recovery verification: simulate crash mid-transfer (PendingOut on Master, Staging on Caves).
+        let mut crash_m = Day1World::new_v09_caves_master(1337);
+        let mut crash_c = Day1World::new_v09_caves_under(1337);
+        let pre_count = crash_m.v09_player_item_count_total(0);
+        let payload = crash_m
+            .v09_export_player_migration_payload(0, 99, ShardKind::Caves, 101, 0x9999)
+            .unwrap();
+        crash_m.v09_remove_migrated_player(payload.player_id, 1);
+        crash_m.v09_record_wal(ShardWalRecord {
+            transfer_id: 99,
+            player_id: payload.player_id,
+            migration_epoch: payload.migration_epoch,
+            source_shard: 0,
+            target_shard: 1,
+            state: ShardWalState::PendingOut,
+            item_conservation_hash: payload.item_conservation_hash.to_hex(),
+            tick: 10,
+            payload: Some(payload.clone()),
+        });
+        crash_c.v09_record_wal(ShardWalRecord {
+            transfer_id: 99,
+            player_id: payload.player_id,
+            migration_epoch: payload.migration_epoch,
+            source_shard: 0,
+            target_shard: 1,
+            state: ShardWalState::Staging,
+            item_conservation_hash: payload.item_conservation_hash.to_hex(),
+            tick: 10,
+            payload: Some(payload),
+        });
+        assert_eq!(crash_m.v09_recover_incomplete_wal(), 1);
+        assert_eq!(crash_c.v09_recover_incomplete_wal(), 1);
+        assert_eq!(crash_m.players.len(), 1, "PendingOut must roll back player onto Master");
+        assert!(crash_c.players.is_empty(), "Uncommitted Staging must be purged on Caves");
+        assert_eq!(crash_m.v09_player_item_count_total(0), pre_count, "Zero item loss on crash rollback");
+        assert_eq!(crash_m.v09_duplicate_item_uid_count(), 0);
+
+        stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+        m2_thread.join().unwrap().unwrap();
+        c2_thread.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(base_dir);
+    }
+
+    #[test]
+    fn v09_ipc_crypto_vectors_and_security_hardening() {
+        // RFC 4231 Test Case 1: Key = 0x0b * 20, Data = "Hi There"
+        let mac1 = hmac_sha256(&[0x0bu8; 20], b"Hi There");
+        let expected1: [u8; 32] = [
+            0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53,
+            0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1, 0x2b,
+            0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7,
+            0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+        ];
+        assert_eq!(mac1, expected1, "RFC 4231 Test Case 1 mismatch");
+
+        // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+        let mac2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        let expected2: [u8; 32] = [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e,
+            0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+            0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83,
+            0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+        ];
+        assert_eq!(mac2, expected2, "RFC 4231 Test Case 2 mismatch");
+
+        // Ephemeral default tokens (when --shard-token is omitted) must be unpredictable OS entropy.
+        let tmp = std::env::temp_dir().join(format!("opendst-v09-ipc-sec-{}", std::process::id()));
+        let mut cli_no_tok = test_cli(tmp.clone());
+        cli_no_tok.shard_token = None;
+        let k1 = derive_shard_auth_key(&cli_no_tok).unwrap();
+        let k2 = derive_shard_auth_key(&cli_no_tok).unwrap();
+        assert_ne!(k1, k2, "ephemeral default IPC auth keys must be random per launch");
+
+        // Setup live Master + legitimate Caves IPC sockets with explicit shared token.
+        let secret = "super-secret-v09-ipc-token-9f8e7d6c";
+        let ipc_addr = alloc_free_udp_addr();
+        let mut cli_tok = test_cli(tmp.clone());
+        cli_tok.shard_token = Some(secret.to_string());
+        let mut master = ShardIpcLink::open(ShardRole::Master, &ipc_addr.to_string(), &cli_tok).unwrap();
+        let caves = ShardIpcLink::open(ShardRole::Caves, &ipc_addr.to_string(), &cli_tok).unwrap();
+
+        // send_peer before pin must return explicit Err (Finding 10).
+        assert!(master
+            .send_peer(&ShardIpcMessage::PeerSaveRequest { request_id: 1 })
+            .is_err());
+
+        // Wire frame MUST NEVER contain raw plaintext token bytes!
+        let hello_msg = ShardIpcMessage::Hello {
+            shard_id: 1,
+            shard_kind: 1,
+            serve_port: 22222,
+            world_digest: [0x11; 16],
+        };
+        let frame_seq1 = caves.encode_frame(1, &hello_msg).unwrap();
+        assert!(
+            !frame_seq1
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "raw --shard-token must never appear in plaintext on wire"
+        );
+
+        // 1. Forged MAC packet is strictly rejected & does NOT pin peer_ipc_addr.
+        let mut forged = frame_seq1.clone();
+        forged[20] ^= 0xFF;
+        caves.socket.send_to(&forged, ipc_addr).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert!(master.poll().is_empty(), "forged HMAC packet must be rejected");
+        assert!(master.peer_ipc_addr.is_none());
+
+        // 2. Non-Hello authenticated message from unpinned peer is strictly rejected.
+        let pre_hello_frame = caves
+            .encode_frame(1, &ShardIpcMessage::PeerSaveRequest { request_id: 99 })
+            .unwrap();
+        caves.socket.send_to(&pre_hello_frame, ipc_addr).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert!(master.poll().is_empty(), "non-Hello from unpinned peer must be rejected");
+        assert!(master.peer_ipc_addr.is_none());
+
+        // 3. Valid Hello pins peer_ipc_addr on Master (use seq 2 since seq 1 already advanced replay window? No, seq 1 was valid HMAC so replay accepted seq 1 before rejecting non-Hello; use seq 2).
+        let frame_seq2 = caves.encode_frame(2, &hello_msg).unwrap();
+        caves.socket.send_to(&frame_seq2, ipc_addr).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        let got = master.poll();
+        assert_eq!(got.len(), 1);
+        let pinned = master.peer_ipc_addr.expect("Master must pin Caves addr on valid Hello");
+        assert_eq!(pinned, caves.socket.local_addr().unwrap());
+
+        // 4. Replaying exact seq=2 packet is strictly rejected!
+        caves.socket.send_to(&frame_seq2, ipc_addr).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert!(master.poll().is_empty(), "replayed seq=2 packet must be rejected");
+
+        // 5. Unauthorized second socket hijack attempt (EVEN WITH VALID SHARED KEY AND FRESH SEQ) is strictly rejected!
+        let attacker = ShardIpcLink::open(ShardRole::Caves, &ipc_addr.to_string(), &cli_tok).unwrap();
+        let hijack_frame = attacker.encode_frame(10, &hello_msg).unwrap();
+        attacker.socket.send_to(&hijack_frame, ipc_addr).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert!(master.poll().is_empty(), "unauthorized src_addr hijack must be rejected");
+        assert_eq!(master.peer_ipc_addr, Some(pinned), "pinned peer_ipc_addr must never be overwritten");
+
+        // 6. Advance to seq 200 on legitimate peer, then verify stale seq 50 (>128 behind) is rejected!
+        let frame_seq200 = caves
+            .encode_frame(200, &ShardIpcMessage::PeerSaveRequest { request_id: 2 })
+            .unwrap();
+        caves.socket.send_to(&frame_seq200, ipc_addr).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert_eq!(master.poll().len(), 1);
+
+        let frame_stale = caves
+            .encode_frame(50, &ShardIpcMessage::PeerSaveRequest { request_id: 3 })
+            .unwrap();
+        caves.socket.send_to(&frame_stale, ipc_addr).unwrap();
+        thread::sleep(Duration::from_millis(15));
+        assert!(master.poll().is_empty(), "stale seq (>128 behind) must be rejected");
+
+        // 7. WAL write error propagation (Finding 10): writing into a path whose parent is an existing file returns Err.
+        let file_as_dir = std::env::temp_dir().join(format!("opendst-v09-wal-err-{}.txt", std::process::id()));
+        fs::write(&file_as_dir, b"blocker").unwrap();
+        let w = Day1World::new_v09_caves_master(1337);
+        assert!(write_migration_wal_json(&file_as_dir, &w).is_err());
+        let _ = fs::remove_file(&file_as_dir);
+    }
+
+    #[test]
+    fn v09_dual_shard_crash_recovery_wal_reconciliation() {
+        // Test BOTH crash windows on live dual-shard --resume-day1 reboot:
+        // Case A: Target CommittedIn durably before Master learned -> Master reconciles to CommittedOut (ZERO split-brain!).
+        // Case B: Target crashed while Staging (never CommittedIn) -> Master reconciles to clean in-place Rollback (ZERO item loss, ZERO rollback_errors!).
+        let base_a = std::env::temp_dir().join(format!(
+            "opendst-v09-reconcile-a-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let master_dir_a = base_a.join("master");
+        let caves_dir_a = base_a.join("caves");
+        fs::create_dir_all(&master_dir_a).unwrap();
+        fs::create_dir_all(&caves_dir_a).unwrap();
+
+        let mut master_a = Day1World::new_v09_caves_master(1337);
+        let mut caves_a = Day1World::new_v09_caves_under(1337);
+        let payload_a = master_a
+            .v09_export_player_migration_payload(0, 501, ShardKind::Caves, 101, 0xAAAA_1111)
+            .unwrap();
+        // Master crashes while still holding player + PendingOut WAL (never learned Caves committed!).
+        master_a.v09_record_wal(ShardWalRecord {
+            transfer_id: 501,
+            player_id: payload_a.player_id,
+            migration_epoch: payload_a.migration_epoch,
+            source_shard: 0,
+            target_shard: 1,
+            state: ShardWalState::PendingOut,
+            item_conservation_hash: payload_a.item_conservation_hash.to_hex(),
+            tick: 12,
+            payload: Some(payload_a.clone()),
+        });
+        // Caves committed player in and persisted CommittedIn WAL + save before crash.
+        caves_a.v09_import_player_migration_payload(&payload_a, 101).unwrap();
+        caves_a.v09_record_wal(ShardWalRecord {
+            transfer_id: 501,
+            player_id: payload_a.player_id,
+            migration_epoch: payload_a.migration_epoch,
+            source_shard: 0,
+            target_shard: 1,
+            state: ShardWalState::CommittedIn,
+            item_conservation_hash: payload_a.item_conservation_hash.to_hex(),
+            tick: 12,
+            payload: None,
+        });
+        opendst_persistence::write_day1_save_atomic(day1_save_path(&master_dir_a), &master_a).unwrap();
+        write_migration_wal_json(&master_dir_a, &master_a).unwrap();
+        opendst_persistence::write_day1_save_atomic(day1_save_path(&caves_dir_a), &caves_a).unwrap();
+        write_migration_wal_json(&caves_dir_a, &caves_a).unwrap();
+
+        let m_addr = alloc_free_udp_addr();
+        let c_addr = alloc_free_udp_addr();
+        let ipc_addr = alloc_free_udp_addr();
+        let tok_a = "reconcile-case-a-secret-token".to_string();
+
+        let mut cli_m = test_cli(master_dir_a.clone());
+        cli_m.serve = Some(m_addr.to_string());
+        cli_m.scenario = Some("v09_caves_master".into());
+        cli_m.resume_day1 = true;
+        cli_m.shard_role = Some(ShardRole::Master);
+        cli_m.shard_id = Some(0);
+        cli_m.shard_ipc = Some(ipc_addr.to_string());
+        cli_m.peer_shard = Some(c_addr.to_string());
+        cli_m.shard_token = Some(tok_a.clone());
+        cli_m.max_ticks = None;
+
+        let mut cli_c = test_cli(caves_dir_a.clone());
+        cli_c.serve = Some(c_addr.to_string());
+        cli_c.scenario = Some("v09_caves_under".into());
+        cli_c.resume_day1 = true;
+        cli_c.shard_role = Some(ShardRole::Caves);
+        cli_c.shard_id = Some(1);
+        cli_c.shard_ipc = Some(ipc_addr.to_string());
+        cli_c.peer_shard = Some(m_addr.to_string());
+        cli_c.shard_token = Some(tok_a);
+        cli_c.max_ticks = None;
+
+        let stop_a = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mtx, mrx) = mpsc::channel();
+        let (ctx, crx) = mpsc::channel();
+        let sm = std::sync::Arc::clone(&stop_a);
+        let sc = std::sync::Arc::clone(&stop_a);
+        let mt = thread::spawn(move || run_live_day1_server_with_stop(&cli_m, Some(mtx), Some(sm)));
+        let ct = thread::spawn(move || run_live_day1_server_with_stop(&cli_c, Some(ctx), Some(sc)));
+        let _ = mrx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _ = crx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        // Wait until Master's WAL on disk transitions from PendingOut -> CommittedOut.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok(Some(entries)) = read_migration_wal_json(&master_dir_a) {
+                if entries
+                    .iter()
+                    .any(|r| r.transfer_id == 501 && r.state == ShardWalState::CommittedOut)
+                {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        stop_a.store(true, std::sync::atomic::Ordering::Relaxed);
+        mt.join().unwrap().unwrap();
+        ct.join().unwrap().unwrap();
+
+        let rec_master_a = load_day1_world(&master_dir_a).unwrap();
+        let rec_caves_a = load_day1_world(&caves_dir_a).unwrap();
+        assert!(
+            rec_master_a.players.is_empty(),
+            "Case A: Master must finalize CommittedOut and remove player (zero split-brain!)"
+        );
+        assert_eq!(rec_caves_a.players.len(), 1, "Case A: Caves must remain sole home");
+        assert!(rec_master_a.v09.as_ref().unwrap().pending_out_players.is_empty());
+        let wal_a = read_migration_wal_json(&master_dir_a).unwrap().unwrap();
+        assert!(wal_a
+            .iter()
+            .any(|r| r.transfer_id == 501 && r.state == ShardWalState::CommittedOut));
+        let _ = fs::remove_dir_all(&base_a);
+
+        // Case B: Target crashed before CommittedIn (only Staging) -> Master cleanly rolls back in place!
+        let base_b = std::env::temp_dir().join(format!(
+            "opendst-v09-reconcile-b-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let master_dir_b = base_b.join("master");
+        let caves_dir_b = base_b.join("caves");
+        fs::create_dir_all(&master_dir_b).unwrap();
+        fs::create_dir_all(&caves_dir_b).unwrap();
+
+        let mut master_b = Day1World::new_v09_caves_master(1337);
+        master_b.players[0].x = 4.25;
+        master_b.players[0].z = -1.75;
+        let pre_items_b = master_b.v09_player_item_count_total(0);
+        let mut caves_b = Day1World::new_v09_caves_under(1337);
+        let payload_b = master_b
+            .v09_export_player_migration_payload(0, 602, ShardKind::Caves, 101, 0xBBBB_2222)
+            .unwrap();
+        master_b.v09_record_wal(ShardWalRecord {
+            transfer_id: 602,
+            player_id: payload_b.player_id,
+            migration_epoch: payload_b.migration_epoch,
+            source_shard: 0,
+            target_shard: 1,
+            state: ShardWalState::PendingOut,
+            item_conservation_hash: payload_b.item_conservation_hash.to_hex(),
+            tick: 15,
+            payload: Some(payload_b.clone()),
+        });
+        caves_b.v09_record_wal(ShardWalRecord {
+            transfer_id: 602,
+            player_id: payload_b.player_id,
+            migration_epoch: payload_b.migration_epoch,
+            source_shard: 0,
+            target_shard: 1,
+            state: ShardWalState::Staging,
+            item_conservation_hash: payload_b.item_conservation_hash.to_hex(),
+            tick: 15,
+            payload: Some(payload_b),
+        });
+        opendst_persistence::write_day1_save_atomic(day1_save_path(&master_dir_b), &master_b).unwrap();
+        write_migration_wal_json(&master_dir_b, &master_b).unwrap();
+        opendst_persistence::write_day1_save_atomic(day1_save_path(&caves_dir_b), &caves_b).unwrap();
+        write_migration_wal_json(&caves_dir_b, &caves_b).unwrap();
+
+        let mb_addr = alloc_free_udp_addr();
+        let cb_addr = alloc_free_udp_addr();
+        let ipcb_addr = alloc_free_udp_addr();
+        let tok_b = "reconcile-case-b-secret-token".to_string();
+
+        let mut cli_mb = test_cli(master_dir_b.clone());
+        cli_mb.serve = Some(mb_addr.to_string());
+        cli_mb.scenario = Some("v09_caves_master".into());
+        cli_mb.resume_day1 = true;
+        cli_mb.shard_role = Some(ShardRole::Master);
+        cli_mb.shard_id = Some(0);
+        cli_mb.shard_ipc = Some(ipcb_addr.to_string());
+        cli_mb.peer_shard = Some(cb_addr.to_string());
+        cli_mb.shard_token = Some(tok_b.clone());
+        cli_mb.max_ticks = None;
+
+        let mut cli_cb = test_cli(caves_dir_b.clone());
+        cli_cb.serve = Some(cb_addr.to_string());
+        cli_cb.scenario = Some("v09_caves_under".into());
+        cli_cb.resume_day1 = true;
+        cli_cb.shard_role = Some(ShardRole::Caves);
+        cli_cb.shard_id = Some(1);
+        cli_cb.shard_ipc = Some(ipcb_addr.to_string());
+        cli_cb.peer_shard = Some(mb_addr.to_string());
+        cli_cb.shard_token = Some(tok_b);
+        cli_cb.max_ticks = None;
+
+        let stop_b = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mtx, mrx) = mpsc::channel();
+        let (ctx, crx) = mpsc::channel();
+        let sm = std::sync::Arc::clone(&stop_b);
+        let sc = std::sync::Arc::clone(&stop_b);
+        let mt = thread::spawn(move || run_live_day1_server_with_stop(&cli_mb, Some(mtx), Some(sm)));
+        let ct = thread::spawn(move || run_live_day1_server_with_stop(&cli_cb, Some(ctx), Some(sc)));
+        let _ = mrx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _ = crx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok(Some(entries)) = read_migration_wal_json(&master_dir_b) {
+                if entries
+                    .iter()
+                    .any(|r| r.transfer_id == 602 && r.state == ShardWalState::RolledBack)
+                {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        stop_b.store(true, std::sync::atomic::Ordering::Relaxed);
+        mt.join().unwrap().unwrap();
+        ct.join().unwrap().unwrap();
+
+        let rec_master_b = load_day1_world(&master_dir_b).unwrap();
+        let rec_caves_b = load_day1_world(&caves_dir_b).unwrap();
+        assert_eq!(rec_master_b.players.len(), 1, "Case B: Master must roll back player cleanly");
+        assert!(rec_caves_b.players.is_empty(), "Case B: Caves must have purged Staging");
+        assert!(rec_master_b.v09.as_ref().unwrap().pending_out_players.is_empty());
+        assert_eq!(rec_master_b.players[0].x, 4.25, "exact pre-migration x preserved");
+        assert_eq!(rec_master_b.players[0].z, -1.75, "exact pre-migration z preserved");
+        assert_eq!(rec_master_b.v09_player_item_count_total(0), pre_items_b);
+        assert_eq!(rec_master_b.v09.as_ref().unwrap().rollback_errors, 0);
+        let wal_cb = read_migration_wal_json(&caves_dir_b).unwrap().unwrap();
+        assert!(wal_cb
+            .iter()
+            .all(|r| r.state != ShardWalState::Staging && r.state != ShardWalState::PendingOut));
+        let _ = fs::remove_dir_all(&base_b);
+    }
+
+    #[test]
+    fn v09_late_transfer_rollback_after_committed_out_and_coordinated_save_ack_guards() {
+        // Test Findings 4 & 6 with a live Master server + controlled authenticated peer IPC socket:
+        // 1. Coordinated SaveAck waits for PeerSaveAck, returns saved_ok=false when peer reports failure!
+        // 2. Late TransferRollback after CommittedOut (prepared_ok=true) is strictly ignored (zero split-brain)!
+        let base = std::env::temp_dir().join(format!(
+            "opendst-v09-guards-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let m_addr = alloc_free_udp_addr();
+        let fake_caves_pub = alloc_free_udp_addr();
+        let ipc_addr = alloc_free_udp_addr();
+        let tok = "guards-test-secret-token-7788".to_string();
+
+        let mut cli_m = test_cli(base.clone());
+        cli_m.serve = Some(m_addr.to_string());
+        cli_m.scenario = Some("v09_caves_master".into());
+        cli_m.shard_role = Some(ShardRole::Master);
+        cli_m.shard_id = Some(0);
+        cli_m.shard_ipc = Some(ipc_addr.to_string());
+        cli_m.peer_shard = Some(fake_caves_pub.to_string());
+        cli_m.shard_token = Some(tok.clone());
+        cli_m.time_scale = 8.0;
+        cli_m.max_ticks = None;
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_m = std::sync::Arc::clone(&stop);
+        let (mtx, mrx) = mpsc::channel();
+        let mt = thread::spawn(move || run_live_day1_server_with_stop(&cli_m, Some(mtx), Some(stop_m)));
+        let m_bound = mrx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let mut cli_peer = test_cli(base.clone());
+        cli_peer.shard_token = Some(tok);
+        let mut peer_ipc = ShardIpcLink::open(ShardRole::Caves, &ipc_addr.to_string(), &cli_peer).unwrap();
+        peer_ipc
+            .send_peer(&ShardIpcMessage::Hello {
+                shard_id: 1,
+                shard_kind: 1,
+                serve_port: fake_caves_pub.port(),
+                world_digest: [0x22; 16],
+            })
+            .unwrap();
+        // Wait for HelloAck
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut hello_acked = false;
+        while Instant::now() < deadline && !hello_acked {
+            for (_, msg) in peer_ipc.poll() {
+                if matches!(msg, ShardIpcMessage::HelloAck { .. }) {
+                    hello_acked = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hello_acked);
+
+        let mut client = UdpClientTransport::connect(m_bound).unwrap();
+        let hello = encode_packet(PacketKind::ClientHello, 1, 0, &ClientHello { name: "g".into() }.encode()).unwrap();
+        client.send(DeliveryMode::ReliableOrdered, &hello).unwrap();
+        let mut seq = 1u32;
+        let send_cmd = |c: &mut UdpClientTransport, s: &mut u32, tick: u32, kind: NetCommandKind| {
+            let pkt = encode_packet(
+                PacketKind::ClientCommand,
+                *s as u16,
+                tick,
+                &ClientCommandPacket { client_seq: *s, client_tick: tick, kind }.encode(),
+            )
+            .unwrap();
+            *s += 1;
+            c.send(DeliveryMode::ReliableOrdered, &pkt).unwrap();
+        };
+
+        // Wait for initial HUD, then issue RequestSave and verify Master withholds SaveAck until PeerSaveAck arrives!
+        let mut last_hud: Option<PlayerHudSnapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && last_hud.is_none() {
+            for ev in client.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        if hdr.kind == PacketKind::PlayerHudSnapshot {
+                            last_hud = PlayerHudSnapshot::decode(body).ok();
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let h0 = last_hud.as_ref().unwrap().server_tick;
+        send_cmd(&mut client, &mut seq, h0, NetCommandKind::RequestSave);
+
+        let mut peer_save_req_id = None;
+        let mut premature_save_ack = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && peer_save_req_id.is_none() {
+            for (_, msg) in peer_ipc.poll() {
+                if let ShardIpcMessage::PeerSaveRequest { request_id } = msg {
+                    peer_save_req_id = Some(request_id);
+                }
+            }
+            for ev in client.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, _)) = decode_packet(&payload) {
+                        if hdr.kind == PacketKind::SaveAck {
+                            premature_save_ack = true;
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let req_id = peer_save_req_id.expect("Master must send PeerSaveRequest");
+        // Wait 80ms while local disk write completes; Master MUST NOT emit SaveAck before PeerSaveAck!
+        thread::sleep(Duration::from_millis(80));
+        for ev in client.poll_events().unwrap() {
+            if let TransportEvent::Message { payload, .. } = ev {
+                if let Ok((hdr, _)) = decode_packet(&payload) {
+                    if hdr.kind == PacketKind::SaveAck {
+                        premature_save_ack = true;
+                    }
+                }
+            }
+        }
+        assert!(!premature_save_ack, "Master must wait for PeerSaveAck before emitting SaveAck");
+
+        // Reply with PeerSaveAck(saved_ok=false) -> Master MUST emit SaveAck(saved_ok=false)!
+        peer_ipc
+            .send_peer(&ShardIpcMessage::PeerSaveAck {
+                request_id: req_id,
+                saved_ok: false,
+                server_tick: 1,
+                world_digest: [0x22; 16],
+            })
+            .unwrap();
+        let mut got_save_ack: Option<SaveAck> = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && got_save_ack.is_none() {
+            for ev in client.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        if hdr.kind == PacketKind::SaveAck {
+                            got_save_ack = SaveAck::decode(body).ok();
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let sack = got_save_ack.expect("must receive coordinated SaveAck");
+        assert!(!sack.saved_ok, "SaveAck must report saved_ok=false when peer save failed");
+
+        // Now walk player to cave entrance and trigger TransferPrepare -> accept -> inject late TransferRollback!
+        let mut prepared_tid = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && prepared_tid.is_none() {
+            for ev in client.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        if hdr.kind == PacketKind::PlayerHudSnapshot {
+                            last_hud = PlayerHudSnapshot::decode(body).ok();
+                        }
+                    }
+                }
+            }
+            for (_, msg) in peer_ipc.poll() {
+                if let ShardIpcMessage::TransferPrepare { transfer_id, .. } = msg {
+                    prepared_tid = Some(transfer_id);
+                }
+            }
+            if let Some(h) = &last_hud {
+                let (px, _) = QuantizedEntityNetState::to_world_pos(h.player_x_q16, h.player_z_q16);
+                if px < 4.5 {
+                    send_cmd(&mut client, &mut seq, h.server_tick, NetCommandKind::MoveIntent { x: 1.0, z: 0.0 });
+                } else {
+                    send_cmd(&mut client, &mut seq, h.server_tick, NetCommandKind::UsePortal { portal_id: 1 });
+                }
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        let tid = prepared_tid.expect("Master must emit TransferPrepare");
+        // Accept -> Master transitions to CommittedOut and removes player!
+        peer_ipc
+            .send_peer(&ShardIpcMessage::TransferPrepared {
+                transfer_id: tid,
+                accepted: true,
+                reason: None,
+            })
+            .unwrap();
+        let mut got_redir = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !got_redir {
+            for ev in client.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, _)) = decode_packet(&payload) {
+                        if hdr.kind == PacketKind::ShardRedirect {
+                            got_redir = true;
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_redir, "Master must reach CommittedOut and send ShardRedirect");
+
+        // Inject late/out-of-order TransferRollback AFTER CommittedOut!
+        peer_ipc
+            .send_peer(&ShardIpcMessage::TransferRollback {
+                transfer_id: tid,
+                reason: "late stale rollback".into(),
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(80));
+        // Confirm Master's WAL is STILL CommittedOut (never reverted to RolledBack) and player was NOT restored!
+        let wal = read_migration_wal_json(&base).unwrap().unwrap();
+        assert!(
+            wal.iter()
+                .any(|r| r.transfer_id == tid && r.state == ShardWalState::CommittedOut),
+            "late TransferRollback after CommittedOut must not revert WAL"
+        );
+        // Trigger a PeerSaveRequest on Master to inspect Master's live world state on disk!
+        peer_ipc
+            .send_peer(&ShardIpcMessage::PeerSaveRequest { request_id: 888 })
+            .unwrap();
+        // Also immediately send a duplicate PeerSaveRequest with same request_id (Finding 6 coalesce/ack test).
+        peer_ipc
+            .send_peer(&ShardIpcMessage::PeerSaveRequest { request_id: 888 })
+            .unwrap();
+        let mut peer_save_acks = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && peer_save_acks < 1 {
+            for (_, msg) in peer_ipc.poll() {
+                if matches!(msg, ShardIpcMessage::PeerSaveAck { request_id: 888, saved_ok: true, .. }) {
+                    peer_save_acks += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(peer_save_acks >= 1);
+        // Send another duplicate after completion -> must still re-ack from cache!
+        peer_ipc
+            .send_peer(&ShardIpcMessage::PeerSaveRequest { request_id: 888 })
+            .unwrap();
+        let mut cached_reack = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !cached_reack {
+            for (_, msg) in peer_ipc.poll() {
+                if matches!(msg, ShardIpcMessage::PeerSaveAck { request_id: 888, saved_ok: true, .. }) {
+                    cached_reack = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cached_reack, "retried PeerSaveRequest must be re-acked from cache");
+
+        let _ = client.disconnect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        mt.join().unwrap().unwrap();
+
+        let saved_master = load_day1_world(&base).unwrap();
+        assert!(
+            saved_master.players.is_empty(),
+            "late TransferRollback after CommittedOut must NEVER restore player onto Master (zero split-brain!)"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v09_ephemeral_port_join_retry_strict_prepare_and_ipv6_rejection() {
+        // Finding 9: IPv6 --peer-shard must be explicitly rejected at startup.
+        let base = std::env::temp_dir().join(format!(
+            "opendst-v09-p2-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let mut cli_v6 = test_cli(base.clone());
+        cli_v6.peer_shard = Some("[::1]:29999".into());
+        let err = LiveShardRuntime::new(&cli_v6, 20000, SurvivalScenario::V09CavesMaster, Vec::new())
+            .err()
+            .expect("IPv6 --peer-shard must fail explicitly");
+        assert!(err.contains("IPv6"), "error should explicitly mention IPv6: {err}");
+
+        // Finding 7 & 8: Live Caves shard validates TransferPrepare strictly and accepts
+        // idempotent ClientShardJoin retry from a brand-new ephemeral UDP port!
+        let c_addr = alloc_free_udp_addr();
+        let ipc_addr = alloc_free_udp_addr();
+        let fake_master_pub = alloc_free_udp_addr();
+        let tok = "p2-retry-secret-token-3344".to_string();
+
+        // Bind Master IPC side locally so Caves connects to us.
+        let mut cli_m_ipc = test_cli(base.clone());
+        cli_m_ipc.shard_token = Some(tok.clone());
+        let mut master_ipc = ShardIpcLink::open(ShardRole::Master, &ipc_addr.to_string(), &cli_m_ipc).unwrap();
+
+        let mut cli_c = test_cli(base.clone());
+        cli_c.serve = Some(c_addr.to_string());
+        cli_c.scenario = Some("v09_caves_under".into());
+        cli_c.shard_role = Some(ShardRole::Caves);
+        cli_c.shard_id = Some(1);
+        cli_c.shard_ipc = Some(ipc_addr.to_string());
+        cli_c.peer_shard = Some(fake_master_pub.to_string());
+        cli_c.shard_token = Some(tok);
+        cli_c.max_ticks = None;
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = std::sync::Arc::clone(&stop);
+        let (ctx, crx) = mpsc::channel();
+        let ct = thread::spawn(move || run_live_day1_server_with_stop(&cli_c, Some(ctx), Some(stop_c)));
+        let c_bound = crx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        // Wait for Caves Hello to pin Caves IPC addr on Master IPC link.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && master_ipc.peer_ipc_addr.is_none() {
+            for (src, msg) in master_ipc.poll() {
+                if matches!(msg, ShardIpcMessage::Hello { .. }) {
+                    master_ipc
+                        .send_to(
+                            src,
+                            &ShardIpcMessage::HelloAck {
+                                shard_id: 0,
+                                shard_kind: 0,
+                                serve_port: fake_master_pub.port(),
+                                world_digest: [0x33; 16],
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(master_ipc.peer_ipc_addr.is_some());
+
+        let mut src_world = Day1World::new_v09_caves_master(1337);
+        let valid_payload = src_world
+            .v09_export_player_migration_payload(0, 901, ShardKind::Caves, 101, 0xFACE_0901)
+            .unwrap();
+
+        let expect_prepared = |ipc: &mut ShardIpcLink, tid: u64, payload: opendst_sim::caves::PlayerMigrationPayload| -> bool {
+            ipc.send_peer(&ShardIpcMessage::TransferPrepare {
+                transfer_id: tid,
+                payload,
+            })
+            .unwrap();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < dl {
+                for (_, msg) in ipc.poll() {
+                    if let ShardIpcMessage::TransferPrepared { transfer_id, accepted, .. } = msg {
+                        if transfer_id == tid {
+                            return accepted;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for TransferPrepared({tid})");
+        };
+
+        // Finding 8: wrong target_shard rejected!
+        let mut wrong_shard = valid_payload.clone();
+        wrong_shard.target_shard = ShardKind::Master;
+        wrong_shard.refresh_conservation_hash();
+        assert!(!expect_prepared(&mut master_ipc, 9001, wrong_shard));
+
+        // Finding 8: zero one_time_ticket rejected!
+        let mut zero_ticket = valid_payload.clone();
+        zero_ticket.one_time_ticket = 0;
+        zero_ticket.refresh_conservation_hash();
+        assert!(!expect_prepared(&mut master_ipc, 9002, zero_ticket));
+
+        // Finding 8: player_id == 0 rejected!
+        let mut zero_pid = valid_payload.clone();
+        zero_pid.player_id = 0;
+        zero_pid.refresh_conservation_hash();
+        assert!(!expect_prepared(&mut master_ipc, 9003, zero_pid));
+
+        // Valid prepare accepted!
+        assert!(expect_prepared(&mut master_ipc, 901, valid_payload.clone()));
+
+        // Client #1 joins from ephemeral UDP port A -> accepted!
+        let join = ClientShardJoin {
+            player_id: valid_payload.player_id,
+            transfer_id: 901,
+            migration_epoch: valid_payload.migration_epoch,
+            one_time_ticket: valid_payload.one_time_ticket,
+        };
+        let mut cli_port_a = UdpClientTransport::connect(c_bound).unwrap();
+        let pkt_a = encode_packet(PacketKind::ClientShardJoin, 1, 0, &join.encode()).unwrap();
+        cli_port_a.send(DeliveryMode::ReliableOrdered, &pkt_a).unwrap();
+        let mut ack_a: Option<ShardTransferAck> = None;
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl && ack_a.is_none() {
+            for ev in cli_port_a.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        if hdr.kind == PacketKind::ShardTransferAck {
+                            ack_a = ShardTransferAck::decode(body).ok();
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ack_a.expect("port A ack").accepted);
+
+        // Verify TransferCommitAck is retransmitted until Master sends TransferCommitConfirmed (Finding 7)!
+        let mut commit_ack_count = 0usize;
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl && commit_ack_count < 2 {
+            for (_, msg) in master_ipc.poll() {
+                if matches!(msg, ShardIpcMessage::TransferCommitAck { transfer_id: 901, .. }) {
+                    commit_ack_count += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(commit_ack_count >= 2, "target must retransmit TransferCommitAck until confirmed");
+        master_ipc
+            .send_peer(&ShardIpcMessage::TransferCommitConfirmed { transfer_id: 901 })
+            .unwrap();
+
+        // Wrong ticket retry from new ephemeral port must be REJECTED!
+        let mut cli_bad = UdpClientTransport::connect(c_bound).unwrap();
+        let bad_join = ClientShardJoin {
+            one_time_ticket: valid_payload.one_time_ticket ^ 1,
+            ..join
+        };
+        let pkt_bad = encode_packet(PacketKind::ClientShardJoin, 1, 0, &bad_join.encode()).unwrap();
+        cli_bad.send(DeliveryMode::ReliableOrdered, &pkt_bad).unwrap();
+        let mut ack_bad: Option<ShardTransferAck> = None;
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl && ack_bad.is_none() {
+            for ev in cli_bad.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        if hdr.kind == PacketKind::ShardTransferAck {
+                            ack_bad = ShardTransferAck::decode(body).ok();
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!ack_bad.expect("wrong ticket must get rejected ack").accepted);
+        let _ = cli_bad.disconnect();
+
+        // Finding 7: Idempotent ClientShardJoin retry from BRAND-NEW ephemeral UDP port B with valid creds MUST succeed!
+        let mut cli_port_b = UdpClientTransport::connect(c_bound).unwrap();
+        let pkt_b = encode_packet(PacketKind::ClientShardJoin, 1, 0, &join.encode()).unwrap();
+        cli_port_b.send(DeliveryMode::ReliableOrdered, &pkt_b).unwrap();
+        let mut ack_b: Option<ShardTransferAck> = None;
+        let mut cave_b: Option<CaveStatusSnapshot> = None;
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl && !(ack_b.is_some() && cave_b.is_some()) {
+            for ev in cli_port_b.poll_events().unwrap() {
+                if let TransportEvent::Message { payload, .. } = ev {
+                    if let Ok((hdr, body)) = decode_packet(&payload) {
+                        match hdr.kind {
+                            PacketKind::ShardTransferAck => ack_b = ShardTransferAck::decode(body).ok(),
+                            PacketKind::CaveStatusSnapshot => cave_b = CaveStatusSnapshot::decode(body).ok(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ack_b.expect("port B retry ack").accepted);
+        assert_eq!(
+            cave_b.expect("port B welcome cave snapshot").migrations_completed,
+            1,
+            "idempotent retry must NOT double-import player"
+        );
+
+        let _ = cli_port_a.disconnect();
+        let _ = cli_port_b.disconnect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        ct.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&base);
     }
 }

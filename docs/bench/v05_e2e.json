@@ -1,9 +1,9 @@
 {
   "schema": "opendst_v05_e2e_v1",
-  "round_header": "Round 9 | 2026-12-26 04:03",
+  "round_header": "Round 11 | 2026-12-26 05:14",
   "ports": {
-    "server_1": 50061,
-    "server_2": 50063
+    "server_1": 52484,
+    "server_2": 60768
   },
   "time_scale": 15.0,
   "seed": 1337,
@@ -67,7 +67,7 @@
     },
     "in_light": true,
     "ok": true,
-    "save_ack_digest": "dab68dbf8273f089bc7b7b5790f5e60e",
+    "save_ack_digest": "382645fa3b0cdffc5cde79a7b49eb0fd",
     "save_ack_received": true,
     "screenshots": {
       "01_spawn": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\01_spawn.png",
@@ -75,7 +75,7 @@
       "03_tree_chopped": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\03_tree_chopped.png",
       "04_night_campfire": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\04_night_campfire.png"
     },
-    "world_digest": "dab68dbf8273f089bc7b7b5790f5e60e",
+    "world_digest": "382645fa3b0cdffc5cde79a7b49eb0fd",
     "exit_code": 0
   },
   "reconnect": {
@@ -104,19 +104,19 @@
       "sanity": 189.45704650878906
     },
     "ok": true,
-    "world_digest": "dab68dbf8273f089bc7b7b5790f5e60e",
+    "world_digest": "382645fa3b0cdffc5cde79a7b49eb0fd",
     "exit_code": 0
   },
   "save_check": {
     "ok": true,
-    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v05_save_jytgwi_g",
+    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v05_save_qm6529n3",
     "committed_count": 1,
     "files": [
       {
         "rel": "day1_save.odsv",
-        "bytes": 20005,
+        "bytes": 20004,
         "is_tmp": false,
-        "sha256": "4522a8ef15876969ad1a1c6fa67108739949cc124a829af50a7b967985f47b16"
+        "sha256": "57805c6027c606c0a5e43007cadc3ca756f373af4de4e8edb0c548a0908fc00f"
       }
     ],
     "error": null
@@ -136,20 +136,20 @@
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\02_axe_crafted.png",
       "exists": true,
       "valid": true,
-      "bytes": 1497652,
+      "bytes": 1496918,
       "width": 1280,
       "height": 720,
-      "sha256": "c24bdba2389a719da1aa09133e0b1eac08e7deda1877805024bb7825d8b07968",
+      "sha256": "33ddd7a65acfd1abfd9f00f439cc6daeb3d26314089b7487204b5c24c88eea4b",
       "error": null
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v05\\03_tree_chopped.png",
       "exists": true,
       "valid": true,
-      "bytes": 1543645,
+      "bytes": 1543443,
       "width": 1280,
       "height": 720,
-      "sha256": "675ab5790a661a6964e0fc40d4d84cf9af85e82d0379416f36a7141215b36629",
+      "sha256": "b32c6eb27451f8fef1e844ec4a2fa2a4c02e4e9cdadf687fbfded7f18d851242",
       "error": null
     },
     {
@@ -179,10 +179,10 @@
     "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v05_preview.png",
     "width": 1968,
     "height": 834,
-    "bytes": 1518643,
+    "bytes": 1517376,
     "max_bytes": 2097152,
-    "watermark": "Round 9 | 2026-12-26 04:03",
-    "sha256": "980df4d7486922403146d6919d20768388aa17102d0f14d383e59245fb43b13e"
+    "watermark": "Round 11 | 2026-12-26 05:14",
+    "sha256": "01c33e57d65e2c19e664d3d11ec69d0dfef3bd761a827577a57f1d1357a2d58d"
   },
   "oracle_tuning": {
     "oracle_present": true,
@@ -321,8 +321,8 @@
     },
     "restart_parity": {
       "ok": true,
-      "pre_world_digest": "dab68dbf8273f089bc7b7b5790f5e60e",
-      "post_world_digest": "dab68dbf8273f089bc7b7b5790f5e60e",
+      "pre_world_digest": "382645fa3b0cdffc5cde79a7b49eb0fd",
+      "post_world_digest": "382645fa3b0cdffc5cde79a7b49eb0fd",
       "digest_match": true,
       "fields_match": true,
       "field_checks": [
@@ -405,7 +405,7 @@
       "all_valid": true,
       "distinct_sha256_count": 5
     },
-    "preview_bytes": 1518643,
+    "preview_bytes": 1517376,
     "max_preview_bytes": 2097152,
     "parity_ledger": [
       {

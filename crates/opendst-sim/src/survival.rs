@@ -113,6 +113,8 @@ numeric_enum!(SurvivalScenario {
     V06Survival = 1,
     V07World = 2,
     V08RaidCoop = 3,
+    V09CavesMaster = 4,
+    V09CavesUnder = 5,
 });
 
 impl Default for SurvivalScenario {
@@ -176,6 +178,14 @@ numeric_enum!(ItemKind {
     Reviver = 51,
     RedGem = 52,
     BlueGem = 53,
+    Lightbulb = 54,
+    Lantern = 55,
+    MinerHat = 56,
+    BatWing = 57,
+    Guano = 58,
+    Wormlight = 59,
+    Nitre = 60,
+    Marble = 61,
 });
 
 impl Default for ItemKind {
@@ -240,6 +250,14 @@ impl ItemKind {
             51 => Self::Reviver,
             52 => Self::RedGem,
             53 => Self::BlueGem,
+            54 => Self::Lightbulb,
+            55 => Self::Lantern,
+            56 => Self::MinerHat,
+            57 => Self::BatWing,
+            58 => Self::Guano,
+            59 => Self::Wormlight,
+            60 => Self::Nitre,
+            61 => Self::Marble,
             _ => Self::None,
         }
     }
@@ -252,13 +270,14 @@ impl ItemKind {
             | Self::BerriesCooked | Self::Silk | Self::SpiderGland | Self::Charcoal
             | Self::SpoiledFood | Self::Seeds | Self::Carrot | Self::CarrotCooked
             | Self::BeefaloWool | Self::PigSkin | Self::Houndstooth | Self::RedGem
-            | Self::BlueGem => 40,
-            Self::Log | Self::Boards | Self::Poop => 20,
-            Self::BeargerFur => 10,
+            | Self::BlueGem | Self::Lightbulb | Self::Nitre | Self::Marble => 40,
+            Self::Log | Self::Boards | Self::Poop | Self::BatWing | Self::Guano => 20,
+            Self::BeargerFur | Self::Wormlight => 10,
             Self::Axe | Self::Pickaxe | Self::Torch | Self::Spear | Self::ArmorWood
             | Self::ArmorGrass | Self::WinterHat | Self::BeefaloHat | Self::EarmuffsHat
             | Self::StrawHat | Self::Umbrella | Self::RainHat | Self::RainCoat
-            | Self::HeatRock | Self::Backpack | Self::DeerclopsEyeball | Self::Reviver => 1,
+            | Self::HeatRock | Self::Backpack | Self::DeerclopsEyeball | Self::Reviver
+            | Self::Lantern | Self::MinerHat => 1,
             Self::Meatballs | Self::MeatyStew | Self::Ratatouille | Self::FistfulOfJam
             | Self::MonsterLasagna | Self::WetGoop => 20,
             Self::None => 0,
@@ -321,6 +340,14 @@ impl ItemKind {
             Self::Reviver => 69,
             Self::RedGem => 70,
             Self::BlueGem => 71,
+            Self::Lightbulb => 78,
+            Self::Lantern => 79,
+            Self::MinerHat => 80,
+            Self::BatWing => 81,
+            Self::Guano => 82,
+            Self::Wormlight => 83,
+            Self::Nitre => 84,
+            Self::Marble => 85,
         }
     }
 
@@ -380,6 +407,14 @@ impl ItemKind {
             Self::Reviver => "reviver",
             Self::RedGem => "redgem",
             Self::BlueGem => "bluegem",
+            Self::Lightbulb => "lightbulb",
+            Self::Lantern => "lantern",
+            Self::MinerHat => "minerhat",
+            Self::BatWing => "batwing",
+            Self::Guano => "guano",
+            Self::Wormlight => "wormlight",
+            Self::Nitre => "nitre",
+            Self::Marble => "marble",
         }
     }
 
@@ -461,6 +496,8 @@ numeric_enum!(CraftRecipe {
     IceBox = 20,
     FarmPlot = 21,
     Reviver = 22,
+    Lantern = 23,
+    MinerHat = 24,
 });
 
 impl CraftRecipe {
@@ -471,7 +508,7 @@ impl CraftRecipe {
             Self::Rope | Self::Boards | Self::CutStone | Self::Spear | Self::ArmorWood
             | Self::Cookpot | Self::Backpack | Self::WinterHat | Self::BeefaloHat
             | Self::Umbrella | Self::HeatRock | Self::TreasureChest | Self::IceBox
-            | Self::FarmPlot => crate::data::TechTier::ScienceOne,
+            | Self::FarmPlot | Self::Lantern | Self::MinerHat => crate::data::TechTier::ScienceOne,
         }
     }
 }
@@ -492,6 +529,10 @@ numeric_enum!(PromptKind {
     InteractFarmPlot = 12,
     HauntResurrectionStone = 13,
     ReviveGhost = 14,
+    EnterCave = 15,
+    ExitCave = 16,
+    PickFlowerCave = 17,
+    MineCaveBoulder = 18,
 });
 numeric_enum!(EntityAnimState {
     Idle = 0,
@@ -767,6 +808,11 @@ pub enum SurvivalEntityKind {
     IceBox { container_id: u32 },
     FarmPlot { plot_id: u32 },
     ResurrectionStone { stone_id: u32 },
+    CaveEntrance { portal_id: u32, target_shard_id: u16, target_portal_id: u32 },
+    CaveExit { portal_id: u32, target_shard_id: u16, target_portal_id: u32 },
+    FlowerCave { flower_id: u32 },
+    BatCave { spawner_id: u32 },
+    CaveInBoulder { boulder_id: u32, mines_left: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -811,6 +857,15 @@ pub enum SurvivalCommand {
         player_slot: u32,
         action: u8,
         target_slot: u8,
+    },
+    UsePortal {
+        player_slot: u32,
+        portal_id: u32,
+    },
+    CaveLightAction {
+        player_slot: u32,
+        action: u8,
+        slot: u8,
     },
 }
 
@@ -1258,6 +1313,271 @@ pub struct V08RaidHudFields {
     pub last_cas_conflict_reason: u8,
 }
 
+/// Durable two-phase migration WAL state per shard (`PendingOut`/`Staging` are transient;
+/// `CommittedOut`/`CommittedIn`/`RolledBack` are terminal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShardWalState {
+    PendingOut,
+    Staging,
+    CommittedOut,
+    CommittedIn,
+    RolledBack,
+}
+
+/// Durable WAL record stored both in Schema v7 saves and sibling `migration_wal.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShardWalRecord {
+    pub transfer_id: u64,
+    pub player_id: u64,
+    pub migration_epoch: u64,
+    pub source_shard: u16,
+    pub target_shard: u16,
+    pub state: ShardWalState,
+    pub item_conservation_hash: String,
+    pub tick: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<crate::caves::PlayerMigrationPayload>,
+}
+
+/// Independent light fuel & toggle state carried per player across Forest/Caves shards.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PlayerLightState {
+    pub lantern_fuel_s: f32,
+    pub lantern_lit: bool,
+    pub miner_hat_fuel_s: f32,
+    pub miner_hat_lit: bool,
+    pub wormlight_s: f32,
+}
+
+/// Pre-migration atomic freeze anchor for a player locked in `PendingOut` state on their source shard.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PendingOutFreeze {
+    pub x: f32,
+    pub z: f32,
+    pub original_epoch: u64,
+}
+
+/// Checked conversion from authoritative 1-based `player_id` to 0-based `player_slot`.
+/// Rejects `0` and values exceeding `u32::MAX + 1`.
+pub fn v09_player_id_to_slot(player_id: u64) -> Option<u32> {
+    player_id.checked_sub(1).and_then(|v| u32::try_from(v).ok())
+}
+
+impl Default for PlayerLightState {
+    fn default() -> Self {
+        Self {
+            lantern_fuel_s: 0.0,
+            lantern_lit: false,
+            miner_hat_fuel_s: 0.0,
+            miner_hat_lit: false,
+            wormlight_s: 0.0,
+        }
+    }
+}
+
+/// Globally unique per-slot `item_uid` shadow table stored in `V09ShardData` so v0.5–v0.8
+/// `InventorySlot` serialization stays 100% untouched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerItemUids {
+    pub slots: [u64; tuning::INVENTORY_SLOTS],
+    pub hands: u64,
+    pub head: u64,
+    pub body: u64,
+    #[serde(default)]
+    pub backpack: Vec<u64>,
+}
+
+impl Default for PlayerItemUids {
+    fn default() -> Self {
+        Self {
+            slots: [0; tuning::INVENTORY_SLOTS],
+            hands: 0,
+            head: 0,
+            body: 0,
+            backpack: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct V09CaveHudFields {
+    pub shard_id: u16,
+    pub shard_kind: u8,
+    pub migration_epoch: u64,
+    pub migrations_completed: u32,
+    pub active_portal_id: u32,
+    pub sinkhole_beam_active: bool,
+    pub in_cave_light: bool,
+    pub lantern_equipped: bool,
+    pub lantern_lit: bool,
+    pub lantern_fuel_s: f32,
+    pub miner_hat_equipped: bool,
+    pub miner_hat_lit: bool,
+    pub miner_hat_fuel_s: f32,
+    pub wormlight_remaining_s: f32,
+    pub quake_phase: u8,
+    pub quake_count: u32,
+    pub quake_drops_spawned: u32,
+    pub lightbulbs_picked: u32,
+    pub bats_alive: u16,
+    pub bats_killed: u16,
+    pub sanity_rate_x1000: i16,
+    pub item_count_total: u16,
+    pub duplicate_item_uids: u16,
+    pub max_simultaneous_shards: u8,
+    pub rollback_errors: u16,
+    pub item_conservation_hash: [u8; 16],
+}
+
+/// Authoritative Stage 5 (`v0.9`) dual-shard, WAL migration, `item_uid`, and cave simulation state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct V09ShardData {
+    pub shard_id: u16,
+    pub shard_kind: opendst_world::ShardKind,
+    pub next_item_uid: u64,
+    pub migration_epoch_by_player: std::collections::BTreeMap<u64, u64>,
+    pub migrations_completed: u32,
+    pub rollback_errors: u16,
+    pub max_simultaneous_shards: u8,
+    pub lightbulbs_picked: u32,
+    pub bats_killed: u16,
+    pub quake_count: u32,
+    pub quake_drops_spawned: u32,
+    pub last_sanity_rate_x1000: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cave_world: Option<crate::caves::CaveWorldState>,
+    #[serde(default)]
+    pub player_lights: std::collections::BTreeMap<u32, PlayerLightState>,
+    #[serde(default)]
+    pub item_uids: std::collections::BTreeMap<u32, PlayerItemUids>,
+    #[serde(default)]
+    pub wal_entries: Vec<ShardWalRecord>,
+    #[serde(default)]
+    pub migrated_out_players: std::collections::BTreeMap<u64, u16>,
+    #[serde(default)]
+    pub pending_out_players: std::collections::BTreeMap<u32, PendingOutFreeze>,
+    #[serde(default, skip_serializing)]
+    pub pending_portal_requests: Vec<(u32, u32)>,
+    pub cave_tile_seed: u64,
+}
+
+impl V09ShardData {
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.next_item_uid == 0 {
+            return Err("v09 next_item_uid must be >= 1".into());
+        }
+        if self.max_simultaneous_shards > 1 {
+            return Err(format!(
+                "v09 max_simultaneous_shards violated: {}",
+                self.max_simultaneous_shards
+            ));
+        }
+        for (&slot, freeze) in &self.pending_out_players {
+            if !freeze.x.is_finite() || !freeze.z.is_finite() {
+                return Err(format!(
+                    "v09 pending_out player_slot {slot} has non-finite freeze coordinates"
+                ));
+            }
+        }
+        for (&slot, light) in &self.player_lights {
+            if !light.lantern_fuel_s.is_finite()
+                || light.lantern_fuel_s < 0.0
+                || !light.miner_hat_fuel_s.is_finite()
+                || light.miner_hat_fuel_s < 0.0
+                || !light.wormlight_s.is_finite()
+                || light.wormlight_s < 0.0
+            {
+                return Err(format!("v09 player_slot {slot} has invalid light fuel"));
+            }
+        }
+        if let Some(cave) = &self.cave_world {
+            if !cave.sim_time_s.is_finite()
+                || cave.sim_time_s < 0.0
+                || !cave.surface_season_temp_c.is_finite()
+                || !cave.surface_rain_rate.is_finite()
+            {
+                return Err("v09 cave_world has non-finite climate/time state".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn digest_into(&self, hasher: &mut crate::DigestHasher) {
+        hasher.write_u16(self.shard_id);
+        hasher.write_u8(crate::caves::shard_kind_code(self.shard_kind));
+        hasher.write_u64(self.next_item_uid);
+        hasher.write_u32(self.migration_epoch_by_player.len() as u32);
+        for (&pid, &epoch) in &self.migration_epoch_by_player {
+            hasher.write_u64(pid);
+            hasher.write_u64(epoch);
+        }
+        hasher.write_u32(self.migrations_completed);
+        hasher.write_u16(self.rollback_errors);
+        hasher.write_u8(self.max_simultaneous_shards);
+        hasher.write_u32(self.lightbulbs_picked);
+        hasher.write_u16(self.bats_killed);
+        hasher.write_u32(self.quake_count);
+        hasher.write_u32(self.quake_drops_spawned);
+        hasher.write_u16(self.last_sanity_rate_x1000 as u16);
+        hasher.write_u64(self.cave_tile_seed);
+        hasher.write_u32(self.player_lights.len() as u32);
+        for (&slot, light) in &self.player_lights {
+            hasher.write_u32(slot);
+            hasher.write_f32(light.lantern_fuel_s);
+            hasher.write_u8(u8::from(light.lantern_lit));
+            hasher.write_f32(light.miner_hat_fuel_s);
+            hasher.write_u8(u8::from(light.miner_hat_lit));
+            hasher.write_f32(light.wormlight_s);
+        }
+        hasher.write_u32(self.item_uids.len() as u32);
+        for (&slot, uids) in &self.item_uids {
+            hasher.write_u32(slot);
+            hasher.write_u64(uids.hands);
+            hasher.write_u64(uids.head);
+            hasher.write_u64(uids.body);
+            for uid in uids.slots {
+                hasher.write_u64(uid);
+            }
+            hasher.write_u32(uids.backpack.len() as u32);
+            for &uid in &uids.backpack {
+                hasher.write_u64(uid);
+            }
+        }
+        hasher.write_u32(self.wal_entries.len() as u32);
+        for rec in &self.wal_entries {
+            hasher.write_u64(rec.transfer_id);
+            hasher.write_u64(rec.player_id);
+            hasher.write_u64(rec.migration_epoch);
+            hasher.write_u16(rec.source_shard);
+            hasher.write_u16(rec.target_shard);
+            hasher.write_u8(rec.state as u8);
+            hasher.write_bytes(rec.item_conservation_hash.as_bytes());
+            hasher.write_u64(rec.tick);
+        }
+        hasher.write_u32(self.migrated_out_players.len() as u32);
+        for (&pid, &target) in &self.migrated_out_players {
+            hasher.write_u64(pid);
+            hasher.write_u16(target);
+        }
+        hasher.write_u32(self.pending_out_players.len() as u32);
+        for (&slot, freeze) in &self.pending_out_players {
+            hasher.write_u32(slot);
+            hasher.write_f32(freeze.x);
+            hasher.write_f32(freeze.z);
+            hasher.write_u64(freeze.original_epoch);
+        }
+        match &self.cave_world {
+            Some(cave) => {
+                hasher.write_u8(1);
+                let cd = cave.cave_digest();
+                hasher.write_u64(cd.lo);
+                hasher.write_u64(cd.hi);
+            }
+            None => hasher.write_u8(0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SurvivalNetEntity {
     pub entity_id: u32,
@@ -1285,6 +1605,8 @@ pub struct Day1World {
     pub v07: Option<V07WorldData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v08: Option<V08RaidData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v09: Option<V09ShardData>,
 }
 
 impl Day1World {
@@ -1301,6 +1623,7 @@ impl Day1World {
             scenario: SurvivalScenario::Day1Survival,
             v07: None,
             v08: None,
+            v09: None,
         };
         let mut placed = Vec::new();
         for _ in 0..10 { world.spawn_near(&mut placed, 5.0, 32.0, |id, x, z| SurvivalEntity { id, x, z, kind: SurvivalEntityKind::Sapling { regrow_secs: 0.0 }, alive: true }); }
@@ -1524,6 +1847,7 @@ impl Day1World {
             scenario: SurvivalScenario::V07World,
             v07: Some(v07_data),
             v08: None,
+            v09: None,
         };
 
         // Starter safe Grasslands clearing structures.
@@ -1731,6 +2055,7 @@ impl Day1World {
                 bearger_verified: false,
                 last_cas_by_player: std::collections::BTreeMap::new(),
             }),
+            v09: None,
         };
 
         // Fortified camp layout around (0.0, 0.0).
@@ -1844,6 +2169,1197 @@ impl Day1World {
         world
     }
 
+    /// Deterministic Stage 5 (`v09_caves_master`, `shard_id = 0`, `ShardKind::Master`)
+    /// forest clearing with `cave_entrance` sinkhole (`portal_id=1 -> shard 1, portal 101`),
+    /// `researchlab`, `firepit`, and uniquely UID-tracked expedition kit (`torch`, `armorwood`,
+    /// `twigs`, `rope`, `flint`, `spear`, `pickaxe`, `berries`) for zero-Charlie cave descent.
+    pub fn new_v09_caves_master(seed: u64) -> Self {
+        let mut world = Self::new_day1_clearing(seed);
+        world.scenario = SurvivalScenario::V09CavesMaster;
+        world.half_bound = 96.0;
+        world.clock = WorldClock {
+            day: 1,
+            time_in_day: 15.0,
+        };
+
+        // Keep immediate sinkhole clearing clean of trees.
+        world.entities.retain(|e| {
+            distance_sq(e.x, e.z, 0.0, 0.0) > 5.0 * 5.0
+                && distance_sq(e.x, e.z, 6.0, 0.0) > 4.0 * 4.0
+                && distance_sq(e.x, e.z, -4.0, -3.0) > 3.5 * 3.5
+                && distance_sq(e.x, e.z, -2.0, 2.5) > 3.5 * 3.5
+        });
+
+        let portal_ent_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: portal_ent_id,
+            x: 6.0,
+            z: 0.0,
+            kind: SurvivalEntityKind::CaveEntrance {
+                portal_id: 1,
+                target_shard_id: 1,
+                target_portal_id: 101,
+            },
+            alive: true,
+        });
+        let lab_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: lab_id,
+            x: -4.0,
+            z: -3.0,
+            kind: SurvivalEntityKind::ResearchLab,
+            alive: true,
+        });
+        let firepit_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: firepit_id,
+            x: -2.0,
+            z: 2.5,
+            kind: SurvivalEntityKind::Firepit {
+                fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
+                max_fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
+            },
+            alive: true,
+        });
+
+        // Starter expedition kit for Player 0 (`player_id = 1`) with disjoint Master UID base `1..`.
+        let p0 = &mut world.players[0];
+        p0.x = 0.0;
+        p0.z = 0.0;
+        p0.hands = InventorySlot {
+            item: ItemKind::Torch,
+            count: 1,
+            uses: crate::data::tuning::TORCH_FUEL as u16,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        p0.body_item = ItemKind::ArmorWood;
+        p0.body_uses = crate::data::tuning::ARMORWOOD as u16;
+        p0.slots[0] = InventorySlot {
+            item: ItemKind::Twigs,
+            count: 4,
+            uses: 0,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        p0.slots[1] = InventorySlot {
+            item: ItemKind::Rope,
+            count: 2,
+            uses: 0,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        p0.slots[2] = InventorySlot {
+            item: ItemKind::Flint,
+            count: 2,
+            uses: 0,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        p0.slots[3] = InventorySlot {
+            item: ItemKind::Spear,
+            count: 1,
+            uses: crate::data::tuning::SPEAR_USES as u16,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        p0.slots[4] = InventorySlot {
+            item: ItemKind::Pickaxe,
+            count: 1,
+            uses: crate::data::tuning::PICKAXE_USES as u16,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        p0.slots[5] = InventorySlot {
+            item: ItemKind::Berries,
+            count: 4,
+            uses: 0,
+            freshness_permille: 1000,
+            freshness_remainder: 0.0,
+        };
+        p0.current_tile_id = opendst_world::worldsim::world_tiles::GRASS;
+
+        world.v09 = Some(V09ShardData {
+            shard_id: 0,
+            shard_kind: opendst_world::ShardKind::Master,
+            next_item_uid: 1,
+            migration_epoch_by_player: std::collections::BTreeMap::new(),
+            migrations_completed: 0,
+            rollback_errors: 0,
+            max_simultaneous_shards: 1,
+            lightbulbs_picked: 0,
+            bats_killed: 0,
+            quake_count: 0,
+            quake_drops_spawned: 0,
+            last_sanity_rate_x1000: 0,
+            cave_world: None,
+            player_lights: std::collections::BTreeMap::new(),
+            item_uids: std::collections::BTreeMap::new(),
+            wal_entries: Vec::new(),
+            migrated_out_players: std::collections::BTreeMap::new(),
+            pending_out_players: std::collections::BTreeMap::new(),
+            pending_portal_requests: Vec::new(),
+            cave_tile_seed: seed,
+        });
+        world.v09_sync_all_item_uids();
+        world
+    }
+
+    /// Deterministic Stage 5 (`v09_caves_under`, `shard_id = 1`, `ShardKind::Caves`)
+    /// subterranean cave shard: starts with ZERO active players (single-home invariant),
+    /// `cave_exit` (`portal_id=101 -> shard 0, portal 1`), camp `researchlab`, `flower_cave`
+    /// clusters, `batcave` + initial patrol `bat`, `worm`, `monkey`, `cavein_boulder`,
+    /// perpetual cave darkness, and deterministic earthquake scheduler.
+    pub fn new_v09_caves_under(seed: u64) -> Self {
+        let mut cave = crate::caves::CaveWorldState::v09_caves_under_preset(seed);
+        cave.flower_caves.clear();
+        cave.flower_caves
+            .insert(1, crate::caves::FlowerCave::new(1, 4.0, 1.5, 2, false));
+        cave.flower_caves
+            .insert(2, crate::caves::FlowerCave::new(2, -5.5, 3.5, 3, false));
+        cave.flower_caves
+            .insert(3, crate::caves::FlowerCave::new(3, 10.0, -4.5, 1, true));
+        cave.bat_spawners.clear();
+        cave.bat_spawners.insert(
+            1,
+            crate::caves::BatSpawner::new(1, crate::caves::BatSpawnerKind::BatCave, 12.0, 0.0),
+        );
+        cave.spawn_bat(10.5, 1.2, Some(1));
+        cave.earthquake = crate::caves::EarthquakeScheduler::new_with_initial_cooldown(8.0);
+        cave.next_item_uid = 1_000_000;
+
+        let mut world = Self {
+            seed,
+            tick: 0,
+            clock: WorldClock {
+                day: 1,
+                time_in_day: f32::from(tuning::DAY_SEGMENTS + tuning::DUSK_SEGMENTS) * tuning::SEG_TIME + 1.0,
+            },
+            half_bound: 96.0,
+            players: Vec::new(),
+            entities: Vec::with_capacity(64),
+            next_entity_id: 1,
+            rng_state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed ^ 0xCAFE_0909 },
+            scenario: SurvivalScenario::V09CavesUnder,
+            v07: None,
+            v08: None,
+            v09: Some(V09ShardData {
+                shard_id: 1,
+                shard_kind: opendst_world::ShardKind::Caves,
+                next_item_uid: 1_000_000,
+                migration_epoch_by_player: std::collections::BTreeMap::new(),
+                migrations_completed: 0,
+                rollback_errors: 0,
+                max_simultaneous_shards: 1,
+                lightbulbs_picked: 0,
+                bats_killed: 0,
+                quake_count: 0,
+                quake_drops_spawned: 0,
+                last_sanity_rate_x1000: -83,
+                cave_world: Some(cave),
+                player_lights: std::collections::BTreeMap::new(),
+                item_uids: std::collections::BTreeMap::new(),
+                wal_entries: Vec::new(),
+                migrated_out_players: std::collections::BTreeMap::new(),
+                pending_out_players: std::collections::BTreeMap::new(),
+                pending_portal_requests: Vec::new(),
+                cave_tile_seed: seed,
+            }),
+        };
+
+        let exit_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: exit_id,
+            x: 0.0,
+            z: 0.0,
+            kind: SurvivalEntityKind::CaveExit {
+                portal_id: 101,
+                target_shard_id: 0,
+                target_portal_id: 1,
+            },
+            alive: true,
+        });
+        let lab_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: lab_id,
+            x: -3.5,
+            z: -2.5,
+            kind: SurvivalEntityKind::ResearchLab,
+            alive: true,
+        });
+        for (flower_id, fx, fz) in [(1u32, 4.0f32, 1.5f32), (2, -5.5, 3.5), (3, 10.0, -4.5)] {
+            let eid = world.allocate_entity_id();
+            world.entities.push(SurvivalEntity {
+                id: eid,
+                x: fx,
+                z: fz,
+                kind: SurvivalEntityKind::FlowerCave { flower_id },
+                alive: true,
+            });
+        }
+        let batcave_eid = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: batcave_eid,
+            x: 12.0,
+            z: 0.0,
+            kind: SurvivalEntityKind::BatCave { spawner_id: 1 },
+            alive: true,
+        });
+        let boulder_eid = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: boulder_eid,
+            x: 7.5,
+            z: 5.5,
+            kind: SurvivalEntityKind::CaveInBoulder {
+                boulder_id: 1,
+                mines_left: crate::caves::tuning::CAVEIN_BOULDER_MINE as u8,
+            },
+            alive: true,
+        });
+        world
+    }
+
+    /// Deterministic official DST cave `GROUND` tile ID lookup at `(x, z)`.
+    pub fn cave_tile_at(x: f32, z: f32) -> u16 {
+        use crate::caves::cave_tiles;
+        if x * x + z * z <= 5.5 * 5.5 {
+            cave_tiles::SINKHOLE
+        } else if x > 8.0 && z.abs() < 10.0 {
+            cave_tiles::UNDERROCK
+        } else if x < -3.0 && z > 1.5 {
+            cave_tiles::FUNGUS
+        } else if x < -10.0 && z < -6.0 {
+            cave_tiles::FUNGUSRED
+        } else if x > 2.0 && z > 6.0 {
+            cave_tiles::FUNGUSGREEN
+        } else if z < -8.0 && x.abs() <= 10.0 {
+            cave_tiles::MUD
+        } else {
+            cave_tiles::CAVE
+        }
+    }
+
+    pub fn v09_allocate_item_uid(&mut self) -> u64 {
+        if let Some(v09) = self.v09.as_mut() {
+            let uid = v09.next_item_uid.max(1);
+            v09.next_item_uid = uid.saturating_add(1);
+            uid
+        } else {
+            0
+        }
+    }
+
+    pub fn v09_sync_all_item_uids(&mut self) {
+        if self.v09.is_none() {
+            return;
+        }
+        let slots: Vec<u32> = self.players.iter().map(|p| p.player_slot).collect();
+        for slot in slots {
+            self.v09_sync_player_item_uids(slot);
+        }
+    }
+
+    pub fn v09_sync_player_item_uids(&mut self, player_slot: u32) {
+        let Some(player_idx) = self.players.iter().position(|p| p.player_slot == player_slot) else {
+            return;
+        };
+        let Some(v09) = self.v09.as_mut() else {
+            return;
+        };
+        let mut alloc = || {
+            let uid = v09.next_item_uid.max(1);
+            v09.next_item_uid = uid.saturating_add(1);
+            uid
+        };
+        let player = &self.players[player_idx];
+        let uids = v09.item_uids.entry(player_slot).or_default();
+        if player.hands.item != ItemKind::None && player.hands.count > 0 {
+            if uids.hands == 0 {
+                uids.hands = alloc();
+            }
+        } else {
+            uids.hands = 0;
+        }
+        if player.head_item != ItemKind::None {
+            if uids.head == 0 {
+                uids.head = alloc();
+            }
+        } else {
+            uids.head = 0;
+        }
+        if player.body_item != ItemKind::None {
+            if uids.body == 0 {
+                uids.body = alloc();
+            }
+        } else {
+            uids.body = 0;
+        }
+        for (i, s) in player.slots.iter().enumerate() {
+            if s.item != ItemKind::None && s.count > 0 {
+                if uids.slots[i] == 0 {
+                    uids.slots[i] = alloc();
+                }
+            } else {
+                uids.slots[i] = 0;
+            }
+        }
+        uids.backpack.resize(player.backpack_slots.len(), 0);
+        for (i, s) in player.backpack_slots.iter().enumerate() {
+            if s.item != ItemKind::None && s.count > 0 {
+                if uids.backpack[i] == 0 {
+                    uids.backpack[i] = alloc();
+                }
+            } else {
+                uids.backpack[i] = 0;
+            }
+        }
+        let light = v09.player_lights.entry(player_slot).or_default();
+        if player.hands.item == ItemKind::Lantern && light.lantern_fuel_s <= 0.0 && player.hands.uses > 0 {
+            light.lantern_fuel_s = f32::from(player.hands.uses);
+        }
+        if player.head_item == ItemKind::MinerHat && light.miner_hat_fuel_s <= 0.0 && player.head_uses > 0 {
+            light.miner_hat_fuel_s = f32::from(player.head_uses);
+        }
+    }
+
+    /// Counts duplicate non-zero `item_uid`s across all active players on this shard.
+    pub fn v09_duplicate_item_uid_count(&self) -> u16 {
+        let Some(v09) = &self.v09 else {
+            return 0;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut dups = 0u16;
+        for player in &self.players {
+            let Some(uids) = v09.item_uids.get(&player.player_slot) else {
+                continue;
+            };
+            let iter = std::iter::once(uids.hands)
+                .chain(std::iter::once(uids.head))
+                .chain(std::iter::once(uids.body))
+                .chain(uids.slots.iter().copied())
+                .chain(uids.backpack.iter().copied());
+            for uid in iter {
+                if uid != 0 && !seen.insert(uid) {
+                    dups = dups.saturating_add(1);
+                }
+            }
+        }
+        dups
+    }
+
+    pub fn v09_player_item_count_total(&self, player_slot: u32) -> u16 {
+        let Some(player) = self.players.iter().find(|p| p.player_slot == player_slot) else {
+            return 0;
+        };
+        let mut total = 0u32;
+        if player.hands.item != ItemKind::None && player.hands.count > 0 {
+            total += u32::from(player.hands.count);
+        }
+        if player.head_item != ItemKind::None {
+            total += 1;
+        }
+        if player.body_item != ItemKind::None {
+            total += 1;
+        }
+        for s in player.slots.iter().chain(player.backpack_slots.iter()) {
+            if s.item != ItemKind::None && s.count > 0 {
+                total += u32::from(s.count);
+            }
+        }
+        total.min(u32::from(u16::MAX)) as u16
+    }
+
+    /// Returns `true` when `player_slot` is atomically frozen in `PendingOut` migration lock.
+    pub fn v09_is_player_pending_out(&self, player_slot: u32) -> bool {
+        self.v09
+            .as_ref()
+            .is_some_and(|v| v.pending_out_players.contains_key(&player_slot))
+    }
+
+    /// Exports an authoritative, conservation-hashed `PlayerMigrationPayload` for `player_slot`
+    /// and atomically locks `player_slot` in `v09.pending_out_players` so live state cannot
+    /// diverge while two-phase prepare is in flight.
+    pub fn v09_export_player_migration_payload(
+        &mut self,
+        player_slot: u32,
+        transfer_id: u64,
+        target_shard: opendst_world::ShardKind,
+        target_portal_id: u32,
+        one_time_ticket: u64,
+    ) -> Result<crate::caves::PlayerMigrationPayload, String> {
+        if one_time_ticket == 0 {
+            return Err("one_time_ticket must be non-zero".to_string());
+        }
+        if self.v09_is_player_pending_out(player_slot) {
+            return Err(format!("player_slot {player_slot} is already locked PendingOut"));
+        }
+        self.v09_sync_player_item_uids(player_slot);
+        let player = self
+            .players
+            .iter()
+            .find(|p| p.player_slot == player_slot)
+            .ok_or_else(|| format!("player_slot {player_slot} not active on shard"))?
+            .clone();
+        let v09 = self
+            .v09
+            .as_mut()
+            .ok_or_else(|| "world is not a v0.9 shard".to_string())?;
+        let player_id = u64::from(player_slot) + 1;
+        let original_epoch = v09
+            .migration_epoch_by_player
+            .get(&player_id)
+            .copied()
+            .unwrap_or(0);
+        let next_epoch = original_epoch.saturating_add(1);
+        let uids = v09.item_uids.get(&player_slot).cloned().unwrap_or_default();
+        let light = v09
+            .player_lights
+            .get(&player_slot)
+            .copied()
+            .unwrap_or_default();
+
+        let mut inventory = Vec::new();
+        for (i, s) in player.slots.iter().enumerate() {
+            if s.item != ItemKind::None && s.count > 0 {
+                inventory.push(crate::caves::MigratedItemStack::new(
+                    uids.slots[i].max(1),
+                    s.item as u16,
+                    s.count,
+                    s.uses,
+                    s.freshness_permille,
+                ));
+            }
+        }
+        let mut backpack = Vec::new();
+        for (i, s) in player.backpack_slots.iter().enumerate() {
+            if s.item != ItemKind::None && s.count > 0 {
+                let uid = uids.backpack.get(i).copied().unwrap_or(0).max(1);
+                backpack.push(crate::caves::MigratedItemStack::new(
+                    uid,
+                    s.item as u16,
+                    s.count,
+                    s.uses,
+                    s.freshness_permille,
+                ));
+            }
+        }
+        let hands = (player.hands.item != ItemKind::None && player.hands.count > 0).then(|| {
+            crate::caves::MigratedItemStack::new(
+                uids.hands.max(1),
+                player.hands.item as u16,
+                player.hands.count,
+                player.hands.uses,
+                player.hands.freshness_permille,
+            )
+        });
+        let head = (player.head_item != ItemKind::None).then(|| {
+            crate::caves::MigratedItemStack::new(
+                uids.head.max(1),
+                player.head_item as u16,
+                1,
+                player.head_uses,
+                0,
+            )
+        });
+        let body = (player.body_item != ItemKind::None).then(|| {
+            crate::caves::MigratedItemStack::new(
+                uids.body.max(1),
+                player.body_item as u16,
+                1,
+                player.body_uses,
+                0,
+            )
+        });
+
+        let mut payload = crate::caves::PlayerMigrationPayload::new(
+            player_id,
+            v09.shard_kind,
+            crate::caves::PlayerVitalsSnapshot {
+                hp: player.health,
+                max_hp: player.effective_max_health(),
+                hunger: player.hunger,
+                max_hunger: tuning::WILSON_HUNGER,
+                sanity: player.sanity,
+                max_sanity: tuning::WILSON_SANITY,
+                wetness: player.wetness,
+                charlie_hits: player.charlie_hits,
+                kills: player.kills,
+            },
+            player.temperature_c,
+            inventory,
+            backpack,
+            crate::caves::EquipmentSnapshot {
+                hands,
+                head,
+                body,
+                lantern_fuel_s: light.lantern_fuel_s,
+                lantern_lit: light.lantern_lit,
+                miner_hat_fuel_s: light.miner_hat_fuel_s,
+                miner_hat_lit: light.miner_hat_lit,
+                wormlight_s: light.wormlight_s,
+            },
+            crate::caves::TechProgressSnapshot {
+                tech_tier: 0,
+                prototyped_mask: player.prototyped_mask_v07 | u32::from(player.prototyped_mask),
+            },
+            self.clock.day,
+            self.clock.time_in_day,
+        );
+        payload.transfer_id = transfer_id;
+        payload.migration_epoch = next_epoch;
+        payload.target_shard = target_shard;
+        payload.target_portal_id = target_portal_id;
+        payload.one_time_ticket = one_time_ticket;
+        payload.refresh_conservation_hash();
+        payload
+            .verify_item_conservation()
+            .map_err(|e| format!("export conservation failed: {e}"))?;
+
+        // Atomically lock player in PendingOut at exact snapshot export instant.
+        v09.pending_out_players.insert(
+            player_slot,
+            PendingOutFreeze {
+                x: player.x,
+                z: player.z,
+                original_epoch,
+            },
+        );
+        v09.pending_portal_requests.retain(|&(slot, _)| slot != player_slot);
+        Ok(payload)
+    }
+
+    /// Removes a player atomically from this shard after two-phase prepare succeeds on target.
+    pub fn v09_remove_migrated_player(&mut self, player_id: u64, target_shard_id: u16) -> bool {
+        let Some(player_slot) = v09_player_id_to_slot(player_id) else {
+            return false;
+        };
+        let before = self.players.len();
+        self.players.retain(|p| p.player_slot != player_slot);
+        if let Some(v09) = self.v09.as_mut() {
+            v09.migrated_out_players.insert(player_id, target_shard_id);
+            v09.pending_out_players.remove(&player_slot);
+            v09.item_uids.remove(&player_slot);
+            v09.player_lights.remove(&player_slot);
+            v09.pending_portal_requests.retain(|&(slot, _)| slot != player_slot);
+            if let Some(cave) = v09.cave_world.as_mut() {
+                cave.remove_player(player_id);
+            }
+        }
+        self.players.len() < before
+    }
+
+    fn v09_build_player_from_payload(
+        &self,
+        player_slot: u32,
+        payload: &crate::caves::PlayerMigrationPayload,
+        spawn_pos: (f32, f32),
+    ) -> (PlayerSurvivalState, PlayerItemUids, PlayerLightState) {
+        let (spawn_x, spawn_z) = spawn_pos;
+        let mut player = PlayerSurvivalState::new(player_slot);
+        player.x = spawn_x;
+        player.z = spawn_z;
+        player.health = payload.vitals.hp.clamp(1.0, tuning::WILSON_HEALTH);
+        player.hunger = payload.vitals.hunger.clamp(0.0, tuning::WILSON_HUNGER);
+        player.sanity = payload.vitals.sanity.clamp(0.0, tuning::WILSON_SANITY);
+        player.wetness = payload.vitals.wetness.clamp(0.0, 100.0);
+        player.temperature_c = payload.temperature;
+        player.charlie_hits = payload.vitals.charlie_hits;
+        player.kills = payload.vitals.kills;
+        player.prototyped_mask_v07 = payload.tech.prototyped_mask;
+        player.prototyped_mask = (payload.tech.prototyped_mask & 0xFFFF) as u16;
+        player.alive = player.health > 0.0;
+        player.in_light = true;
+        player.dark_timer = 0.0;
+        player.charlie_warning = false;
+        player.current_tile_id = if self.scenario == SurvivalScenario::V09CavesUnder {
+            Self::cave_tile_at(spawn_x, spawn_z)
+        } else {
+            opendst_world::worldsim::world_tiles::GRASS
+        };
+
+        let mut uids = PlayerItemUids::default();
+        if let Some(h) = payload.equipment.hands {
+            player.hands = InventorySlot {
+                item: ItemKind::from_u8(h.item_kind as u8),
+                count: h.count,
+                uses: h.durability_uses,
+                freshness_permille: h.freshness_permille,
+                freshness_remainder: 0.0,
+            };
+            uids.hands = h.item_uid;
+        }
+        if let Some(hd) = payload.equipment.head {
+            player.head_item = ItemKind::from_u8(hd.item_kind as u8);
+            player.head_uses = hd.durability_uses;
+            uids.head = hd.item_uid;
+        }
+        if let Some(bd) = payload.equipment.body {
+            player.body_item = ItemKind::from_u8(bd.item_kind as u8);
+            player.body_uses = bd.durability_uses;
+            uids.body = bd.item_uid;
+        }
+        for (i, s) in payload.inventory.iter().take(tuning::INVENTORY_SLOTS).enumerate() {
+            player.slots[i] = InventorySlot {
+                item: ItemKind::from_u8(s.item_kind as u8),
+                count: s.count,
+                uses: s.durability_uses,
+                freshness_permille: s.freshness_permille,
+                freshness_remainder: 0.0,
+            };
+            uids.slots[i] = s.item_uid;
+        }
+        if player.body_item == ItemKind::Backpack {
+            player.backpack_slots = vec![InventorySlot::default(); 8];
+            uids.backpack = vec![0; 8];
+            for (i, s) in payload.backpack.iter().take(8).enumerate() {
+                player.backpack_slots[i] = InventorySlot {
+                    item: ItemKind::from_u8(s.item_kind as u8),
+                    count: s.count,
+                    uses: s.durability_uses,
+                    freshness_permille: s.freshness_permille,
+                    freshness_remainder: 0.0,
+                };
+                uids.backpack[i] = s.item_uid;
+            }
+        }
+        let light = PlayerLightState {
+            lantern_fuel_s: payload.equipment.lantern_fuel_s,
+            lantern_lit: payload.equipment.lantern_lit,
+            miner_hat_fuel_s: payload.equipment.miner_hat_fuel_s,
+            miner_hat_lit: payload.equipment.miner_hat_lit,
+            wormlight_s: payload.equipment.wormlight_s,
+        };
+        (player, uids, light)
+    }
+
+    /// Imports an authoritative `PlayerMigrationPayload` onto this shard, enforcing strict
+    /// monotonic `migration_epoch`, target shard identity, non-zero one-time ticket, zero
+    /// duplicate `item_uid`s, and single-home exclusivity.
+    pub fn v09_import_player_migration_payload(
+        &mut self,
+        payload: &crate::caves::PlayerMigrationPayload,
+        target_portal_id: u32,
+    ) -> Result<u32, String> {
+        payload
+            .verify_item_conservation()
+            .map_err(|e| format!("import conservation failed: {e}"))?;
+        let player_slot = v09_player_id_to_slot(payload.player_id).ok_or_else(|| {
+            format!(
+                "invalid player_id {} (must be 1..={})",
+                payload.player_id,
+                u64::from(u32::MAX) + 1
+            )
+        })?;
+        if payload.one_time_ticket == 0 {
+            return Err("one_time_ticket must be non-zero".to_string());
+        }
+        if self.players.iter().any(|p| p.player_slot == player_slot) {
+            return Err(format!(
+                "player_id {} already active on target shard",
+                payload.player_id
+            ));
+        }
+        {
+            let v09 = self
+                .v09
+                .as_ref()
+                .ok_or_else(|| "target world is not a v0.9 shard".to_string())?;
+            if payload.target_shard != v09.shard_kind {
+                return Err(format!(
+                    "target_shard mismatch: payload targets {:?} but shard is {:?}",
+                    payload.target_shard, v09.shard_kind
+                ));
+            }
+            let last_epoch = v09
+                .migration_epoch_by_player
+                .get(&payload.player_id)
+                .copied()
+                .unwrap_or(0);
+            if payload.migration_epoch <= last_epoch {
+                return Err(format!(
+                    "stale migration_epoch {} <= {last_epoch} for player {}",
+                    payload.migration_epoch, payload.player_id
+                ));
+            }
+        }
+
+        let spawn_pos = self
+            .entities
+            .iter()
+            .find_map(|e| match e.kind {
+                SurvivalEntityKind::CaveEntrance { portal_id, .. }
+                | SurvivalEntityKind::CaveExit { portal_id, .. }
+                    if e.alive && portal_id == target_portal_id =>
+                {
+                    Some((e.x - 1.8, e.z + 1.2))
+                }
+                _ => None,
+            })
+            .unwrap_or((0.0, 1.5));
+
+        let (player, uids, light) = self.v09_build_player_from_payload(player_slot, payload, spawn_pos);
+        self.players.push(player);
+        self.players.sort_by_key(|p| p.player_slot);
+
+        let v09 = self.v09.as_mut().expect("checked above");
+        for stack in payload.all_item_stacks() {
+            if stack.item_uid >= v09.next_item_uid {
+                v09.next_item_uid = stack.item_uid.saturating_add(1);
+            }
+        }
+        v09.item_uids.insert(player_slot, uids);
+        v09.player_lights.insert(player_slot, light);
+        v09.migration_epoch_by_player
+            .insert(payload.player_id, payload.migration_epoch);
+        v09.migrations_completed = v09.migrations_completed.saturating_add(1);
+        v09.migrated_out_players.remove(&payload.player_id);
+        v09.pending_out_players.remove(&player_slot);
+        v09.max_simultaneous_shards = 1;
+        Ok(player_slot)
+    }
+
+    /// Cleanly rolls back a `PendingOut` player on their source shard, preserving exact
+    /// pre-migration coordinates, inventory, vitals, and original `migration_epoch`.
+    /// Only increments `v09.rollback_errors` on genuine integrity or recovery failures.
+    pub fn v09_restore_rolled_back_player(
+        &mut self,
+        payload: &crate::caves::PlayerMigrationPayload,
+    ) -> Result<u32, String> {
+        let Some(player_slot) = v09_player_id_to_slot(payload.player_id) else {
+            if let Some(v09) = self.v09.as_mut() {
+                v09.rollback_errors = v09.rollback_errors.saturating_add(1);
+            }
+            return Err(format!("invalid rollback player_id {}", payload.player_id));
+        };
+        if self.v09.is_none() {
+            return Err("world is not a v0.9 shard".to_string());
+        }
+
+        // Fast-path: player remained atomically locked in place during PendingOut.
+        if let Some(player) = self.players.iter_mut().find(|p| p.player_slot == player_slot) {
+            let v09 = self.v09.as_mut().expect("checked");
+            if let Some(freeze) = v09.pending_out_players.remove(&player_slot) {
+                player.x = freeze.x;
+                player.z = freeze.z;
+                v09.migrated_out_players.remove(&payload.player_id);
+                if freeze.original_epoch > 0 {
+                    v09.migration_epoch_by_player
+                        .insert(payload.player_id, freeze.original_epoch);
+                } else {
+                    v09.migration_epoch_by_player.remove(&payload.player_id);
+                }
+                return Ok(player_slot);
+            }
+            // Active player was NOT locked PendingOut -> genuine rollback integrity anomaly.
+            v09.rollback_errors = v09.rollback_errors.saturating_add(1);
+            return Err(format!(
+                "rollback integrity error: player_id {} active on source without PendingOut lock",
+                payload.player_id
+            ));
+        }
+
+        // Fallback restore when player was absent on disk (e.g., crash snapshot after removal):
+        // restore exact pre-migration state without inflating migration_epoch or rollback_errors.
+        if let Err(e) = payload.verify_item_conservation() {
+            if let Some(v09) = self.v09.as_mut() {
+                v09.rollback_errors = v09.rollback_errors.saturating_add(1);
+            }
+            return Err(format!("rollback conservation failed: {e}"));
+        }
+        let freeze = self
+            .v09
+            .as_mut()
+            .and_then(|v| v.pending_out_players.remove(&player_slot));
+        let spawn_pos = freeze.map(|f| (f.x, f.z)).unwrap_or((0.0, 1.5));
+        let (player, uids, light) = self.v09_build_player_from_payload(player_slot, payload, spawn_pos);
+        self.players.push(player);
+        self.players.sort_by_key(|p| p.player_slot);
+
+        let v09 = self.v09.as_mut().expect("checked");
+        for stack in payload.all_item_stacks() {
+            if stack.item_uid >= v09.next_item_uid {
+                v09.next_item_uid = stack.item_uid.saturating_add(1);
+            }
+        }
+        v09.item_uids.insert(player_slot, uids);
+        v09.player_lights.insert(player_slot, light);
+        let orig_epoch = freeze
+            .map(|f| f.original_epoch)
+            .unwrap_or_else(|| payload.migration_epoch.saturating_sub(1));
+        if orig_epoch > 0 {
+            v09.migration_epoch_by_player
+                .insert(payload.player_id, orig_epoch);
+        } else {
+            v09.migration_epoch_by_player.remove(&payload.player_id);
+        }
+        v09.migrated_out_players.remove(&payload.player_id);
+        v09.max_simultaneous_shards = 1;
+        Ok(player_slot)
+    }
+
+    /// Cleanly rolls back a `PendingOut` player using either the in-place atomic lock
+    /// or an optional persisted WAL payload.
+    pub fn v09_rollback_pending_out_player(
+        &mut self,
+        player_id: u64,
+        fallback_payload: Option<&crate::caves::PlayerMigrationPayload>,
+    ) -> Result<u32, String> {
+        let Some(player_slot) = v09_player_id_to_slot(player_id) else {
+            if let Some(v09) = self.v09.as_mut() {
+                v09.rollback_errors = v09.rollback_errors.saturating_add(1);
+            }
+            return Err(format!("invalid rollback player_id {player_id}"));
+        };
+        if let Some(player) = self.players.iter_mut().find(|p| p.player_slot == player_slot) {
+            if let Some(v09) = self.v09.as_mut() {
+                if let Some(freeze) = v09.pending_out_players.remove(&player_slot) {
+                    player.x = freeze.x;
+                    player.z = freeze.z;
+                    v09.migrated_out_players.remove(&player_id);
+                    if freeze.original_epoch > 0 {
+                        v09.migration_epoch_by_player
+                            .insert(player_id, freeze.original_epoch);
+                    } else {
+                        v09.migration_epoch_by_player.remove(&player_id);
+                    }
+                    return Ok(player_slot);
+                }
+            }
+        }
+        if let Some(payload) = fallback_payload {
+            self.v09_restore_rolled_back_player(payload)
+        } else {
+            if let Some(v09) = self.v09.as_mut() {
+                v09.rollback_errors = v09.rollback_errors.saturating_add(1);
+            }
+            Err(format!(
+                "cannot roll back missing player_id {player_id} without WAL payload"
+            ))
+        }
+    }
+
+    /// Records or updates a durable WAL record in `v09.wal_entries`.
+    pub fn v09_record_wal(&mut self, record: ShardWalRecord) {
+        let Some(v09) = self.v09.as_mut() else {
+            return;
+        };
+        if let Some(existing) = v09
+            .wal_entries
+            .iter_mut()
+            .find(|r| r.transfer_id == record.transfer_id)
+        {
+            *existing = record;
+        } else {
+            v09.wal_entries.push(record);
+        }
+    }
+
+    /// Merges durable WAL entries reloaded from `migration_wal.json` into `v09.wal_entries`
+    /// on cold boot and brings in-memory `PendingOut` locks / `CommittedOut` removals up to date.
+    pub fn v09_merge_wal_entries(&mut self, persisted: &[ShardWalRecord]) -> usize {
+        fn state_rank(state: ShardWalState) -> u8 {
+            match state {
+                ShardWalState::PendingOut | ShardWalState::Staging => 1,
+                ShardWalState::CommittedOut
+                | ShardWalState::CommittedIn
+                | ShardWalState::RolledBack => 2,
+            }
+        }
+        let Some(v09) = self.v09.as_mut() else {
+            return 0;
+        };
+        let mut applied = 0usize;
+        for rec in persisted {
+            if let Some(existing) = v09
+                .wal_entries
+                .iter_mut()
+                .find(|r| r.transfer_id == rec.transfer_id)
+            {
+                let newer = state_rank(rec.state) > state_rank(existing.state)
+                    || (state_rank(rec.state) == state_rank(existing.state)
+                        && (rec.tick > existing.tick
+                            || (existing.payload.is_none() && rec.payload.is_some())));
+                if newer {
+                    *existing = rec.clone();
+                    applied += 1;
+                }
+            } else {
+                v09.wal_entries.push(rec.clone());
+                applied += 1;
+            }
+        }
+        // Apply any CommittedOut records that ran after the last .odsv save, and lock any
+        // PendingOut players so they cannot mutate before dual-shard reconciliation completes.
+        let mut committed_out_to_remove: Vec<(u64, u16, u64)> = Vec::new();
+        let mut pending_out_to_lock: Vec<(u32, u64)> = Vec::new();
+        for rec in &v09.wal_entries {
+            match rec.state {
+                ShardWalState::CommittedOut if rec.source_shard == v09.shard_id => {
+                    let cur_epoch = v09
+                        .migration_epoch_by_player
+                        .get(&rec.player_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if rec.migration_epoch > cur_epoch {
+                        committed_out_to_remove.push((
+                            rec.player_id,
+                            rec.target_shard,
+                            rec.migration_epoch,
+                        ));
+                    }
+                }
+                ShardWalState::PendingOut if rec.source_shard == v09.shard_id => {
+                    if let Some(slot) = v09_player_id_to_slot(rec.player_id) {
+                        pending_out_to_lock.push((slot, rec.migration_epoch.saturating_sub(1)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (pid, target_shard, epoch) in committed_out_to_remove {
+            if let Some(v09) = self.v09.as_mut() {
+                v09.migration_epoch_by_player
+                    .entry(pid)
+                    .and_modify(|e| *e = (*e).max(epoch))
+                    .or_insert(epoch);
+            }
+            self.v09_remove_migrated_player(pid, target_shard);
+        }
+        for (slot, orig_epoch) in pending_out_to_lock {
+            if let Some(player) = self.players.iter().find(|p| p.player_slot == slot) {
+                let (px, pz) = (player.x, player.z);
+                if let Some(v09) = self.v09.as_mut() {
+                    v09.pending_out_players
+                        .entry(slot)
+                        .or_insert(PendingOutFreeze {
+                            x: px,
+                            z: pz,
+                            original_epoch: orig_epoch,
+                        });
+                }
+            }
+        }
+        applied
+    }
+
+    /// Cold-boot WAL recovery:
+    /// - Always purges uncommitted `Staging` entries on target immediately.
+    /// - When `defer_pending_out_for_ipc == true`, keeps `PendingOut` players locked in
+    ///   `v09.pending_out_players` and returns those WAL records for peer reconciliation
+    ///   (`WalReconcileQuery` / `WalReconcileReply`) instead of unilaterally restoring.
+    /// - When `defer_pending_out_for_ipc == false` (single-shard offline fallback), rolls back
+    ///   `PendingOut` entries cleanly in place.
+    pub fn v09_prepare_boot_wal_recovery(
+        &mut self,
+        defer_pending_out_for_ipc: bool,
+    ) -> (usize, Vec<ShardWalRecord>) {
+        let Some(v09) = self.v09.as_mut() else {
+            return (0, Vec::new());
+        };
+        let mut to_rollback: Vec<(u64, Option<crate::caves::PlayerMigrationPayload>)> = Vec::new();
+        let mut pending_reconcile: Vec<ShardWalRecord> = Vec::new();
+        let mut pending_slots_to_lock: Vec<(u32, u64)> = Vec::new();
+        let mut recovered = 0usize;
+        for rec in &mut v09.wal_entries {
+            match rec.state {
+                ShardWalState::PendingOut => {
+                    if defer_pending_out_for_ipc {
+                        if let Some(slot) = v09_player_id_to_slot(rec.player_id) {
+                            pending_slots_to_lock.push((slot, rec.migration_epoch.saturating_sub(1)));
+                        }
+                        pending_reconcile.push(rec.clone());
+                    } else {
+                        to_rollback.push((rec.player_id, rec.payload.take()));
+                        rec.state = ShardWalState::RolledBack;
+                        recovered += 1;
+                    }
+                }
+                ShardWalState::Staging => {
+                    rec.payload = None;
+                    rec.state = ShardWalState::RolledBack;
+                    recovered += 1;
+                }
+                ShardWalState::CommittedOut
+                | ShardWalState::CommittedIn
+                | ShardWalState::RolledBack => {
+                    rec.payload = None;
+                }
+            }
+        }
+        for (slot, orig_epoch) in pending_slots_to_lock {
+            if let Some(player) = self.players.iter().find(|p| p.player_slot == slot) {
+                let (px, pz) = (player.x, player.z);
+                if let Some(v09) = self.v09.as_mut() {
+                    v09.pending_out_players
+                        .entry(slot)
+                        .or_insert(PendingOutFreeze {
+                            x: px,
+                            z: pz,
+                            original_epoch: orig_epoch,
+                        });
+                }
+            }
+        }
+        for (pid, payload) in to_rollback {
+            let _ = self.v09_rollback_pending_out_player(pid, payload.as_ref());
+        }
+        (recovered, pending_reconcile)
+    }
+
+    /// Offline single-shard cold-boot crash recovery: purges uncommitted `Staging` and cleanly
+    /// rolls back `PendingOut` when no peer IPC link is configured.
+    pub fn v09_recover_incomplete_wal(&mut self) -> usize {
+        self.v09_prepare_boot_wal_recovery(false).0
+    }
+
+    pub fn v09_take_pending_portal_requests(&mut self) -> Vec<(u32, u32)> {
+        self.v09
+            .as_mut()
+            .map(|v09| std::mem::take(&mut v09.pending_portal_requests))
+            .unwrap_or_default()
+    }
+
+    pub fn v09_portal_target(&self, portal_id: u32) -> Option<(u16, u32, opendst_world::ShardKind)> {
+        self.entities.iter().find_map(|e| {
+            if !e.alive {
+                return None;
+            }
+            match e.kind {
+                SurvivalEntityKind::CaveEntrance {
+                    portal_id: pid,
+                    target_shard_id,
+                    target_portal_id,
+                } if pid == portal_id => Some((target_shard_id, target_portal_id, opendst_world::ShardKind::Caves)),
+                SurvivalEntityKind::CaveExit {
+                    portal_id: pid,
+                    target_shard_id,
+                    target_portal_id,
+                } if pid == portal_id => Some((target_shard_id, target_portal_id, opendst_world::ShardKind::Master)),
+                _ => None,
+            }
+        })
+    }
+
+    pub fn v09_item_conservation_hash_for_player(&self, player_slot: u32) -> [u8; 16] {
+        let Some(player) = self.players.iter().find(|p| p.player_slot == player_slot) else {
+            return [0u8; 16];
+        };
+        let uids = self
+            .v09
+            .as_ref()
+            .and_then(|v| v.item_uids.get(&player_slot))
+            .cloned()
+            .unwrap_or_default();
+        let mut stacks: Vec<(u64, u16, u16, u16, u16)> = Vec::new();
+        if player.hands.item != ItemKind::None && player.hands.count > 0 {
+            stacks.push((uids.hands, player.hands.item as u16, player.hands.count, player.hands.uses, player.hands.freshness_permille));
+        }
+        if player.head_item != ItemKind::None {
+            stacks.push((uids.head, player.head_item as u16, 1, player.head_uses, 0));
+        }
+        if player.body_item != ItemKind::None {
+            stacks.push((uids.body, player.body_item as u16, 1, player.body_uses, 0));
+        }
+        for (i, s) in player.slots.iter().enumerate() {
+            if s.item != ItemKind::None && s.count > 0 {
+                stacks.push((uids.slots[i], s.item as u16, s.count, s.uses, s.freshness_permille));
+            }
+        }
+        for (i, s) in player.backpack_slots.iter().enumerate() {
+            if s.item != ItemKind::None && s.count > 0 {
+                let uid = uids.backpack.get(i).copied().unwrap_or(0);
+                stacks.push((uid, s.item as u16, s.count, s.uses, s.freshness_permille));
+            }
+        }
+        stacks.sort_unstable();
+        let mut hasher = crate::DigestHasher::new();
+        hasher.write_u32(stacks.len() as u32);
+        for (uid, kind, count, uses, fresh) in stacks {
+            hasher.write_u64(uid);
+            hasher.write_u16(kind);
+            hasher.write_u16(count);
+            hasher.write_u16(uses);
+            hasher.write_u16(fresh);
+        }
+        let d = hasher.finish();
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&d.lo.to_le_bytes());
+        out[8..].copy_from_slice(&d.hi.to_le_bytes());
+        out
+    }
+
+    pub fn v09_hud_fields(&self, player_slot: u32) -> Option<V09CaveHudFields> {
+        let v09 = self.v09.as_ref()?;
+        let player = self.players.iter().find(|p| p.player_slot == player_slot)?;
+        let player_id = u64::from(player_slot) + 1;
+        let light = v09
+            .player_lights
+            .get(&player_slot)
+            .copied()
+            .unwrap_or_default();
+        let active_portal_id = self
+            .entities
+            .iter()
+            .filter_map(|e| {
+                if !e.alive || distance_sq(player.x, player.z, e.x, e.z) > 2.8 * 2.8 {
+                    return None;
+                }
+                match e.kind {
+                    SurvivalEntityKind::CaveEntrance { portal_id, .. }
+                    | SurvivalEntityKind::CaveExit { portal_id, .. } => Some(portal_id),
+                    _ => None,
+                }
+            })
+            .next()
+            .unwrap_or(0);
+        let (sinkhole_beam_active, quake_phase, bats_alive) = if let Some(cave) = &v09.cave_world {
+            let beam = cave.sim_time_s >= crate::caves::tuning::CAVE_LIGHT_WAKE_TIME
+                && cave.portals.iter().any(|p| p.emits_sinkhole_beam);
+            let qphase = match cave.earthquake.phase {
+                crate::caves::EarthquakePhase::Idle => 0,
+                crate::caves::EarthquakePhase::Warning => 1,
+                crate::caves::EarthquakePhase::Quaking => 2,
+            };
+            let bats = cave
+                .bats
+                .values()
+                .filter(|b| b.state != crate::caves::BatState::Dead)
+                .count()
+                .min(u16::MAX as usize) as u16;
+            (beam, qphase, bats)
+        } else {
+            (false, 0, 0)
+        };
+        Some(V09CaveHudFields {
+            shard_id: v09.shard_id,
+            shard_kind: crate::caves::shard_kind_code(v09.shard_kind),
+            migration_epoch: v09.migration_epoch_by_player.get(&player_id).copied().unwrap_or(0),
+            migrations_completed: v09.migrations_completed,
+            active_portal_id,
+            sinkhole_beam_active,
+            in_cave_light: player.in_light,
+            lantern_equipped: player.hands.item == ItemKind::Lantern,
+            lantern_lit: player.hands.item == ItemKind::Lantern && light.lantern_lit && light.lantern_fuel_s > 0.0,
+            lantern_fuel_s: light.lantern_fuel_s,
+            miner_hat_equipped: player.head_item == ItemKind::MinerHat,
+            miner_hat_lit: player.head_item == ItemKind::MinerHat && light.miner_hat_lit && light.miner_hat_fuel_s > 0.0,
+            miner_hat_fuel_s: light.miner_hat_fuel_s,
+            wormlight_remaining_s: light.wormlight_s,
+            quake_phase,
+            quake_count: v09.quake_count,
+            quake_drops_spawned: v09.quake_drops_spawned,
+            lightbulbs_picked: v09.lightbulbs_picked,
+            bats_alive,
+            bats_killed: v09.bats_killed,
+            sanity_rate_x1000: v09.last_sanity_rate_x1000,
+            item_count_total: self.v09_player_item_count_total(player_slot),
+            duplicate_item_uids: self.v09_duplicate_item_uid_count(),
+            max_simultaneous_shards: v09.max_simultaneous_shards,
+            rollback_errors: v09.rollback_errors,
+            item_conservation_hash: self.v09_item_conservation_hash_for_player(player_slot),
+        })
+    }
+
     pub fn ensure_player(&mut self, player_slot: u32) -> &mut PlayerSurvivalState {
         if let Some(index) = self.players.iter().position(|player| player.player_slot == player_slot) {
             return &mut self.players[index];
@@ -1945,7 +3461,15 @@ impl Day1World {
             V07HudFields {
                 season: self.v08.as_ref().map_or(0, |v08| v08.season as u8),
                 season_day: self.clock.day.clamp(1, u32::from(u16::MAX)) as u16,
-                ambient_temp_c_x10: if self.v08.is_some() { 20 } else { 200 },
+                ambient_temp_c_x10: if self.v08.is_some() {
+                    20
+                } else if let Some(cave) = self.v09.as_ref().and_then(|v| v.cave_world.as_ref()) {
+                    (cave.cave_ambient_temperature() * 10.0)
+                        .round()
+                        .clamp(-500.0, 1500.0) as i16
+                } else {
+                    200
+                },
                 player_temp_c_x10: (player.temperature_c * 10.0)
                     .round()
                     .clamp(-500.0, 1500.0) as i16,
@@ -2065,15 +3589,31 @@ impl Day1World {
         let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         let safe_scale = if time_scale.is_finite() { time_scale.clamp(0.0, 120.0) } else { 0.0 };
         let effective_dt = safe_dt * safe_scale;
+        let pending_out_slots: std::collections::BTreeSet<u32> = self
+            .v09
+            .as_ref()
+            .map(|v| v.pending_out_players.keys().copied().collect())
+            .unwrap_or_default();
         for player in &mut self.players {
             player.move_x = 0.0;
             player.move_z = 0.0;
+            if pending_out_slots.contains(&player.player_slot) {
+                continue;
+            }
             player.attack_cooldown_s = (player.attack_cooldown_s - safe_dt).max(0.0);
         }
         let mut cas_batch: Vec<PendingCasOp> = Vec::new();
         for command in commands {
             let slot = command_player_slot(command);
-            self.ensure_player(slot);
+            if self.v09.is_some() {
+                if !self.players.iter().any(|p| p.player_slot == slot)
+                    || pending_out_slots.contains(&slot)
+                {
+                    continue;
+                }
+            } else {
+                self.ensure_player(slot);
+            }
             match command {
                 SurvivalCommand::MoveIntent { x, z, .. } => {
                     if !x.is_finite() || !z.is_finite() { continue; }
@@ -2153,15 +3693,30 @@ impl Day1World {
                 SurvivalCommand::ScenarioRaidTrigger { action, target_slot, .. } => {
                     self.scenario_raid_trigger(*action, *target_slot, safe_scale);
                 }
+                SurvivalCommand::UsePortal { portal_id, .. } => {
+                    self.use_portal(slot, *portal_id);
+                }
+                SurvivalCommand::CaveLightAction { action, slot: item_slot, .. } => {
+                    self.cave_light_action(slot, *action, *item_slot);
+                }
             }
         }
         if !cas_batch.is_empty() {
             self.apply_v08_container_cas_batch(&cas_batch);
         }
 
-        let bound = if self.v07.is_some() || self.v08.is_some() { self.half_bound } else { 118.0 };
+        let bound = if self.v07.is_some() || self.v08.is_some() || self.v09.is_some() {
+            self.half_bound
+        } else {
+            118.0
+        };
         let is_v08 = self.scenario == SurvivalScenario::V08RaidCoop;
+        let is_v09_caves = self.scenario == SurvivalScenario::V09CavesUnder;
         for player in &mut self.players {
+            if pending_out_slots.contains(&player.player_slot) {
+                player.anim_state = EntityAnimState::Idle;
+                continue;
+            }
             let ghost_mobile = is_v08 && player.life_state == crate::bosses::PlayerLifeState::Ghost;
             if !player.alive && !ghost_mobile { continue; }
             if is_v08 && (player.freeze_timer_s > 0.0 || player.sleep_timer_s > 0.0) {
@@ -2196,6 +3751,9 @@ impl Day1World {
                 } else {
                     player.x = cand_x;
                     player.z = cand_z;
+                    if is_v09_caves {
+                        player.current_tile_id = Self::cave_tile_at(player.x, player.z);
+                    }
                 }
             }
             if player.move_x.abs() >= player.move_z.abs() && player.move_x != 0.0 {
@@ -2292,8 +3850,15 @@ impl Day1World {
                 _ => None,
             }
         }).collect();
+        let cave_ambient_temp = self
+            .v09
+            .as_ref()
+            .and_then(|v| v.cave_world.as_ref())
+            .map(|c| c.cave_ambient_temperature());
         for player in &mut self.players {
-            if !player.alive { continue; }
+            if !player.alive || pending_out_slots.contains(&player.player_slot) {
+                continue;
+            }
             let old_hunger = player.hunger;
             let hunger_loss = tuning::WILSON_HUNGER_RATE * effective_dt;
             player.hunger = (player.hunger - hunger_loss).max(0.0);
@@ -2310,6 +3875,34 @@ impl Day1World {
                 player.hands.uses = player.hands.uses.saturating_sub(whole.min(u16::MAX as f32) as u16);
                 if player.hands.uses == 0 {
                     player.hands = InventorySlot::default();
+                }
+            }
+            let mut v09_personal_light = false;
+            if let Some(v09) = self.v09.as_mut() {
+                let light = v09.player_lights.entry(player.player_slot).or_default();
+                if player.hands.item == ItemKind::Lantern && light.lantern_lit && light.lantern_fuel_s > 0.0 {
+                    light.lantern_fuel_s = (light.lantern_fuel_s - effective_dt).max(0.0);
+                    player.hands.uses = light.lantern_fuel_s.ceil() as u16;
+                    if light.lantern_fuel_s <= 0.0 {
+                        light.lantern_lit = false;
+                    } else {
+                        v09_personal_light = true;
+                    }
+                }
+                if player.head_item == ItemKind::MinerHat && light.miner_hat_lit && light.miner_hat_fuel_s > 0.0 {
+                    light.miner_hat_fuel_s = (light.miner_hat_fuel_s - effective_dt).max(0.0);
+                    player.head_uses = light.miner_hat_fuel_s.ceil() as u16;
+                    if light.miner_hat_fuel_s <= 0.0 {
+                        light.miner_hat_lit = false;
+                    } else {
+                        v09_personal_light = true;
+                    }
+                }
+                if light.wormlight_s > 0.0 {
+                    light.wormlight_s = (light.wormlight_s - effective_dt).max(0.0);
+                    if light.wormlight_s > 0.0 {
+                        v09_personal_light = true;
+                    }
                 }
             }
             if let Some(env) = env_report {
@@ -2378,13 +3971,41 @@ impl Day1World {
                     }
                 }
             }
-            player.in_light = !is_night
-                || holding_torch
-                || lights.iter().any(|&(x, z)| distance_sq(player.x, player.z, x, z) <= tuning::CAMPFIRE_LIGHT_RADIUS * tuning::CAMPFIRE_LIGHT_RADIUS);
-            if !player.in_light {
-                player.sanity = (player.sanity + tuning::SANITY_NIGHT_DARK * effective_dt).max(0.0);
-            } else if is_dusk || is_night {
-                player.sanity = (player.sanity + tuning::SANITY_NIGHT_MID * effective_dt).max(0.0);
+            if is_v09_caves {
+                if let Some(amb_c) = cave_ambient_temp {
+                    player.temperature_c += (amb_c - player.temperature_c) * (effective_dt * 0.05).min(1.0);
+                }
+                let in_cave_world_light = self
+                    .v09
+                    .as_ref()
+                    .and_then(|v| v.cave_world.as_ref())
+                    .is_some_and(|c| c.is_point_in_light(player.x, player.z));
+                player.in_light = holding_torch
+                    || v09_personal_light
+                    || in_cave_world_light
+                    || lights.iter().any(|&(x, z)| {
+                        distance_sq(player.x, player.z, x, z)
+                            <= tuning::CAMPFIRE_LIGHT_RADIUS * tuning::CAMPFIRE_LIGHT_RADIUS
+                    });
+                let sanity_rate = if player.in_light {
+                    crate::caves::tuning::SANITY_NIGHT_LIGHT as f32
+                } else {
+                    crate::caves::tuning::SANITY_NIGHT_DARK as f32
+                };
+                player.sanity = (player.sanity + sanity_rate * effective_dt).clamp(0.0, tuning::WILSON_SANITY);
+                if let Some(v09) = self.v09.as_mut() {
+                    v09.last_sanity_rate_x1000 = (sanity_rate * 1000.0).round() as i16;
+                }
+            } else {
+                player.in_light = !is_night
+                    || holding_torch
+                    || v09_personal_light
+                    || lights.iter().any(|&(x, z)| distance_sq(player.x, player.z, x, z) <= tuning::CAMPFIRE_LIGHT_RADIUS * tuning::CAMPFIRE_LIGHT_RADIUS);
+                if !player.in_light {
+                    player.sanity = (player.sanity + tuning::SANITY_NIGHT_DARK * effective_dt).max(0.0);
+                } else if is_dusk || is_night {
+                    player.sanity = (player.sanity + tuning::SANITY_NIGHT_MID * effective_dt).max(0.0);
+                }
             }
             if player.in_light {
                 player.dark_timer = 0.0;
@@ -2417,6 +4038,369 @@ impl Day1World {
         if self.v08.is_some() {
             self.step_v08_raid(safe_dt, safe_scale);
         }
+        if self.v09.is_some() {
+            self.step_v09_caves(effective_dt);
+            self.v09_sync_all_item_uids();
+        }
+    }
+
+    fn use_portal(&mut self, player_slot: u32, requested_portal_id: u32) {
+        let Some(player) = self
+            .players
+            .iter()
+            .find(|p| p.player_slot == player_slot && p.can_act_living())
+        else {
+            return;
+        };
+        let (px, pz) = (player.x, player.z);
+        let portal = self
+            .entities
+            .iter()
+            .filter_map(|e| {
+                if !e.alive {
+                    return None;
+                }
+                let pid = match e.kind {
+                    SurvivalEntityKind::CaveEntrance { portal_id, .. }
+                    | SurvivalEntityKind::CaveExit { portal_id, .. } => portal_id,
+                    _ => return None,
+                };
+                if requested_portal_id != 0 && pid != requested_portal_id {
+                    return None;
+                }
+                let dsq = distance_sq(px, pz, e.x, e.z);
+                (dsq <= 2.8 * 2.8).then_some((dsq, pid))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if let (Some((_, pid)), Some(v09)) = (portal, self.v09.as_mut()) {
+            if !v09.pending_portal_requests.contains(&(player_slot, pid)) {
+                v09.pending_portal_requests.push((player_slot, pid));
+            }
+        }
+    }
+
+    fn cave_light_action(&mut self, player_slot: u32, action: u8, item_slot: u8) {
+        let Some(player_idx) = self
+            .players
+            .iter()
+            .position(|p| p.player_slot == player_slot && p.can_act_living())
+        else {
+            return;
+        };
+        if self.v09.is_none() {
+            return;
+        }
+        match action {
+            0 => {
+                let hands_item = self.players[player_idx].hands.item;
+                let head_item = self.players[player_idx].head_item;
+                let v09 = self.v09.as_mut().expect("checked");
+                let light = v09.player_lights.entry(player_slot).or_default();
+                if hands_item == ItemKind::Lantern {
+                    if light.lantern_lit {
+                        light.lantern_lit = false;
+                    } else if light.lantern_fuel_s > 0.0 {
+                        light.lantern_lit = true;
+                    }
+                } else if head_item == ItemKind::MinerHat {
+                    if light.miner_hat_lit {
+                        light.miner_hat_lit = false;
+                    } else if light.miner_hat_fuel_s > 0.0 {
+                        light.miner_hat_lit = true;
+                    }
+                }
+            }
+            1 => {
+                let preferred = if item_slot == u8::MAX {
+                    0
+                } else {
+                    usize::from(item_slot)
+                };
+                let Some(found_slot) =
+                    find_item_slot_prefer(&self.players[player_idx], ItemKind::Lightbulb, preferred)
+                else {
+                    return;
+                };
+                let hands_lantern = self.players[player_idx].hands.item == ItemKind::Lantern;
+                let head_miner = self.players[player_idx].head_item == ItemKind::MinerHat;
+                if !hands_lantern && !head_miner {
+                    return;
+                }
+                self.consume_any_slot(player_idx, found_slot);
+                let refuel_s = (crate::caves::tuning::LANTERN_LIGHTTIME
+                    * crate::caves::engine_defaults::LIGHTBULB_REFUEL_FRACTION)
+                    as f32;
+                let max_fuel = crate::caves::tuning::LANTERN_LIGHTTIME as f32;
+                let v09 = self.v09.as_mut().expect("checked");
+                let light = v09.player_lights.entry(player_slot).or_default();
+                if hands_lantern {
+                    light.lantern_fuel_s = (light.lantern_fuel_s + refuel_s).min(max_fuel);
+                    self.players[player_idx].hands.uses = light.lantern_fuel_s.ceil() as u16;
+                } else if head_miner {
+                    light.miner_hat_fuel_s = (light.miner_hat_fuel_s + refuel_s).min(max_fuel);
+                    self.players[player_idx].head_uses = light.miner_hat_fuel_s.ceil() as u16;
+                }
+            }
+            2 => {
+                if self.players[player_idx].hands.item != ItemKind::Lantern {
+                    return;
+                }
+                let (px, pz) = (self.players[player_idx].x, self.players[player_idx].z);
+                let fuel = self
+                    .v09
+                    .as_mut()
+                    .and_then(|v| v.player_lights.get_mut(&player_slot))
+                    .map(|l| {
+                        l.lantern_lit = false;
+                        let f = l.lantern_fuel_s;
+                        l.lantern_fuel_s = 0.0;
+                        f
+                    })
+                    .unwrap_or(0.0);
+                if fuel <= 0.0 {
+                    return;
+                }
+                self.players[player_idx].hands = InventorySlot::default();
+                if let Some(v09) = self.v09.as_mut() {
+                    if let Some(uids) = v09.item_uids.get_mut(&player_slot) {
+                        uids.hands = 0;
+                    }
+                    if let Some(cave) = v09.cave_world.as_mut() {
+                        let gid = cave.ground_lights.keys().next_back().copied().unwrap_or(0) + 1;
+                        cave.ground_lights.insert(
+                            gid,
+                            crate::caves::GroundLightSource {
+                                id: gid,
+                                x: px,
+                                z: pz,
+                                radius: crate::caves::engine_defaults::LANTERN_LIGHT_RADIUS,
+                                fuel_s: fuel,
+                                infinite: false,
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn step_v09_caves(&mut self, effective_dt: f32) {
+        if effective_dt <= 0.0 {
+            return;
+        }
+        let has_cave = self
+            .v09
+            .as_ref()
+            .is_some_and(|v| v.cave_world.is_some());
+        if !has_cave {
+            return;
+        }
+        let player_snapshots: Vec<(u64, f32, f32, f32, bool)> = self
+            .players
+            .iter()
+            .filter(|p| !self.v09_is_player_pending_out(p.player_slot))
+            .map(|p| (u64::from(p.player_slot) + 1, p.x, p.z, p.health, p.alive))
+            .collect();
+        let events = {
+            let v09 = self.v09.as_mut().expect("v09");
+            let cave = v09.cave_world.as_mut().expect("cave_world");
+            let active_ids: std::collections::BTreeSet<u64> =
+                player_snapshots.iter().map(|(pid, ..)| *pid).collect();
+            cave.players.retain(|pid, _| active_ids.contains(pid));
+            for &(pid, x, z, hp, alive) in &player_snapshots {
+                let cp = cave
+                    .players
+                    .entry(pid)
+                    .or_insert_with(|| crate::caves::CavePlayerState::new(pid, x, z));
+                cp.x = x;
+                cp.z = z;
+                cp.vitals.hp = if alive { hp.max(1.0) } else { 0.0 };
+                cp.darkness_seconds = 0.0;
+                cp.charlie_warned = false;
+                cp.wormlight_s = 1.0;
+            }
+            cave.step(effective_dt)
+        };
+
+        for ev in events {
+            match ev {
+                crate::caves::CaveEvent::EarthquakeStarted { .. } => {
+                    if let Some(v09) = self.v09.as_mut() {
+                        v09.quake_count = v09.quake_count.saturating_add(1);
+                    }
+                }
+                crate::caves::CaveEvent::QuakeDebrisLanded { kind, x, z, .. } => {
+                    if let Some(v09) = self.v09.as_mut() {
+                        v09.quake_drops_spawned = v09.quake_drops_spawned.saturating_add(1);
+                    }
+                    let drop_item = match kind {
+                        crate::caves::QuakeDropKind::Rocks => Some(ItemKind::Rocks),
+                        crate::caves::QuakeDropKind::Flint => Some(ItemKind::Flint),
+                        crate::caves::QuakeDropKind::Nitre => Some(ItemKind::Nitre),
+                        crate::caves::QuakeDropKind::GoldNugget => Some(ItemKind::GoldNugget),
+                        crate::caves::QuakeDropKind::Marble => Some(ItemKind::Marble),
+                        crate::caves::QuakeDropKind::RedGem => Some(ItemKind::RedGem),
+                        crate::caves::QuakeDropKind::BlueGem => Some(ItemKind::BlueGem),
+                        crate::caves::QuakeDropKind::CaveinBoulder => {
+                            let id = self.allocate_entity_id();
+                            self.entities.push(SurvivalEntity {
+                                id,
+                                x,
+                                z,
+                                kind: SurvivalEntityKind::CaveInBoulder {
+                                    boulder_id: id,
+                                    mines_left: crate::caves::tuning::CAVEIN_BOULDER_MINE as u8,
+                                },
+                                alive: true,
+                            });
+                            None
+                        }
+                    };
+                    if let Some(item) = drop_item {
+                        self.spawn_ground(x, z, item, 1, 0);
+                    }
+                }
+                crate::caves::CaveEvent::BatAttackedPlayer { player_id, damage, .. }
+                | crate::caves::CaveEvent::WormAttackedPlayer { player_id, damage, .. }
+                | crate::caves::CaveEvent::MonkeyAttackedPlayer { player_id, damage, .. }
+                | crate::caves::CaveEvent::QuakeDebrisHitPlayer { player_id, damage, .. } => {
+                    let Some(slot) = v09_player_id_to_slot(player_id) else {
+                        continue;
+                    };
+                    if self.v09_is_player_pending_out(slot) {
+                        continue;
+                    }
+                    if let Some(p) = self.players.iter_mut().find(|p| p.player_slot == slot && p.alive) {
+                        apply_player_damage(p, damage, false);
+                        if p.health <= 0.0 {
+                            p.alive = false;
+                        }
+                    }
+                }
+                crate::caves::CaveEvent::MonkeyFlungPoop { player_id, sanity_delta, .. } => {
+                    let Some(slot) = v09_player_id_to_slot(player_id) else {
+                        continue;
+                    };
+                    if self.v09_is_player_pending_out(slot) {
+                        continue;
+                    }
+                    if let Some(p) = self.players.iter_mut().find(|p| p.player_slot == slot && p.alive) {
+                        p.sanity = (p.sanity + sanity_delta).clamp(0.0, tuning::WILSON_SANITY);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn try_attack_v09_target(
+        &mut self,
+        player_index: usize,
+        _player_slot: u32,
+        entity_id: u32,
+        player_pos: (f32, f32),
+        damage: f32,
+    ) -> bool {
+        let player_id = u64::from(self.players[player_index].player_slot) + 1;
+        let reach_sq = 3.8 * 3.8;
+        enum Target {
+            Bat(u32, f32, f32),
+            Worm(u32, f32, f32),
+            Monkey(u32, f32, f32),
+        }
+        let target = {
+            let Some(cave) = self.v09.as_ref().and_then(|v| v.cave_world.as_ref()) else {
+                return false;
+            };
+            if (30_000..31_000).contains(&entity_id) {
+                let bid = entity_id - 30_000;
+                cave.bats
+                    .get(&bid)
+                    .filter(|b| {
+                        b.state != crate::caves::BatState::Dead
+                            && distance_sq(player_pos.0, player_pos.1, b.x, b.z) <= reach_sq
+                    })
+                    .map(|b| Target::Bat(bid, b.x, b.z))
+            } else if (31_000..32_000).contains(&entity_id) {
+                let wid = entity_id - 31_000;
+                cave.worms
+                    .get(&wid)
+                    .filter(|w| {
+                        w.state != crate::caves::DepthWormState::Dead
+                            && distance_sq(player_pos.0, player_pos.1, w.x, w.z) <= 4.5 * 4.5
+                    })
+                    .map(|w| Target::Worm(wid, w.x, w.z))
+            } else if (32_000..33_000).contains(&entity_id) {
+                let mid = entity_id - 32_000;
+                cave.monkeys
+                    .get(&mid)
+                    .filter(|m| {
+                        m.state != crate::caves::MonkeyState::Dead
+                            && distance_sq(player_pos.0, player_pos.1, m.x, m.z) <= reach_sq
+                    })
+                    .map(|m| Target::Monkey(mid, m.x, m.z))
+            } else {
+                None
+            }
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        if self.players[player_index].hands.item != ItemKind::None
+            && self.players[player_index].hands.item != ItemKind::Lantern
+        {
+            self.players[player_index].hands.uses = self.players[player_index].hands.uses.saturating_sub(1);
+            if self.players[player_index].hands.uses == 0 {
+                self.players[player_index].hands = InventorySlot::default();
+            }
+        }
+        self.players[player_index].attack_cooldown_s = crate::data::tuning::WILSON_ATTACK_PERIOD;
+        self.players[player_index].chop_anim_ticks = 6;
+        match target {
+            Target::Bat(bid, bx, bz) => {
+                let killed = self
+                    .v09
+                    .as_mut()
+                    .and_then(|v| v.cave_world.as_mut())
+                    .and_then(|c| c.damage_bat(bid, damage, Some(player_id)).ok())
+                    .unwrap_or(false);
+                if killed {
+                    self.players[player_index].kills = self.players[player_index].kills.saturating_add(1);
+                    if let Some(v09) = self.v09.as_mut() {
+                        v09.bats_killed = v09.bats_killed.saturating_add(1);
+                    }
+                    self.spawn_ground(bx, bz, ItemKind::BatWing, 1, 0);
+                    self.spawn_ground(bx + 0.5, bz, ItemKind::Guano, 1, 0);
+                }
+            }
+            Target::Worm(wid, wx, wz) => {
+                let killed = self
+                    .v09
+                    .as_mut()
+                    .and_then(|v| v.cave_world.as_mut())
+                    .and_then(|c| c.damage_worm(wid, damage, Some(player_id)).ok())
+                    .unwrap_or(false);
+                if killed {
+                    self.players[player_index].kills = self.players[player_index].kills.saturating_add(1);
+                    self.spawn_ground(wx, wz, ItemKind::Wormlight, 1, 0);
+                    self.spawn_ground(wx + 0.5, wz, ItemKind::MonsterMeat, 2, 0);
+                }
+            }
+            Target::Monkey(mid, mx, mz) => {
+                let killed = self
+                    .v09
+                    .as_mut()
+                    .and_then(|v| v.cave_world.as_mut())
+                    .and_then(|c| c.damage_monkey(mid, damage, Some(player_id)).ok())
+                    .unwrap_or(false);
+                if killed {
+                    self.players[player_index].kills = self.players[player_index].kills.saturating_add(1);
+                    self.spawn_ground(mx, mz, ItemKind::Meat, 1, 0);
+                }
+            }
+        }
+        true
     }
 
     fn player_mut(&mut self, slot: u32) -> &mut PlayerSurvivalState {
@@ -2501,6 +4485,18 @@ impl Day1World {
                         .iter()
                         .any(|p| p.id == *plot_id && p.stage == crate::climate::FarmStage::Ready)
                 }),
+                SurvivalEntityKind::FlowerCave { flower_id } => self
+                    .v09
+                    .as_ref()
+                    .and_then(|v| v.cave_world.as_ref())
+                    .and_then(|c| c.flower_caves.get(flower_id))
+                    .is_some_and(|fc| fc.bulbs_available > 0),
+                SurvivalEntityKind::CaveInBoulder { mines_left, .. } => {
+                    *mines_left > 0 && hands_item == ItemKind::Pickaxe && hands_uses > 0
+                }
+                SurvivalEntityKind::CaveEntrance { .. } | SurvivalEntityKind::CaveExit { .. } => {
+                    distance_sq(px, pz, entity.x, entity.z) <= 2.5 * 2.5
+                }
                 SurvivalEntityKind::ResearchLab
                 | SurvivalEntityKind::SpiderDen
                 | SurvivalEntityKind::PigHouse
@@ -2509,7 +4505,8 @@ impl Day1World {
                 | SurvivalEntityKind::Hound { .. }
                 | SurvivalEntityKind::TreasureChest { .. }
                 | SurvivalEntityKind::IceBox { .. }
-                | SurvivalEntityKind::ResurrectionStone { .. } => false,
+                | SurvivalEntityKind::ResurrectionStone { .. }
+                | SurvivalEntityKind::BatCave { .. } => false,
             };
             active.then_some((distance_sq(px, pz, entity.x, entity.z), entity.id, index))
         }).min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -2594,6 +4591,63 @@ impl Day1World {
             }
             SurvivalEntityKind::FarmPlot { plot_id } => {
                 self.farm_interact(player_slot, plot_id, 3, 0);
+            }
+            SurvivalEntityKind::FlowerCave { flower_id } => {
+                let picked_ok = self
+                    .v09
+                    .as_mut()
+                    .and_then(|v| v.cave_world.as_mut())
+                    .and_then(|c| c.flower_caves.get_mut(&flower_id))
+                    .is_some_and(|fc| {
+                        if fc.bulbs_available > 0 {
+                            fc.bulbs_available -= 1;
+                            if fc.bulbs_available == 0 {
+                                fc.regrow_timer_s = crate::caves::tuning::FLOWER_CAVE_REGROW_TIME as f32;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if picked_ok {
+                    self.add_or_drop(player_slot, ItemKind::Lightbulb, 1, 0, x, z);
+                    self.player_mut(player_slot).items_picked =
+                        self.player_mut(player_slot).items_picked.saturating_add(1);
+                    if let Some(v09) = self.v09.as_mut() {
+                        v09.lightbulbs_picked = v09.lightbulbs_picked.saturating_add(1);
+                    }
+                    self.v09_sync_player_item_uids(player_slot);
+                }
+            }
+            SurvivalEntityKind::CaveInBoulder { mines_left, .. } => {
+                if self
+                    .players
+                    .iter()
+                    .find(|p| p.player_slot == player_slot)
+                    .is_none_or(|p| p.hands.item != ItemKind::Pickaxe || p.hands.uses == 0)
+                {
+                    return;
+                }
+                let remaining = mines_left.saturating_sub(1);
+                let player = self.player_mut(player_slot);
+                player.hands.uses -= 1;
+                player.chop_anim_ticks = 6;
+                if player.hands.uses == 0 {
+                    player.hands = InventorySlot::default();
+                }
+                if let SurvivalEntityKind::CaveInBoulder { mines_left, .. } = &mut self.entities[index].kind {
+                    *mines_left = remaining;
+                }
+                if remaining == 0 {
+                    self.entities[index].alive = false;
+                    self.add_or_drop(player_slot, ItemKind::Rocks, 2, 0, x, z);
+                    self.add_or_drop(player_slot, ItemKind::Flint, 1, 0, x, z);
+                    self.v09_sync_player_item_uids(player_slot);
+                }
+            }
+            SurvivalEntityKind::CaveEntrance { portal_id, .. }
+            | SurvivalEntityKind::CaveExit { portal_id, .. } => {
+                self.use_portal(player_slot, portal_id);
             }
             _ => {}
         }
@@ -2712,6 +4766,18 @@ impl Day1World {
                 let item = recipe_item(recipe);
                 let uses = item_uses(item);
                 let _ = add_item(&mut self.players[player_index], item, 1, uses);
+                if item == ItemKind::Lantern {
+                    if let Some(v09) = self.v09.as_mut() {
+                        v09.player_lights.entry(player_slot).or_default().lantern_fuel_s =
+                            crate::caves::tuning::LANTERN_LIGHTTIME as f32;
+                    }
+                } else if item == ItemKind::MinerHat {
+                    if let Some(v09) = self.v09.as_mut() {
+                        v09.player_lights.entry(player_slot).or_default().miner_hat_fuel_s =
+                            crate::caves::tuning::MINERHAT_LIGHTTIME as f32;
+                    }
+                }
+                self.v09_sync_player_item_uids(player_slot);
             }
         }
     }
@@ -2764,7 +4830,7 @@ impl Day1World {
         }
         if item.count == 0 || item.item == ItemKind::None { return; }
 
-        // Head equipment slot (v0.7).
+        // Head equipment slot (v0.7 + v0.9 MinerHat).
         if matches!(
             item.item,
             ItemKind::WinterHat
@@ -2772,6 +4838,7 @@ impl Day1World {
                 | ItemKind::EarmuffsHat
                 | ItemKind::StrawHat
                 | ItemKind::RainHat
+                | ItemKind::MinerHat
         ) {
             let old_item = self.players[player_index].head_item;
             let old_uses = self.players[player_index].head_uses;
@@ -2787,13 +4854,38 @@ impl Day1World {
             } else {
                 self.players[player_index].slots[slot_index] = replacement;
             }
+            if let Some(v09) = self.v09.as_mut() {
+                let uids = v09.item_uids.entry(player_slot).or_default();
+                let slot_uid = if in_backpack {
+                    uids.backpack.get_mut(bp_index)
+                } else {
+                    uids.slots.get_mut(slot_index)
+                };
+                if let Some(su) = slot_uid {
+                    std::mem::swap(&mut uids.head, su);
+                }
+                if item.item == ItemKind::MinerHat {
+                    let light = v09.player_lights.entry(player_slot).or_default();
+                    if light.miner_hat_fuel_s <= 0.0 {
+                        light.miner_hat_fuel_s = f32::from(self.players[player_index].head_uses);
+                    }
+                    if light.miner_hat_fuel_s > 0.0 {
+                        light.miner_hat_lit = true;
+                    }
+                }
+            }
             return;
         }
 
-        // Hands equipment slot.
+        // Hands equipment slot (v0.5–v0.8 + v0.9 Lantern).
         if matches!(
             item.item,
-            ItemKind::Axe | ItemKind::Pickaxe | ItemKind::Spear | ItemKind::Torch | ItemKind::Umbrella
+            ItemKind::Axe
+                | ItemKind::Pickaxe
+                | ItemKind::Spear
+                | ItemKind::Torch
+                | ItemKind::Umbrella
+                | ItemKind::Lantern
         ) {
             let old_hands = self.players[player_index].hands;
             let mut equipped = item;
@@ -2805,6 +4897,26 @@ impl Day1World {
                 self.players[player_index].backpack_slots[bp_index] = old_hands;
             } else {
                 self.players[player_index].slots[slot_index] = old_hands;
+            }
+            if let Some(v09) = self.v09.as_mut() {
+                let uids = v09.item_uids.entry(player_slot).or_default();
+                let slot_uid = if in_backpack {
+                    uids.backpack.get_mut(bp_index)
+                } else {
+                    uids.slots.get_mut(slot_index)
+                };
+                if let Some(su) = slot_uid {
+                    std::mem::swap(&mut uids.hands, su);
+                }
+                if item.item == ItemKind::Lantern {
+                    let light = v09.player_lights.entry(player_slot).or_default();
+                    if light.lantern_fuel_s <= 0.0 {
+                        light.lantern_fuel_s = f32::from(equipped.uses);
+                    }
+                    if light.lantern_fuel_s > 0.0 {
+                        light.lantern_lit = true;
+                    }
+                }
             }
             return;
         }
@@ -2893,6 +5005,18 @@ impl Day1World {
             self.revive_interact(player_slot, 0, u32::MAX);
             return;
         }
+        if item.item == ItemKind::Lightbulb {
+            let needs_refuel = self.v09.as_ref().is_some_and(|v| {
+                let l = v.player_lights.get(&player_slot).copied().unwrap_or_default();
+                let max_f = crate::caves::tuning::LANTERN_LIGHTTIME as f32;
+                (self.players[player_index].hands.item == ItemKind::Lantern && l.lantern_fuel_s < max_f)
+                    || (self.players[player_index].head_item == ItemKind::MinerHat && l.miner_hat_fuel_s < max_f)
+            });
+            if needs_refuel {
+                self.cave_light_action(player_slot, 1, slot);
+                return;
+            }
+        }
         if item.item == ItemKind::SpiderGland {
             self.consume_any_slot(player_index, slot_index);
             let max_hp = self.players[player_index].effective_max_health();
@@ -2906,6 +5030,12 @@ impl Day1World {
             player.hunger = (player.hunger + hunger).min(tuning::WILSON_HUNGER);
             player.health = (player.health + health).clamp(0.0, max_hp);
             player.sanity = (player.sanity + sanity).clamp(0.0, tuning::WILSON_SANITY);
+            if item.item == ItemKind::Wormlight {
+                if let Some(v09) = self.v09.as_mut() {
+                    v09.player_lights.entry(player_slot).or_default().wormlight_s =
+                        crate::caves::tuning::WORMLIGHT_DURATION as f32;
+                }
+            }
         }
     }
 
@@ -4163,6 +6293,38 @@ impl Day1World {
                 }
             }
         }
+        if let Some(cave) = self.v09.as_ref().and_then(|v| v.cave_world.as_ref()) {
+            for bat in cave.bats.values() {
+                if bat.state == crate::caves::BatState::Dead { continue; }
+                let dist = distance_sq(px, pz, bat.x, bat.z);
+                if dist <= 3.8 * 3.8 {
+                    let candidate = (dist, 30_000 + bat.id);
+                    if best.is_none_or(|b| candidate.0 < b.0 || (candidate.0 == b.0 && candidate.1 < b.1)) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+            for worm in cave.worms.values() {
+                if worm.state == crate::caves::DepthWormState::Dead { continue; }
+                let dist = distance_sq(px, pz, worm.x, worm.z);
+                if dist <= 4.5 * 4.5 {
+                    let candidate = (dist, 31_000 + worm.id);
+                    if best.is_none_or(|b| candidate.0 < b.0 || (candidate.0 == b.0 && candidate.1 < b.1)) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+            for monkey in cave.monkeys.values() {
+                if monkey.state == crate::caves::MonkeyState::Dead { continue; }
+                let dist = distance_sq(px, pz, monkey.x, monkey.z);
+                if dist <= 3.8 * 3.8 {
+                    let candidate = (dist, 32_000 + monkey.id);
+                    if best.is_none_or(|b| candidate.0 < b.0 || (candidate.0 == b.0 && candidate.1 < b.1)) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
         if let Some((_, entity_id)) = best { self.attack_entity(player_slot, entity_id); }
     }
 
@@ -4175,6 +6337,11 @@ impl Day1World {
 
         if self.v08.is_some() {
             if self.try_attack_v08_target(player_index, player_slot, entity_id, player_pos, damage) {
+                return;
+            }
+        }
+        if self.v09.is_some() {
+            if self.try_attack_v09_target(player_index, player_slot, entity_id, player_pos, damage) {
                 return;
             }
         }
@@ -4220,7 +6387,15 @@ impl Day1World {
     fn tick_perishables(&mut self, effective_dt: f32, base_perish_mult: f32) {
         if effective_dt <= 0.0 || base_perish_mult <= 0.0 { return; }
         let is_v07 = self.v07.is_some();
+        let pending_out_slots: std::collections::BTreeSet<u32> = self
+            .v09
+            .as_ref()
+            .map(|v| v.pending_out_players.keys().copied().collect())
+            .unwrap_or_default();
         for player in &mut self.players {
+            if pending_out_slots.contains(&player.player_slot) {
+                continue;
+            }
             let dt = if is_v07 {
                 effective_dt * base_perish_mult * player.wetness_state.perish_mult()
             } else {
@@ -4249,7 +6424,8 @@ impl Day1World {
         let phase = self.current_phase();
         let bound = if self.v07.is_some() { self.half_bound } else { 118.0 };
         let living_players: Vec<(usize, f32, f32)> = self.players.iter().enumerate()
-            .filter(|(_, player)| player.alive).map(|(index, player)| (index, player.x, player.z)).collect();
+            .filter(|(_, player)| player.alive && !self.v09_is_player_pending_out(player.player_slot))
+            .map(|(index, player)| (index, player.x, player.z)).collect();
         let pig_target_dist_sq = crate::data::tuning::PIG_TARGET_DIST * crate::data::tuning::PIG_TARGET_DIST;
         enum MobTarget {
             Player(usize),
@@ -4426,6 +6602,25 @@ impl Day1World {
                 SurvivalEntityKind::TreasureChest { .. } | SurvivalEntityKind::IceBox { .. } => PromptKind::OpenContainer,
                 SurvivalEntityKind::FarmPlot { .. } => PromptKind::InteractFarmPlot,
                 SurvivalEntityKind::ResurrectionStone { .. } => PromptKind::HauntResurrectionStone,
+                SurvivalEntityKind::CaveEntrance { .. } => PromptKind::EnterCave,
+                SurvivalEntityKind::CaveExit { .. } => PromptKind::ExitCave,
+                SurvivalEntityKind::FlowerCave { flower_id }
+                    if self
+                        .v09
+                        .as_ref()
+                        .and_then(|v| v.cave_world.as_ref())
+                        .and_then(|c| c.flower_caves.get(flower_id))
+                        .is_some_and(|fc| fc.bulbs_available > 0) =>
+                {
+                    PromptKind::PickFlowerCave
+                }
+                SurvivalEntityKind::CaveInBoulder { mines_left, .. } if *mines_left > 0 => {
+                    if player.hands.item == ItemKind::Pickaxe && player.hands.uses > 0 {
+                        PromptKind::MineCaveBoulder
+                    } else {
+                        PromptKind::NeedPickaxeForRock
+                    }
+                }
                 _ => return None,
             };
             Some((distance, entity.id, prompt))
@@ -4560,8 +6755,127 @@ impl Day1World {
                     (65, anim, pct, 0)
                 }
                 SurvivalEntityKind::ResurrectionStone { .. } => (76, EntityAnimState::Idle, 100, 0),
+                SurvivalEntityKind::CaveEntrance { .. } => (86, EntityAnimState::Idle, 100, 0),
+                SurvivalEntityKind::CaveExit { .. } => {
+                    let beam = self
+                        .v09
+                        .as_ref()
+                        .and_then(|v| v.cave_world.as_ref())
+                        .is_some_and(|c| c.sim_time_s >= crate::caves::tuning::CAVE_LIGHT_WAKE_TIME);
+                    (
+                        87,
+                        if beam { EntityAnimState::LitLarge } else { EntityAnimState::Idle },
+                        100,
+                        if beam { 220 } else { 0 },
+                    )
+                }
+                SurvivalEntityKind::FlowerCave { flower_id } => {
+                    let (anim, pct, lit) = self
+                        .v09
+                        .as_ref()
+                        .and_then(|v| v.cave_world.as_ref())
+                        .and_then(|c| c.flower_caves.get(flower_id))
+                        .map_or((EntityAnimState::Depleted, 0, 0), |fc| {
+                            let a = if fc.bulbs_available == 0 {
+                                EntityAnimState::Depleted
+                            } else if fc.lit {
+                                EntityAnimState::LitMed
+                            } else {
+                                EntityAnimState::Idle
+                            };
+                            (a, percentage(f32::from(fc.bulbs_available), f32::from(fc.bulbs_max)), if fc.lit { 180 } else { 0 })
+                        });
+                    (88, anim, pct, lit)
+                }
+                SurvivalEntityKind::BatCave { .. } => (89, EntityAnimState::Idle, 100, 0),
+                SurvivalEntityKind::CaveInBoulder { mines_left, .. } => (
+                    90,
+                    EntityAnimState::Idle,
+                    percentage(f32::from(*mines_left), crate::caves::tuning::CAVEIN_BOULDER_MINE as f32),
+                    0,
+                ),
             };
             result.push(SurvivalNetEntity { entity_id: entity.id, x: entity.x, z: entity.z, prefab_id, sg_and_facing: pack_sg_facing(anim, 0), hp_pct, light_intensity_u8: light });
+        }
+        if let Some(cave) = self.v09.as_ref().and_then(|v| v.cave_world.as_ref()) {
+            for bat in cave.bats.values() {
+                if bat.state == crate::caves::BatState::Dead { continue; }
+                let anim = match bat.state {
+                    crate::caves::BatState::AttackCooldown { .. } => EntityAnimState::Chop,
+                    crate::caves::BatState::Chase { .. } | crate::caves::BatState::Escape { .. } => EntityAnimState::Run,
+                    crate::caves::BatState::Idle | crate::caves::BatState::Dead => EntityAnimState::Idle,
+                };
+                result.push(SurvivalNetEntity {
+                    entity_id: 30_000 + bat.id,
+                    x: bat.x,
+                    z: bat.z,
+                    prefab_id: 91,
+                    sg_and_facing: pack_sg_facing(anim, 0),
+                    hp_pct: percentage(bat.hp, crate::caves::tuning::BAT_HEALTH as f32),
+                    light_intensity_u8: 0,
+                });
+            }
+            for worm in cave.worms.values() {
+                if worm.state == crate::caves::DepthWormState::Dead { continue; }
+                let anim = match worm.state {
+                    crate::caves::DepthWormState::Lure { .. } => EntityAnimState::LitMed,
+                    crate::caves::DepthWormState::AttackWindup { .. } | crate::caves::DepthWormState::AttackCooldown { .. } => EntityAnimState::Chop,
+                    crate::caves::DepthWormState::Chase { .. } | crate::caves::DepthWormState::EmergeAmbush { .. } => EntityAnimState::Run,
+                    _ => EntityAnimState::Idle,
+                };
+                result.push(SurvivalNetEntity {
+                    entity_id: 31_000 + worm.id,
+                    x: worm.x,
+                    z: worm.z,
+                    prefab_id: 92,
+                    sg_and_facing: pack_sg_facing(anim, 0),
+                    hp_pct: percentage(worm.hp, crate::caves::tuning::WORM_HEALTH as f32),
+                    light_intensity_u8: if worm.lure_light_radius() > 0.0 { 160 } else { 0 },
+                });
+            }
+            for monkey in cave.monkeys.values() {
+                if monkey.state == crate::caves::MonkeyState::Dead { continue; }
+                let anim = match monkey.state {
+                    crate::caves::MonkeyState::AttackCooldown { .. } => EntityAnimState::Chop,
+                    crate::caves::MonkeyState::Wander
+                    | crate::caves::MonkeyState::StealItem { .. }
+                    | crate::caves::MonkeyState::Chase { .. }
+                    | crate::caves::MonkeyState::Flee { .. } => EntityAnimState::Run,
+                    crate::caves::MonkeyState::Dead => EntityAnimState::Idle,
+                };
+                result.push(SurvivalNetEntity {
+                    entity_id: 32_000 + monkey.id,
+                    x: monkey.x,
+                    z: monkey.z,
+                    prefab_id: 93,
+                    sg_and_facing: pack_sg_facing(anim, 0),
+                    hp_pct: percentage(monkey.hp, crate::caves::tuning::MONKEY_HEALTH as f32),
+                    light_intensity_u8: 0,
+                });
+            }
+            for gl in cave.ground_lights.values() {
+                if !gl.infinite && gl.fuel_s <= 0.0 { continue; }
+                result.push(SurvivalNetEntity {
+                    entity_id: 33_000 + gl.id,
+                    x: gl.x,
+                    z: gl.z,
+                    prefab_id: 94,
+                    sg_and_facing: pack_sg_facing(EntityAnimState::LitLarge, 0),
+                    hp_pct: percentage(gl.fuel_s, crate::caves::tuning::LANTERN_LIGHTTIME as f32),
+                    light_intensity_u8: 220,
+                });
+            }
+            for deb in &cave.earthquake.pending_debris {
+                result.push(SurvivalNetEntity {
+                    entity_id: 34_000 + (deb.id as u32),
+                    x: deb.x,
+                    z: deb.z,
+                    prefab_id: 95,
+                    sg_and_facing: pack_sg_facing(EntityAnimState::Idle, 0),
+                    hp_pct: 100,
+                    light_intensity_u8: 0,
+                });
+            }
         }
         if let Some(v08) = &self.v08 {
             for hound in &v08.hound_scheduler.active_hounds {
@@ -4655,11 +6969,31 @@ impl Day1World {
                 self.v08.is_some()
             ));
         }
+        let expects_v09 = matches!(
+            self.scenario,
+            SurvivalScenario::V09CavesMaster | SurvivalScenario::V09CavesUnder
+        );
+        if expects_v09 != self.v09.is_some() {
+            return Err(format!(
+                "scenario {:?} incompatible with v09.is_some() == {}",
+                self.scenario,
+                self.v09.is_some()
+            ));
+        }
         if let Some(v07) = &self.v07 {
             v07.validate_invariants()?;
         }
         if let Some(v08) = &self.v08 {
             v08.validate_invariants()?;
+        }
+        if let Some(v09) = &self.v09 {
+            v09.validate_invariants()?;
+            if self.scenario == SurvivalScenario::V09CavesUnder && v09.cave_world.is_none() {
+                return Err("v09_caves_under missing cave_world".into());
+            }
+            if self.v09_duplicate_item_uid_count() != 0 {
+                return Err("v09 duplicate item_uid detected".into());
+            }
         }
         for player in &self.players {
             if !player.temperature_c.is_finite()
@@ -4766,6 +7100,139 @@ impl Day1World {
                 SurvivalEntityKind::IceBox { container_id } => { hasher.write_u8(16); hasher.write_u32(*container_id); }
                 SurvivalEntityKind::FarmPlot { plot_id } => { hasher.write_u8(17); hasher.write_u32(*plot_id); }
                 SurvivalEntityKind::ResurrectionStone { stone_id } => { hasher.write_u8(18); hasher.write_u32(*stone_id); }
+                SurvivalEntityKind::CaveEntrance { portal_id, target_shard_id, target_portal_id } => {
+                    hasher.write_u8(19);
+                    hasher.write_u32(*portal_id);
+                    hasher.write_u16(*target_shard_id);
+                    hasher.write_u32(*target_portal_id);
+                }
+                SurvivalEntityKind::CaveExit { portal_id, target_shard_id, target_portal_id } => {
+                    hasher.write_u8(20);
+                    hasher.write_u32(*portal_id);
+                    hasher.write_u16(*target_shard_id);
+                    hasher.write_u32(*target_portal_id);
+                }
+                SurvivalEntityKind::FlowerCave { flower_id } => {
+                    hasher.write_u8(21);
+                    hasher.write_u32(*flower_id);
+                }
+                SurvivalEntityKind::BatCave { spawner_id } => {
+                    hasher.write_u8(22);
+                    hasher.write_u32(*spawner_id);
+                }
+                SurvivalEntityKind::CaveInBoulder { boulder_id, mines_left } => {
+                    hasher.write_u8(23);
+                    hasher.write_u32(*boulder_id);
+                    hasher.write_u8(*mines_left);
+                }
+            }
+        }
+        match &self.v07 {
+            Some(v07) => {
+                hasher.write_u8(1);
+                v07.digest_into(&mut hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        match &self.v08 {
+            Some(v08) => {
+                hasher.write_u8(1);
+                v08.digest_into(&mut hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        if let Some(v09) = &self.v09 {
+            hasher.write_u8(1);
+            v09.digest_into(&mut hasher);
+        }
+        hasher.write_u32(self.next_entity_id);
+        hasher.write_u64(self.rng_state);
+        let digest = hasher.finish();
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&digest.lo.to_le_bytes());
+        bytes[8..].copy_from_slice(&digest.hi.to_le_bytes());
+        bytes
+    }
+
+    /// Computes the exact Stage 4 (v0.8) Schema v6 digest for legacy ODSV v6 save verification.
+    pub fn survival_digest_v6(&self) -> [u8; 16] {
+        use crate::DigestHasher;
+        let mut hasher = DigestHasher::new();
+        hasher.write_u64(self.seed);
+        hasher.write_u64(self.tick);
+        hasher.write_u32(self.clock.day);
+        hasher.write_f32(self.clock.time_in_day);
+        hasher.write_f32(self.half_bound);
+        hasher.write_u8(self.scenario as u8);
+        hasher.write_u32(self.players.len() as u32);
+        for player in &self.players {
+            hasher.write_u32(player.entity_id);
+            hasher.write_u32(player.player_slot);
+            hasher.write_f32(player.x); hasher.write_f32(player.z);
+            hasher.write_f32(player.move_x); hasher.write_f32(player.move_z);
+            hasher.write_u8(player.facing); hasher.write_u8(player.anim_state as u8); hasher.write_u8(player.chop_anim_ticks);
+            hasher.write_f32(player.health); hasher.write_f32(player.hunger); hasher.write_f32(player.sanity);
+            hasher.write_f32(player.dark_timer); hasher.write_u8(u8::from(player.charlie_warning)); hasher.write_u8(u8::from(player.in_light)); hasher.write_u8(u8::from(player.alive));
+            hasher.write_u32(player.items_picked); hasher.write_u32(player.trees_chopped); hasher.write_u32(player.axes_crafted); hasher.write_u32(player.campfires_crafted); hasher.write_u16(player.charlie_hits);
+            hasher.write_u8(player.body_item as u8); hasher.write_u16(player.body_uses); hasher.write_f32(player.attack_cooldown_s);
+            hasher.write_u16(player.kills); hasher.write_u16(player.prototyped_mask);
+            hasher.write_f32(player.temperature_c);
+            hasher.write_f32(player.wetness);
+            player.temp_state.digest_into(&mut hasher);
+            player.wetness_state.digest_into(&mut hasher);
+            match &player.heat_rock {
+                Some(rock) => {
+                    hasher.write_u8(1);
+                    rock.digest_into(&mut hasher);
+                }
+                None => hasher.write_u8(0),
+            }
+            hasher.write_u8(player.head_item as u8);
+            hasher.write_u16(player.head_uses);
+            hasher.write_u16(player.biomes_visited_mask);
+            hasher.write_u16(player.current_tile_id);
+            hasher.write_u32(player.prototyped_mask_v07);
+            hasher.write_u8(player.life_state as u8);
+            hasher.write_f32(player.health_penalty);
+            hasher.write_f32(player.freeze_timer_s);
+            hasher.write_f32(player.sleep_timer_s);
+            hasher.write_u32(player.used_resurrection_stones.len() as u32);
+            for &stone_id in &player.used_resurrection_stones {
+                hasher.write_u32(stone_id);
+            }
+            hasher.write_u64(if player.boss_damage_dealt == 0.0 { 0 } else { player.boss_damage_dealt.to_bits() });
+            write_inventory(&mut hasher, player.hands);
+            for slot in player.slots { write_inventory(&mut hasher, slot); }
+            hasher.write_u32(player.backpack_slots.len() as u32);
+            for slot in &player.backpack_slots { write_inventory(&mut hasher, *slot); }
+        }
+        hasher.write_u32(self.entities.len() as u32);
+        for entity in &self.entities {
+            hasher.write_u32(entity.id); hasher.write_f32(entity.x); hasher.write_f32(entity.z); hasher.write_u8(u8::from(entity.alive));
+            match &entity.kind {
+                SurvivalEntityKind::Evergreen { chops_left, max_chops } => { hasher.write_u8(0); hasher.write_u8(*chops_left); hasher.write_u8(*max_chops); }
+                SurvivalEntityKind::Sapling { regrow_secs } => { hasher.write_u8(1); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::Grass { regrow_secs } => { hasher.write_u8(2); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::BerryBush { regrow_secs } => { hasher.write_u8(3); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::GroundItem { item, count, uses } => { hasher.write_u8(4); hasher.write_u8(*item as u8); hasher.write_u16(*count); hasher.write_u16(*uses); }
+                SurvivalEntityKind::Campfire { fuel, max_fuel } => { hasher.write_u8(5); hasher.write_f32(*fuel); hasher.write_f32(*max_fuel); }
+                SurvivalEntityKind::Rock { rocks_left, flint_left, gold_left } => { hasher.write_u8(6); hasher.write_u8(*rocks_left); hasher.write_u8(*flint_left); hasher.write_u8(*gold_left); }
+                SurvivalEntityKind::ResearchLab => { hasher.write_u8(7); }
+                SurvivalEntityKind::Firepit { fuel, max_fuel } => { hasher.write_u8(8); hasher.write_f32(*fuel); hasher.write_f32(*max_fuel); }
+                SurvivalEntityKind::Cookpot { slots, cook_timer, cook_duration_s, cook_result } => {
+                    hasher.write_u8(9); for item in slots { hasher.write_u8(*item as u8); }
+                    hasher.write_f32(*cook_timer); hasher.write_f32(*cook_duration_s); hasher.write_u8(*cook_result as u8);
+                }
+                SurvivalEntityKind::SpiderDen => { hasher.write_u8(10); }
+                SurvivalEntityKind::PigHouse => { hasher.write_u8(11); }
+                SurvivalEntityKind::Spider { brain } => { hasher.write_u8(12); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::Pigman { brain } => { hasher.write_u8(13); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::Hound { brain } => { hasher.write_u8(14); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::TreasureChest { container_id } => { hasher.write_u8(15); hasher.write_u32(*container_id); }
+                SurvivalEntityKind::IceBox { container_id } => { hasher.write_u8(16); hasher.write_u32(*container_id); }
+                SurvivalEntityKind::FarmPlot { plot_id } => { hasher.write_u8(17); hasher.write_u32(*plot_id); }
+                SurvivalEntityKind::ResurrectionStone { stone_id } => { hasher.write_u8(18); hasher.write_u32(*stone_id); }
+                _ => {}
             }
         }
         match &self.v07 {
@@ -4859,7 +7326,12 @@ impl Day1World {
                 SurvivalEntityKind::TreasureChest { container_id } => { hasher.write_u8(15); hasher.write_u32(*container_id); }
                 SurvivalEntityKind::IceBox { container_id } => { hasher.write_u8(16); hasher.write_u32(*container_id); }
                 SurvivalEntityKind::FarmPlot { plot_id } => { hasher.write_u8(17); hasher.write_u32(*plot_id); }
-                SurvivalEntityKind::ResurrectionStone { .. } => {}
+                SurvivalEntityKind::ResurrectionStone { .. }
+                | SurvivalEntityKind::CaveEntrance { .. }
+                | SurvivalEntityKind::CaveExit { .. }
+                | SurvivalEntityKind::FlowerCave { .. }
+                | SurvivalEntityKind::BatCave { .. }
+                | SurvivalEntityKind::CaveInBoulder { .. } => {}
             }
         }
         match &self.v07 {
@@ -4999,7 +7471,9 @@ fn command_player_slot(command: &SurvivalCommand) -> u32 {
         | SurvivalCommand::ScenarioAdvanceClimate { player_slot, .. }
         | SurvivalCommand::ContainerCasOp { player_slot, .. }
         | SurvivalCommand::ReviveInteract { player_slot, .. }
-        | SurvivalCommand::ScenarioRaidTrigger { player_slot, .. } => *player_slot,
+        | SurvivalCommand::ScenarioRaidTrigger { player_slot, .. }
+        | SurvivalCommand::UsePortal { player_slot, .. }
+        | SurvivalCommand::CaveLightAction { player_slot, .. } => *player_slot,
     }
 }
 
@@ -5027,6 +7501,8 @@ fn recipe_ingredients(recipe: CraftRecipe) -> &'static [(ItemKind, u16)] {
         CraftRecipe::IceBox => &[(ItemKind::GoldNugget, 2), (ItemKind::CutStone, 2), (ItemKind::Boards, 1)],
         CraftRecipe::FarmPlot => &[(ItemKind::CutGrass, 8), (ItemKind::Poop, 4), (ItemKind::Log, 4)],
         CraftRecipe::Reviver => &[(ItemKind::SpiderGland, 1), (ItemKind::CutGrass, 3)],
+        CraftRecipe::Lantern => &[(ItemKind::Lightbulb, 2), (ItemKind::Twigs, 3), (ItemKind::Rope, 2)],
+        CraftRecipe::MinerHat => &[(ItemKind::StrawHat, 1), (ItemKind::GoldNugget, 1), (ItemKind::Lightbulb, 1)],
     }
 }
 
@@ -5047,6 +7523,8 @@ fn recipe_item(recipe: CraftRecipe) -> ItemKind {
         CraftRecipe::Umbrella => ItemKind::Umbrella,
         CraftRecipe::HeatRock => ItemKind::HeatRock,
         CraftRecipe::Reviver => ItemKind::Reviver,
+        CraftRecipe::Lantern => ItemKind::Lantern,
+        CraftRecipe::MinerHat => ItemKind::MinerHat,
         CraftRecipe::Campfire
         | CraftRecipe::ResearchLab
         | CraftRecipe::Firepit
@@ -5066,7 +7544,7 @@ pub fn craft_recipe_from_code(code: u8) -> Option<CraftRecipe> {
         13 => Some(CraftRecipe::Cookpot), 14 => Some(CraftRecipe::Backpack), 15 => Some(CraftRecipe::WinterHat),
         16 => Some(CraftRecipe::BeefaloHat), 17 => Some(CraftRecipe::Umbrella), 18 => Some(CraftRecipe::HeatRock),
         19 => Some(CraftRecipe::TreasureChest), 20 => Some(CraftRecipe::IceBox), 21 => Some(CraftRecipe::FarmPlot),
-        22 => Some(CraftRecipe::Reviver),
+        22 => Some(CraftRecipe::Reviver), 23 => Some(CraftRecipe::Lantern), 24 => Some(CraftRecipe::MinerHat),
         _ => None,
     }
 }
@@ -5098,6 +7576,8 @@ fn item_uses(item: ItemKind) -> u16 {
             ItemKind::RainHat => crate::climate::tuning::RAINHAT_PERISHTIME as u16,
             ItemKind::RainCoat => crate::climate::tuning::RAINCOAT_PERISHTIME as u16,
             ItemKind::HeatRock => crate::climate::tuning::HEATROCK_NUMUSES as u16,
+            ItemKind::Lantern => crate::caves::tuning::LANTERN_LIGHTTIME as u16,
+            ItemKind::MinerHat => crate::caves::tuning::MINERHAT_LIGHTTIME as u16,
             _ => 0,
         }
     }
@@ -5311,6 +7791,8 @@ fn item_keeps_uses(item: ItemKind) -> bool {
             | ItemKind::RainHat
             | ItemKind::RainCoat
             | ItemKind::HeatRock
+            | ItemKind::Lantern
+            | ItemKind::MinerHat
     )
 }
 
@@ -6882,5 +9364,313 @@ mod tests {
             crate::bosses::ContainerConflictReason::SlotItemMismatch as u8
         );
         assert_eq!(outcome.server_version, ver);
+    }
+
+    #[test]
+    fn v09_dual_shard_caves_roundtrip_conservation_lighting_quake_and_bat_combat() {
+        let mut master = Day1World::new_v09_caves_master(1337);
+        let mut caves = Day1World::new_v09_caves_under(1337);
+        assert_eq!(master.players.len(), 1);
+        assert!(caves.players.is_empty(), "Caves must start empty to enforce single-home invariant");
+        assert_eq!(master.v09_duplicate_item_uid_count(), 0);
+
+        let p_enter = master
+            .v09_export_player_migration_payload(0, 1, opendst_world::ShardKind::Caves, 101, 0x1111)
+            .unwrap();
+        assert_eq!(p_enter.migration_epoch, 1);
+        assert!(master.v09_remove_migrated_player(p_enter.player_id, 1));
+        assert!(master.players.is_empty());
+        caves.v09_import_player_migration_payload(&p_enter, 101).unwrap();
+        assert_eq!(caves.players.len(), 1);
+        assert_eq!(caves.v09_duplicate_item_uid_count(), 0);
+
+        caves.players[0].x = 4.0;
+        caves.players[0].z = 1.5;
+        caves.step_tick(1.0 / 30.0, 8.0, &[SurvivalCommand::SmartAction { player_slot: 0 }]);
+        caves.step_tick(1.0 / 30.0, 8.0, &[SurvivalCommand::SmartAction { player_slot: 0 }]);
+        assert_eq!(caves.v09.as_ref().unwrap().lightbulbs_picked, 2);
+
+        caves.players[0].x = -3.0;
+        caves.players[0].z = -2.0;
+        caves.step_tick(
+            1.0 / 30.0,
+            8.0,
+            &[SurvivalCommand::CraftRecipe {
+                player_slot: 0,
+                recipe: CraftRecipe::Lantern,
+            }],
+        );
+        let lantern_slot = caves.players[0]
+            .slots
+            .iter()
+            .position(|s| s.item == ItemKind::Lantern)
+            .expect("Lantern must be crafted");
+        caves.step_tick(
+            1.0 / 30.0,
+            8.0,
+            &[SurvivalCommand::UseSlot {
+                player_slot: 0,
+                slot: lantern_slot as u8,
+            }],
+        );
+        let hud = caves.v09_hud_fields(0).unwrap();
+        assert!(hud.lantern_equipped && hud.lantern_lit && hud.in_cave_light);
+        assert_eq!(caves.players[0].charlie_hits, 0);
+        assert_eq!(hud.sanity_rate_x1000, -83, "lit cave sanity rate should be -83 m/s");
+
+        for _ in 0..80 {
+            caves.step_tick(1.0 / 30.0, 8.0, &[]);
+        }
+        assert!(caves.v09.as_ref().unwrap().quake_count >= 1);
+        assert!(caves.v09.as_ref().unwrap().quake_drops_spawned >= 1);
+
+        let spear_slot = caves.players[0]
+            .slots
+            .iter()
+            .position(|s| s.item == ItemKind::Spear)
+            .expect("Spear in inventory");
+        caves.step_tick(1.0 / 30.0, 8.0, &[SurvivalCommand::UseSlot { player_slot: 0, slot: spear_slot as u8 }]);
+        let (bx, bz) = {
+            let b = caves.v09.as_ref().unwrap().cave_world.as_ref().unwrap().bats.values().next().unwrap();
+            (b.x, b.z)
+        };
+        caves.players[0].x = bx;
+        caves.players[0].z = bz;
+        for _ in 0..30 {
+            caves.step_tick(1.0 / 30.0, 1.0, &[SurvivalCommand::AttackNearest { player_slot: 0 }]);
+        }
+        assert!(caves.v09.as_ref().unwrap().bats_killed >= 1);
+        assert_eq!(caves.v09_duplicate_item_uid_count(), 0);
+
+        let p_exit = caves
+            .v09_export_player_migration_payload(0, 2, opendst_world::ShardKind::Master, 1, 0x2222)
+            .unwrap();
+        assert_eq!(p_exit.migration_epoch, 2);
+        assert!(caves.v09_remove_migrated_player(p_exit.player_id, 0));
+        master.v09_import_player_migration_payload(&p_exit, 1).unwrap();
+        assert_eq!(master.players.len(), 1);
+        assert!(caves.players.is_empty());
+        assert_eq!(master.v09_duplicate_item_uid_count(), 0);
+        assert_eq!(master.v09_hud_fields(0).unwrap().migration_epoch, 2);
+        assert_eq!(master.players[0].charlie_hits, 0);
+    }
+
+    #[test]
+    fn v09_pending_out_atomic_lock_blocks_commands_pickups_and_damage() {
+        let mut world = Day1World::new_v09_caves_master(1337);
+        world.players[0].x = 2.5;
+        world.players[0].z = -1.25;
+        world.players[0].hunger = 10.0;
+        // Put world into deep night so Charlie and sanity drain would normally hit, and place a ground item + spider right next to player.
+        world.clock.time_in_day =
+            f32::from(tuning::DAY_SEGMENTS + tuning::DUSK_SEGMENTS) * tuning::SEG_TIME + 5.0;
+        world.spawn_ground(2.5, -1.25, ItemKind::Flint, 3, 0);
+        let spider_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: spider_id,
+            x: 2.6,
+            z: -1.25,
+            kind: SurvivalEntityKind::Spider {
+                brain: crate::ai::MobBrain::new(crate::ai::MobKind::Spider, 2.6, -1.25),
+            },
+            alive: true,
+        });
+        let lantern_slot = world.players[0]
+            .slots
+            .iter()
+            .position(|s| s.item == ItemKind::Twigs)
+            .unwrap();
+        let digest_before_lock = world.survival_digest();
+
+        let payload = world
+            .v09_export_player_migration_payload(
+                0,
+                42,
+                opendst_world::ShardKind::Caves,
+                101,
+                0xCAFE_BEEF,
+            )
+            .expect("export payload");
+        assert!(world.v09_is_player_pending_out(0));
+        assert_ne!(
+            world.survival_digest(),
+            digest_before_lock,
+            "pending_out_players lock must be included in survival_digest"
+        );
+        // Second concurrent export while locked must be rejected.
+        assert!(world
+            .v09_export_player_migration_payload(
+                0,
+                43,
+                opendst_world::ShardKind::Caves,
+                101,
+                0xCAFE_BABE,
+            )
+            .is_err());
+
+        let snap_player = world.players[0].clone();
+        let snap_items = world.v09_player_item_count_total(0);
+        let snap_hash = world.v09_item_conservation_hash_for_player(0);
+        let snap_ground_flint: u16 = world
+            .entities
+            .iter()
+            .filter_map(|e| match e.kind {
+                SurvivalEntityKind::GroundItem { item: ItemKind::Flint, count, .. } if e.alive => {
+                    Some(count)
+                }
+                _ => None,
+            })
+            .sum();
+
+        // Hammer the locked player with commands, movement, pickups, crafting, portal use, darkness, starvation & spider AI.
+        for _ in 0..120 {
+            world.step_tick(
+                1.0 / 30.0,
+                8.0,
+                &[
+                    SurvivalCommand::MoveIntent { player_slot: 0, x: 1.0, z: 1.0 },
+                    SurvivalCommand::SmartAction { player_slot: 0 },
+                    SurvivalCommand::UseSlot { player_slot: 0, slot: lantern_slot as u8 },
+                    SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::Torch },
+                    SurvivalCommand::AttackEntity { player_slot: 0, entity_id: spider_id },
+                    SurvivalCommand::UsePortal { player_slot: 0, portal_id: 1 },
+                ],
+            );
+        }
+
+        let after_player = &world.players[0];
+        assert_eq!(after_player.x, snap_player.x, "locked player x must not move");
+        assert_eq!(after_player.z, snap_player.z, "locked player z must not move");
+        assert_eq!(after_player.health, snap_player.health, "locked player must not take damage/starve");
+        assert_eq!(after_player.hunger, snap_player.hunger, "locked player hunger must not drain");
+        assert_eq!(after_player.sanity, snap_player.sanity, "locked player sanity must not drain");
+        assert_eq!(after_player.charlie_hits, 0, "locked player must not suffer Charlie hits");
+        assert_eq!(after_player.slots, snap_player.slots, "locked player inventory must not mutate");
+        assert_eq!(world.v09_player_item_count_total(0), snap_items);
+        assert_eq!(world.v09_item_conservation_hash_for_player(0), snap_hash);
+        let after_ground_flint: u16 = world
+            .entities
+            .iter()
+            .filter_map(|e| match e.kind {
+                SurvivalEntityKind::GroundItem { item: ItemKind::Flint, count, .. } if e.alive => {
+                    Some(count)
+                }
+                _ => None,
+            })
+            .sum();
+        assert_eq!(after_ground_flint, snap_ground_flint, "locked player must not pick up ground items");
+
+        // Digest must change when pending_out_players lock is active vs cleared.
+        let digest_locked = world.survival_digest();
+        assert_ne!(digest_locked, digest_before_lock);
+
+        // Removing on CommittedOut clears the lock cleanly.
+        assert!(world.v09_remove_migrated_player(payload.player_id, 1));
+        assert!(!world.v09_is_player_pending_out(0));
+        assert!(world.players.is_empty());
+    }
+
+    #[test]
+    fn v09_clean_rollback_preserves_position_epoch_and_zero_rollback_errors() {
+        let mut world = Day1World::new_v09_caves_master(1337);
+        world.players[0].x = 3.75;
+        world.players[0].z = -2.25;
+        world
+            .v09
+            .as_mut()
+            .unwrap()
+            .migration_epoch_by_player
+            .insert(1, 4);
+
+        let payload = world
+            .v09_export_player_migration_payload(
+                0,
+                77,
+                opendst_world::ShardKind::Caves,
+                101,
+                0x5555,
+            )
+            .unwrap();
+        assert_eq!(payload.migration_epoch, 5);
+        assert!(world.v09_is_player_pending_out(0));
+
+        // Clean in-place rollback (timeout / target rejection): exact coords, original epoch 4, rollback_errors == 0.
+        let slot = world
+            .v09_rollback_pending_out_player(payload.player_id, Some(&payload))
+            .unwrap();
+        assert_eq!(slot, 0);
+        assert!(!world.v09_is_player_pending_out(0));
+        assert_eq!(world.players[0].x, 3.75);
+        assert_eq!(world.players[0].z, -2.25);
+        assert_eq!(world.v09.as_ref().unwrap().migration_epoch_by_player.get(&1), Some(&4));
+        assert_eq!(world.v09.as_ref().unwrap().rollback_errors, 0);
+
+        // Fallback restore when player is absent from players vec: still preserves original epoch & 0 rollback_errors.
+        let payload2 = world
+            .v09_export_player_migration_payload(
+                0,
+                78,
+                opendst_world::ShardKind::Caves,
+                101,
+                0x6666,
+            )
+            .unwrap();
+        world.players.clear();
+        let slot2 = world.v09_restore_rolled_back_player(&payload2).unwrap();
+        assert_eq!(slot2, 0);
+        assert_eq!(world.players[0].x, 3.75);
+        assert_eq!(world.players[0].z, -2.25);
+        assert_eq!(world.v09.as_ref().unwrap().migration_epoch_by_player.get(&1), Some(&4));
+        assert_eq!(world.v09.as_ref().unwrap().rollback_errors, 0);
+
+        // Genuine integrity error (tampered conservation hash during missing-player restore) DOES increment rollback_errors.
+        let mut tampered = payload2;
+        tampered.item_conservation_hash.lo ^= 0xDEAD_BEEF;
+        world.players.clear();
+        assert!(world.v09_restore_rolled_back_player(&tampered).is_err());
+        assert_eq!(world.v09.as_ref().unwrap().rollback_errors, 1);
+    }
+
+    #[test]
+    fn v09_checked_player_id_and_strict_import_validation() {
+        assert_eq!(v09_player_id_to_slot(0), None);
+        assert_eq!(v09_player_id_to_slot(1), Some(0));
+        assert_eq!(v09_player_id_to_slot(u64::from(u32::MAX) + 1), Some(u32::MAX));
+        assert_eq!(v09_player_id_to_slot(u64::from(u32::MAX) + 2), None);
+
+        let mut master = Day1World::new_v09_caves_master(1337);
+        let mut caves = Day1World::new_v09_caves_under(1337);
+        // Zero ticket rejected at export.
+        assert!(master
+            .v09_export_player_migration_payload(0, 1, opendst_world::ShardKind::Caves, 101, 0)
+            .is_err());
+
+        let base = master
+            .v09_export_player_migration_payload(0, 1, opendst_world::ShardKind::Caves, 101, 0x1234)
+            .unwrap();
+
+        // player_id == 0 rejected
+        let mut bad_zero = base.clone();
+        bad_zero.player_id = 0;
+        bad_zero.refresh_conservation_hash();
+        assert!(caves.v09_import_player_migration_payload(&bad_zero, 101).is_err());
+
+        // player_id overflow (> u32::MAX + 1) rejected
+        let mut bad_big = base.clone();
+        bad_big.player_id = u64::from(u32::MAX) + 2;
+        bad_big.refresh_conservation_hash();
+        assert!(caves.v09_import_player_migration_payload(&bad_big, 101).is_err());
+
+        // Mismatched target_shard rejected
+        let mut bad_shard = base.clone();
+        bad_shard.target_shard = opendst_world::ShardKind::Master;
+        bad_shard.refresh_conservation_hash();
+        assert!(caves.v09_import_player_migration_payload(&bad_shard, 101).is_err());
+
+        // Zero one_time_ticket rejected at import
+        let mut bad_ticket = base.clone();
+        bad_ticket.one_time_ticket = 0;
+        bad_ticket.refresh_conservation_hash();
+        assert!(caves.v09_import_player_migration_payload(&bad_ticket, 101).is_err());
     }
 }

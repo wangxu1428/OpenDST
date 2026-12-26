@@ -93,17 +93,19 @@ V4_PURE_RUST_CRATES: Set[str] = {
     "opendst-vfs",
 }
 
-V4_GATE2_CORE_CRATES: Tuple[str, ...] = (
-    "opendst-formats",
-    "opendst-world",
-    "opendst-sim",
-    "opendst-persistence",
-    "opendst-net",
-)
+V4_GATE2_CORE_CRATES: Tuple[str, ...] = tuple(sorted(V4_PURE_RUST_CRATES))
 
 V4_GATE2_FORBIDDEN_TOKENS: Tuple[str, ...] = (
     "mlua",
+    "rlua",
+    "hlua",
     "luajit",
+    "lua-src",
+    "opendst-lua",
+    "lua51",
+    "lua52",
+    "lua53",
+    "lua54",
     "libluajit",
 )
 
@@ -162,6 +164,7 @@ FORBIDDEN_ASSET_EXTS: Set[str] = {
     ".zip",
     ".bin",
     ".dyn",
+    ".luac",
 }
 
 EXCLUDED_DIRS: Set[str] = {".git", "target", ".cache", "__pycache__", "node_modules"}
@@ -340,6 +343,10 @@ def audit_gate1_cargo(
     is_v4 = policy == "v4-hybrid"
     present_pure_crates: List[str] = []
     has_server_crate = False
+    ws_non_opt_deps: Dict[str, Set[str]] = {}
+    ws_opt_deps: Dict[str, Dict[str, str]] = {}  # crate -> {dep_key: target_pkg_name}
+    ws_features: Dict[str, Dict[str, List[str]]] = {}  # crate -> {feat: [vals]}
+    ws_dep_edges: Dict[str, List[Tuple[str, str, bool, List[str], bool]]] = {}  # crate -> [(dep_key, target_pkg, use_default, feats, is_optional)]
 
     for toml_path in toml_files:
         rel = _norm_rel(toml_path, repo)
@@ -355,6 +362,39 @@ def audit_gate1_cargo(
             present_pure_crates.append(pkg_name)
         if pkg_name == "opendst-server" or rel == "crates/opendst-server/Cargo.toml":
             has_server_crate = True
+
+        if is_v4 and pkg_name:
+            non_opt = ws_non_opt_deps.setdefault(pkg_name, set())
+            opt_map = ws_opt_deps.setdefault(pkg_name, {})
+            fmap = ws_features.setdefault(pkg_name, {})
+            raw_feats = doc.get("features")
+            if isinstance(raw_feats, dict):
+                for fname, fvals in raw_feats.items():
+                    if isinstance(fvals, list):
+                        fmap[str(fname)] = [str(v) for v in fvals if isinstance(v, str)]
+            edges = ws_dep_edges.setdefault(pkg_name, [])
+            for section, dep_tbl in _iter_dep_tables(doc):
+                # Skip workspace.dependencies and dev-dependencies when modeling runtime feature activation.
+                if section.endswith("workspace.dependencies") or section.endswith("dev-dependencies"):
+                    continue
+                for dep_key, dep_spec in dep_tbl.items():
+                    target_pkg = dep_key
+                    is_opt = False
+                    use_default = True
+                    req_feats: List[str] = []
+                    if isinstance(dep_spec, dict):
+                        if isinstance(dep_spec.get("package"), str):
+                            target_pkg = dep_spec["package"]
+                        is_opt = bool(dep_spec.get("optional", False))
+                        if "default-features" in dep_spec:
+                            use_default = bool(dep_spec.get("default-features"))
+                        if isinstance(dep_spec.get("features"), list):
+                            req_feats = [str(f) for f in dep_spec["features"] if isinstance(f, str)]
+                    if is_opt:
+                        opt_map[dep_key] = target_pkg
+                    else:
+                        non_opt.add(target_pkg)
+                    edges.append((dep_key, target_pkg, use_default, req_feats, is_opt))
 
         if is_v4:
             # Disallow non-LuaJIT Lua bindings everywhere.
@@ -379,6 +419,7 @@ def audit_gate1_cargo(
     lock_path = repo / "Cargo.lock"
     lock_packages = 0
     lua_reachable_count = 0
+    pruned_server_opt_edges: List[List[str]] = []
     if lock_path.is_file():
         try:
             lock_doc = tomllib.loads(lock_path.read_text(encoding="utf-8-sig"))
@@ -421,7 +462,7 @@ def audit_gate1_cargo(
                                 for tok in _match_tokens(dname, V4_ALLOWED_LUA_DEP_TOKENS):
                                     findings.append({"kind": "pure_rust_lock_lua_dep", "path": "Cargo.lock", "package": name, "dep": dep, "token": tok})
                             elif name == "opendst-server":
-                                for tok in _match_tokens(dname, V4_SERVER_FORBIDDEN_DEP_TOKENS):
+                                for tok in _match_tokens(dname, V4_SERVER_FORBIDDEN_DEP_TOKENS + V4_SERVER_FORBIDDEN_FEATURE_TOKENS):
                                     findings.append({"kind": "forbidden_server_lock_dep", "path": "Cargo.lock", "package": name, "dep": dep, "token": tok})
                             elif name not in V4_LUA_ALLOWED_LOCK_CONSUMERS and name not in lua_reachable:
                                 for tok in _match_tokens(dname, V4_ALLOWED_LUA_DEP_TOKENS):
@@ -436,6 +477,101 @@ def audit_gate1_cargo(
                                     continue
                                 for tok in _match_tokens(rpkg, V4_ALLOWED_LUA_DEP_TOKENS):
                                     findings.append({"kind": "pure_rust_transitive_lock_lua", "path": "Cargo.lock", "package": pure_name, "dep": rpkg, "token": tok})
+
+                    # Transitive guard for headless opendst-server inside Cargo.lock.
+                    # Cargo.lock lists optional workspace deps unconditionally; prune only
+                    # edges declared `optional = true` in a local Cargo.toml whose gating
+                    # features are provably inactive from opendst-server.
+                    if "opendst-server" in pkg_adj:
+                        active_feats: Dict[str, Set[str]] = {"opendst-server": {"default"}}
+                        active_opt_keys: Dict[str, Set[str]] = {}
+                        changed = True
+                        while changed:
+                            changed = False
+                            for cname in list(active_feats.keys()):
+                                fmap = ws_features.get(cname, {})
+                                cfeats = active_feats[cname]
+                                edges = ws_dep_edges.get(cname, [])
+                                opt_keys = ws_opt_deps.get(cname, {})
+                                edge_by_key: Dict[str, Tuple[str, bool, List[str], bool]] = {
+                                    ek: (tp, ud, rf, io) for ek, tp, ud, rf, io in edges
+                                }
+                                # Expand declared features inside crate `cname`.
+                                feat_q = deque(list(cfeats))
+                                seen_q: Set[str] = set()
+                                while feat_q:
+                                    fn = feat_q.popleft()
+                                    if fn in seen_q:
+                                        continue
+                                    seen_q.add(fn)
+                                    # Implicit Cargo feature matching an optional dep name.
+                                    if fn in opt_keys and fn not in active_opt_keys.setdefault(cname, set()):
+                                        active_opt_keys[cname].add(fn)
+                                        changed = True
+                                    for val in fmap.get(fn, ()):
+                                        if val.startswith("dep:"):
+                                            dk = val[4:]
+                                            if dk in opt_keys and dk not in active_opt_keys.setdefault(cname, set()):
+                                                active_opt_keys[cname].add(dk)
+                                                changed = True
+                                        elif "/" in val:
+                                            dep_part, sub_feat = val.split("/", 1)
+                                            weak = dep_part.endswith("?")
+                                            dk = dep_part[:-1] if weak else dep_part
+                                            if dk in edge_by_key:
+                                                tp, _ud, _rf, is_opt = edge_by_key[dk]
+                                                if not weak and is_opt and dk not in active_opt_keys.setdefault(cname, set()):
+                                                    active_opt_keys[cname].add(dk)
+                                                    changed = True
+                                                if (not is_opt or dk in active_opt_keys.get(cname, ())) and tp in ws_features:
+                                                    if sub_feat not in active_feats.setdefault(tp, set()):
+                                                        active_feats[tp].add(sub_feat)
+                                                        changed = True
+                                        else:
+                                            if val not in cfeats:
+                                                cfeats.add(val)
+                                                feat_q.append(val)
+                                                changed = True
+                                # Propagate active non-optional and activated optional dependency edges.
+                                for dk, tp, use_default, req_feats, is_opt in edges:
+                                    if is_opt and dk not in active_opt_keys.get(cname, ()):
+                                        continue
+                                    if tp in ws_features:
+                                        tfeats = active_feats.setdefault(tp, set())
+                                        if use_default and "default" not in tfeats:
+                                            tfeats.add("default")
+                                            changed = True
+                                        for rf in req_feats:
+                                            if rf not in tfeats:
+                                                tfeats.add(rf)
+                                                changed = True
+
+                        server_adj: Dict[str, Set[str]] = {}
+                        for src_pkg, dsts in pkg_adj.items():
+                            non_opt = ws_non_opt_deps.get(src_pkg, set())
+                            opt_map = ws_opt_deps.get(src_pkg, {})
+                            opt_targets = set(opt_map.values())
+                            act_keys = active_opt_keys.get(src_pkg, set())
+                            act_opt_targets = {opt_map[k] for k in act_keys if k in opt_map}
+                            kept: Set[str] = set()
+                            for d in dsts:
+                                if (
+                                    src_pkg in ws_opt_deps
+                                    and d in opt_targets
+                                    and d not in non_opt
+                                    and d not in act_opt_targets
+                                ):
+                                    pruned_server_opt_edges.append([src_pkg, d])
+                                    continue
+                                kept.add(d)
+                            server_adj[src_pkg] = kept
+
+                        server_reachable = _bfs_reachable(server_adj, ("opendst-server",))
+                        for rpkg in sorted(server_reachable):
+                            if rpkg == "opendst-server":
+                                continue
+                            for tok in _match_tokens(rpkg, V4_SERVER_FORBIDDEN_DEP_TOKENS + V4_SERVER_FORBIDDEN_FEATURE_TOKENS):
+                                findings.append({"kind": "server_transitive_lock_forbidden_dep", "path": "Cargo.lock", "package": "opendst-server", "dep": rpkg, "token": tok})
                 else:
                     for p in pkgs:
                         if not isinstance(p, dict):
@@ -466,7 +602,11 @@ def audit_gate1_cargo(
             for cname in sorted(set(present_pure_crates)):
                 checks.append((cname, base_cmd + ["tree", "-p", cname, "--all-features"], V4_ALLOWED_LUA_DEP_TOKENS + V4_DISALLOWED_LUA_DEP_TOKENS))
             if has_server_crate:
-                checks.append(("opendst-server", base_cmd + ["tree", "-p", "opendst-server"], V4_SERVER_FORBIDDEN_DEP_TOKENS))
+                checks.append((
+                    "opendst-server",
+                    base_cmd + ["tree", "-p", "opendst-server", "--all-features"],
+                    V4_SERVER_FORBIDDEN_DEP_TOKENS + V4_SERVER_FORBIDDEN_FEATURE_TOKENS + V4_DISALLOWED_LUA_DEP_TOKENS,
+                ))
         else:
             checks.append(("workspace", base_cmd + ["tree", "--workspace", "--all-features"], FORBIDDEN_DEP_TOKENS))
 
@@ -503,6 +643,7 @@ def audit_gate1_cargo(
             "lockfile_present": lock_path.is_file(),
             "lockfile_packages": lock_packages,
             "lua_reachable_packages": lua_reachable_count,
+            "pruned_inactive_optional_server_edges": sorted(pruned_server_opt_edges),
             "cargo_tree": cargo_tree_info,
         },
     )
@@ -1520,6 +1661,68 @@ def run_self_test() -> int:
         r = audit_gate1_cargo(hyb_vorbis, policy="v4-hybrid")
         check("v4_neg_vorbis_in_server_fails", r.status == "FAIL" and any(f.get("token") == "vorbis" for f in r.findings), r.summary)
 
+        # Transitive lewton dep via opendst-server -> opendst-formats -> lewton in Cargo.lock
+        hyb_srv_trans = base / "hyb_server_trans_lewton"
+        _write_clean_hybrid_fixture(hyb_srv_trans)
+        lock_txt = (hyb_srv_trans / "Cargo.lock").read_text(encoding="utf-8")
+        lock_txt = lock_txt.replace(
+            'name = "opendst-server"\nversion = "0.4.0"\ndependencies = ["opendst-world", "opendst-vfs", "opendst-lua"]\n',
+            'name = "opendst-server"\nversion = "0.4.0"\ndependencies = ["opendst-world", "opendst-vfs", "opendst-lua", "opendst-formats"]\n',
+        )
+        lock_txt += (
+            '\n[[package]]\nname = "opendst-formats"\nversion = "0.4.0"\ndependencies = ["lewton"]\n'
+            '\n[[package]]\nname = "lewton"\nversion = "0.10.2"\n'
+        )
+        (hyb_srv_trans / "Cargo.lock").write_text(lock_txt, encoding="utf-8")
+        r = audit_gate1_cargo(hyb_srv_trans, policy="v4-hybrid")
+        check(
+            "v4_neg_transitive_server_lewton_lock_fails",
+            r.status == "FAIL" and any(f.get("kind") == "server_transitive_lock_forbidden_dep" and f.get("token") == "lewton" for f in r.findings),
+            r.summary,
+        )
+
+        # Optional lewton behind inactive vorbis feature passes, while enabling vorbis transitively fails
+        hyb_srv_opt = base / "hyb_server_opt_lewton"
+        _write_clean_hybrid_fixture(hyb_srv_opt)
+        (hyb_srv_opt / "crates" / "opendst-formats" / "src").mkdir(parents=True)
+        (hyb_srv_opt / "crates" / "opendst-formats" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-formats"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[features]\ndefault = []\nvorbis = ["dep:lewton"]\n\n'
+            '[dependencies]\nlewton = { version = "0.10", optional = true }\n',
+            encoding="utf-8",
+        )
+        (hyb_srv_opt / "crates" / "opendst-formats" / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        (hyb_srv_opt / "crates" / "opendst-world" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nopendst-formats = { path = "../opendst-formats" }\n',
+            encoding="utf-8",
+        )
+        lock_opt = (hyb_srv_opt / "Cargo.lock").read_text(encoding="utf-8").replace(
+            'name = "opendst-world"\nversion = "0.4.0"\n',
+            'name = "opendst-world"\nversion = "0.4.0"\ndependencies = ["opendst-formats"]\n',
+        ) + (
+            '\n[[package]]\nname = "opendst-formats"\nversion = "0.4.0"\ndependencies = ["lewton"]\n'
+            '\n[[package]]\nname = "lewton"\nversion = "0.10.2"\n'
+        )
+        (hyb_srv_opt / "Cargo.lock").write_text(lock_opt, encoding="utf-8")
+        r_opt_ok = audit_gate1_cargo(hyb_srv_opt, policy="v4-hybrid")
+        check(
+            "v4_clean_inactive_optional_vorbis_passes",
+            r_opt_ok.status == "PASS" and ["opendst-formats", "lewton"] in r_opt_ok.details.get("pruned_inactive_optional_server_edges", []),
+            r_opt_ok.summary,
+        )
+        (hyb_srv_opt / "crates" / "opendst-world" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nopendst-formats = { path = "../opendst-formats", features = ["vorbis"] }\n',
+            encoding="utf-8",
+        )
+        r_opt_bad = audit_gate1_cargo(hyb_srv_opt, policy="v4-hybrid")
+        check(
+            "v4_neg_activated_optional_vorbis_fails",
+            r_opt_bad.status == "FAIL" and any(f.get("kind") == "server_transitive_lock_forbidden_dep" and f.get("token") == "lewton" for f in r_opt_bad.findings),
+            r_opt_bad.summary,
+        )
+
         # mlua token inside pure-Rust core crate source
         hyb_src = base / "hyb_world_src"
         _write_clean_hybrid_fixture(hyb_src)
@@ -1530,6 +1733,30 @@ def run_self_test() -> int:
         r = audit_gate2_source_hygiene(hyb_src, policy="v4-hybrid")
         check("v4_neg_mlua_in_world_src_fails", r.status == "FAIL" and any(f.get("token") == "mlua" for f in r.findings), r.summary)
 
+        # rlua token inside pure-Rust core crate source
+        hyb_rlua = base / "hyb_world_rlua"
+        _write_clean_hybrid_fixture(hyb_rlua)
+        (hyb_rlua / "crates" / "opendst-world" / "src" / "lib.rs").write_text(
+            "use rlua::Lua;\npub fn tick(n: u64) -> u64 { n + 1 }\n",
+            encoding="utf-8",
+        )
+        r = audit_gate2_source_hygiene(hyb_rlua, policy="v4-hybrid")
+        check("v4_neg_rlua_in_world_src_fails", r.status == "FAIL" and any(f.get("token") == "rlua" for f in r.findings), r.summary)
+
+        # Lua token inside opendst-vfs source (must be scanned in Gate 2 under v4-hybrid)
+        hyb_vfs_src = base / "hyb_vfs_src"
+        _write_clean_hybrid_fixture(hyb_vfs_src)
+        (hyb_vfs_src / "crates" / "opendst-vfs" / "src" / "lib.rs").write_text(
+            "use mlua::Lua;\npub fn mount_scripts_zip() {}\n",
+            encoding="utf-8",
+        )
+        r = audit_gate2_source_hygiene(hyb_vfs_src, policy="v4-hybrid")
+        check(
+            "v4_neg_mlua_in_vfs_src_fails",
+            r.status == "FAIL" and any(f.get("token") == "mlua" and "opendst-vfs/src/lib.rs" in f.get("path", "") for f in r.findings),
+            r.summary,
+        )
+
         # .dyn Klei asset in repo
         hyb_dyn = base / "hyb_dyn"
         _write_clean_hybrid_fixture(hyb_dyn)
@@ -1537,6 +1764,14 @@ def run_self_test() -> int:
         (hyb_dyn / "assets" / "wilson.dyn").write_bytes(b"DYNfake")
         r = audit_gate3_license_cleanroom(hyb_dyn, policy="v4-hybrid")
         check("v4_neg_dyn_asset_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_asset_file" and f.get("ext") == ".dyn" for f in r.findings), r.summary)
+
+        # Compiled .luac bytecode in repo
+        hyb_luac = base / "hyb_luac_file"
+        _write_clean_hybrid_fixture(hyb_luac)
+        (hyb_luac / "scripts").mkdir()
+        (hyb_luac / "scripts" / "main.luac").write_bytes(b"\x1bLuaQ\x00")
+        r = audit_gate3_license_cleanroom(hyb_luac, policy="v4-hybrid")
+        check("v4_neg_luac_file_in_repo_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_asset_file" and f.get("ext") == ".luac" for f in r.findings), r.summary)
 
         # Committed .lua file in repo
         hyb_lua = base / "hyb_lua_file"

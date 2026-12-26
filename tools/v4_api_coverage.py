@@ -144,13 +144,13 @@ _LUA_SINGLETON_RE = re.compile(
 # Generic identifier:Method( for alias resolution
 _LUA_IDENT_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)\s*\(")
 
-# Strip Rust comments while preserving strings and newlines.
+# Strip Rust comments while preserving strings, char literals, and newlines.
 _RUST_COMMENT_RE = re.compile(
-    r'(r(#*)".*?"\2)'              # raw string literal
-    r'|("(?:\\.|[^"\\])*")'        # normal string literal
-    r"|(/\*.*?\*/)"                # block comment
-    r"|(//[^\r\n]*)",              # line comment
-    re.DOTALL,
+    r'((?:br|cr|r)(#*)"[\s\S]*?"\2)'                                     # raw string literal
+    r'|((?:b|c)?"(?:\\.|[^"\\])*")'                                      # normal/byte/c string literal
+    r"|((?:b)?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\\r\n])')"  # char/byte literal
+    r"|(/\*[\s\S]*?\*/)"                                                 # block comment
+    r"|(//[^\r\n]*)",                                                    # line comment
 )
 
 _RUST_IMPL_UD_RE = re.compile(
@@ -179,6 +179,9 @@ def _normalize_target_name(raw: str) -> Optional[str]:
     low = raw.lower()
     if low in _CANONICAL_TARGETS:
         return _CANONICAL_TARGETS[low]
+    compact = re.sub(r"[^a-z0-9]", "", low)
+    if compact in _CANONICAL_TARGETS:
+        return _CANONICAL_TARGETS[compact]
     stripped = low
     for prefix in ("opendst", "lua", "dst", "native"):
         if stripped.startswith(prefix) and len(stripped) > len(prefix):
@@ -231,7 +234,9 @@ def _strip_rust_comments(source: str) -> str:
         if m.group(3) is not None:
             return m.group(3)
         if m.group(4) is not None:
-            return "\n" * m.group(4).count("\n")
+            return m.group(4)
+        if m.group(5) is not None:
+            return "\n" * m.group(5).count("\n")
         return ""
 
     return _RUST_COMMENT_RE.sub(repl, source)
@@ -398,17 +403,79 @@ def _line_of_offset(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+_RUST_CHAR_LIT_RE = re.compile(
+    r"(?:b)?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\\r\n])'"
+)
+
+
 def _find_matching_brace(text: str, open_idx: int) -> int:
     depth = 0
-    for i in range(open_idx, len(text)):
+    i = open_idx
+    n = len(text)
+    while i < n:
         ch = text[i]
+        # Line comment
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        # Block comment
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end_c = text.find("*/", i + 2)
+            i = n if end_c == -1 else end_c + 2
+            continue
+        # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        is_raw_prefix = (
+            ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        )
+        is_bcr_prefix = (
+            ch in ("b", "c")
+            and i + 1 < n
+            and text[i + 1] == "r"
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        )
+        if is_raw_prefix or is_bcr_prefix:
+            j = i + (2 if is_bcr_prefix else 1)
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                close_seq = '"' + ("#" * hashes)
+                end_s = text.find(close_seq, j + 1)
+                i = n if end_s == -1 else end_s + len(close_seq)
+                continue
+        # Normal / byte / c string literal
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        # Char / byte-char literal (avoids matching Rust lifetimes like 'a or 'static)
+        if ch == "'" or (
+            ch == "b"
+            and i + 1 < n
+            and text[i + 1] == "'"
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            cm = _RUST_CHAR_LIT_RE.match(text, i)
+            if cm is not None:
+                i = cm.end()
+                continue
         if ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth == 0:
                 return i
-    return len(text) - 1
+        i += 1
+    return n - 1
 
 
 def scan_rust_bindings(repo: Path) -> Dict[str, Any]:
@@ -499,7 +566,6 @@ def _build_group_report(
     counts: Counter[str],
     files_map: Dict[str, Set[str]],
     impl_scoped: Dict[str, List[str]],
-    impl_unscoped: Dict[str, List[str]],
     expected_keys: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     names: Set[str] = set(counts.keys())
@@ -512,7 +578,7 @@ def _build_group_report(
     for name in sorted(names, key=lambda n: (-counts.get(n, 0), n)):
         calls = int(counts.get(name, 0))
         total_calls += calls
-        locs = impl_scoped.get(name) or impl_unscoped.get(name) or []
+        locs = impl_scoped.get(name) or []
         is_impl = len(locs) > 0
         if is_impl:
             impl_count += 1
@@ -549,7 +615,6 @@ def build_coverage_report(
         lua_scan["entity_adds"],
         lua_scan["entity_add_files"],
         rust_scan["entity_adds"],
-        {},
         expected_keys=NATIVE_COMPONENT_ADDS,
     )
 
@@ -559,7 +624,6 @@ def build_coverage_report(
             lua_scan["userdata_counts"][comp],
             lua_scan["userdata_files"][comp],
             rust_scan["scoped_methods"].get(comp, {}),
-            rust_scan["unscoped_methods"],
         )
 
     singleton_reports: Dict[str, Dict[str, Any]] = {}
@@ -568,8 +632,16 @@ def build_coverage_report(
             lua_scan["singleton_counts"][sg],
             lua_scan["singleton_files"][sg],
             rust_scan["scoped_methods"].get(sg, {}),
-            rust_scan["unscoped_methods"],
         )
+
+    unscoped_items = [
+        {"name": name, "rust_locations": list(locs)}
+        for name, locs in sorted(rust_scan["unscoped_methods"].items())
+    ]
+    unscoped_bindings = {
+        "count": len(unscoped_items),
+        "items": unscoped_items,
+    }
 
     def rollup(groups: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         u = sum(g["unique"] for g in groups)
@@ -633,11 +705,13 @@ def build_coverage_report(
             "userdata_methods": cat_userdata,
             "global_singletons": cat_singletons,
             "native_components_discovered": len(lua_scan["entity_adds"]),
+            "unscoped_bindings_count": unscoped_bindings["count"],
         },
         "top_unimplemented": unimplemented[:top_n],
         "entity_components": entity_adds_report,
         "userdata_methods": userdata_reports,
         "global_singletons": singleton_reports,
+        "unscoped_bindings": unscoped_bindings,
     }
 
 
@@ -669,6 +743,7 @@ def render_text_report(report: Dict[str, Any]) -> str:
     lines.extend([
         "",
         f"  discovered entity:Add* in scripts.zip: {s['native_components_discovered']}",
+        f"  unscoped bindings (excluded from coverage): {s.get('unscoped_bindings_count', 0)}",
         "",
         "Userdata Component Breakdown:",
         f"  {'Target':<20} {'Impl':>6} {'Unique':>7} {'Cov%':>7} {'Calls':>8}",
@@ -703,6 +778,15 @@ def render_text_report(report: Dict[str, Any]) -> str:
         lines.append(
             f"  {idx:>3} {item['symbol']:<42} {item['calls']:>7} {item['files']:>6} {item['category']}"
         )
+    ub = report.get("unscoped_bindings", {"count": 0, "items": []})
+    if ub.get("items"):
+        lines.extend([
+            "",
+            f"Unscoped Bindings Excluded From Coverage ({ub['count']}):",
+        ])
+        for item in ub["items"][:25]:
+            locs = ", ".join(item.get("rust_locations", []))
+            lines.append(f"  - {item['name']} ({locs})")
     return "\n".join(lines) + "\n"
 
 
@@ -821,6 +905,70 @@ def run_self_test() -> int:
         text_out = render_text_report(r1)
         json_roundtrip = json.loads(json.dumps(r1))
         check("text_and_json_render_ok", "Top " in text_out and json_roundtrip["summary"]["overall"]["implemented"] == 5)
+
+        # Case 3: brace literals (format!("{{}}"), "{}", '{', r#"}"#) must not break scope attribution
+        brace_src = (
+            'impl<\'a> mlua::UserData for TransformHandle {\n'
+            '    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {\n'
+            '        let _ = format!("{{}}");\n'
+            '        let _ = "{}";\n'
+            '        let _ = "{:?}";\n'
+            '        let _ = \'{\';\n'
+            '        let _ = \'}\';\n'
+            '        let _ = r#"{"#;\n'
+            '        let _ = r##"}"#"##;\n'
+            '        methods.add_method("SetPosition", |_, _, ()| Ok(()));\n'
+            '        methods.add_method("SetRotation", |_, _, ()| Ok(()));\n'
+            '    }\n'
+            '}\n'
+            'impl mlua::UserData for AnimStateHandle {\n'
+            '    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {\n'
+            '        methods.add_method("PlayAnimation", |_, _, ()| Ok(()));\n'
+            '    }\n'
+            '}\n'
+        )
+        open_idx = brace_src.index("{")
+        close_idx = _find_matching_brace(brace_src, open_idx)
+        anim_pos = brace_src.index("impl mlua::UserData for AnimStateHandle")
+        check(
+            "brace_literals_do_not_break_matching",
+            close_idx < anim_pos and brace_src[close_idx] == "}",
+            f"close_idx={close_idx}, anim_pos={anim_pos}",
+        )
+        brace_repo = base / "repo_brace_and_unscoped"
+        bsrc = brace_repo / "crates" / "opendst-lua" / "src"
+        bsrc.mkdir(parents=True)
+        (bsrc / "bindings.rs").write_text(brace_src, encoding="utf-8")
+        # Case 4: unscoped method in a non-matching file must NOT leak into Physics or SoundEmitter
+        (bsrc / "helpers.rs").write_text(
+            'pub fn attach<M: mlua::UserDataMethods<Dummy>>(methods: &mut M) {\n'
+            '    methods.add_method("Stop", |_, _, ()| Ok(()));\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        unscoped_zip = base / "scripts_unscoped.zip"
+        with zipfile.ZipFile(unscoped_zip, "w") as zf:
+            zf.writestr(
+                "scripts/test.lua",
+                "inst.Transform:SetPosition(0, 0, 0)\n"
+                "inst.Transform:SetRotation(0)\n"
+                "inst.AnimState:PlayAnimation('idle')\n"
+                "inst.Physics:Stop()\n"
+                "inst.SoundEmitter:Stop()\n",
+            )
+        r2 = build_coverage_report(brace_repo, unscoped_zip, top_n=10)
+        tr_impl2 = {it["name"] for it in r2["userdata_methods"]["Transform"]["items"] if it["implemented"]}
+        an_impl2 = {it["name"] for it in r2["userdata_methods"]["AnimState"]["items"] if it["implemented"]}
+        ph_stop = next(it for it in r2["userdata_methods"]["Physics"]["items"] if it["name"] == "Stop")
+        se_stop = next(it for it in r2["userdata_methods"]["SoundEmitter"]["items"] if it["name"] == "Stop")
+        check("brace_literals_scope_preserved", tr_impl2 == {"SetPosition", "SetRotation"} and an_impl2 == {"PlayAnimation"}, f"tr={tr_impl2} an={an_impl2}")
+        check(
+            "unscoped_method_does_not_leak_into_components",
+            (not ph_stop["implemented"]) and (not se_stop["implemented"]) and r2["unscoped_bindings"]["count"] == 1 and r2["unscoped_bindings"]["items"][0]["name"] == "Stop",
+            f"ph={ph_stop} se={se_stop} ub={r2['unscoped_bindings']}",
+        )
+        text_out2 = render_text_report(r2)
+        check("unscoped_section_rendered", "Unscoped Bindings Excluded From Coverage (1):" in text_out2 and "- Stop (" in text_out2)
 
     if failures:
         print(f"[self-test] FAILED ({len(failures)} failures)")

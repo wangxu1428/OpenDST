@@ -503,6 +503,10 @@ pub struct UiAnimNode {
     pub scale: [f32; 3],
     #[serde(default)]
     pub done: bool,
+    /// Normalized seek fraction (`0.0..=1.0`) retained when `SetPercent` is called
+    /// before clip duration is resolved on the renderer side.
+    #[serde(default)]
+    pub percent: Option<f32>,
 }
 
 fn default_one_f32() -> f32 {
@@ -532,6 +536,7 @@ impl Default for UiAnimNode {
             facing: 0,
             scale: DEFAULT_UNIT_SCALE,
             done: false,
+            percent: None,
         }
     }
 }
@@ -722,6 +727,12 @@ pub enum UiDrawCmd {
         build: String,
         anim: String,
         time_sec: f32,
+        #[serde(default)]
+        percent: Option<f32>,
+        #[serde(default)]
+        facing: i32,
+        #[serde(default = "default_unit_scale")]
+        scale: [f32; 3],
         looping: bool,
         mult_colour: [f32; 4],
         override_symbols: Vec<(String, String, String)>,
@@ -1251,6 +1262,13 @@ impl UiWidgetGraph {
                             build: anim.build.clone(),
                             anim: anim.anim.clone(),
                             time_sec: finite_or(anim.time_sec, 0.0).max(0.0),
+                            percent: anim.percent,
+                            facing: anim.facing,
+                            scale: [
+                                anim.scale[0] * r.world_scale[0],
+                                anim.scale[1] * r.world_scale[1],
+                                anim.scale[2] * r.world_scale[2],
+                            ],
                             looping: anim.looping,
                             mult_colour: mul_color(r.tint, anim.mult_colour),
                             override_symbols: anim.override_symbols.clone(),
@@ -1363,13 +1381,16 @@ impl UiWidgetGraph {
                 continue;
             }
 
-            // Transform pointer into widget local space (screen Y-down, DST rotation CCW in Y-up).
+            // Exact inverse of resolve_node_transform + DST Y-up CCW rotation mapped to screen Y-down:
+            // Forward: rx = lx*cos - ly*sin, ry = lx*sin + ly*cos, screen = (pos_x + rx, pos_y - ry).
+            // Inverse: rx = dx, ry = -dy => lx = rx*cos + ry*sin = dx*cos - dy*sin,
+            //                               ly = -rx*sin + ry*cos = -dx*sin - dy*cos.
             let dx = px - r.pos_px[0];
             let dy = py - r.pos_px[1];
             let rad = r.world_rot_deg.to_radians();
             let (sin_r, cos_r) = rad.sin_cos();
             let local_x = dx * cos_r - dy * sin_r;
-            let local_y = dx * sin_r + dy * cos_r;
+            let local_y = -dx * sin_r - dy * cos_r;
             if !(local_x.is_finite() && local_y.is_finite()) {
                 continue;
             }
@@ -1379,10 +1400,11 @@ impl UiWidgetGraph {
                 HAnchor::Left => (0.0, w),
                 HAnchor::Right => (-w, 0.0),
             };
+            // In DST Y-up local coords, VAnchor::Top extends downward [-h, 0] and Bottom upward [0, h].
             let (y_min, y_max) = match VAnchor::from_i32(v_align) {
                 VAnchor::Middle => (-h * 0.5, h * 0.5),
-                VAnchor::Top => (0.0, h),
-                VAnchor::Bottom => (-h, 0.0),
+                VAnchor::Top => (-h, 0.0),
+                VAnchor::Bottom => (0.0, h),
             };
 
             if local_x >= x_min && local_x < x_max && local_y >= y_min && local_y < y_max {
@@ -1390,6 +1412,39 @@ impl UiWidgetGraph {
             }
         }
         None
+    }
+
+    /// Advances all retained `UIAnim` nodes by `dt_sec`, transitioning queued
+    /// animations when non-looping playback reaches its clip end.
+    pub fn advance_ui_anims(&mut self, dt_sec: f32, clip_duration_sec: &dyn Fn(&str, &str, &str) -> Option<f32>) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        for node in self.nodes.values_mut() {
+            if let Some(ref mut anim) = node.ui_anim {
+                if anim.percent.is_some() || anim.done {
+                    continue;
+                }
+                let scaled_dt = dt_sec * anim.delta_time_mult.max(0.0);
+                anim.time_sec = (anim.time_sec + scaled_dt).max(0.0);
+                if let Some(dur) = clip_duration_sec(&anim.bank, &anim.build, &anim.anim) {
+                    if dur.is_finite() && dur > 0.0 && anim.time_sec >= dur {
+                        if anim.looping {
+                            anim.time_sec %= dur;
+                        } else if !anim.queue.is_empty() {
+                            let (next_anim, next_loop) = anim.queue.remove(0);
+                            anim.anim = next_anim;
+                            anim.looping = next_loop;
+                            anim.time_sec = 0.0;
+                            anim.done = false;
+                        } else {
+                            anim.time_sec = dur;
+                            anim.done = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Sets the focused `TextEditWidgetNode` GUID (clearing previous editing flag).
@@ -1682,8 +1737,8 @@ fn hit_bounds(node: &UiNodeRecord) -> ([f32; 2], i32, i32) {
         }
     }
     if let Some(ref anim) = node.ui_anim {
-        let w = finite_or(anim.size[0], 0.0).max(0.0);
-        let h = finite_or(anim.size[1], 0.0).max(0.0);
+        let w = finite_or(anim.size[0], 0.0).max(0.0) * anim.scale[0].abs();
+        let h = finite_or(anim.size[1], 0.0).max(0.0) * anim.scale[1].abs();
         if w > 0.0 && h > 0.0 {
             return ([w, h], HAnchor::Middle.as_i32(), VAnchor::Middle.as_i32());
         }
@@ -1988,9 +2043,27 @@ fn invoke_lua_input_callback(lua: &Lua, ev: &UiInputEvent, _hit: Option<u32>) ->
             }
         }
         UiInputEvent::Scroll { delta_y } => {
+            if !delta_y.is_finite() || delta_y.abs() <= f32::EPSILON {
+                return Ok(());
+            }
             if let Some(ti) = the_input {
                 if let Ok(cb) = ti.get::<Function>("OnScroll") {
                     cb.call::<()>((ti.clone(), *delta_y as f64))?;
+                    return Ok(());
+                }
+                // Official DST scripts/constants.lua scroll controls (CONTROL_SCROLLBACK=31, CONTROL_SCROLLFWD=32).
+                let ctrl = if *delta_y > 0.0 { 31_i32 } else { 32_i32 };
+                if let Ok(cb) = ti.get::<Function>("OnControl") {
+                    cb.call::<()>((ti.clone(), ctrl, true, delta_y.abs() as f64))?;
+                    cb.call::<()>((ti.clone(), ctrl, false, 0.0_f64))?;
+                    return Ok(());
+                }
+            }
+            if let Some(fe) = fe {
+                let ctrl = if *delta_y > 0.0 { 31_i32 } else { 32_i32 };
+                if let Ok(cb) = fe.get::<Function>("OnControl") {
+                    cb.call::<()>((fe.clone(), ctrl, true))?;
+                    cb.call::<()>((fe.clone(), ctrl, false))?;
                 }
             }
         }
@@ -2140,6 +2213,7 @@ pub fn dispatch_ui_input(lua: &Lua, event: UiInputEvent) -> mlua::Result<Option<
         return Ok(None);
     };
     let defer_to_lua = event_deferred_to_lua(lua, &event);
+    ensure_the_input_hit_test(lua, &handles.graph)?;
     let hit = {
         let mut g = lock_graph(&handles.graph)?;
         let [vp_w, vp_h] = g.viewport;
@@ -2161,6 +2235,7 @@ pub fn dispatch_ui_input_with_viewport(
         return Ok(None);
     };
     let defer_to_lua = event_deferred_to_lua(lua, &event);
+    ensure_the_input_hit_test(lua, &handles.graph)?;
     let hit = {
         let mut g = lock_graph(&handles.graph)?;
         if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
@@ -2170,6 +2245,40 @@ pub fn dispatch_ui_input_with_viewport(
     };
     invoke_lua_input_callback(lua, &event, hit)?;
     Ok(hit)
+}
+
+fn ensure_the_input_hit_test(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua::Result<()> {
+    let Ok(input) = lua.globals().get::<Table>("TheInput") else {
+        return Ok(());
+    };
+    if !matches!(input.get::<Value>("HitTest")?, Value::Function(_)) {
+        let g = Arc::clone(graph);
+        input.set(
+            "HitTest",
+            lua.create_function(move |_, (_self, vp_w, vp_h, x, y): (Value, f64, f64, f64, f64)| {
+                let (Some(w), Some(h), Some(x), Some(y)) = (
+                    finite_f32_opt(vp_w),
+                    finite_f32_opt(vp_h),
+                    finite_f32_opt(x),
+                    finite_f32_opt(y),
+                ) else {
+                    return Ok(None::<u32>);
+                };
+                Ok(lock_graph(&g)?.hit_test(w, h, x, y))
+            })?,
+        )?;
+    }
+    if !matches!(input.get::<Value>("GetMousePos")?, Value::Function(_)) {
+        let g = Arc::clone(graph);
+        input.set(
+            "GetMousePos",
+            lua.create_function(move |_, _self: Value| {
+                let [x, y] = lock_graph(&g)?.mouse_pos;
+                Ok((x as f64, y as f64))
+            })?,
+        )?;
+    }
+    Ok(())
 }
 
 fn lock_graph(g: &Arc<Mutex<UiWidgetGraph>>) -> mlua::Result<MutexGuard<'_, UiWidgetGraph>> {
@@ -2249,7 +2358,9 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
                 let guid = extract_ui_guid(&self_val)?;
                 let text = s.unwrap_or_default();
                 let mut guard = lock_graph(&g)?;
-                let node = guard.ensure_node(guid);
+                let Some(node) = guard.get_mut(guid) else {
+                    return Ok(());
+                };
                 node.text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
                     .set_text(&text);
@@ -2846,14 +2957,16 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                     return Ok(());
                 };
                 let mut guard = lock_graph(&g)?;
-                let node = guard
-                    .ensure_node(guid)
-                    .ui_anim
-                    .get_or_insert_with(UiAnimNode::default);
+                let Some(rec) = guard.get_mut(guid) else {
+                    return Ok(());
+                };
+                let node = rec.ui_anim.get_or_insert_with(UiAnimNode::default);
                 node.anim = anim;
-                node.time_sec = p.clamp(0.0, 1.0);
+                let clamped = p.clamp(0.0, 1.0);
+                node.percent = Some(clamped);
+                node.time_sec = clamped;
                 node.looping = false;
-                node.done = p >= 1.0;
+                node.done = clamped >= 1.0;
                 Ok(())
             })?,
         )?;
@@ -2868,9 +2981,10 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                     return Ok(());
                 };
                 let mut guard = lock_graph(&g)?;
-                guard
-                    .ensure_node(guid)
-                    .ui_anim
+                let Some(rec) = guard.get_mut(guid) else {
+                    return Ok(());
+                };
+                rec.ui_anim
                     .get_or_insert_with(UiAnimNode::default)
                     .delta_time_mult = m.max(0.0);
                 Ok(())
@@ -3767,5 +3881,30 @@ mod tests {
         g.insert_node(UiNodeRecord::new(p1, "p1_replaced"));
         assert_eq!(g.get(k1).unwrap().transform.parent, None);
         assert!(g.roots().contains(&k1));
+    }
+
+    #[test]
+    fn removed_node_is_not_resurrected_and_anim_queue_advances() {
+        let mut g = UiWidgetGraph::with_dst_defaults();
+        {
+            let node = g.ensure_node(99);
+            node.ui_anim = Some(UiAnimNode {
+                bank: "status_health".to_string(),
+                build: "status_health".to_string(),
+                anim: "effigy_activate".to_string(),
+                looping: false,
+                queue: vec![("effigy_idle".to_string(), true)],
+                ..Default::default()
+            });
+        }
+        g.advance_ui_anims(0.5, &|_, _, anim| {
+            if anim == "effigy_activate" { Some(0.4) } else { Some(1.0) }
+        });
+        assert_eq!(
+            g.get(99).and_then(|n| n.ui_anim.as_ref()).map(|a| (a.anim.as_str(), a.looping)),
+            Some(("effigy_idle", true))
+        );
+        assert!(g.remove_node(99));
+        assert!(g.get_mut(99).is_none());
     }
 }

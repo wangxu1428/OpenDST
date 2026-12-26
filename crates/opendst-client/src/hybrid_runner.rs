@@ -57,6 +57,15 @@ pub enum HybridSimCommand {
     MovePlayerBy([f32; 2]),
     SetPlayerAnim { anim: String, looping: bool },
     TriggerActionSound { event_path: String, volume: f32 },
+    UiInput {
+        vp_w: f32,
+        vp_h: f32,
+        event: opendst_lua::UiInputEvent,
+    },
+    SetUiViewport {
+        vp_w: f32,
+        vp_h: f32,
+    },
     Shutdown,
 }
 
@@ -87,6 +96,12 @@ pub struct HybridSimHandle {
     stop: Arc<AtomicBool>,
     cam_dirty: Arc<AtomicBool>,
     cam_packed: Arc<AtomicU64>,
+    mouse_dirty: Arc<AtomicBool>,
+    mouse_packed: Arc<AtomicU64>,
+    ui_draw_list: Arc<std::sync::Mutex<opendst_lua::UiDrawList>>,
+    ui_text_edit_active: Arc<AtomicBool>,
+    ui_vp_w_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_vp_h_bits: Arc<std::sync::atomic::AtomicU32>,
     cmd_tx: mpsc::SyncSender<HybridSimCommand>,
     sound_rx: mpsc::Receiver<HybridSoundEvent>,
     join: Option<JoinHandle<Result<HybridSimExitSummary, String>>>,
@@ -110,6 +125,25 @@ impl HybridSimHandle {
         let cam_dirty_thread = Arc::clone(&cam_dirty);
         let cam_packed = Arc::new(AtomicU64::new(0));
         let cam_packed_thread = Arc::clone(&cam_packed);
+        let mouse_dirty = Arc::new(AtomicBool::new(false));
+        let mouse_dirty_thread = Arc::clone(&mouse_dirty);
+        let mouse_packed = Arc::new(AtomicU64::new(0));
+        let mouse_packed_thread = Arc::clone(&mouse_packed);
+        let ui_text_edit_active = Arc::new(AtomicBool::new(false));
+        let ui_text_edit_active_thread = Arc::clone(&ui_text_edit_active);
+        let ui_vp_w_bits = Arc::new(std::sync::atomic::AtomicU32::new(
+            opendst_lua::DST_UI_WIDTH.to_bits(),
+        ));
+        let ui_vp_h_bits = Arc::new(std::sync::atomic::AtomicU32::new(
+            opendst_lua::DST_UI_HEIGHT.to_bits(),
+        ));
+        let ui_vp_w_thread = Arc::clone(&ui_vp_w_bits);
+        let ui_vp_h_thread = Arc::clone(&ui_vp_h_bits);
+        let ui_draw_list = Arc::new(std::sync::Mutex::new(opendst_lua::UiDrawList {
+            viewport: [opendst_lua::DST_UI_WIDTH, opendst_lua::DST_UI_HEIGHT],
+            commands: Vec::new(),
+        }));
+        let ui_draw_list_thread = Arc::clone(&ui_draw_list);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<HybridSimCommand>(COMMAND_CHANNEL_CAPACITY);
         let (sound_tx, sound_rx) = mpsc::sync_channel::<HybridSoundEvent>(SOUND_CHANNEL_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<HybridSimInit, String>>(1);
@@ -124,6 +158,12 @@ impl HybridSimHandle {
                     stop_thread,
                     cam_dirty_thread,
                     cam_packed_thread,
+                    mouse_dirty_thread,
+                    mouse_packed_thread,
+                    ui_text_edit_active_thread,
+                    ui_vp_w_thread,
+                    ui_vp_h_thread,
+                    ui_draw_list_thread,
                     cmd_rx,
                     sound_tx,
                     init_tx,
@@ -152,6 +192,12 @@ impl HybridSimHandle {
             stop,
             cam_dirty,
             cam_packed,
+            mouse_dirty,
+            mouse_packed,
+            ui_draw_list,
+            ui_text_edit_active,
+            ui_vp_w_bits,
+            ui_vp_h_bits,
             cmd_tx,
             sound_rx,
             join: Some(join),
@@ -212,6 +258,51 @@ impl HybridSimHandle {
         })
     }
 
+    pub fn send_ui_input(
+        &self,
+        vp_w: f32,
+        vp_h: f32,
+        event: opendst_lua::UiInputEvent,
+    ) -> Result<(), String> {
+        if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+            self.ui_vp_w_bits.store(vp_w.to_bits(), Ordering::Release);
+            self.ui_vp_h_bits.store(vp_h.to_bits(), Ordering::Release);
+        }
+        // Coalesce high-frequency MouseMove events atomically so cursor floods never
+        // drop discrete button releases, key presses, or UTF-8 text commits.
+        if let opendst_lua::UiInputEvent::MouseMove { x, y } = event {
+            if x.is_finite() && y.is_finite() {
+                self.mouse_packed.store(pack_cam_xz([x, y]), Ordering::Release);
+                self.mouse_dirty.store(true, Ordering::Release);
+            }
+            return Ok(());
+        }
+        self.send_command(HybridSimCommand::UiInput { vp_w, vp_h, event })
+    }
+
+    pub fn set_ui_viewport(&self, vp_w: f32, vp_h: f32) -> Result<(), String> {
+        if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+            self.ui_vp_w_bits.store(vp_w.to_bits(), Ordering::Release);
+            self.ui_vp_h_bits.store(vp_h.to_bits(), Ordering::Release);
+        }
+        self.send_command(HybridSimCommand::SetUiViewport { vp_w, vp_h })
+    }
+
+    pub fn is_ui_text_edit_active(&self) -> bool {
+        self.ui_text_edit_active.load(Ordering::Acquire)
+    }
+
+    /// Non-blocking clone of the latest UI draw list published by the sim thread.
+    /// Returns `None` on lock contention so callers keep their previous valid snapshot.
+    pub fn latest_ui_draw_list(&self) -> Option<opendst_lua::UiDrawList> {
+        let guard = self.ui_draw_list.try_lock().ok()?;
+        if guard.commands.is_empty() {
+            None
+        } else {
+            Some(guard.clone())
+        }
+    }
+
     /// Non-blocking drain of forwarded [`HybridSoundEvent`]s through [`FevAudioRouter`]
     /// into [`AudioEngine`].
     pub fn drain_sounds(&self, router: &mut FevAudioRouter, audio: &mut AudioEngine) -> usize {
@@ -261,6 +352,12 @@ fn sim_thread_main(
     stop: Arc<AtomicBool>,
     cam_dirty: Arc<AtomicBool>,
     cam_packed: Arc<AtomicU64>,
+    mouse_dirty: Arc<AtomicBool>,
+    mouse_packed: Arc<AtomicU64>,
+    ui_text_edit_active: Arc<AtomicBool>,
+    ui_vp_w_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_vp_h_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_draw_list: Arc<std::sync::Mutex<opendst_lua::UiDrawList>>,
     cmd_rx: mpsc::Receiver<HybridSimCommand>,
     sound_tx: mpsc::SyncSender<HybridSoundEvent>,
     init_tx: mpsc::SyncSender<Result<HybridSimInit, String>>,
@@ -275,6 +372,13 @@ fn sim_thread_main(
         }
     };
     let _ = world_label;
+    // Enable client-capable frontend mode so official scripts/input.lua accepts mouse events
+    // and TheSim:GetEntitiesAtScreenPoint returns real UI widgets under the pointer.
+    if let Err(e) = opendst_lua::set_client_frontend_mode(host.runtime().lua(), false) {
+        let msg = format!("set_client_frontend_mode(false) failed: {e}");
+        let _ = init_tx.send(Err(msg.clone()));
+        return Err(msg);
+    }
 
     let mut cam_xz = [
         (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
@@ -293,6 +397,13 @@ fn sim_thread_main(
         write_hybrid_frame_to_snapshot(&init.initial_frame, cam_xz, 18.0, slot);
     });
     let player_guid = init.player_guid;
+    let mut ui_vp = [
+        f32::from_bits(ui_vp_w_bits.load(Ordering::Acquire)),
+        f32::from_bits(ui_vp_h_bits.load(Ordering::Acquire)),
+    ];
+    if !ui_vp[0].is_finite() || ui_vp[0] <= 0.0 || !ui_vp[1].is_finite() || ui_vp[1] <= 0.0 {
+        ui_vp = [opendst_lua::DST_UI_WIDTH, opendst_lua::DST_UI_HEIGHT];
+    }
     let mut ticks_executed = init.initial_frame.sim_tick;
     let mut final_phase = init.initial_frame.phase_name.clone();
 
@@ -329,6 +440,24 @@ fn sim_thread_main(
                 HybridSimCommand::TriggerActionSound { event_path, volume } => {
                     trigger_lua_sound(&host, player_guid, &event_path, volume)?;
                 }
+                HybridSimCommand::UiInput { vp_w, vp_h, event } => {
+                    if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+                        ui_vp = [vp_w, vp_h];
+                    }
+                    if let Err(e) = opendst_lua::dispatch_ui_input_with_viewport(
+                        host.runtime().lua(),
+                        ui_vp[0],
+                        ui_vp[1],
+                        event,
+                    ) {
+                        eprintln!("[M43] sim: dispatch_ui_input_with_viewport error: {e}");
+                    }
+                }
+                HybridSimCommand::SetUiViewport { vp_w, vp_h } => {
+                    if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+                        ui_vp = [vp_w, vp_h];
+                    }
+                }
                 HybridSimCommand::Shutdown => {
                     quit = true;
                     break;
@@ -342,6 +471,24 @@ fn sim_thread_main(
             let xz = unpack_cam_xz(cam_packed.load(Ordering::Acquire));
             if xz[0].is_finite() && xz[1].is_finite() {
                 cam_xz = xz;
+            }
+        }
+        if mouse_dirty.swap(false, Ordering::AcqRel) {
+            let vw = f32::from_bits(ui_vp_w_bits.load(Ordering::Acquire));
+            let vh = f32::from_bits(ui_vp_h_bits.load(Ordering::Acquire));
+            if vw.is_finite() && vh.is_finite() && vw > 0.0 && vh > 0.0 {
+                ui_vp = [vw, vh];
+            }
+            let [mx, my] = unpack_cam_xz(mouse_packed.load(Ordering::Acquire));
+            if mx.is_finite() && my.is_finite() {
+                if let Err(e) = opendst_lua::dispatch_ui_input_with_viewport(
+                    host.runtime().lua(),
+                    ui_vp[0],
+                    ui_vp[1],
+                    opendst_lua::UiInputEvent::MouseMove { x: mx, y: my },
+                ) {
+                    eprintln!("[M43] sim: coalesced MouseMove dispatch error: {e}");
+                }
             }
         }
 
@@ -373,6 +520,22 @@ fn sim_thread_main(
             write_hybrid_frame_to_snapshot(&frame, cam_xz, 18.0, slot);
         });
 
+        if let Some(handles) = opendst_lua::get_ui_bridge_handles(host.runtime().lua()) {
+            if let Ok(g) = handles.graph.try_lock() {
+                ui_text_edit_active.store(g.focused_text_edit.is_some(), Ordering::Release);
+            }
+        }
+        match opendst_lua::export_ui_draw_list(host.runtime().lua(), ui_vp[0], ui_vp[1]) {
+            Ok(dl) => {
+                if let Ok(mut guard) = ui_draw_list.try_lock() {
+                    *guard = dl;
+                }
+            }
+            Err(e) => {
+                eprintln!("[M43] sim: export_ui_draw_list error: {e}");
+            }
+        }
+
         let now = Instant::now();
         if next_deadline > now {
             thread::sleep(next_deadline - now);
@@ -392,7 +555,7 @@ fn sim_thread_main(
     })
 }
 
-fn boot_official_hybrid_host(
+pub(crate) fn boot_official_hybrid_host(
     vfs: Arc<VirtualFs>,
     seed: u32,
 ) -> Result<(OfficialSimHost, HybridSimInit, String), String> {
@@ -900,7 +1063,7 @@ pub fn stitch_3x2_panels(panels: &[Vec<u8>; 6], panel_w: u32, panel_h: u32) -> R
     Ok(out)
 }
 
-fn save_rgba_png(rgba: Vec<u8>, w: u32, h: u32, path: &Path) -> Result<(), String> {
+pub(crate) fn save_rgba_png(rgba: Vec<u8>, w: u32, h: u32, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)

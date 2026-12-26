@@ -1,0 +1,1857 @@
+// SPDX-License-Identifier: LicenseRef-Freeware-Non-Commercial
+//! Bridges `opendst-lua`'s retained `UiWidgetGraph` / `UiDrawList` into
+//! `UiBatchCompiler` and `opendst-client`'s Vulkan `wgpu v24` UI render pass,
+//! including real Steam BMFont atlases (`opensans50.zip`, `buttonfont.zip`, and
+//! channel-packed CJK `fallback_full_packed.zip`), KTEX UI atlases
+//! (`images/ui.xml`, `images/hud.xml`, `images/global.xml`), real `UIAnim`
+//! skeleton badges (`anim/status_health.zip` clip `effigy_idle`), and the strict
+//! `--verify-ui-e2e` 2x2 verification harness.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use opendst_lua::{
+    dispatch_ui_input_with_viewport, export_ui_draw_list, set_client_frontend_mode,
+    OfficialSimHost, UiDrawCmd, UiDrawList, UiInputEvent, HAnchor, VAnchor, KEY_BACKSPACE,
+    KEY_ENTER,
+};
+use opendst_vfs::{DstInstallation, VirtualFs};
+use serde::{Deserialize, Serialize};
+use zip::ZipArchive;
+
+use crate::camera::DstCamera;
+use crate::hybrid_runner::{
+    boot_official_hybrid_host, save_rgba_png, write_hybrid_frame_to_snapshot,
+    DEFAULT_HYBRID_SEED,
+};
+use crate::interp::RenderSnapshotChannel;
+use crate::lighting::{pack_dynamic_lights, DayNightLightingCurve};
+use crate::renderer::WgpuRenderer;
+use crate::scene::WorldScene;
+use crate::skeleton::{FacingDir, SkeletonCache, SkeletonEvaluator};
+use crate::types::{CameraMode, HudStats, TextureUpload, TimeOfDay};
+use crate::ui_batcher::{
+    chnl_mask_for, UiAtlasCache, UiAtlasUv, UiBatchCompiler, UiBatchItem, UiBitmapFont,
+    UiCompiledBatch, UiScissorPx, UiTextureKey, UiTextAlign, TEXT_ALIGN_CENTER,
+};
+
+const PANEL_W: u32 = 800;
+const PANEL_H: u32 = 450;
+const MAX_PNG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_FONT_ZIP_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FONT_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FONT_ZIP_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_FONT_ZIP_ENTRIES: usize = 64;
+
+/// Compiled UI batch plus GPU texture lifecycle deltas for a single frame.
+pub struct CompiledUiFrame {
+    pub batch: UiCompiledBatch,
+    pub evicted_atlas_ids: Vec<u32>,
+    pub anim_uploads: Vec<TextureUpload>,
+    pub anim_evicted_ids: Vec<u32>,
+    pub active_anim_tex_ids: HashSet<u32>,
+    pub quads_emitted: usize,
+    pub glyphs_emitted: usize,
+    pub scissor_batches: usize,
+    pub skipped_items: usize,
+    pub anim_clip_fallbacks: usize,
+}
+
+/// Persistent client-side bridge turning `opendst-lua` [`UiDrawList`] snapshots
+/// into GPU-ready [`UiCompiledBatch`] frames with cached Steam atlases, per-font
+/// BMFonts + CJK fallback, and pinned `UIAnim` skeleton textures.
+pub struct HybridUiBridge {
+    vfs: Arc<VirtualFs>,
+    compiler: UiBatchCompiler,
+    extra_fonts: HashMap<String, UiBitmapFont>,
+    atlas_cache: UiAtlasCache,
+    skeleton_cache: SkeletonCache,
+    skeleton_eval: SkeletonEvaluator,
+    font_source: String,
+    glyphs_loaded: usize,
+}
+
+impl HybridUiBridge {
+    /// Opens a bridge reading official Steam fonts/atlases/animations read-only from `vfs`.
+    pub fn new(vfs: Arc<VirtualFs>) -> Self {
+        let (fallback_font, font_source) = load_best_dst_font(&vfs);
+        let glyphs_loaded = fallback_font.glyph_count();
+        let mut extra_fonts = HashMap::new();
+        for (zip_path, key) in [
+            ("fonts/opensans50.zip", "dst_opensans50"),
+            ("fonts/buttonfont.zip", "dst_buttonfont"),
+        ] {
+            if zip_path == font_source {
+                continue;
+            }
+            if let Ok(f) = load_dst_bmfont(&vfs, zip_path, key) {
+                eprintln!(
+                    "[M43] loaded auxiliary Steam BMFont '{zip_path}' ({} glyphs)",
+                    f.glyph_count()
+                );
+                extra_fonts.insert(key.to_string(), f);
+            }
+        }
+        let skeleton_cache = SkeletonCache::new(Arc::clone(&vfs)).with_tex_id_start(50_000);
+        Self {
+            vfs,
+            compiler: UiBatchCompiler::with_font(fallback_font),
+            extra_fonts,
+            atlas_cache: UiAtlasCache::default(),
+            skeleton_cache,
+            skeleton_eval: SkeletonEvaluator::new().with_subframe_blend(false),
+            font_source,
+            glyphs_loaded,
+        }
+    }
+
+    pub fn font(&self) -> &UiBitmapFont {
+        self.compiler.font()
+    }
+
+    pub fn extra_fonts(&self) -> impl Iterator<Item = &UiBitmapFont> {
+        self.extra_fonts.values()
+    }
+
+    pub fn font_source(&self) -> &str {
+        &self.font_source
+    }
+
+    pub fn font_glyph_count(&self) -> usize {
+        self.glyphs_loaded
+    }
+
+    fn resolve_font_for_cmd(&self, alias: &str, font_path: Option<&str>) -> &UiBitmapFont {
+        let lower_alias = alias.to_ascii_lowercase();
+        let lower_path = font_path.unwrap_or("").to_ascii_lowercase();
+        if (lower_alias.contains("button") || lower_path.contains("buttonfont"))
+            && self.extra_fonts.contains_key("dst_buttonfont")
+        {
+            return &self.extra_fonts["dst_buttonfont"];
+        }
+        if (lower_alias.contains("opensans")
+            || lower_alias.contains("default")
+            || lower_alias.contains("dialog")
+            || lower_path.contains("opensans"))
+            && self.extra_fonts.contains_key("dst_opensans50")
+        {
+            return &self.extra_fonts["dst_opensans50"];
+        }
+        self.compiler.font()
+    }
+
+    /// Emits a text run using `primary` font with **per-glyph fallback** to `self.compiler.font()`
+    /// (typically `fallback_full_packed.zip` for CJK), respecting `h_align`, `v_align`,
+    /// `rotation_deg` (DST Y-up CCW mapped to screen Y-down `-rad`), and scissor clipping.
+    #[allow(clippy::too_many_arguments)]
+    fn push_text_run_with_fallback(
+        &self,
+        batch: &mut UiCompiledBatch,
+        primary: &UiBitmapFont,
+        text: &str,
+        pos_px: [f32; 2],
+        size_px: f32,
+        color: [f32; 4],
+        h_align: i32,
+        v_align: i32,
+        rotation_deg: f32,
+        max_width_px: Option<f32>,
+        scissor: Option<UiScissorPx>,
+        vp_w: u32,
+        vp_h: u32,
+    ) -> usize {
+        let fallback = self.compiler.font();
+        let use_split_fallback = primary.font_key != fallback.font_key;
+        let line_h = size_px * 1.15;
+        let mut lines: Vec<String> = Vec::new();
+        for para in text.replace("\r\n", "\n").split('\n') {
+            if let Some(mw) = max_width_px.filter(|w| w.is_finite() && *w > 0.0) {
+                let mut cur = String::new();
+                let mut cur_w = 0.0f32;
+                for ch in para.chars() {
+                    let g_font = if use_split_fallback && primary.glyph(ch).is_none() {
+                        fallback
+                    } else {
+                        primary
+                    };
+                    let adv = g_font
+                        .glyph(ch)
+                        .map(|g| g.x_advance * (size_px / g_font.base_size_px.max(1.0)))
+                        .unwrap_or(size_px * if ch.is_ascii() { 0.55 } else { 1.0 });
+                    if !cur.is_empty() && cur_w + adv > mw {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_w = 0.0;
+                    }
+                    cur.push(ch);
+                    cur_w += adv;
+                }
+                lines.push(cur);
+            } else {
+                lines.push(para.to_string());
+            }
+        }
+        let total_h = lines.len() as f32 * line_h;
+        let y_start = match VAnchor::from_i32(v_align) {
+            VAnchor::Top => 0.0,
+            VAnchor::Bottom => -total_h,
+            VAnchor::Middle => -total_h * 0.5,
+        };
+        let (sin_r, cos_r) = (-rotation_deg.to_radians()).sin_cos();
+        let mut emitted = 0usize;
+        for (line_idx, line) in lines.iter().enumerate() {
+            let mut line_w = 0.0f32;
+            let mut per_char = Vec::with_capacity(line.chars().count());
+            for ch in line.chars() {
+                let gf = if use_split_fallback && primary.glyph(ch).is_none() {
+                    fallback
+                } else {
+                    primary
+                };
+                let scale = size_px / gf.base_size_px.max(1.0);
+                let g_opt = gf.glyph(ch);
+                let adv = g_opt
+                    .map(|g| g.x_advance * scale)
+                    .unwrap_or(size_px * if ch.is_ascii() { 0.55 } else { 1.0 });
+                per_char.push((ch, gf, scale, g_opt, adv));
+                line_w += adv;
+            }
+            let x_start = match UiTextAlign::from_klei_anchor(h_align) {
+                UiTextAlign::Left => 0.0,
+                UiTextAlign::Right => -line_w,
+                UiTextAlign::Center => -line_w * 0.5,
+            };
+            let mut cursor_x = x_start;
+            let line_y = y_start + line_idx as f32 * line_h;
+            for (_ch, gf, scale, g_opt, adv) in per_char {
+                if let Some(g) = g_opt {
+                    let gw = g.width * scale;
+                    let gh = g.height * scale;
+                    if gw > 0.0 && gh > 0.0 {
+                        let lx = cursor_x + g.x_offset * scale;
+                        let ly = line_y + g.y_offset * scale;
+                        let (cx_local, cy_local) = (lx + gw * 0.5, ly + gh * 0.5);
+                        let rx = pos_px[0] + cx_local * cos_r - cy_local * sin_r;
+                        let ry = pos_px[1] + cx_local * sin_r + cy_local * cos_r;
+                        if batch.push_rect_quad_chnl(
+                            UiTextureKey::BitmapFont {
+                                font_key: gf.font_key.clone(),
+                                page: g.page,
+                            },
+                            scissor,
+                            [rx - gw * 0.5, ry - gh * 0.5, gw, gh],
+                            g.uv,
+                            -rotation_deg.to_radians(),
+                            color,
+                            chnl_mask_for(g.chnl),
+                            vp_w,
+                            vp_h,
+                        ) {
+                            emitted += 1;
+                        }
+                    }
+                }
+                cursor_x += adv;
+            }
+        }
+        emitted
+    }
+
+    /// Compiles a retained [`UiDrawList`] into a merged GPU [`UiCompiledBatch`],
+    /// preserving **exact painter order** across `ImageQuad`, `TextRun`, and `UiAnimQuad`.
+    pub fn compile_draw_list(
+        &mut self,
+        draw_list: &UiDrawList,
+        vp_w: u32,
+        vp_h: u32,
+        extra_backdrop_items: &[UiBatchItem],
+    ) -> CompiledUiFrame {
+        let mut batch = self.compiler.compile(
+            extra_backdrop_items,
+            vp_w,
+            vp_h,
+            &mut self.atlas_cache,
+            Some(&self.vfs),
+        );
+
+        let mut glyphs_emitted = 0usize;
+        let mut anim_clip_fallbacks = 0usize;
+        let mut active_anim_tex_ids: HashSet<u32> = HashSet::new();
+        let mut active_anim_pin_vec: Vec<u32> = Vec::new();
+        let mut front_items = Vec::new();
+
+        for item in extra_backdrop_items {
+            if let UiBatchItem::TextRun { text, size_px, h_align, max_width_px, .. } = item {
+                glyphs_emitted += self
+                    .compiler
+                    .font()
+                    .layout_text(text, *size_px, *h_align, *max_width_px)
+                    .glyphs
+                    .len();
+            }
+        }
+
+        // Partition backdrop (z_order < 100) already compiled above; any banner item with
+        // z_order >= 500 is emitted after draw_list commands so overlays sit on top.
+        let mut post_items: Vec<&UiBatchItem> = extra_backdrop_items
+            .iter()
+            .filter(|it| item_z_order_of(it) >= 500)
+            .collect();
+        if !post_items.is_empty() {
+            // Rebuild strictly backdrop (< 500) first.
+            let pre: Vec<UiBatchItem> = extra_backdrop_items
+                .iter()
+                .filter(|it| item_z_order_of(it) < 500)
+                .cloned()
+                .collect();
+            batch = self.compiler.compile(
+                &pre,
+                vp_w,
+                vp_h,
+                &mut self.atlas_cache,
+                Some(&self.vfs),
+            );
+            post_items.sort_by_key(|it| item_z_order_of(it));
+            front_items = post_items.into_iter().cloned().collect();
+        }
+
+        // Emit draw_list commands STRICTLY in painter order (P2-9).
+        for cmd in &draw_list.commands {
+            match cmd {
+                UiDrawCmd::ImageQuad {
+                    position,
+                    size,
+                    rotation_deg,
+                    atlas,
+                    texture,
+                    uv_scale,
+                    tint,
+                    h_align,
+                    v_align,
+                    scissor,
+                    ..
+                } => {
+                    let w = size[0].abs();
+                    let h = size[1].abs();
+                    if !position[0].is_finite()
+                        || !position[1].is_finite()
+                        || !w.is_finite()
+                        || !h.is_finite()
+                        || w <= 0.0
+                        || h <= 0.0
+                    {
+                        batch.skipped_items += 1;
+                        continue;
+                    }
+                    let sc = convert_scissor(*scissor, vp_w, vp_h);
+                    // Alignment offsets in DST Y-up local space (matching ui_widgets::hit_bounds).
+                    let (lx0, lx1) = match HAnchor::from_i32(*h_align) {
+                        HAnchor::Middle => (-w * 0.5, w * 0.5),
+                        HAnchor::Left => (0.0, w),
+                        HAnchor::Right => (-w, 0.0),
+                    };
+                    let (ly0, ly1) = match VAnchor::from_i32(*v_align) {
+                        VAnchor::Middle => (-h * 0.5, h * 0.5),
+                        VAnchor::Top => (-h, 0.0),
+                        VAnchor::Bottom => (0.0, h),
+                    };
+                    let (tex_key, uv) = if !atlas.is_empty() && !texture.is_empty() {
+                        let Some((tex_id, base_uv)) =
+                            self.atlas_cache.resolve_element(&self.vfs, atlas, texture)
+                        else {
+                            batch.skipped_items += 1;
+                            continue;
+                        };
+                        self.atlas_cache.pin_texture(tex_id);
+                        if let Some(arc) = self.atlas_cache.texture_arc_by_id(tex_id) {
+                            batch.retained_atlases.entry(tex_id).or_insert(arc);
+                        }
+                        let cu = (base_uv.u0 + base_uv.u1) * 0.5;
+                        let cv = (base_uv.v0 + base_uv.v1) * 0.5;
+                        let hu = (base_uv.u1 - base_uv.u0) * 0.5 * uv_scale[0];
+                        let hv = (base_uv.v1 - base_uv.v0) * 0.5 * uv_scale[1];
+                        (
+                            UiTextureKey::Atlas {
+                                atlas_key: atlas.to_ascii_lowercase(),
+                                texture_id: tex_id,
+                            },
+                            UiAtlasUv {
+                                u0: cu - hu,
+                                v0: cv - hv,
+                                u1: cu + hu,
+                                v1: cv + hv,
+                            },
+                        )
+                    } else {
+                        (
+                            UiTextureKey::SolidWhite,
+                            UiAtlasUv {
+                                u0: 0.5,
+                                v0: 0.5,
+                                u1: 0.5,
+                                v1: 0.5,
+                            },
+                        )
+                    };
+                    let corners_px =
+                        project_dst_local_rect_corners(*position, [lx0, lx1, ly0, ly1], *rotation_deg);
+                    let uvs = [
+                        [uv.u0, uv.v0],
+                        [uv.u1, uv.v0],
+                        [uv.u1, uv.v1],
+                        [uv.u0, uv.v1],
+                    ];
+                    let sc_eff = sc.unwrap_or_else(|| UiScissorPx::full_viewport(vp_w, vp_h));
+                    if !batch.push_polygon_quad(tex_key, sc_eff, corners_px, uvs, *tint, vp_w, vp_h) {
+                        batch.skipped_items += 1;
+                    }
+                }
+                UiDrawCmd::TextRun {
+                    position,
+                    rotation_deg,
+                    font,
+                    font_path,
+                    size_pt,
+                    text,
+                    colour,
+                    h_align,
+                    v_align,
+                    region_size,
+                    enable_word_wrap,
+                    max_width,
+                    scissor,
+                    ..
+                } => {
+                    if text.is_empty() || !position[0].is_finite() || !position[1].is_finite() {
+                        continue;
+                    }
+                    let size_px = size_pt.clamp(8.0, 128.0);
+                    let wrap_w = if *enable_word_wrap {
+                        max_width.or_else(|| region_size.map(|r| r[0]))
+                    } else {
+                        None
+                    };
+                    let primary = self.resolve_font_for_cmd(font, font_path.as_deref());
+                    glyphs_emitted += self.push_text_run_with_fallback(
+                        &mut batch,
+                        primary,
+                        text,
+                        *position,
+                        size_px,
+                        *colour,
+                        *h_align,
+                        *v_align,
+                        *rotation_deg,
+                        wrap_w,
+                        convert_scissor(*scissor, vp_w, vp_h),
+                        vp_w,
+                        vp_h,
+                    );
+                }
+                UiDrawCmd::UiAnimQuad {
+                    position,
+                    size,
+                    rotation_deg,
+                    bank,
+                    build,
+                    anim,
+                    time_sec,
+                    percent,
+                    facing,
+                    scale,
+                    looping,
+                    mult_colour,
+                    override_symbols,
+                    scissor,
+                    ..
+                } => {
+                    let ov_arcs: Vec<(Arc<str>, Arc<str>, Arc<str>)> = override_symbols
+                        .iter()
+                        .map(|(a, b, c)| (Arc::from(a.as_str()), Arc::from(b.as_str()), Arc::from(c.as_str())))
+                        .collect();
+                    let eval_time = if let Some(pct) = *percent {
+                        if let Some(dur) = self.skeleton_cache.clip_duration_sec(bank, build, anim) {
+                            pct.clamp(0.0, 1.0) * dur
+                        } else {
+                            *time_sec
+                        }
+                    } else {
+                        *time_sec
+                    };
+                    let face_dir = FacingDir::from_net_facing((*facing).clamp(0, 255) as u8);
+                    let Some((eval, _)) = self.skeleton_cache.eval_live_anim(
+                        &self.skeleton_eval,
+                        build,
+                        bank,
+                        build,
+                        None,
+                        anim,
+                        eval_time,
+                        *looping,
+                        face_dir,
+                        &ov_arcs,
+                        &[],
+                        &[],
+                        *mult_colour,
+                    ) else {
+                        batch.skipped_items += 1;
+                        continue;
+                    };
+                    if !anim.is_empty() && !eval.clip_name.eq_ignore_ascii_case(anim)
+                        && !eval.clip_name.to_ascii_lowercase().starts_with(&anim.to_ascii_lowercase())
+                    {
+                        anim_clip_fallbacks += 1;
+                    }
+                    let bounds = eval.bounds;
+                    if !bounds.is_valid() {
+                        batch.skipped_items += 1;
+                        continue;
+                    }
+                    let sx_mag = scale[0].abs().max(0.01);
+                    let sy_mag = scale[1].abs().max(0.01);
+                    let (scale_x, scale_y) = if size[0].abs() > 0.0 || size[1].abs() > 0.0 {
+                        let tw = if size[0].abs() > 0.0 { size[0].abs() } else { size[1].abs() };
+                        let th = if size[1].abs() > 0.0 { size[1].abs() } else { size[0].abs() };
+                        let fit = (tw / bounds.width().max(1.0)).min(th / bounds.height().max(1.0));
+                        (fit, fit)
+                    } else {
+                        (sx_mag, sy_mag)
+                    };
+                    let [bcx, bcy] = bounds.center();
+                    let (sin_r, cos_r) = rotation_deg.to_radians().sin_cos();
+                    let sc = convert_scissor(*scissor, vp_w, vp_h)
+                        .unwrap_or_else(|| UiScissorPx::full_viewport(vp_w, vp_h));
+                    for layer in &eval.layers {
+                        if active_anim_tex_ids.insert(layer.texture_id) {
+                            active_anim_pin_vec.push(layer.texture_id);
+                        }
+                        let mut corners_px = [[0.0f32; 2]; 4];
+                        for (i, c) in layer.corners_local.iter().enumerate() {
+                            let lx = (c[0] - bcx) * scale_x;
+                            let ly = (c[1] - bcy) * scale_y;
+                            let rx = lx * cos_r - ly * sin_r;
+                            let ry = lx * sin_r + ly * cos_r;
+                            corners_px[i] = [position[0] + rx, position[1] - ry];
+                        }
+                        let _ = batch.push_polygon_quad(
+                            UiTextureKey::AnimTexture {
+                                texture_id: layer.texture_id,
+                            },
+                            sc,
+                            corners_px,
+                            layer.uvs,
+                            layer.color,
+                            vp_w,
+                            vp_h,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pin active UIAnim textures so LRU eviction cannot cancel pending uploads or drop live frames.
+        self.skeleton_cache.set_ui_pinned_textures(&active_anim_pin_vec);
+        self.atlas_cache.end_batch_pin();
+
+        // Append any foreground overlay items (e.g. Panel 4 banner) after draw_list commands.
+        if !front_items.is_empty() {
+            let fg = self.compiler.compile(
+                &front_items,
+                vp_w,
+                vp_h,
+                &mut self.atlas_cache,
+                Some(&self.vfs),
+            );
+            let base = batch.vertices.len();
+            batch.vertices.extend_from_slice(&fg.vertices);
+            for mut dc in fg.draw_calls {
+                dc.vertex_range = (dc.vertex_range.start + base)..(dc.vertex_range.end + base);
+                batch.draw_calls.push(dc);
+            }
+            batch.skipped_items += fg.skipped_items;
+            for (k, v) in fg.retained_atlases {
+                batch.retained_atlases.entry(k).or_insert(v);
+            }
+        }
+
+        let full = UiScissorPx::full_viewport(vp_w, vp_h);
+        let scissor_batches = batch.draw_calls.iter().filter(|dc| dc.scissor != full).count();
+        let quads_emitted = batch.vertices.len() / 6;
+        let skipped_items = batch.skipped_items;
+
+        CompiledUiFrame {
+            batch,
+            evicted_atlas_ids: self.atlas_cache.drain_evicted_ids(),
+            anim_uploads: self.skeleton_cache.drain_pending_textures(),
+            anim_evicted_ids: self.skeleton_cache.drain_evicted_textures(),
+            active_anim_tex_ids,
+            quads_emitted,
+            glyphs_emitted,
+            scissor_batches,
+            skipped_items,
+            anim_clip_fallbacks,
+        }
+    }
+}
+
+/// Projects a DST Y-up local rect `[x_min, x_max, y_min, y_max]` rotated CCW by
+/// `rot_deg` into top-left screen-space pixel corners `[tl, tr, br, bl]`.
+/// Exact forward counterpart of `opendst_lua::ui_widgets::UiWidgetGraph::hit_test`.
+pub fn project_dst_local_rect_corners(
+    pos_px: [f32; 2],
+    bounds_xy: [f32; 4],
+    rot_deg: f32,
+) -> [[f32; 2]; 4] {
+    let [x0, x1, y0, y1] = bounds_xy;
+    let (sin_r, cos_r) = rot_deg.to_radians().sin_cos();
+    let xf = |lx: f32, ly: f32| {
+        let rx = lx * cos_r - ly * sin_r;
+        let ry = lx * sin_r + ly * cos_r;
+        [pos_px[0] + rx, pos_px[1] - ry]
+    };
+    // Screen top-left corresponds to DST Y-up (x0, y1).
+    [xf(x0, y1), xf(x1, y1), xf(x1, y0), xf(x0, y0)]
+}
+
+fn item_z_order_of(item: &UiBatchItem) -> i32 {
+    match item {
+        UiBatchItem::TexturedQuad { z_order, .. }
+        | UiBatchItem::SolidQuad { z_order, .. }
+        | UiBatchItem::Quad { z_order, .. }
+        | UiBatchItem::TextRun { z_order, .. } => *z_order,
+    }
+}
+
+fn convert_scissor(scissor: Option<[f32; 4]>, vp_w: u32, vp_h: u32) -> Option<UiScissorPx> {
+    let [x, y, w, h] = scissor?;
+    if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let x0 = x.floor().max(0.0).min(vp_w as f32) as u32;
+    let y0 = y.floor().max(0.0).min(vp_h as f32) as u32;
+    let x1 = (x + w).ceil().max(0.0).min(vp_w as f32) as u32;
+    let y1 = (y + h).ceil().max(0.0).min(vp_h as f32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return Some(UiScissorPx { x: 0, y: 0, w: 0, h: 0 });
+    }
+    Some(UiScissorPx {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
+/// Loads a nested BMFont `.zip` (e.g. `fonts/fallback_full_packed.zip` or
+/// `fonts/buttonfont.zip`) directly from read-only Steam `databundles/fonts.zip`,
+/// enforcing strict bounded reads on outer file, entry count, per-entry bytes, and
+/// aggregate decompressed size (P1-5).
+pub fn load_dst_bmfont(vfs: &VirtualFs, zip_path: &str, font_key: &str) -> Result<UiBitmapFont, String> {
+    let zip_bytes = vfs
+        .read_file_bounded(zip_path, MAX_FONT_ZIP_BYTES)
+        .map_err(|e| format!("failed to read '{zip_path}' bounded from VFS: {e}"))?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("failed to open nested font zip '{zip_path}': {e}"))?;
+    if archive.len() > MAX_FONT_ZIP_ENTRIES {
+        return Err(format!(
+            "font zip '{zip_path}' entry count {} exceeds cap {MAX_FONT_ZIP_ENTRIES}",
+            archive.len()
+        ));
+    }
+
+    let mut fnt_text = None;
+    let mut tex_bytes = None;
+    let mut total_decompressed = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("font zip entry error: {e}"))?;
+        let name = entry.name().to_ascii_lowercase();
+        if entry.size() > MAX_FONT_ZIP_ENTRY_BYTES {
+            return Err(format!("font zip entry '{name}' declared size exceeds cap"));
+        }
+        let mut buf = Vec::new();
+        entry
+            .take(MAX_FONT_ZIP_ENTRY_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read '{name}' failed: {e}"))?;
+        if buf.len() as u64 > MAX_FONT_ZIP_ENTRY_BYTES {
+            return Err(format!("font zip entry '{name}' actual decompressed size exceeds cap"));
+        }
+        total_decompressed = total_decompressed
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| "font zip aggregate size overflow".to_string())?;
+        if total_decompressed > MAX_FONT_ZIP_TOTAL_BYTES {
+            return Err(format!(
+                "font zip '{zip_path}' aggregate decompressed bytes {total_decompressed} exceed cap {MAX_FONT_ZIP_TOTAL_BYTES}"
+            ));
+        }
+        if name.ends_with(".fnt") && fnt_text.is_none() {
+            fnt_text = Some(
+                String::from_utf8(buf).map_err(|e| format!("'{name}' invalid UTF-8: {e}"))?,
+            );
+        } else if name.ends_with(".tex") && tex_bytes.is_none() {
+            tex_bytes = Some(buf);
+        }
+    }
+
+    let fnt = fnt_text.ok_or_else(|| format!("'{zip_path}' missing .fnt descriptor"))?;
+    let tex = tex_bytes.ok_or_else(|| format!("'{zip_path}' missing .tex page"))?;
+    let mut font = UiBitmapFont::parse_bmfont_fnt(&fnt, font_key)
+        .map_err(|e| format!("parse BMFont '{zip_path}' failed: {e}"))?;
+    font.load_page_ktex(0, &tex)
+        .map_err(|e| format!("decode BMFont KTEX '{zip_path}' failed: {e}"))?;
+    Ok(font)
+}
+
+fn load_best_dst_font(vfs: &VirtualFs) -> (UiBitmapFont, String) {
+    for (zip_path, key) in [
+        ("fonts/fallback_full_packed.zip", "dst_fallback_cjk"),
+        ("fonts/opensans50.zip", "dst_opensans50"),
+        ("fonts/buttonfont.zip", "dst_buttonfont"),
+    ] {
+        match load_dst_bmfont(vfs, zip_path, key) {
+            Ok(font) => {
+                eprintln!(
+                    "[M43] loaded official Steam BMFont '{zip_path}' ({} glyphs)",
+                    font.glyph_count()
+                );
+                return (font, zip_path.to_string());
+            }
+            Err(e) => {
+                eprintln!("[M43] font fallback past '{zip_path}': {e}");
+            }
+        }
+    }
+    (UiBitmapFont::builtin(), "builtin_5x7".to_string())
+}
+
+/// Per-panel metrics emitted in [`UiE2eReport`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiPanelReport {
+    pub id: String,
+    pub quads: usize,
+    pub batches: usize,
+    pub scissor_batches: usize,
+    pub skipped_items: usize,
+    pub unresolved_bindings: usize,
+    pub anim_clip_fallbacks: usize,
+    pub non_black_pixel_ratio: f32,
+    pub gpu_errors: u32,
+}
+
+/// Structured JSON report produced by `--verify-ui-e2e` (zero fabricated metrics).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiE2eReport {
+    pub adapter_name: String,
+    pub font_source: String,
+    pub font_glyph_count: usize,
+    pub auxiliary_fonts_loaded: Vec<String>,
+    pub viewport: [u32; 2],
+    pub panel_size: [u32; 2],
+    pub quads_rendered: usize,
+    pub batches_rendered: usize,
+    pub atlas_textures_uploaded: usize,
+    pub glyphs_rasterized: usize,
+    pub button_clicks_fired: i64,
+    pub button_hovered_state: bool,
+    pub text_edit_commit_count: i64,
+    pub text_edit_committed: bool,
+    pub text_edit_final_text: String,
+    pub scissor_batches: usize,
+    pub scissor_inside_diff_ratio: f32,
+    pub scissor_outside_max_channel_diff: u8,
+    pub non_black_pixel_ratio: [f32; 4],
+    pub live_hybrid_sim_ticks: u64,
+    pub static_ui_composite_fps: f32,
+    pub avg_frame_ms: f32,
+    pub gpu_errors: u32,
+    pub png_bytes: u64,
+    pub panels: Vec<UiPanelReport>,
+}
+
+fn non_black_ratio(rgba: &[u8]) -> f32 {
+    let total = rgba.len() / 4;
+    if total == 0 {
+        return 0.0;
+    }
+    let lit = rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
+        .count();
+    lit as f32 / total as f32
+}
+
+fn stitch_2x2_panels(panels: &[Vec<u8>; 4], panel_w: u32, panel_h: u32) -> Result<Vec<u8>, String> {
+    let expected = (panel_w as usize)
+        .checked_mul(panel_h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "panel byte size overflow".to_string())?;
+    for (i, buf) in panels.iter().enumerate() {
+        if buf.len() != expected {
+            return Err(format!("panel {i} size mismatch: {} != {expected}", buf.len()));
+        }
+    }
+    let out_w = panel_w as usize * 2;
+    let out_h = panel_h as usize * 2;
+    let mut out = vec![0u8; out_w * out_h * 4];
+    let row_bytes = panel_w as usize * 4;
+    for (i, buf) in panels.iter().enumerate() {
+        let col = i % 2;
+        let row = i / 2;
+        let dst_x = col * row_bytes;
+        let dst_y = row * panel_h as usize;
+        for y in 0..panel_h as usize {
+            let src_off = y * row_bytes;
+            let dst_off = (dst_y + y) * out_w * 4 + dst_x;
+            out[dst_off..dst_off + row_bytes].copy_from_slice(&buf[src_off..src_off + row_bytes]);
+        }
+    }
+    Ok(out)
+}
+
+fn bootstrap_official_ui_lua(host: &OfficialSimHost) -> Result<(), String> {
+    let lua = host.runtime().lua();
+    // P1-2: Switch runtime to client-capable mode (TheNet:IsDedicated() == false) and wire
+    // TheSim:GetEntitiesAtScreenPoint() to live UiWidgetGraph hit-testing.
+    set_client_frontend_mode(lua, false)
+        .map_err(|e| format!("set_client_frontend_mode(false) failed: {e}"))?;
+
+    lua.load(
+        r#"
+        local function ensure_global(name, val)
+            if rawget(_G, name) == nil then
+                rawset(_G, name, val)
+            end
+        end
+        local function ensure_method(tbl, name, fn)
+            if tbl[name] == nil then
+                tbl[name] = fn
+            end
+        end
+
+        local original_create = rawget(_G, "CreateEntity")
+        rawset(_G, "CreateEntity", function(name)
+            local inst = original_create(name)
+            local orig_add = inst.AddComponent
+            inst.AddComponent = function(self, cname)
+                if cname == "uianim" then
+                    self.components.uianim = {
+                        MoveTo = function() end,
+                        ScaleTo = function() end,
+                        TintTo = function() end,
+                        CancelMoveTo = function() end,
+                        CancelScaleTo = function() end,
+                        CancelTintTo = function() end,
+                        UpdateWhilePaused = function() end,
+                        OnUpdate = function() end,
+                    }
+                    return self.components.uianim
+                end
+                return orig_add(self, cname)
+            end
+            inst.DoStaticTaskInTime = inst.DoStaticTaskInTime or function(self, _t, _fn) return { Cancel = function() end } end
+            inst.DoStaticPeriodicTask = inst.DoStaticPeriodicTask or function(self, _t, _fn) return { Cancel = function() end } end
+            inst.StartUpdatingComponent = inst.StartUpdatingComponent or function() end
+            inst.StopUpdatingComponent = inst.StopUpdatingComponent or function() end
+            inst.StartWallUpdatingComponent = inst.StartWallUpdatingComponent or function() end
+            inst.StopWallUpdatingComponent = inst.StopWallUpdatingComponent or function() end
+            inst.UpdateWhilePaused = inst.UpdateWhilePaused or function() end
+            inst.RemoveAllEventCallbacks = inst.RemoveAllEventCallbacks or function() end
+            inst.StopAllTimers = inst.StopAllTimers or function() end
+            inst.StopUpdating = inst.StopUpdating or function() end
+            inst.CancelAllPendingTasks = inst.CancelAllPendingTasks or function() end
+            return inst
+        end)
+
+        local ti = rawget(_G, "TheInput") or {}
+        rawset(_G, "TheInput", ti)
+        ensure_method(ti, "IsControlPressed", function() return false end)
+        ensure_method(ti, "ResolveVirtualControls", function(self, c) return c end)
+        ensure_method(ti, "IsKeyDown", function() return false end)
+        ensure_method(ti, "IsPasteKey", function() return false end)
+        ensure_method(ti, "ControllerAttached", function() return false end)
+        ensure_method(ti, "GetLocalizedControl", function() return "" end)
+        ensure_method(ti, "GetHUDEntityUnderMouse", function() return nil end)
+        ensure_method(ti, "GetScreenPosition", function() return Vector3(400, 225, 0) end)
+        ensure_method(ti, "AddTextInputHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddKeyHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddControlHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddMouseButtonHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddMoveHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "EnableDebugToggle", function() end)
+        ensure_method(ti, "PlatformIsLinux", function() return false end)
+
+        local fe = rawget(_G, "TheFrontEnd") or {}
+        rawset(_G, "TheFrontEnd", fe)
+        ensure_method(fe, "PlaySound", function() end)
+        ensure_method(fe, "DoHoverSound", function() end)
+        ensure_method(fe, "GetSound", function()
+            return { PlaySound = function() end, KillSound = function() end }
+        end)
+        ensure_method(fe, "StartUpdatingWidget", function() end)
+        ensure_method(fe, "StopUpdatingWidget", function() end)
+        ensure_method(fe, "LockFocus", function() end)
+        ensure_method(fe, "ClearFocus", function() end)
+        ensure_method(fe, "IsControlsDisabled", function() return false end)
+        ensure_method(fe, "GetFadeLevel", function() return 0 end)
+        ensure_method(fe, "GetProportionalHUDScale", function() return 1 end)
+        ensure_method(fe, "GetHUDScale", function() return 1 end)
+        ensure_method(fe, "GetCraftingMenuScale", function() return 1 end)
+        ensure_method(fe, "ShowScreen", function(self, screen) self:PushScreen(screen) end)
+        if fe.tracking_mouse == nil then fe.tracking_mouse = true end
+
+        local sim = rawget(_G, "TheSim")
+        if sim ~= nil then
+            ensure_method(sim, "SetUIRoot", function() end)
+            ensure_method(sim, "GetScreenSize", function() return fe:GetScreenSize() end)
+        end
+
+        ensure_global("ClickMouseoverSoundReduction", function() return 1 end)
+        local ip = rawget(_G, "TheInputProxy") or {}
+        ensure_method(ip, "FlushInput", function() end)
+        rawset(_G, "TheInputProxy", ip)
+        ensure_global("LanguageTranslator", { defaultlang = "en" })
+        ensure_global("NORMAL_TEXT_COLOUR", { 1, 1, 1, 1 })
+        ensure_global("HIGHLIGHT_COLOUR", { 1, 0.9, 0.4, 1 })
+        ensure_global("UICOLOURS", {
+            GOLD = { 0.85, 0.72, 0.45, 1 },
+            GOLD_SELECTED = { 1, 0.9, 0.5, 1 },
+            GOLD_CLICKABLE = { 0.9, 0.8, 0.5, 1 },
+            GOLD_FOCUS = { 1, 0.95, 0.7, 1 },
+            WHITE = { 1, 1, 1, 1 },
+            BLACK = { 0, 0, 0, 1 },
+            GREY = { 0.5, 0.5, 0.5, 1 },
+        })
+        ensure_global("Profile", {
+            GetUseThreadedRenderer = function() return false end,
+            GetMovementPredictionEnabled = function() return false end,
+            GetIntegratedBackpack = function() return false end,
+            GetHUDSize = function() return 5 end,
+        })
+
+        if rawget(_G, "FONTS") == nil then
+            pcall(require, "fonts")
+        end
+        local fm = rawget(_G, "FontManager")
+        local fonts_tbl = rawget(_G, "FONTS")
+        if fm ~= nil and type(fonts_tbl) == "table" then
+            for _, f in ipairs(fonts_tbl) do
+                if f.alias and f.filename then
+                    fm:LoadFont(f.alias, f.filename)
+                end
+            end
+        end
+
+        if string.utf8len == nil or string.utf8sub == nil then
+            local function utf8_chars(s)
+                local chars = {}
+                local i = 1
+                local n = #s
+                while i <= n do
+                    local c = string.byte(s, i)
+                    local len = 1
+                    if c >= 240 then len = 4
+                    elseif c >= 224 then len = 3
+                    elseif c >= 192 then len = 2 end
+                    table.insert(chars, string.sub(s, i, i + len - 1))
+                    i = i + len
+                end
+                return chars
+            end
+            string.utf8len = function(self) return #utf8_chars(self) end
+            string.utf8sub = function(self, i, j)
+                local ch = utf8_chars(self)
+                local n = #ch
+                i = i or 1
+                if i < 0 then i = n + i + 1 end
+                j = j or n
+                if j < 0 then j = n + j + 1 end
+                if i < 1 then i = 1 end
+                if j > n then j = n end
+                if i > j then return "" end
+                return table.concat(ch, "", i, j)
+            end
+            string.utf8upper = string.utf8upper or function(self) return string.upper(self) end
+            string.utf8lower = string.utf8lower or function(self) return string.lower(self) end
+        end
+
+        package.loaded["widgets/wordpredictionwidget"] = Class(function(self)
+            self.OnTextInput = function() return false end
+            self.OnRawKey = function() return false end
+            self.Show = function() end
+            self.Hide = function() end
+            self.Dismiss = function() end
+            self.IsMouseOver = function() return false end
+            self.SetWordPredictionWidget = function() end
+        end)
+        "#,
+    )
+    .exec()
+    .map_err(|e| format!("bootstrap official UI globals failed: {e}"))?;
+    Ok(())
+}
+
+fn compile_and_render_panel(
+    id: &str,
+    renderer: &mut WgpuRenderer,
+    ui_bridge: &mut HybridUiBridge,
+    draw_list: &UiDrawList,
+    world_backdrop: Option<(&crate::types::FrameRenderPacket, &HudStats)>,
+    clear_color: [f32; 4],
+    extra_backdrop: &[UiBatchItem],
+) -> Result<(Vec<u8>, UiPanelReport, usize, usize), String> {
+    let frame = ui_bridge.compile_draw_list(draw_list, PANEL_W, PANEL_H, extra_backdrop);
+    let mut uploaded = renderer.upload_ui_batch_resources(
+        &frame.batch,
+        &frame.evicted_atlas_ids,
+        ui_bridge.font(),
+    );
+    for ef in ui_bridge.extra_fonts() {
+        uploaded += renderer.upload_ui_font_if_needed(ef);
+    }
+    uploaded += renderer.upload_ui_anim_textures(&frame.anim_uploads);
+    let unresolved = renderer.count_unresolved_ui_bindings(&frame.batch);
+    let (rgba, _dc, _tris, gpu_errors) =
+        renderer.render_headless_rgba_with_ui_batch(world_backdrop, clear_color, &frame.batch)?;
+    // P1-6: Retire evicted animation textures strictly AFTER submission completes.
+    let safe_evict: Vec<u32> = frame
+        .anim_evicted_ids
+        .iter()
+        .copied()
+        .filter(|tid| !frame.active_anim_tex_ids.contains(tid))
+        .collect();
+    renderer.remove_ui_anim_textures(&safe_evict);
+
+    let ratio = non_black_ratio(&rgba);
+    let rep = UiPanelReport {
+        id: id.to_string(),
+        quads: frame.quads_emitted,
+        batches: frame.batch.draw_calls.len(),
+        scissor_batches: frame.scissor_batches,
+        skipped_items: frame.skipped_items,
+        unresolved_bindings: unresolved,
+        anim_clip_fallbacks: frame.anim_clip_fallbacks,
+        non_black_pixel_ratio: ratio,
+        gpu_errors,
+    };
+    Ok((rgba, rep, uploaded, frame.glyphs_emitted))
+}
+
+fn header_items(title: &str, accent: [f32; 4]) -> Vec<UiBatchItem> {
+    vec![
+        UiBatchItem::SolidQuad {
+            rect_px: [0.0, 0.0, PANEL_W as f32, PANEL_H as f32],
+            color: [0.10, 0.12, 0.16, 1.0],
+            scissor: None,
+            z_order: 0,
+        },
+        UiBatchItem::SolidQuad {
+            rect_px: [24.0, 20.0, PANEL_W as f32 - 48.0, 44.0],
+            color: [0.16, 0.19, 0.25, 0.96],
+            scissor: None,
+            z_order: 1,
+        },
+        UiBatchItem::SolidQuad {
+            rect_px: [24.0, 62.0, PANEL_W as f32 - 48.0, 3.0],
+            color: accent,
+            scissor: None,
+            z_order: 2,
+        },
+        UiBatchItem::TextRun {
+            text: title.to_string(),
+            x_px: PANEL_W as f32 * 0.5,
+            y_px: 30.0,
+            size_px: 20.0,
+            color: [0.97, 0.92, 0.76, 1.0],
+            h_align: TEXT_ALIGN_CENTER,
+            max_width_px: None,
+            scissor: None,
+            z_order: 3,
+        },
+    ]
+}
+
+fn assert_panel_clean(rep: &UiPanelReport) -> Result<(), String> {
+    if rep.gpu_errors > 0 {
+        return Err(format!("panel '{}' recorded {} wgpu validation error(s)", rep.id, rep.gpu_errors));
+    }
+    if rep.unresolved_bindings > 0 {
+        return Err(format!("panel '{}' has {} unresolved GPU texture binding(s)", rep.id, rep.unresolved_bindings));
+    }
+    if rep.skipped_items > 0 {
+        return Err(format!("panel '{}' skipped {} item(s) (missing asset/clip?)", rep.id, rep.skipped_items));
+    }
+    if rep.anim_clip_fallbacks > 0 {
+        return Err(format!("panel '{}' fell back on {} UIAnim clip(s)", rep.id, rep.anim_clip_fallbacks));
+    }
+    if rep.non_black_pixel_ratio < 0.05 {
+        return Err(format!("panel '{}' is unexpectedly blank (non_black_pixel_ratio={:.3})", rep.id, rep.non_black_pixel_ratio));
+    }
+    Ok(())
+}
+
+/// Runs the Stage M4.3 end-to-end Vulkan official UI verification harness,
+/// emitting a 1600x900 2x2 PNG and strict structured JSON metrics report.
+pub fn run_verify_ui_e2e(
+    out_png: &Path,
+    out_json: &Path,
+    data_root: Option<&Path>,
+) -> Result<UiE2eReport, String> {
+    let install = match data_root {
+        Some(root) => DstInstallation::from_root(root),
+        None => DstInstallation::discover(),
+    }
+    .map_err(|e| format!("failed to locate Steam DST install: {e}"))?;
+    let vfs = Arc::new(
+        VirtualFs::open(install).map_err(|e| format!("failed to open Steam DST VFS: {e}"))?,
+    );
+
+    let (mut host, mut init, _label) = boot_official_hybrid_host(Arc::clone(&vfs), DEFAULT_HYBRID_SEED)?;
+    bootstrap_official_ui_lua(&host)?;
+
+    {
+        let lua = host.runtime().lua();
+        // Verify client-capable mode (P1-2).
+        let is_ded: bool = lua
+            .load("return TheNet:IsDedicated()")
+            .eval()
+            .map_err(|e| format!("check TheNet:IsDedicated failed: {e}"))?;
+        if is_ded {
+            return Err("expected client-capable frontend mode (TheNet:IsDedicated() == false)".to_string());
+        }
+
+        // Build unmodified official Steam UI widgets using REAL verified Steam assets:
+        // - images/hud.xml: inv_slot.tex, craft_slot.tex, inv_slot_spoiled.tex, inv_slot_morsel.tex
+        // - anim/status_health.zip: clip "effigy_idle"
+        lua.load(
+            r#"
+            local Widget = require "widgets/widget"
+            local Image = require "widgets/image"
+            local Text = require "widgets/text"
+            local TextEdit = require "widgets/textedit"
+            local UIAnim = require "widgets/uianim"
+            local ImageButton = require "widgets/imagebutton"
+            local Screen = require "widgets/screen"
+
+            assert(Widget and Image and Text and TextEdit and UIAnim and ImageButton and Screen)
+
+            local screen = Screen("M43UiE2eScreen")
+            screen:SetHAnchor(ANCHOR_MIDDLE)
+            screen:SetVAnchor(ANCHOR_MIDDLE)
+            screen:SetScaleMode(SCALEMODE_NONE)
+            TheFrontEnd:PushScreen(screen)
+
+            local card = screen:AddChild(Image("images/ui.xml", "bg_plain.tex"))
+            card:SetPosition(0, -15, 0)
+            card:SetSize(700, 320)
+            card:SetTint(0.20, 0.18, 0.16, 0.96)
+
+            local title = screen:AddChild(Text(TITLEFONT, 30, "Official Steam DST Widgets"))
+            title:SetPosition(-85, 92, 0)
+            title:SetColour(0.98, 0.91, 0.68, 1)
+
+            rawset(_G, "_m43_clicks", 0)
+            rawset(_G, "_m43_hovered", false)
+            rawset(_G, "_m43_hover_target", nil)
+
+            local play_btn = screen:AddChild(ImageButton(
+                "images/ui.xml",
+                "button_large.tex",
+                "button_large_over.tex",
+                "button_large_disabled.tex"
+            ))
+            play_btn:SetPosition(-105, 10, 0)
+            play_btn.image:SetSize(250, 82)
+            play_btn:SetText("Launch World")
+            play_btn:SetTextSize(26)
+            play_btn:SetTextColour(0.12, 0.08, 0.04, 1)
+
+            local status = screen:AddChild(Text(BODYTEXTFONT, 22, "State: Idle | Clicks: 0"))
+            status:SetPosition(-105, -62, 0)
+            status:SetColour(0.95, 0.95, 0.95, 1)
+
+            play_btn:SetOnClick(function()
+                local c = rawget(_G, "_m43_clicks") + 1
+                rawset(_G, "_m43_clicks", c)
+                status:SetString(string.format("State: Active | Clicks: %d", c))
+            end)
+
+            local slot_specs = {
+                { x = -230, y = -126, tex = "inv_slot.tex" },
+                { x = -150, y = -126, tex = "craft_slot.tex" },
+                { x = -70,  y = -126, tex = "inv_slot_spoiled.tex" },
+                { x = 10,   y = -126, tex = "inv_slot_morsel.tex" },
+            }
+            for _, s in ipairs(slot_specs) do
+                local slot = screen:AddChild(Image("images/hud.xml", s.tex))
+                slot:SetPosition(s.x, s.y, 0)
+                slot:SetSize(64, 64)
+            end
+
+            local badge = screen:AddChild(UIAnim())
+            badge:SetPosition(190, 26, 0)
+            badge:GetAnimState():SetBank("status_health")
+            badge:GetAnimState():SetBuild("status_health")
+            badge:GetAnimState():PlayAnimation("effigy_idle", true)
+            badge:GetAnimState():SetPercent("effigy_idle", 0.72)
+
+            local badge_lbl = screen:AddChild(Text(BODYTEXTFONT, 18, "UIAnim: status_health"))
+            badge_lbl:SetPosition(190, -56, 0)
+            badge_lbl:SetColour(1, 0.85, 0.6, 1)
+
+            rawset(_G, "_m43_commit_count", 0)
+            rawset(_G, "_m43_committed_text", "")
+
+            local edit_bg = screen:AddChild(Image("images/ui.xml", "single_option_bg_large_white.tex"))
+            edit_bg:SetPosition(0, -10, 0)
+            edit_bg:SetSize(520, 74)
+            edit_bg:SetTint(0.14, 0.16, 0.22, 0.98)
+            edit_bg:Hide()
+
+            local chat_edit = screen:AddChild(TextEdit(CHATFONT, 30, ""))
+            chat_edit:SetPosition(0, -10, 0)
+            chat_edit:SetRegionSize(480, 56)
+            chat_edit:SetColour(0.98, 0.95, 0.80, 1)
+            chat_edit:SetForceEdit(true)
+            chat_edit:Hide()
+
+            local edit_status = screen:AddChild(Text(BODYTEXTFONT, 22, "Committed: (waiting)"))
+            edit_status:SetPosition(0, -90, 0)
+            edit_status:SetColour(0.68, 0.95, 0.72, 1)
+            edit_status:Hide()
+
+            chat_edit.OnTextEntered = function(str)
+                rawset(_G, "_m43_commit_count", rawget(_G, "_m43_commit_count") + 1)
+                rawset(_G, "_m43_committed_text", str)
+                edit_status:SetString("Committed: " .. str)
+            end
+
+            -- Unified production-style input dispatch via TheSim:GetEntitiesAtScreenPoint
+            -- (DST bottom-origin Y = 450 - y) walking real widget parents without hardcoded GUID checks.
+            local function top_widget_at(x, y)
+                local hits = TheSim:GetEntitiesAtScreenPoint(x, 450 - y)
+                if hits and hits[1] and hits[1].widget then
+                    local w = hits[1].widget
+                    if w.parent and w.parent.OnControl then
+                        return w.parent
+                    end
+                    return w
+                end
+                return nil
+            end
+            TheInput.OnMouseMove = function(self, x, y)
+                local target = top_widget_at(x, y)
+                local prev = rawget(_G, "_m43_hover_target")
+                if target ~= prev then
+                    if prev ~= nil and prev.OnLoseFocus then prev:OnLoseFocus() end
+                    rawset(_G, "_m43_hover_target", target)
+                    rawset(_G, "_m43_hovered", target ~= nil)
+                    if target ~= nil and target.OnGainFocus then target:OnGainFocus() end
+                end
+            end
+            TheInput.OnMouseButton = function(self, button, down, x, y)
+                local target = top_widget_at(x, y)
+                if target ~= nil and target.OnControl then
+                    if target.SetFocus then target:SetFocus() end
+                    target:OnControl(CONTROL_ACCEPT, down)
+                end
+            end
+            TheInput.OnText = function(self, text)
+                local ce = rawget(_G, "_m43_chat_edit")
+                if ce ~= nil then ce:OnTextInput(text) end
+            end
+            TheInput.OnRawKey = function(self, key, down)
+                local ce = rawget(_G, "_m43_chat_edit")
+                if ce ~= nil then ce:OnRawKey(key, down) end
+            end
+            TheInput.OnControl = function(self, control, down, analog)
+                local ce = rawget(_G, "_m43_chat_edit")
+                if ce ~= nil and ce.editing and ce.OnControl then
+                    ce:OnControl(control, down)
+                end
+            end
+
+            rawset(_G, "_m43_screen", screen)
+            rawset(_G, "_m43_title", title)
+            rawset(_G, "_m43_play_btn", play_btn)
+            rawset(_G, "_m43_status", status)
+            rawset(_G, "_m43_badge", badge)
+            rawset(_G, "_m43_badge_lbl", badge_lbl)
+            rawset(_G, "_m43_edit_bg", edit_bg)
+            rawset(_G, "_m43_chat_edit", chat_edit)
+            rawset(_G, "_m43_edit_status", edit_status)
+            "#,
+        )
+        .exec()
+        .map_err(|e| format!("failed to build official Steam UI widgets: {e}"))?;
+    }
+
+    let mut renderer = WgpuRenderer::new_headless(PANEL_W, PANEL_H)?;
+    let adapter_name = renderer.adapter_name();
+    let mut ui_bridge = HybridUiBridge::new(Arc::clone(&vfs));
+    let auxiliary_fonts_loaded: Vec<String> = ui_bridge
+        .extra_fonts()
+        .map(|f| f.font_key.clone())
+        .collect();
+    let mut total_uploaded = 0usize;
+    let mut total_glyphs = 0usize;
+
+    // ---- Panel 1: Official Widgets + Steam KTEX + BMFont + Real UIAnim effigy_idle ----
+    let dl1 = export_ui_draw_list(host.runtime().lua(), PANEL_W as f32, PANEL_H as f32)
+        .map_err(|e| format!("export Panel 1 draw list failed: {e}"))?;
+    let (p1_rgba, p1_rep, up1, gl1) = compile_and_render_panel(
+        "panel1_official_widgets",
+        &mut renderer,
+        &mut ui_bridge,
+        &dl1,
+        None,
+        [0.08, 0.10, 0.14, 1.0],
+        &header_items("1. Official Steam Widgets + UIAnim", [0.88, 0.68, 0.28, 1.0]),
+    )?;
+    assert_panel_clean(&p1_rep)?;
+    total_uploaded += up1;
+    total_glyphs += gl1;
+
+    // ---- Panel 2: Real Hover + Click Interaction via TheSim:GetEntitiesAtScreenPoint ----
+    let btn_x = 400.0 - 105.0;
+    let btn_y = 225.0 - 10.0;
+    dispatch_ui_input_with_viewport(
+        host.runtime().lua(),
+        PANEL_W as f32,
+        PANEL_H as f32,
+        UiInputEvent::MouseMove { x: btn_x, y: btn_y },
+    )
+    .map_err(|e| format!("hover dispatch failed: {e}"))?;
+    for _ in 0..2 {
+        dispatch_ui_input_with_viewport(
+            host.runtime().lua(),
+            PANEL_W as f32,
+            PANEL_H as f32,
+            UiInputEvent::MouseButton {
+                button: 1000,
+                down: true,
+                x: btn_x,
+                y: btn_y,
+            },
+        )
+        .map_err(|e| format!("click down dispatch failed: {e}"))?;
+        dispatch_ui_input_with_viewport(
+            host.runtime().lua(),
+            PANEL_W as f32,
+            PANEL_H as f32,
+            UiInputEvent::MouseButton {
+                button: 1000,
+                down: false,
+                x: btn_x,
+                y: btn_y,
+            },
+        )
+        .map_err(|e| format!("click up dispatch failed: {e}"))?;
+    }
+    let (button_clicks_fired, button_hovered_state): (i64, bool) = host
+        .runtime()
+        .lua()
+        .load("return rawget(_G, '_m43_clicks'), rawget(_G, '_m43_hovered')")
+        .eval()
+        .map_err(|e| format!("read click state failed: {e}"))?;
+    if button_clicks_fired != 2 || !button_hovered_state {
+        return Err(format!(
+            "official ImageButton interaction failed: clicks={button_clicks_fired}, hovered={button_hovered_state}"
+        ));
+    }
+    let dl2 = export_ui_draw_list(host.runtime().lua(), PANEL_W as f32, PANEL_H as f32)
+        .map_err(|e| format!("export Panel 2 draw list failed: {e}"))?;
+    let (p2_rgba, p2_rep, up2, gl2) = compile_and_render_panel(
+        "panel2_hover_click_callback",
+        &mut renderer,
+        &mut ui_bridge,
+        &dl2,
+        None,
+        [0.08, 0.12, 0.12, 1.0],
+        &header_items(
+            "2. Hover + Click Callback (dispatch_ui_input_with_viewport)",
+            [0.32, 0.85, 0.56, 1.0],
+        ),
+    )?;
+    assert_panel_clean(&p2_rep)?;
+    total_uploaded += up2;
+    total_glyphs += gl2;
+
+    // ---- Panel 3: Genuine UTF-8 TextEdit Interaction (ZERO fabricated fallbacks!) ----
+    host.runtime()
+        .lua()
+        .load(
+            r#"
+            _G._m43_play_btn:Hide()
+            _G._m43_status:Hide()
+            _G._m43_badge:Hide()
+            _G._m43_badge_lbl:Hide()
+            _G._m43_title:SetString("UTF-8 TextEdit + Steam CJK BMFont Atlas")
+            _G._m43_title:SetPosition(0, 82, 0)
+            _G._m43_edit_bg:Show()
+            _G._m43_chat_edit:Show()
+            _G._m43_edit_status:Show()
+            _G._m43_chat_edit:SetEditing(true)
+            "#,
+        )
+        .exec()
+        .map_err(|e| format!("prepare Panel 3 failed: {e}"))?;
+    dispatch_ui_input_with_viewport(
+        host.runtime().lua(),
+        PANEL_W as f32,
+        PANEL_H as f32,
+        UiInputEvent::TextInput("你好DST".to_string()),
+    )
+    .map_err(|e| format!("TextEdit UTF-8 input failed: {e}"))?;
+    for down in [true, false] {
+        dispatch_ui_input_with_viewport(
+            host.runtime().lua(),
+            PANEL_W as f32,
+            PANEL_H as f32,
+            UiInputEvent::Key {
+                key: KEY_BACKSPACE,
+                down,
+            },
+        )
+        .map_err(|e| format!("TextEdit backspace({down}) failed: {e}"))?;
+    }
+    dispatch_ui_input_with_viewport(
+        host.runtime().lua(),
+        PANEL_W as f32,
+        PANEL_H as f32,
+        UiInputEvent::TextInput("!".to_string()),
+    )
+    .map_err(|e| format!("TextEdit append failed: {e}"))?;
+    for down in [true, false] {
+        dispatch_ui_input_with_viewport(
+            host.runtime().lua(),
+            PANEL_W as f32,
+            PANEL_H as f32,
+            UiInputEvent::Key {
+                key: KEY_ENTER,
+                down,
+            },
+        )
+        .map_err(|e| format!("TextEdit enter({down}) failed: {e}"))?;
+    }
+    // DST maps KEY_ENTER on a focused TextEdit through CONTROL_ACCEPT (1) -> OnControl -> OnProcess().
+    const DST_CONTROL_ACCEPT: i32 = 1;
+    let control_accept: i32 = host
+        .runtime()
+        .lua()
+        .load("return rawget(_G, 'CONTROL_ACCEPT') or 1")
+        .eval()
+        .unwrap_or(DST_CONTROL_ACCEPT);
+    for down in [true, false] {
+        dispatch_ui_input_with_viewport(
+            host.runtime().lua(),
+            PANEL_W as f32,
+            PANEL_H as f32,
+            UiInputEvent::Control {
+                control: control_accept,
+                down,
+            },
+        )
+        .map_err(|e| format!("TextEdit CONTROL_ACCEPT({down}) failed: {e}"))?;
+    }
+    let (text_edit_commit_count, text_edit_final_text, live_buf): (i64, String, String) = host
+        .runtime()
+        .lua()
+        .load("return rawget(_G, '_m43_commit_count'), rawget(_G, '_m43_committed_text'), _G._m43_chat_edit:GetString()")
+        .eval()
+        .map_err(|e| format!("read TextEdit commit state failed: {e}"))?;
+    if text_edit_commit_count != 1 || text_edit_final_text != "你好DS!" {
+        return Err(format!(
+            "TextEdit genuine commit assertion failed: commit_count={text_edit_commit_count}, final_text={text_edit_final_text:?}, live_buf={live_buf:?} (expected count=1, text=\"你好DS!\")"
+        ));
+    }
+    let dl3 = export_ui_draw_list(host.runtime().lua(), PANEL_W as f32, PANEL_H as f32)
+        .map_err(|e| format!("export Panel 3 draw list failed: {e}"))?;
+    let (p3_rgba, p3_rep, up3, gl3) = compile_and_render_panel(
+        "panel3_utf8_text_edit_cjk_atlas",
+        &mut renderer,
+        &mut ui_bridge,
+        &dl3,
+        None,
+        [0.09, 0.10, 0.16, 1.0],
+        &header_items(
+            "3. UTF-8 TextEdit (\"你好DST\" -> BS -> \"!\" -> Enter)",
+            [0.44, 0.68, 0.98, 1.0],
+        ),
+    )?;
+    assert_panel_clean(&p3_rep)?;
+    total_uploaded += up3;
+    total_glyphs += gl3;
+
+    // ---- Panel 4: Live Hybrid World + Scissored Official HUD + Pixel Clip Proof ----
+    let focus_xz = [
+        (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
+        (init.player_xz[1] + init.campfire_xz[1]) * 0.5,
+    ];
+    let mut world_scene = WorldScene::from_hybrid_terrain(
+        Arc::clone(&vfs),
+        init.terrain.width,
+        init.terrain.height,
+        init.terrain.tile_scale,
+        init.terrain.tiles.clone(),
+        focus_xz,
+        init.world_label.clone(),
+    );
+    world_scene.enable_skeleton_rendering();
+    let ground = world_scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(world_scene.terrain_vertices());
+
+    // Advance live OfficialSimHost by 5 real ticks before capturing Panel 4.
+    let live_sim_start = init.initial_frame.sim_tick;
+    let _ = host
+        .step_n_ticks_fast(5)
+        .map_err(|e| format!("live sim tick advance failed: {e}"))?;
+    let latest_frame = host
+        .export_hybrid_frame(focus_xz, 48.0, init.player_guid)
+        .map_err(|e| format!("export live frame failed: {e}"))?;
+    let live_hybrid_sim_ticks = latest_frame.sim_tick.saturating_sub(live_sim_start);
+    init.initial_frame = latest_frame;
+
+    let (mut producer, mut consumer) = RenderSnapshotChannel::split();
+    producer.publish_with(|slot| {
+        write_hybrid_frame_to_snapshot(&init.initial_frame, focus_xz, 18.0, slot);
+    });
+    if !consumer.poll_latest() {
+        return Err("failed to poll published live hybrid snapshot".to_string());
+    }
+    let interp = consumer.sample(1.0, 1.0 / 240.0);
+    let ls = DayNightLightingCurve::evaluate(interp.day_phase_01, false);
+    let packed = pack_dynamic_lights(&interp.lights, focus_xz, interp.anim_phase_sec as f32);
+    world_scene.apply_hybrid_interpolated_frame(&interp, ls, packed);
+
+    let mut cam = DstCamera::new(focus_xz[0], focus_xz[1]);
+    cam.set_mode(CameraMode::Base, (focus_xz[0], focus_xz[1]), world_scene.world_span);
+    cam.distance = 22.0;
+    cam.update(0.016);
+    let pkt = world_scene.build_frame_packet(
+        &cam,
+        PANEL_W as f32 / PANEL_H as f32,
+        TimeOfDay::Day,
+        interp.anim_phase_sec as f32,
+        CameraMode::Base,
+    );
+    let uploads = world_scene.drain_pending_sprite_textures();
+    if !uploads.is_empty() {
+        renderer.upload_sprite_textures(&uploads);
+    }
+    // Honest zeroed HudStats (hidden by replace_debug_hud=true in world pass).
+    let world_hud = HudStats {
+        fps: 0.0,
+        p1_low_fps: 0.0,
+        frame_ms: 0.0,
+        visible_entities: pkt.visible_entities,
+        total_entities: pkt.total_entities,
+        draw_calls: 0,
+        triangles: 0,
+        heading_deg: cam.heading_deg,
+        zoom: cam.distance,
+        time_of_day: TimeOfDay::Day,
+        world_label: init.world_label.clone(),
+        gameplay: None,
+    };
+
+    // Baseline world-only render (used strictly to prove GPU scissor clipping in pixels!).
+    let empty_batch = UiCompiledBatch::default();
+    let (world_only_rgba, _, _, base_errs) = renderer.render_headless_rgba_with_ui_batch(
+        Some((&pkt, &world_hud)),
+        [0.05, 0.07, 0.10, 1.0],
+        &empty_batch,
+    )?;
+    if base_errs > 0 {
+        return Err(format!("Panel 4 world baseline had {base_errs} wgpu validation error(s)"));
+    }
+
+    host.runtime()
+        .lua()
+        .load(
+            r#"
+            _G._m43_screen:Kill()
+            local Widget = require "widgets/widget"
+            local Image = require "widgets/image"
+            local Text = require "widgets/text"
+            local UIAnim = require "widgets/uianim"
+            local Screen = require "widgets/screen"
+
+            local hud = Screen("M43HudComposite")
+            hud:SetHAnchor(ANCHOR_MIDDLE)
+            hud:SetVAnchor(ANCHOR_MIDDLE)
+            hud:SetScaleMode(SCALEMODE_NONE)
+            TheFrontEnd:PushScreen(hud)
+
+            -- Scissored bottom-left HUD dock: screen rect [35..375, 311..415] (340x104).
+            local dock = hud:AddChild(Widget("ScissorDock"))
+            dock:SetPosition(-195, -138, 0)
+            dock.inst.UITransform:SetScissor(-170, -52, 340, 104)
+
+            -- Intentionally oversized child [460x160] extending beyond scissor edges to prove real GPU clipping!
+            local dock_bg = dock:AddChild(Image("images/ui.xml", "bg_plain.tex"))
+            dock_bg:SetSize(460, 160)
+            dock_bg:SetTint(0.14, 0.16, 0.22, 0.94)
+
+            for i, tex in ipairs({ "inv_slot.tex", "craft_slot.tex", "inv_slot_spoiled.tex", "inv_slot_morsel.tex" }) do
+                local slot = dock:AddChild(Image("images/hud.xml", tex))
+                slot:SetPosition(-114 + (i - 1) * 76, 0, 0)
+                slot:SetSize(64, 64)
+            end
+
+            local badge_bg = hud:AddChild(Image("images/hud.xml", "inv_slot.tex"))
+            badge_bg:SetPosition(325, 130, 0)
+            badge_bg:SetSize(92, 92)
+            badge_bg:SetTint(0.95, 0.90, 0.80, 0.95)
+
+            local badge = hud:AddChild(UIAnim())
+            badge:SetPosition(325, 130, 0)
+            badge:GetAnimState():SetBank("status_health")
+            badge:GetAnimState():SetBuild("status_health")
+            badge:GetAnimState():PlayAnimation("effigy_idle", true)
+            badge:GetAnimState():SetPercent("effigy_idle", 0.85)
+
+            local badge_txt = hud:AddChild(Text(BODYTEXTFONT, 16, "HP 150/150"))
+            badge_txt:SetPosition(325, 70, 0)
+            badge_txt:SetColour(1, 0.92, 0.72, 1)
+
+            rawset(_G, "_m43_hud", hud)
+            "#,
+        )
+        .exec()
+        .map_err(|e| format!("prepare Panel 4 HUD failed: {e}"))?;
+
+    let dl4 = export_ui_draw_list(host.runtime().lua(), PANEL_W as f32, PANEL_H as f32)
+        .map_err(|e| format!("export Panel 4 draw list failed: {e}"))?;
+    let p4_banner = vec![
+        UiBatchItem::SolidQuad {
+            rect_px: [20.0, 16.0, 560.0, 38.0],
+            color: [0.08, 0.10, 0.14, 0.84],
+            scissor: None,
+            z_order: 500,
+        },
+        UiBatchItem::TextRun {
+            text: "4. Live Hybrid World + Scissored Official HUD".to_string(),
+            x_px: 300.0,
+            y_px: 25.0,
+            size_px: 19.0,
+            color: [0.98, 0.91, 0.72, 1.0],
+            h_align: TEXT_ALIGN_CENTER,
+            max_width_px: None,
+            scissor: None,
+            z_order: 501,
+        },
+    ];
+    let (p4_rgba, p4_rep, up4, gl4) = compile_and_render_panel(
+        "panel4_world_plus_scissored_hud",
+        &mut renderer,
+        &mut ui_bridge,
+        &dl4,
+        Some((&pkt, &world_hud)),
+        [0.05, 0.07, 0.10, 1.0],
+        &p4_banner,
+    )?;
+    assert_panel_clean(&p4_rep)?;
+    if p4_rep.scissor_batches == 0 {
+        return Err("Panel 4 emitted 0 scissored GPU batches".to_string());
+    }
+    total_uploaded += up4;
+    total_glyphs += gl4;
+
+    // Independent pixel proof of GPU set_scissor_rect:
+    // dock center = (400 - 195, 225 + 138) = (205, 363), scissor = [35..375, 311..415],
+    // oversized dock_bg = [-25..435, 283..443].
+    let mut inside_diff = 0usize;
+    let mut inside_total = 0usize;
+    for y in 320..406usize {
+        for x in 45..365usize {
+            let off = (y * PANEL_W as usize + x) * 4;
+            inside_total += 1;
+            if p4_rgba[off] != world_only_rgba[off]
+                || p4_rgba[off + 1] != world_only_rgba[off + 1]
+                || p4_rgba[off + 2] != world_only_rgba[off + 2]
+            {
+                inside_diff += 1;
+            }
+        }
+    }
+    let scissor_inside_diff_ratio = inside_diff as f32 / inside_total.max(1) as f32;
+    let mut scissor_outside_max_channel_diff = 0u8;
+    // Check right overflow strip [382..430, 320..406] strictly outside scissor x=375.
+    for y in 320..406usize {
+        for x in 382..430usize {
+            let off = (y * PANEL_W as usize + x) * 4;
+            for ch in 0..3 {
+                let d = p4_rgba[off + ch].abs_diff(world_only_rgba[off + ch]);
+                scissor_outside_max_channel_diff = scissor_outside_max_channel_diff.max(d);
+            }
+        }
+    }
+    if scissor_inside_diff_ratio < 0.80 {
+        return Err(format!(
+            "Panel 4 scissor proof failed inside dock: diff_ratio={scissor_inside_diff_ratio:.3}"
+        ));
+    }
+    if scissor_outside_max_channel_diff > 1 {
+        return Err(format!(
+            "Panel 4 scissor leak outside dock right edge: max_channel_diff={scissor_outside_max_channel_diff}"
+        ));
+    }
+
+    // Honest static UI composite throughput benchmark (renamed clearly per P1-7).
+    let bench_frame = ui_bridge.compile_draw_list(&dl4, PANEL_W, PANEL_H, &p4_banner);
+    let t_bench = Instant::now();
+    let bench_iters = 60usize;
+    let mut bench_gpu_errors = 0u32;
+    for _ in 0..bench_iters {
+        let (_buf, _dc, _tr, errs) = renderer.render_headless_rgba_with_ui_batch(
+            Some((&pkt, &world_hud)),
+            [0.05, 0.07, 0.10, 1.0],
+            &bench_frame.batch,
+        )?;
+        bench_gpu_errors += errs;
+    }
+    if bench_gpu_errors > 0 {
+        return Err(format!("UI composite benchmark recorded {bench_gpu_errors} GPU validation errors"));
+    }
+    let elapsed_s = t_bench.elapsed().as_secs_f32().max(0.0001);
+    let static_ui_composite_fps = bench_iters as f32 / elapsed_s;
+    let avg_frame_ms = (elapsed_s * 1000.0) / bench_iters as f32;
+
+    if total_glyphs == 0 {
+        return Err("glyphs_rasterized must be > 0".to_string());
+    }
+
+    let _ = host
+        .runtime()
+        .lua()
+        .load("if _G._m43_hud then _G._m43_hud:Kill() end")
+        .exec();
+
+    let stitched = stitch_2x2_panels(&[p1_rgba, p2_rgba, p3_rgba, p4_rgba], PANEL_W, PANEL_H)?;
+    save_rgba_png(stitched, PANEL_W * 2, PANEL_H * 2, out_png)?;
+    let png_bytes = std::fs::metadata(out_png)
+        .map_err(|e| format!("failed to stat PNG '{}': {e}", out_png.display()))?
+        .len();
+    if png_bytes == 0 || png_bytes > MAX_PNG_BYTES {
+        return Err(format!(
+            "output PNG size {png_bytes} bytes outside valid range (1..={MAX_PNG_BYTES})"
+        ));
+    }
+
+    let panels = vec![p1_rep, p2_rep, p3_rep, p4_rep];
+    let total_quads: usize = panels.iter().map(|p| p.quads).sum();
+    let total_batches: usize = panels.iter().map(|p| p.batches).sum();
+    let total_scissors: usize = panels.iter().map(|p| p.scissor_batches).sum();
+    let total_gpu_errors: u32 = panels.iter().map(|p| p.gpu_errors).sum::<u32>() + bench_gpu_errors;
+
+    let report = UiE2eReport {
+        adapter_name,
+        font_source: ui_bridge.font_source().to_string(),
+        font_glyph_count: ui_bridge.font_glyph_count(),
+        auxiliary_fonts_loaded,
+        viewport: [PANEL_W * 2, PANEL_H * 2],
+        panel_size: [PANEL_W, PANEL_H],
+        quads_rendered: total_quads,
+        batches_rendered: total_batches,
+        atlas_textures_uploaded: total_uploaded,
+        glyphs_rasterized: total_glyphs,
+        button_clicks_fired,
+        button_hovered_state,
+        text_edit_commit_count,
+        text_edit_committed: text_edit_commit_count == 1,
+        text_edit_final_text,
+        scissor_batches: total_scissors,
+        scissor_inside_diff_ratio,
+        scissor_outside_max_channel_diff,
+        non_black_pixel_ratio: [
+            panels[0].non_black_pixel_ratio,
+            panels[1].non_black_pixel_ratio,
+            panels[2].non_black_pixel_ratio,
+            panels[3].non_black_pixel_ratio,
+        ],
+        live_hybrid_sim_ticks,
+        static_ui_composite_fps,
+        avg_frame_ms,
+        gpu_errors: total_gpu_errors,
+        png_bytes,
+        panels,
+    };
+
+    if let Some(parent) = out_json.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create JSON dir: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("failed to serialize UiE2eReport: {e}"))?;
+    std::fs::write(out_json, json)
+        .map_err(|e| format!("failed to write JSON '{}': {e}", out_json.display()))?;
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opendst_lua::UiWidgetGraph;
+
+    #[test]
+    fn stitch_2x2_and_scissor_clamping_work() {
+        let p = |r: u8| vec![r, 10, 20, 255].repeat(4);
+        let out = stitch_2x2_panels(&[p(1), p(2), p(3), p(4)], 2, 2).expect("stitch");
+        assert_eq!(out.len(), 4 * 4 * 4);
+        assert_eq!(out[0], 1);
+        assert_eq!(out[2 * 4], 2);
+        assert_eq!(out[2 * 4 * 4], 3);
+        assert_eq!(out[(2 * 4 + 2) * 4], 4);
+
+        assert_eq!(
+            convert_scissor(Some([-10.0, 5.0, 50.0, 40.0]), 100, 100),
+            Some(UiScissorPx { x: 0, y: 5, w: 40, h: 40 })
+        );
+        assert_eq!(
+            convert_scissor(Some([120.0, 5.0, 10.0, 10.0]), 100, 100),
+            Some(UiScissorPx { x: 0, y: 0, w: 0, h: 0 })
+        );
+        assert!(non_black_ratio(&p(50)) > 0.99);
+        assert!(non_black_ratio(&p(0)) > 0.99);
+    }
+
+    #[test]
+    fn rotated_45deg_render_corners_match_hit_test_inverse() {
+        // P2-10: 45-degree rotated 100x20 widget centered at (200, 150).
+        // Local point (40, 0) in DST Y-up maps to screen (200 + 40*cos45, 150 - 40*sin45).
+        let mut g = UiWidgetGraph::with_dst_defaults();
+        let node = g.ensure_node(7);
+        node.transform.h_anchor = HAnchor::Left.as_i32();
+        node.transform.v_anchor = VAnchor::Top.as_i32();
+        node.transform.scale_mode = 0;
+        node.transform.position = [200.0, -150.0, 0.0];
+        node.transform.rotation_deg = 45.0;
+        node.image = Some(opendst_lua::ImageWidgetNode {
+            size: [100.0, 20.0],
+            clickable: true,
+            ..Default::default()
+        });
+        let s = 45.0f32.to_radians().sin();
+        let c = 45.0f32.to_radians().cos();
+        let corners = project_dst_local_rect_corners([200.0, 150.0], [-50.0, 50.0, -10.0, 10.0], 45.0);
+        // Rendered right edge midpoint matches forward transform of local (50, 0).
+        let right_mid_x = (corners[1][0] + corners[2][0]) * 0.5;
+        let right_mid_y = (corners[1][1] + corners[2][1]) * 0.5;
+        assert!((right_mid_x - (200.0 + 50.0 * c)).abs() < 1e-3);
+        assert!((right_mid_y - (150.0 - 50.0 * s)).abs() < 1e-3);
+
+        let hit_x = 200.0 + 40.0 * c;
+        let hit_y = 150.0 - 40.0 * s;
+        assert_eq!(g.hit_test(800.0, 450.0, hit_x, hit_y), Some(7));
+        // Mirrored wrong-sign point must MISS.
+        assert_eq!(g.hit_test(800.0, 450.0, 200.0 + 40.0 * c, 150.0 + 40.0 * s), None);
+    }
+}

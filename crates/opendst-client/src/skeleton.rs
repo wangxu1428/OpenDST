@@ -1074,6 +1074,7 @@ pub struct SkeletonCache {
     live_build_count: usize,
     free_build_slots: Vec<u32>,
     pinned_build_ids: HashSet<BuildAssetId>,
+    pinned_ui_tex_ids: HashSet<u32>,
     dynamic_build_lru: VecDeque<(String, BuildAssetId)>,
     build_ids_by_zip: HashMap<String, BuildAssetId>,
     packages: HashMap<String, AnimPackage>,
@@ -1095,6 +1096,7 @@ impl SkeletonCache {
             live_build_count: 0,
             free_build_slots: Vec::new(),
             pinned_build_ids: HashSet::new(),
+            pinned_ui_tex_ids: HashSet::new(),
             dynamic_build_lru: VecDeque::new(),
             build_ids_by_zip: HashMap::new(),
             packages: HashMap::new(),
@@ -1117,6 +1119,7 @@ impl SkeletonCache {
             live_build_count: 0,
             free_build_slots: Vec::new(),
             pinned_build_ids: HashSet::new(),
+            pinned_ui_tex_ids: HashSet::new(),
             dynamic_build_lru: VecDeque::new(),
             build_ids_by_zip: HashMap::new(),
             packages: HashMap::new(),
@@ -1160,6 +1163,52 @@ impl SkeletonCache {
         std::mem::take(&mut self.pending_evicted_textures)
     }
 
+    /// Pins atlas texture IDs referenced by an in-flight UI batch so LRU eviction
+    /// cannot cancel their pending upload or drop them before GPU submission.
+    pub fn set_ui_pinned_textures(&mut self, tex_ids: &[u32]) {
+        self.pinned_ui_tex_ids.clear();
+        self.pinned_ui_tex_ids.extend(tex_ids.iter().copied());
+    }
+
+    pub fn clear_ui_pinned_textures(&mut self) {
+        self.pinned_ui_tex_ids.clear();
+    }
+
+    /// Returns whether `tex_id` belongs to a currently live cached build.
+    pub fn has_live_texture(&self, tex_id: u32) -> bool {
+        self.builds.iter().flatten().any(|b| b.atlas_texture_ids.contains(&tex_id))
+    }
+
+    /// Resolves the authoritative clip duration (in seconds) for a live bank/build/anim,
+    /// matching `eval_live_anim`'s bank resolution rules.
+    pub fn clip_duration_sec(&mut self, bank: &str, build: &str, anim: &str) -> Option<f32> {
+        let mut bank_candidates = Vec::new();
+        for raw in [bank, build] {
+            let stem = Self::normalize_asset_stem(raw);
+            if !stem.is_empty() {
+                let z = format!("{stem}.zip");
+                if !bank_candidates.iter().any(|c: &String| c == &z) {
+                    bank_candidates.push(z);
+                }
+            }
+        }
+        for z in &bank_candidates {
+            if let Some(b) = self.load_bank_zip(z, &[]) {
+                if let Some((clip, _)) = find_clip_for_facing(&b, anim, FacingDir::Down) {
+                    let fps = if clip.fps > 0.0 {
+                        clip.fps
+                    } else {
+                        30.0
+                    };
+                    if !clip.frames.is_empty() {
+                        return Some(clip.frames.len() as f32 / fps);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn record_missing_zip(&mut self, norm: String) {
         if self.missing_zips.contains(&norm) {
             return;
@@ -1195,7 +1244,17 @@ impl SkeletonCache {
             let Some((key, id)) = self.dynamic_build_lru.pop_front() else {
                 return false;
             };
-            if protected.contains(&id) || self.pinned_build_ids.contains(&id) {
+            let is_ui_pinned = !self.pinned_ui_tex_ids.is_empty()
+                && self
+                    .builds
+                    .get(id.0 as usize)
+                    .and_then(|s| s.as_ref())
+                    .is_some_and(|b| {
+                        b.atlas_texture_ids
+                            .iter()
+                            .any(|tid| self.pinned_ui_tex_ids.contains(tid))
+                    });
+            if protected.contains(&id) || self.pinned_build_ids.contains(&id) || is_ui_pinned {
                 self.dynamic_build_lru.push_back((key, id));
                 continue;
             }

@@ -9,9 +9,57 @@ use crate::types::{
     CameraUniform, FrameRenderPacket, HudStats, PointLightGpu, SpriteVertex, TerrainVertex,
     TextureUpload, UiIconVertex,
 };
+use crate::ui_batcher::{UiBatchVertex, UiBitmapFont, UiCompiledBatch, UiTextureKey};
 use crate::ui_layout::UiLayout;
 
 const MAX_LIGHTS: usize = 16;
+
+const UI_BATCH_WGSL: &str = r#"
+@group(0) @binding(0) var ui_batch_tex: texture_2d<f32>;
+@group(0) @binding(1) var ui_batch_sampler: sampler;
+
+struct UiBatchVsIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) chnl_mask: vec4<f32>,
+};
+
+struct UiBatchVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) chnl_mask: vec4<f32>,
+};
+
+@vertex
+fn vs_ui_batch(in: UiBatchVsIn) -> UiBatchVsOut {
+    var out: UiBatchVsOut;
+    out.clip_pos = vec4<f32>(in.pos, 0.0, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    out.chnl_mask = in.chnl_mask;
+    return out;
+}
+
+@fragment
+fn fs_ui_batch(in: UiBatchVsOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(ui_batch_tex, ui_batch_sampler, in.uv);
+    let mask_sum = dot(in.chnl_mask, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+    var sampled: vec4<f32>;
+    if (mask_sum > 0.5) {
+        let cov = dot(tex, in.chnl_mask);
+        sampled = vec4<f32>(1.0, 1.0, 1.0, cov);
+    } else {
+        sampled = tex;
+    }
+    let alpha = sampled.a * in.color.a;
+    if (alpha < 0.005) {
+        discard;
+    }
+    return vec4<f32>(sampled.rgb * in.color.rgb, alpha);
+}
+"#;
 
 const UI_ICON_WGSL: &str = r#"
 @group(0) @binding(0) var ui_icon_tex: texture_2d<f32>;
@@ -118,6 +166,7 @@ pub struct WgpuRenderer {
     sprite_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
     ui_icon_pipeline: wgpu::RenderPipeline,
+    ui_batch_pipeline: wgpu::RenderPipeline,
 
     colour_cube_tex: wgpu::Texture,
     colour_cube_strength: f32,
@@ -130,6 +179,10 @@ pub struct WgpuRenderer {
     sprite_sampler: wgpu::Sampler,
     sprite_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
     ui_icon_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
+    ui_atlas_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
+    ui_font_textures: HashMap<(String, u32), (wgpu::Texture, wgpu::BindGroup)>,
+    ui_anim_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
+    ui_solid_white_bg: wgpu::BindGroup,
     fallback_sprite_bg: wgpu::BindGroup,
 
     terrain_vb: Option<wgpu::Buffer>,
@@ -139,6 +192,7 @@ pub struct WgpuRenderer {
     sprite_vb: DynamicVertexBuffer,
     hud_vb: DynamicVertexBuffer,
     ui_icon_vb: DynamicVertexBuffer,
+    ui_batch_vb: DynamicVertexBuffer,
     vram_allocated_bytes: u64,
     vram_peak_bytes: u64,
     timestamp_queries: Option<wgpu::QuerySet>,
@@ -658,19 +712,74 @@ impl WgpuRenderer {
             cache: None,
         });
 
+        let ui_batch_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("OpenDST UI Batch Shader"),
+            source: wgpu::ShaderSource::Wgsl(UI_BATCH_WGSL.into()),
+        });
+        let ui_batch_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("UiBatchPipelineLayout"),
+            bind_group_layouts: &[&sprite_bgl],
+            push_constant_ranges: &[],
+        });
+        let ui_batch_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("UiBatchPipeline"),
+            layout: Some(&ui_batch_layout),
+            vertex: wgpu::VertexState {
+                module: &ui_batch_shader,
+                entry_point: Some("vs_ui_batch"),
+                compilation_options: Default::default(),
+                buffers: &[UiBatchVertex::vertex_buffer_layout()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ui_batch_shader,
+                entry_point: Some("fs_ui_batch"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let solid_white_upload = TextureUpload {
+            id: u32::MAX,
+            label: "ui_solid_white".to_string(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        };
+        let (_solid_white_tex, ui_solid_white_bg) = create_sprite_texture_bg(
+            &device,
+            &queue,
+            &sprite_bgl,
+            &sprite_sampler,
+            &solid_white_upload,
+        );
+
         let shadow_vb = DynamicVertexBuffer::new(&device, "ShadowVB", 64 * 1024);
         let sprite_vb = DynamicVertexBuffer::new(&device, "SpriteVB", 256 * 1024);
         let hud_vb = DynamicVertexBuffer::new(&device, "HudVB", 64 * 1024);
         let ui_icon_vb = DynamicVertexBuffer::new(&device, "UiIconVB", 32 * 1024);
+        let ui_batch_vb = DynamicVertexBuffer::new(&device, "UiBatchVB", 128 * 1024);
         let mut vram_allocated_bytes = shadow_vb.capacity_bytes
             + sprite_vb.capacity_bytes
             + hud_vb.capacity_bytes
             + ui_icon_vb.capacity_bytes
+            + ui_batch_vb.capacity_bytes
             + std::mem::size_of::<CameraUniform>() as u64
             + (MAX_LIGHTS * std::mem::size_of::<PointLightGpu>()) as u64
             + (LUT_WIDTH as u64 * LUT_HEIGHT as u64 * 4)
             + (512u64 * 512 * 4 * 4)
-            + 16;
+            + 20;
         if headless_color.is_some() {
             vram_allocated_bytes += width as u64 * height as u64 * 8;
         } else {
@@ -682,6 +791,7 @@ impl WgpuRenderer {
             sprite_vb,
             hud_vb,
             ui_icon_vb,
+            ui_batch_vb,
             device,
             queue,
             adapter_label,
@@ -701,6 +811,7 @@ impl WgpuRenderer {
             sprite_pipeline,
             hud_pipeline,
             ui_icon_pipeline,
+            ui_batch_pipeline,
             colour_cube_tex,
             colour_cube_strength: 0.0,
             ground_bgl,
@@ -710,6 +821,10 @@ impl WgpuRenderer {
             sprite_sampler,
             sprite_textures: HashMap::new(),
             ui_icon_textures: HashMap::new(),
+            ui_atlas_textures: HashMap::new(),
+            ui_font_textures: HashMap::new(),
+            ui_anim_textures: HashMap::new(),
+            ui_solid_white_bg,
             fallback_sprite_bg,
             terrain_vb: None,
             terrain_vertex_count: 0,
@@ -929,6 +1044,434 @@ impl WgpuRenderer {
             self.ui_icon_textures.insert(up.id, entry);
             self.account_allocation(up.width as u64 * up.height as u64 * 4);
         }
+    }
+
+    /// Uploads any newly retained `UiAtlasTexture`s and font pages required by `batch`,
+    /// enforcing negotiated device `max_texture_dimension_2d` and retiring evicted IDs
+    /// **only after** confirming they are not referenced by the current batch.
+    /// Returns `(newly_uploaded_count, rejected_count)`.
+    pub fn upload_ui_batch_resources(
+        &mut self,
+        batch: &UiCompiledBatch,
+        evicted_atlas_ids: &[u32],
+        font: &UiBitmapFont,
+    ) -> usize {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        let mut uploaded = 0usize;
+        for (&tex_id, atlas) in &batch.retained_atlases {
+            if self.ui_atlas_textures.contains_key(&tex_id)
+                || atlas.width == 0
+                || atlas.height == 0
+                || atlas.width > max_dim
+                || atlas.height > max_dim
+            {
+                continue;
+            }
+            let up = TextureUpload {
+                id: tex_id,
+                label: atlas.key.clone(),
+                width: atlas.width,
+                height: atlas.height,
+                rgba: atlas.rgba.clone(),
+            };
+            let entry = create_sprite_texture_bg(
+                &self.device,
+                &self.queue,
+                &self.sprite_bgl,
+                &self.sprite_sampler,
+                &up,
+            );
+            self.ui_atlas_textures.insert(tex_id, entry);
+            self.account_allocation(atlas.width as u64 * atlas.height as u64 * 4);
+            uploaded += 1;
+        }
+        for (page_id, page_tex) in font.pages() {
+            let key = (font.font_key.clone(), page_id);
+            if self.ui_font_textures.contains_key(&key)
+                || page_tex.width == 0
+                || page_tex.height == 0
+                || page_tex.width > max_dim
+                || page_tex.height > max_dim
+            {
+                continue;
+            }
+            let up = TextureUpload {
+                id: page_id,
+                label: format!("{}:page{page_id}", font.font_key),
+                width: page_tex.width,
+                height: page_tex.height,
+                rgba: page_tex.rgba.clone(),
+            };
+            let entry = create_sprite_texture_bg(
+                &self.device,
+                &self.queue,
+                &self.sprite_bgl,
+                &self.sprite_sampler,
+                &up,
+            );
+            self.ui_font_textures.insert(key, entry);
+            self.account_allocation(page_tex.width as u64 * page_tex.height as u64 * 4);
+            uploaded += 1;
+        }
+        // Only retire evicted atlas IDs not actively retained by this frame's batch.
+        for id in evicted_atlas_ids {
+            if batch.retained_atlases.contains_key(id) {
+                continue;
+            }
+            if let Some((tex, _)) = self.ui_atlas_textures.remove(id) {
+                self.account_release(tex.width() as u64 * tex.height() as u64 * 4);
+            }
+        }
+        uploaded
+    }
+
+    pub fn upload_ui_font_if_needed(&mut self, font: &UiBitmapFont) -> usize {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        let mut uploaded = 0usize;
+        for (page_id, page_tex) in font.pages() {
+            let key = (font.font_key.clone(), page_id);
+            if self.ui_font_textures.contains_key(&key)
+                || page_tex.width == 0
+                || page_tex.height == 0
+                || page_tex.width > max_dim
+                || page_tex.height > max_dim
+            {
+                continue;
+            }
+            let up = TextureUpload {
+                id: page_id,
+                label: format!("{}:page{page_id}", font.font_key),
+                width: page_tex.width,
+                height: page_tex.height,
+                rgba: page_tex.rgba.clone(),
+            };
+            let entry = create_sprite_texture_bg(
+                &self.device,
+                &self.queue,
+                &self.sprite_bgl,
+                &self.sprite_sampler,
+                &up,
+            );
+            self.ui_font_textures.insert(key, entry);
+            self.account_allocation(page_tex.width as u64 * page_tex.height as u64 * 4);
+            uploaded += 1;
+        }
+        uploaded
+    }
+
+    /// Returns the number of unresolved texture keys referenced by `batch`.
+    pub fn count_unresolved_ui_bindings(&self, batch: &UiCompiledBatch) -> usize {
+        batch
+            .draw_calls
+            .iter()
+            .filter(|dc| match &dc.texture_id {
+                UiTextureKey::SolidWhite => false,
+                UiTextureKey::Atlas { texture_id, .. } => {
+                    !self.ui_atlas_textures.contains_key(texture_id)
+                }
+                UiTextureKey::BitmapFont { font_key, page } => {
+                    !self.ui_font_textures.contains_key(&(font_key.clone(), *page))
+                }
+                UiTextureKey::AnimTexture { texture_id } => {
+                    !self.ui_anim_textures.contains_key(texture_id)
+                }
+            })
+            .count()
+    }
+
+    pub fn max_texture_dimension_2d(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
+    pub fn max_buffer_size(&self) -> u64 {
+        self.device.limits().max_buffer_size
+    }
+
+    pub fn upload_ui_anim_textures(&mut self, uploads: &[TextureUpload]) -> usize {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        let mut uploaded = 0usize;
+        for up in uploads {
+            if self.ui_anim_textures.contains_key(&up.id)
+                || up.width == 0
+                || up.height == 0
+                || up.width > max_dim
+                || up.height > max_dim
+            {
+                continue;
+            }
+            let entry = create_sprite_texture_bg(
+                &self.device,
+                &self.queue,
+                &self.sprite_bgl,
+                &self.sprite_sampler,
+                up,
+            );
+            self.ui_anim_textures.insert(up.id, entry);
+            self.account_allocation(up.width as u64 * up.height as u64 * 4);
+            uploaded += 1;
+        }
+        uploaded
+    }
+
+    pub fn remove_ui_anim_textures(&mut self, ids: &[u32]) {
+        for id in ids {
+            if let Some((tex, _)) = self.ui_anim_textures.remove(id) {
+                self.account_release(tex.width() as u64 * tex.height() as u64 * 4);
+            }
+        }
+    }
+
+    pub fn ui_batch_uploaded_texture_count(&self) -> usize {
+        self.ui_atlas_textures.len() + self.ui_font_textures.len() + self.ui_anim_textures.len()
+    }
+
+    fn record_ui_batch_pass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        batch: &UiCompiledBatch,
+        clear_color: Option<[f32; 4]>,
+    ) -> (usize, usize) {
+        if batch.vertices.is_empty() || batch.draw_calls.is_empty() {
+            return (0, 0);
+        }
+        let max_buf = self.device.limits().max_buffer_size;
+        let vb_bytes = (batch.vertices.len() * std::mem::size_of::<UiBatchVertex>()) as u64;
+        if vb_bytes > max_buf {
+            let Ok(chunks) = batch.split_by_buffer_limit(max_buf) else {
+                eprintln!("[OpenDST] UI batch exceeds max_buffer_size={max_buf} and cannot split");
+                return (0, 0);
+            };
+            let mut total_dc = 0usize;
+            let mut total_tris = 0usize;
+            for (i, ch) in chunks.iter().enumerate() {
+                let clear = if i == 0 { clear_color } else { None };
+                let (dc, tr) = self.record_ui_batch_pass(encoder, color_view, ch, clear);
+                total_dc += dc;
+                total_tris += tr;
+            }
+            return (total_dc, total_tris);
+        }
+        if let Some((old_bytes, new_bytes)) = self.ui_batch_vb.write(
+            &self.device,
+            &self.queue,
+            "UiBatchVB",
+            bytemuck::cast_slice(&batch.vertices),
+        ) {
+            self.account_allocation(new_bytes);
+            self.account_release(old_bytes);
+        }
+        let load = match clear_color {
+            Some([r, g, b, a]) => wgpu::LoadOp::Clear(wgpu::Color {
+                r: r as f64,
+                g: g as f64,
+                b: b as f64,
+                a: a as f64,
+            }),
+            None => wgpu::LoadOp::Load,
+        };
+        let mut draw_calls = 0usize;
+        let mut triangles = 0usize;
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("OpenDST UI Batch Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        rp.set_pipeline(&self.ui_batch_pipeline);
+        rp.set_vertex_buffer(0, self.ui_batch_vb.buffer.slice(..));
+        for dc in &batch.draw_calls {
+            let Some(sc) = dc.scissor.clamp_to_viewport(self.width, self.height) else {
+                continue;
+            };
+            let end = dc.vertex_range.end.min(batch.vertices.len());
+            if dc.vertex_range.start >= end {
+                continue;
+            }
+            let bg = match &dc.texture_id {
+                UiTextureKey::SolidWhite => &self.ui_solid_white_bg,
+                UiTextureKey::Atlas { texture_id, .. } => self
+                    .ui_atlas_textures
+                    .get(texture_id)
+                    .map(|(_, b)| b)
+                    .unwrap_or(&self.fallback_sprite_bg),
+                UiTextureKey::BitmapFont { font_key, page } => self
+                    .ui_font_textures
+                    .get(&(font_key.clone(), *page))
+                    .map(|(_, b)| b)
+                    .unwrap_or(&self.fallback_sprite_bg),
+                UiTextureKey::AnimTexture { texture_id } => self
+                    .ui_anim_textures
+                    .get(texture_id)
+                    .map(|(_, b)| b)
+                    .unwrap_or(&self.fallback_sprite_bg),
+            };
+            rp.set_scissor_rect(sc.x, sc.y, sc.w, sc.h);
+            rp.set_bind_group(0, bg, &[]);
+            let start_u32 = dc.vertex_range.start as u32;
+            let end_u32 = end as u32;
+            rp.draw(start_u32..end_u32, 0..1);
+            draw_calls += 1;
+            triangles += (end - dc.vertex_range.start) / 3;
+        }
+        (draw_calls, triangles)
+    }
+
+    /// Renders world packet + optional HUD + compiled `UiBatchCompiler` overlay to the window surface.
+    pub fn render_to_surface_with_ui_batch(
+        &mut self,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        ui_batch: Option<&UiCompiledBatch>,
+    ) -> Result<(usize, usize), String> {
+        let frame = {
+            let surf = self
+                .surface
+                .as_ref()
+                .ok_or_else(|| "当前渲染器为无头模式，无窗口 Surface".to_string())?;
+            surf.get_current_texture()
+                .map_err(|e| format!("获取 Surface 纹理失败: {e}"))?
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("SurfaceUiBatchEncoder"),
+            });
+        let (mut dc, mut tris) = if ui_batch.is_some() {
+            let empty_ui = UiLayout::default();
+            self.record_frame_with_ui(
+                &mut encoder,
+                &view,
+                packet,
+                hud,
+                Some(&empty_ui),
+                &[],
+                true,
+                None,
+            )
+        } else {
+            self.record_frame_with_ui(&mut encoder, &view, packet, hud, None, &[], false, None)
+        };
+        if let Some(batch) = ui_batch {
+            let (udc, utris) = self.record_ui_batch_pass(&mut encoder, &view, batch, None);
+            dc += udc;
+            tris += utris;
+        }
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
+        Ok((dc, tris))
+    }
+
+    /// Renders headless RGBA8 frame with either a live world backdrop (`packet: Some`)
+    /// or a solid clear color backdrop (`packet: None`) plus compiled `UiCompiledBatch`.
+    /// Returns `(rgba, draw_calls, triangles, validation_error_count)`.
+    pub fn render_headless_rgba_with_ui_batch(
+        &mut self,
+        packet: Option<(&FrameRenderPacket, &HudStats)>,
+        clear_color: [f32; 4],
+        ui_batch: &UiCompiledBatch,
+    ) -> Result<(Vec<u8>, usize, usize, u32), String> {
+        let tex = self
+            .headless_color
+            .clone()
+            .ok_or_else(|| "当前渲染器非无头离屏模式".to_string())?;
+        let view = self
+            .headless_color_view
+            .clone()
+            .ok_or_else(|| "无离屏视图".to_string())?;
+        let unpadded_bpr = self.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("UiBatchReadbackBuffer"),
+            size: (padded_bpr * self.height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("HeadlessUiBatchEncoder"),
+            });
+        let (dc, tris) = if let Some((pkt, hud)) = packet {
+            let empty_ui = UiLayout::default();
+            let (wdc, wtris) = self.record_frame_with_ui(
+                &mut encoder,
+                &view,
+                pkt,
+                hud,
+                Some(&empty_ui),
+                &[],
+                true,
+                None,
+            );
+            let (udc, utris) = self.record_ui_batch_pass(&mut encoder, &view, ui_batch, None);
+            (wdc + udc, wtris + utris)
+        } else {
+            self.record_ui_batch_pass(&mut encoder, &view, ui_batch, Some(clear_color))
+        };
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        let gpu_err = pollster::block_on(self.device.pop_error_scope());
+        let err_count = if let Some(err) = gpu_err {
+            eprintln!("[OpenDST] wgpu validation error in UI batch pass: {err}");
+            1
+        } else {
+            0
+        };
+        rx.recv()
+            .map_err(|e| format!("回读通道失败: {e}"))?
+            .map_err(|e| format!("显存映射失败: {e:?}"))?;
+
+        let mapped = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((unpadded_bpr * self.height) as usize);
+        for row in 0..self.height as usize {
+            let start = row * padded_bpr as usize;
+            rgba.extend_from_slice(&mapped[start..start + unpadded_bpr as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok((rgba, dc, tris, err_count))
     }
 
     pub fn upload_colour_cube(&mut self, lut: &ColourCubeGpuData, strength: f32) {

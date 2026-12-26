@@ -28,8 +28,8 @@ pub use entity_store::{
 pub use netvar_bindings::{flush_dirty_netvars, install_netvar_constructors, NetVarHandle};
 pub use save_loader::{PersistentStore, StagedWorldSave};
 pub use server_env::{
-    install_server_env, install_server_env_with_bridge, ConnectedClient, DedicatedServerConfig,
-    MapHandle, PathfinderHandle, ServerRuntimeState,
+    install_server_env, install_server_env_with_bridge, set_client_frontend_mode, ConnectedClient,
+    DedicatedServerConfig, MapHandle, PathfinderHandle, ServerRuntimeState,
 };
 pub use sim_host::{OfficialSimHost, SimTickTelemetry, OFFICIAL_SIM_DT};
 pub use snapshot::{

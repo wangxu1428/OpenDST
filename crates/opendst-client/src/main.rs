@@ -238,6 +238,15 @@ struct Args {
     /// Optional Steam DST install root override for hybrid modes
     #[arg(long)]
     data_root: Option<PathBuf>,
+    /// Run Stage M4.3 end-to-end Vulkan official UI verification harness
+    #[arg(long)]
+    verify_ui_e2e: bool,
+    /// Output PNG path for `--verify-ui-e2e`
+    #[arg(long)]
+    out_png: Option<PathBuf>,
+    /// Output JSON report path for `--verify-ui-e2e`
+    #[arg(long)]
+    out_json: Option<PathBuf>,
 }
 
 fn cluster_label(cluster: &SaveClusterInfo) -> String {
@@ -1099,6 +1108,9 @@ struct InteractiveApp {
     hybrid_sim: Option<opendst_client::hybrid_runner::HybridSimHandle>,
     hybrid_consumer: Option<opendst_client::interp::SnapshotConsumer>,
     hybrid_fev_router: Option<opendst_client::fev_audio::FevAudioRouter>,
+    hybrid_ui: Option<opendst_client::ui_runtime::HybridUiBridge>,
+    hybrid_last_draw_list: Option<opendst_lua::UiDrawList>,
+    hybrid_ime_enabled: bool,
     hybrid_last_tick_at: Instant,
     hybrid_last_cam_send: Instant,
     lan_browser: Option<LanServerBrowser>,
@@ -1472,6 +1484,9 @@ impl ApplicationHandler for InteractiveApp {
         let init_lut = self.colour_cubes.snap_to(self.time_of_day, 0, false, 1.0).clone();
         renderer.upload_colour_cube(&init_lut, 1.0);
         eprintln!("[OpenDST] Vulkan GPU 就绪: {}", renderer.adapter_name());
+        if let Some(ref sim) = self.hybrid_sim {
+            let _ = sim.set_ui_viewport(sz.width as f32, sz.height as f32);
+        }
         self.renderer = Some(renderer);
         self.window = Some(window);
     }
@@ -1497,9 +1512,43 @@ impl ApplicationHandler for InteractiveApp {
                 if let Some(ref mut r) = self.renderer {
                     r.resize(new_size.width, new_size.height);
                 }
+                if let Some(ref sim) = self.hybrid_sim {
+                    let _ = sim.set_ui_viewport(new_size.width as f32, new_size.height as f32);
+                }
+            }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                if let Some(ref sim) = self.hybrid_sim {
+                    let (vw, vh) = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.size())
+                        .unwrap_or((self.width, self.height));
+                    let _ = sim.send_ui_input(
+                        vw as f32,
+                        vh as f32,
+                        opendst_lua::UiInputEvent::TextInput(text),
+                    );
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (mx, my) = (position.x as f32, position.y as f32);
+                self.ui.pointer_position = Some((mx, my));
+                if let Some(ref sim) = self.hybrid_sim {
+                    let (vw, vh) = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.size())
+                        .unwrap_or((self.width, self.height));
+                    if let Err(e) = sim.send_ui_input(
+                        vw as f32,
+                        vh as f32,
+                        opendst_lua::UiInputEvent::MouseMove { x: mx, y: my },
+                    ) {
+                        eprintln!("[OpenDST] hybrid-live MouseMove send error: {e}");
+                    }
+                    // Single authoritative input owner in --hybrid-live: never fall through to legacy MainMenu UI.
+                    return;
+                }
                 let actions = self.ui.handle_pointer_move(mx, my, &self.last_ui_layout);
                 if let Some(recipe_code) = self.ui.placement_ghost.as_ref().map(|g| g.recipe_code) {
                     if let Some(ref r) = self.renderer {
@@ -1523,9 +1572,37 @@ impl ApplicationHandler for InteractiveApp {
                 let btn = match button {
                     MouseButton::Left => PointerButton::Left,
                     MouseButton::Right => PointerButton::Right,
+                    MouseButton::Middle if self.hybrid_sim.is_some() => PointerButton::Left,
                     _ => return,
                 };
                 let (mx, my) = self.ui.pointer_position.unwrap_or((0.0, 0.0));
+                if let Some(ref sim) = self.hybrid_sim {
+                    let (vw, vh) = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.size())
+                        .unwrap_or((self.width, self.height));
+                    let dst_btn = match button {
+                        MouseButton::Left => 1000,
+                        MouseButton::Right => 1001,
+                        MouseButton::Middle => 1002,
+                        _ => return,
+                    };
+                    if let Err(e) = sim.send_ui_input(
+                        vw as f32,
+                        vh as f32,
+                        opendst_lua::UiInputEvent::MouseButton {
+                            button: dst_btn,
+                            down: state == ElementState::Pressed,
+                            x: mx,
+                            y: my,
+                        },
+                    ) {
+                        eprintln!("[OpenDST] hybrid-live MouseButton send error: {e}");
+                    }
+                    // Single authoritative input owner in --hybrid-live.
+                    return;
+                }
                 let actions = if state == ElementState::Pressed {
                     self.ui.handle_pointer_down(btn, mx, my, &self.last_ui_layout)
                 } else {
@@ -1538,6 +1615,18 @@ impl ApplicationHandler for InteractiveApp {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) * 0.05,
                 };
+                if let Some(ref sim) = self.hybrid_sim {
+                    let (vw, vh) = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.size())
+                        .unwrap_or((self.width, self.height));
+                    let _ = sim.send_ui_input(
+                        vw as f32,
+                        vh as f32,
+                        opendst_lua::UiInputEvent::Scroll { delta_y: y },
+                    );
+                }
                 if self.ui.screen == ClientScreen::InGame && self.ui.world_map.open {
                     self.ui.handle_scroll(y);
                 } else if y > 0.0 {
@@ -1548,6 +1637,112 @@ impl ApplicationHandler for InteractiveApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
+                if let Some(ref sim) = self.hybrid_sim {
+                    let (vw, vh) = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.size())
+                        .unwrap_or((self.width, self.height));
+                    let text_edit_active = sim.is_ui_text_edit_active();
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        let mapped_key = match code {
+                            KeyCode::Backspace => Some(opendst_lua::KEY_BACKSPACE),
+                            KeyCode::Enter | KeyCode::NumpadEnter => Some(opendst_lua::KEY_ENTER),
+                            KeyCode::Escape => Some(opendst_lua::KEY_ESCAPE),
+                            KeyCode::Tab => Some(9),
+                            KeyCode::Space => Some(32),
+                            KeyCode::Delete => Some(127),
+                            KeyCode::ArrowUp => Some(273),
+                            KeyCode::ArrowDown => Some(274),
+                            KeyCode::ArrowRight => Some(275),
+                            KeyCode::ArrowLeft => Some(276),
+                            KeyCode::Home => Some(278),
+                            KeyCode::End => Some(279),
+                            KeyCode::ShiftLeft => Some(304),
+                            KeyCode::ShiftRight => Some(303),
+                            KeyCode::ControlLeft => Some(306),
+                            KeyCode::ControlRight => Some(305),
+                            KeyCode::AltLeft => Some(308),
+                            KeyCode::AltRight => Some(307),
+                            KeyCode::KeyA => Some(b'a' as i32),
+                            KeyCode::KeyB => Some(b'b' as i32),
+                            KeyCode::KeyC => Some(b'c' as i32),
+                            KeyCode::KeyD => Some(b'd' as i32),
+                            KeyCode::KeyE => Some(b'e' as i32),
+                            KeyCode::KeyF => Some(b'f' as i32),
+                            KeyCode::KeyG => Some(b'g' as i32),
+                            KeyCode::KeyH => Some(b'h' as i32),
+                            KeyCode::KeyI => Some(b'i' as i32),
+                            KeyCode::KeyJ => Some(b'j' as i32),
+                            KeyCode::KeyK => Some(b'k' as i32),
+                            KeyCode::KeyL => Some(b'l' as i32),
+                            KeyCode::KeyM => Some(b'm' as i32),
+                            KeyCode::KeyN => Some(b'n' as i32),
+                            KeyCode::KeyO => Some(b'o' as i32),
+                            KeyCode::KeyP => Some(b'p' as i32),
+                            KeyCode::KeyQ => Some(b'q' as i32),
+                            KeyCode::KeyR => Some(b'r' as i32),
+                            KeyCode::KeyS => Some(b's' as i32),
+                            KeyCode::KeyT => Some(b't' as i32),
+                            KeyCode::KeyU => Some(b'u' as i32),
+                            KeyCode::KeyV => Some(b'v' as i32),
+                            KeyCode::KeyW => Some(b'w' as i32),
+                            KeyCode::KeyX => Some(b'x' as i32),
+                            KeyCode::KeyY => Some(b'y' as i32),
+                            KeyCode::KeyZ => Some(b'z' as i32),
+                            KeyCode::Digit0 => Some(b'0' as i32),
+                            KeyCode::Digit1 => Some(b'1' as i32),
+                            KeyCode::Digit2 => Some(b'2' as i32),
+                            KeyCode::Digit3 => Some(b'3' as i32),
+                            KeyCode::Digit4 => Some(b'4' as i32),
+                            KeyCode::Digit5 => Some(b'5' as i32),
+                            KeyCode::Digit6 => Some(b'6' as i32),
+                            KeyCode::Digit7 => Some(b'7' as i32),
+                            KeyCode::Digit8 => Some(b'8' as i32),
+                            KeyCode::Digit9 => Some(b'9' as i32),
+                            _ => None,
+                        };
+                        if let Some(key) = mapped_key {
+                            if let Err(e) = sim.send_ui_input(
+                                vw as f32,
+                                vh as f32,
+                                opendst_lua::UiInputEvent::Key { key, down: pressed },
+                            ) {
+                                eprintln!("[OpenDST] hybrid-live Key send error: {e}");
+                            }
+                        }
+                        if pressed {
+                            if let Some(txt) = event.text.as_ref() {
+                                if !txt.chars().all(char::is_control) {
+                                    if let Err(e) = sim.send_ui_input(
+                                        vw as f32,
+                                        vh as f32,
+                                        opendst_lua::UiInputEvent::TextInput(txt.to_string()),
+                                    ) {
+                                        eprintln!("[OpenDST] hybrid-live TextInput send error: {e}");
+                                    }
+                                }
+                            }
+                        }
+                        // Suppress gameplay/camera/Quit shortcuts while official TextEdit is focused.
+                        if text_edit_active {
+                            self.keys_held = [false; 4];
+                            return;
+                        }
+                        match code {
+                            KeyCode::KeyW | KeyCode::ArrowUp => self.keys_held[0] = pressed,
+                            KeyCode::KeyS | KeyCode::ArrowDown => self.keys_held[1] = pressed,
+                            KeyCode::KeyA | KeyCode::ArrowLeft => self.keys_held[2] = pressed,
+                            KeyCode::KeyD | KeyCode::ArrowRight => self.keys_held[3] = pressed,
+                            KeyCode::KeyQ if pressed => self.camera.rotate_step(-45.0),
+                            KeyCode::KeyE if pressed => self.camera.rotate_step(45.0),
+                            KeyCode::KeyT if pressed => self.time_of_day = self.time_of_day.next(),
+                            _ => {}
+                        }
+                    }
+                    // Never fall through to legacy MainMenu/network handlers in --hybrid-live.
+                    return;
+                }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
                         KeyCode::KeyW | KeyCode::ArrowUp => self.keys_held[0] = pressed,
@@ -1906,13 +2101,54 @@ impl ApplicationHandler for InteractiveApp {
                         world_label: self.scene.world_label.clone(),
                         gameplay,
                     };
-                    let ui_opt = if self.use_v20_ui {
-                        self.last_ui_layout = build_ui_layout(&self.ui, w, h, Some(&self.icons));
-                        Some(&self.last_ui_layout)
+                    let hybrid_batch = if let (Some(ref sim), Some(ref mut ui_bridge)) =
+                        (&self.hybrid_sim, &mut self.hybrid_ui)
+                    {
+                        let ime_now = sim.is_ui_text_edit_active();
+                        if ime_now != self.hybrid_ime_enabled {
+                            if let Some(ref win) = self.window {
+                                win.set_ime_allowed(ime_now);
+                            }
+                            self.hybrid_ime_enabled = ime_now;
+                        }
+                        if let Some(dl) = sim.latest_ui_draw_list() {
+                            self.hybrid_last_draw_list = Some(dl);
+                        }
+                        self.hybrid_last_draw_list.as_ref().map(|dl| {
+                            let frame = ui_bridge.compile_draw_list(dl, w, h, &[]);
+                            let _ = r.upload_ui_batch_resources(
+                                &frame.batch,
+                                &frame.evicted_atlas_ids,
+                                ui_bridge.font(),
+                            );
+                            for extra_font in ui_bridge.extra_fonts() {
+                                let _ = r.upload_ui_font_if_needed(extra_font);
+                            }
+                            let _ = r.upload_ui_anim_textures(&frame.anim_uploads);
+                            let safe_evict: Vec<u32> = frame
+                                .anim_evicted_ids
+                                .iter()
+                                .copied()
+                                .filter(|id| !frame.active_anim_tex_ids.contains(id))
+                                .collect();
+                            r.remove_ui_anim_textures(&safe_evict);
+                            frame.batch
+                        })
                     } else {
                         None
                     };
-                    if let Ok((dc, tris)) = r.render_to_surface_with_ui(&pkt, &hud, ui_opt, &[], self.use_v20_ui) {
+                    let render_res = if self.hybrid_sim.is_some() {
+                        r.render_to_surface_with_ui_batch(&pkt, &hud, hybrid_batch.as_ref())
+                    } else {
+                        let ui_opt = if self.use_v20_ui {
+                            self.last_ui_layout = build_ui_layout(&self.ui, w, h, Some(&self.icons));
+                            Some(&self.last_ui_layout)
+                        } else {
+                            None
+                        };
+                        r.render_to_surface_with_ui(&pkt, &hud, ui_opt, &[], self.use_v20_ui)
+                    };
+                    if let Ok((dc, tris)) = render_res {
                         self.last_draw_calls = dc;
                         self.last_triangles = tris;
                     }
@@ -2356,6 +2592,33 @@ fn main() {
         return;
     }
 
+    if args.verify_ui_e2e {
+        let out_png = args
+            .out_png
+            .clone()
+            .or_else(|| args.output.clone())
+            .unwrap_or_else(|| PathBuf::from("v43_official_ui_e2e.png"));
+        let out_json = args
+            .out_json
+            .clone()
+            .or_else(|| args.json_out.clone())
+            .unwrap_or_else(|| PathBuf::from("v43_official_ui_e2e.json"));
+        let data_root = args.data_root.clone().or_else(|| args.dst_dir.clone());
+        match opendst_client::ui_runtime::run_verify_ui_e2e(&out_png, &out_json, data_root.as_deref()) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
+            Err(e) => {
+                eprintln!("[OpenDST] verify-ui-e2e failed: {e}");
+                std::process::exit(9);
+            }
+        }
+        return;
+    }
+
     if args.verify_hybrid_240hz {
         let out_png = args
             .output
@@ -2563,12 +2826,16 @@ fn main() {
     } else {
         ClientScreen::MainMenu
     };
-    let use_v20_ui = networked_window || args.menu;
+    let ui_screen_is_legacy_menu = !args.hybrid_live && args.menu;
+    let use_v20_ui = networked_window || ui_screen_is_legacy_menu;
     let mut scene = scene;
     if use_v20_ui {
         scene.enable_skeleton_rendering();
     }
     let last_ui_layout = build_ui_layout(&ui, args.width, args.height, Some(&icons));
+    let hybrid_ui = hybrid_vfs
+        .as_ref()
+        .map(|fs| opendst_client::ui_runtime::HybridUiBridge::new(Arc::clone(fs)));
     let mut app = InteractiveApp {
         scene,
         camera,
@@ -2599,6 +2866,9 @@ fn main() {
         hybrid_sim,
         hybrid_consumer,
         hybrid_fev_router,
+        hybrid_ui,
+        hybrid_last_draw_list: None,
+        hybrid_ime_enabled: false,
         hybrid_last_tick_at: Instant::now(),
         hybrid_last_cam_send: Instant::now() - Duration::from_millis(33),
         lan_browser: None,

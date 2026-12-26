@@ -163,6 +163,12 @@ impl VirtualFs {
     pub fn install(&self) -> &DstInstallation { &self.install }
 
     pub fn read_file(&self, rel_path: &str) -> Result<Vec<u8>, VfsError> {
+        self.read_file_bounded(rel_path, MAX_ZIP_ENTRY_BYTES as usize)
+    }
+
+    /// Reads a VFS file enforcing `max_bytes` strictly on both loose disk files
+    /// and compressed archive entries before unbounded allocation occurs.
+    pub fn read_file_bounded(&self, rel_path: &str, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
         let norm = normalize(rel_path);
         if !is_safe_relative(&norm) {
             return Err(VfsError::NotFound(rel_path.to_owned()));
@@ -171,29 +177,31 @@ impl VirtualFs {
         for mod_root in self.mod_roots.iter().rev() {
             let candidate = mod_root.join(&norm);
             if candidate.is_file() && is_within_root(mod_root, &candidate) {
-                return fs::read(candidate).map_err(VfsError::Io);
+                return read_disk_bounded(&candidate, max_bytes);
             }
             if let Some(found) = find_case_insensitive(mod_root, &norm) {
                 if found.is_file() && is_within_root(mod_root, &found) {
-                    return fs::read(found).map_err(VfsError::Io);
+                    return read_disk_bounded(&found, max_bytes);
                 }
             }
         }
         let disk = self.install.data_dir.join(&norm);
         if disk.is_file() && is_within_root(&self.install.data_dir, &disk) {
-            return fs::read(disk).map_err(VfsError::Io);
+            return read_disk_bounded(&disk, max_bytes);
         }
         if let Some(found) = find_case_insensitive(&self.install.data_dir, &norm) {
             if found.is_file() && is_within_root(&self.install.data_dir, &found) {
-                return fs::read(found).map_err(VfsError::Io);
+                return read_disk_bounded(&found, max_bytes);
             }
         }
         let key = norm.to_ascii_lowercase();
         let source = self.entries.get(&key).and_then(|v| v.first())
             .or_else(|| self.entries.iter().find(|(k, _)| k.ends_with(&format!("/{key}"))).and_then(|(_, v)| v.first()));
         if let Some(source) = source {
-            if source.name.is_empty() { return fs::read(&source.archive).map_err(VfsError::Io); }
-            return read_zip_entry(&source.archive, &source.name);
+            if source.name.is_empty() {
+                return read_disk_bounded(&source.archive, max_bytes);
+            }
+            return read_zip_entry_bounded(&source.archive, &source.name, max_bytes as u64);
         }
         Err(VfsError::NotFound(rel_path.to_owned()))
     }
@@ -390,23 +398,55 @@ fn index_archive(path: &Path, entries: &mut HashMap<String, Vec<EntrySource>>) -
     Ok(())
 }
 
+fn read_disk_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
+    let limit = max_bytes as u64;
+    let file = File::open(path)?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > limit {
+            return Err(VfsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "file '{}' size {} exceeds limit {limit}",
+                    path.display(),
+                    meta.len()
+                ),
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(VfsError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file '{}' size exceeds limit {limit}", path.display()),
+        )));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
 fn read_zip_entry(path: &Path, name: &str) -> Result<Vec<u8>, VfsError> {
+    read_zip_entry_bounded(path, name, MAX_ZIP_ENTRY_BYTES)
+}
+
+fn read_zip_entry_bounded(path: &Path, name: &str, max_bytes: u64) -> Result<Vec<u8>, VfsError> {
+    let limit = max_bytes.min(MAX_ZIP_ENTRY_BYTES);
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file).map_err(|e| VfsError::Zip(e.to_string()))?;
     let entry = archive.by_name(name).map_err(|e| VfsError::Zip(e.to_string()))?;
-    if entry.size() > MAX_ZIP_ENTRY_BYTES {
+    if entry.size() > limit {
         return Err(VfsError::Zip(format!(
-            "zip entry '{name}' declared size {} exceeds limit {MAX_ZIP_ENTRY_BYTES}",
+            "zip entry '{name}' declared size {} exceeds limit {limit}",
             entry.size()
         )));
     }
     let mut bytes = Vec::new();
     entry
-        .take(MAX_ZIP_ENTRY_BYTES.saturating_add(1))
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+    if bytes.len() as u64 > limit {
         return Err(VfsError::Zip(format!(
-            "zip entry '{name}' decompressed size exceeds limit {MAX_ZIP_ENTRY_BYTES}"
+            "zip entry '{name}' decompressed size exceeds limit {limit}"
         )));
     }
     Ok(bytes)

@@ -727,6 +727,65 @@ impl UserData for PathfinderHandle {
 /// Backward-compatible M2 entrypoint: creates a fresh [`EntityStore`] and [`SimWorldBridge`]
 /// and delegates to [`install_server_env_with_bridge`].
 #[allow(clippy::too_many_arguments)]
+/// Switches an initialized `Lua` state into client-capable frontend mode (`is_dedicated = false`)
+/// or dedicated mode (`is_dedicated = true`), wiring `TheSim:GetEntitiesAtScreenPoint(x, y)` to the
+/// live `UiWidgetGraph` hit-tester so unmodified official `scripts/input.lua` processes pointer
+/// and HUD entity events identically to a real DST client.
+pub fn set_client_frontend_mode(lua: &Lua, is_dedicated: bool) -> mlua::Result<()> {
+    let globals = lua.globals();
+    if let Ok(the_net) = globals.get::<Table>("TheNet") {
+        let dedicated = is_dedicated;
+        let client = !is_dedicated;
+        the_net.set(
+            "IsDedicated",
+            lua.create_function(move |_, _args: MultiValue| Ok(dedicated))?,
+        )?;
+        the_net.set(
+            "GetServerIsDedicated",
+            lua.create_function(move |_, _args: MultiValue| Ok(dedicated))?,
+        )?;
+        the_net.set(
+            "GetIsClient",
+            lua.create_function(move |_, _args: MultiValue| Ok(client))?,
+        )?;
+    }
+    if let Ok(the_sim) = globals.get::<Table>("TheSim") {
+        if let Some(handles) = crate::ui_widgets::get_ui_bridge_handles(lua) {
+            let g = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetEntitiesAtScreenPoint",
+                lua.create_function(move |lua, (_self, x, y): (Value, f64, f64)| {
+                    let tbl = lua.create_table()?;
+                    if !(x.is_finite() && y.is_finite()) {
+                        return Ok(tbl);
+                    }
+                    let (vp_h, hit) = {
+                        let graph = g.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                        })?;
+                        let [vp_w, vp_h] = graph.viewport;
+                        // DST screen points are bottom-origin Y; UiWidgetGraph hit-test is top-origin Y.
+                        let hit = graph.hit_test(vp_w, vp_h, x as f32, vp_h - y as f32);
+                        (vp_h, hit)
+                    };
+                    let _ = vp_h;
+                    if let Some(guid) = hit {
+                        if let Ok(ents) = lua.globals().get::<Table>("Ents") {
+                            if let Ok(inst) = ents.get::<Value>(guid as i64) {
+                                if !matches!(inst, Value::Nil) {
+                                    tbl.raw_set(1, inst)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(tbl)
+                })?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn install_server_env(
     lua: &Lua,
     config: &DedicatedServerConfig,

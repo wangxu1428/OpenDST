@@ -3639,6 +3639,26 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
     Ok(())
 }
 
+fn estimate_text_width(text: &str, size_pt: f32) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        let adv = if ch == ' ' {
+            0.33
+        } else if ch.is_ascii() {
+            0.55
+        } else {
+            1.0
+        };
+        w += adv * size_pt;
+    }
+    w
+}
+
+fn estimate_text_height(text: &str, size_pt: f32) -> f32 {
+    let lines = text.split('\n').count().max(1) as f32;
+    lines * size_pt * 1.2
+}
+
 fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     let (proto, _) = install_class_table(lua, "TextWidget")?;
     {
@@ -3648,18 +3668,64 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             lua.create_function(move |lua, (self_val, text): (Value, Option<String>)| {
                 let guid = extract_guid(&self_val)?;
                 let t = text.unwrap_or_default();
-                if let Some(r) = lock_entities(&e)?.get_mut(guid) {
+                let alive = if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.text_widget.get_or_insert_with(TextWidgetData::default).text = t.clone();
+                    true
+                } else {
+                    false
+                };
+                if alive {
+                    with_ui_graph_mut(lua, |g| {
+                        if let Some(node) = g.get_mut(guid) {
+                            node.text.get_or_insert_with(TextWidgetNode::default).text = t;
+                        }
+                    })?;
                 }
-                with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).text = t;
-                })?;
                 Ok(())
             })?,
         )?;
     }
-    proto.set("GetCursorAtLocalPoint", lua.create_function(|_, _args: MultiValue| Ok(0_i64))?)?;
-    proto.set("GetCursorPoint", lua.create_function(|_, _self: Value| Ok(0_i64))?)?;
+    {
+        let e = Arc::clone(&bridge.entities);
+        proto.set(
+            "GetCursorAtLocalPoint",
+            lua.create_function(move |_, (self_val, lx, _ly): (Value, Option<f64>, Option<f64>)| {
+                let guid = extract_guid(&self_val)?;
+                let x = lx.unwrap_or(0.0) as f32;
+                let (text, size_pt) = lock_entities(&e)?
+                    .get(guid)
+                    .and_then(|r| r.text_widget.as_ref())
+                    .map(|tw| (tw.text.clone(), tw.size.max(8.0)))
+                    .unwrap_or_default();
+                let avg_adv = estimate_text_width(&text, size_pt) / text.chars().count().max(1) as f32;
+                let half_w = estimate_text_width(&text, size_pt) * 0.5;
+                let idx = ((x + half_w) / avg_adv.max(1.0)).round().clamp(0.0, text.chars().count() as f32);
+                Ok(idx as i64)
+            })?,
+        )?;
+    }
+    {
+        let e = Arc::clone(&bridge.entities);
+        proto.set(
+            "GetCursorPoint",
+            lua.create_function(move |lua, self_val: Value| {
+                let guid = extract_guid(&self_val)?;
+                if let Some(Some(byte_pos)) = with_ui_graph_ref(lua, |g| {
+                    g.get(guid)
+                        .and_then(|n| n.text_edit.as_ref())
+                        .map(|te| te.text[..te.cursor_pos.min(te.text.len())].chars().count() as i64)
+                })? {
+                    return Ok(byte_pos);
+                }
+                let chars = lock_entities(&e)?
+                    .get(guid)
+                    .and_then(|r| r.text_widget.as_ref())
+                    .map(|tw| tw.text.chars().count() as i64)
+                    .unwrap_or(0);
+                Ok(chars)
+            })?,
+        )?;
+    }
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
@@ -3675,15 +3741,22 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                     ) else {
                         return Ok(());
                     };
-                    if let Some(r) = lock_entities(&e)?.get_mut(guid) {
+                    let alive = if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                         r.text_widget
                             .get_or_insert_with(TextWidgetData::default)
                             .colour = [rc, gc, bc, ac];
+                        true
+                    } else {
+                        false
+                    };
+                    if alive {
+                        with_ui_graph_mut(lua, |g| {
+                            if let Some(node) = g.get_mut(guid) {
+                                node.text.get_or_insert_with(TextWidgetNode::default).colour =
+                                    [rc, gc, bc, ac];
+                            }
+                        })?;
                     }
-                    with_ui_graph_mut(lua, |g| {
-                        g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).colour =
-                            [rc, gc, bc, ac];
-                    })?;
                     Ok(())
                 },
             )?,
@@ -3696,11 +3769,18 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "GetRegionSize",
             lua.create_function(move |_, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                let [w, h] = lock_entities(&e)?
+                let (w, h) = lock_entities(&e)?
                     .get(guid)
                     .and_then(|r| r.text_widget.as_ref())
-                    .map(|tw| tw.region)
-                    .unwrap_or([0.0, 0.0]);
+                    .map(|tw| {
+                        if tw.region[0] > 0.0 || tw.region[1] > 0.0 {
+                            (tw.region[0], tw.region[1])
+                        } else {
+                            let sz = tw.size.max(8.0);
+                            (estimate_text_width(&tw.text, sz), estimate_text_height(&tw.text, sz))
+                        }
+                    })
+                    .unwrap_or((0.0, 0.0));
                 Ok((w as f64, h as f64))
             })?,
         )?;
@@ -3728,24 +3808,52 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             })?,
         )?;
     }
-    proto.set("HasOverflow", lua.create_function(|_, _self: Value| Ok(false))?)?;
+    {
+        let e = Arc::clone(&bridge.entities);
+        proto.set(
+            "HasOverflow",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_guid(&self_val)?;
+                let overflow = lock_entities(&e)?
+                    .get(guid)
+                    .and_then(|r| r.text_widget.as_ref())
+                    .is_some_and(|tw| {
+                        if tw.region[0] <= 0.0 && tw.region[1] <= 0.0 {
+                            return false;
+                        }
+                        let sz = tw.size.max(8.0);
+                        let est_w = estimate_text_width(&tw.text, sz);
+                        let est_h = estimate_text_height(&tw.text, sz);
+                        (tw.region[0] > 0.0 && est_w > tw.region[0])
+                            || (tw.region[1] > 0.0 && est_h > tw.region[1])
+                    });
+                Ok(overflow)
+            })?,
+        )?;
+    }
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "ResetRegionSize",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                if let Some(r) = lock_entities(&e)?.get_mut(guid) {
+                let alive = if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.text_widget
                         .get_or_insert_with(TextWidgetData::default)
                         .region = [0.0, 0.0];
+                    true
+                } else {
+                    false
+                };
+                if alive {
+                    with_ui_graph_mut(lua, |g| {
+                        if let Some(node) = g.get_mut(guid) {
+                            node.text
+                                .get_or_insert_with(TextWidgetNode::default)
+                                .region_size = None;
+                        }
+                    })?;
                 }
-                with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid)
-                        .text
-                        .get_or_insert_with(TextWidgetNode::default)
-                        .region_size = None;
-                })?;
                 Ok(())
             })?,
         )?;
@@ -3756,12 +3864,19 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "SetFont",
             lua.create_function(move |lua, (self_val, font): (Value, String)| {
                 let guid = extract_guid(&self_val)?;
-                if let Some(r) = lock_entities(&e)?.get_mut(guid) {
+                let alive = if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.text_widget.get_or_insert_with(TextWidgetData::default).font = font.clone();
+                    true
+                } else {
+                    false
+                };
+                if alive {
+                    with_ui_graph_mut(lua, |g| {
+                        if let Some(node) = g.get_mut(guid) {
+                            node.text.get_or_insert_with(TextWidgetNode::default).font = font;
+                        }
+                    })?;
                 }
-                with_ui_graph_mut(lua, |g| {
-                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).font = font;
-                })?;
                 Ok(())
             })?,
         )?;

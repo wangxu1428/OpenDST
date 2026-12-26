@@ -76,21 +76,28 @@ const BUILTIN_FALLBACK_INDEX: u32 = BUILTIN_GLYPH_LAST - BUILTIN_GLYPH_FIRST + 1
 const BUILTIN_BASE_HEIGHT: f32 = 8.0;
 
 /// GPU vertex format for screen-space batched UI rendering (`wgpu` v24 ready).
+///
+/// When `chnl_mask` is all zeroes, the shader samples full RGBA texels tinted
+/// by `color`. When one channel bit is set (BMFont channel-packed glyph pages
+/// such as DST's `fallback_full_packed.zip`), the shader uses
+/// `dot(tex, chnl_mask)` as glyph coverage alpha tinted by `color`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct UiBatchVertex {
     pub pos_ndc: [f32; 2],
     pub uv: [f32; 2],
     pub color: [f32; 4],
+    pub chnl_mask: [f32; 4],
 }
 
 impl UiBatchVertex {
-    /// Returns a `wgpu::VertexBufferLayout` matching locations 0, 1, and 2.
+    /// Returns a `wgpu::VertexBufferLayout` matching locations 0, 1, 2, and 3.
     pub fn vertex_buffer_layout() -> wgpu::VertexBufferLayout<'static> {
-        const ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+        const ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
             0 => Float32x2,
             1 => Float32x2,
             2 => Float32x4,
+            3 => Float32x4,
         ];
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Self>() as u64,
@@ -98,6 +105,34 @@ impl UiBatchVertex {
             attributes: &ATTRS,
         }
     }
+}
+
+/// Converts a BMFont `chnl` bitfield (`1=B, 2=G, 4=R, 8=A, 15=RGBA`) into a GPU mask.
+pub const fn chnl_mask_for(chnl: u8) -> [f32; 4] {
+    match chnl {
+        1 => [0.0, 0.0, 1.0, 0.0],
+        2 => [0.0, 1.0, 0.0, 0.0],
+        4 => [1.0, 0.0, 0.0, 0.0],
+        8 => [0.0, 0.0, 0.0, 1.0],
+        _ => [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// Validates a KTEX payload against raw bytes, decoded RGBA byte budget, and
+/// negotiated GPU `max_texture_dimension_2d`.
+pub fn validate_ktex_budget_with_dim(
+    ktex_bytes: &[u8],
+    max_raw_bytes: usize,
+    max_rgba_bytes: usize,
+    max_dim: u32,
+) -> Result<(u32, u32), UiFontError> {
+    let (w, h) = validate_ktex_budget(ktex_bytes, max_raw_bytes, max_rgba_bytes)?;
+    if w > max_dim || h > max_dim {
+        return Err(UiFontError::DecodeFailed(format!(
+            "KTEX dimensions {w}x{h} exceed device max_texture_dimension_2d={max_dim}"
+        )));
+    }
+    Ok((w, h))
 }
 
 /// Top-left pixel-space scissor rectangle safely clamped to viewport bounds.
@@ -187,6 +222,8 @@ pub enum UiTextureKey {
     Atlas { atlas_key: String, texture_id: u32 },
     /// Bitmap font atlas page resident in a [`UiBitmapFont`].
     BitmapFont { font_key: String, page: u32 },
+    /// Skeleton build atlas texture uploaded for an official `UIAnim` badge.
+    AnimTexture { texture_id: u32 },
 }
 
 /// High-level UI primitive submitted to [`UiBatchCompiler`].
@@ -247,6 +284,163 @@ pub struct UiCompiledBatch {
     pub draw_calls: Vec<UiDrawCall>,
     pub retained_atlases: HashMap<u32, Arc<UiAtlasTexture>>,
     pub skipped_items: usize,
+}
+
+impl UiCompiledBatch {
+    /// Appends an arbitrary 4-corner textured quad (e.g. an evaluated `UIAnim`
+    /// skeleton layer) using top-left pixel corners `[tl, tr, br, bl]` and UVs,
+    /// merging into the previous draw call when texture and scissor match.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_polygon_quad(
+        &mut self,
+        texture_id: UiTextureKey,
+        scissor: UiScissorPx,
+        corners_px: [[f32; 2]; 4],
+        uvs: [[f32; 2]; 4],
+        color: [f32; 4],
+        vp_w: u32,
+        vp_h: u32,
+    ) -> bool {
+        let Some(sc) = scissor.clamp_to_viewport(vp_w, vp_h) else {
+            return false;
+        };
+        let col = sanitize_color(color);
+        if col[3] <= 0.0 {
+            return false;
+        }
+        let ndc = [
+            px_to_ndc(corners_px[0][0], corners_px[0][1], vp_w, vp_h),
+            px_to_ndc(corners_px[1][0], corners_px[1][1], vp_w, vp_h),
+            px_to_ndc(corners_px[2][0], corners_px[2][1], vp_w, vp_h),
+            px_to_ndc(corners_px[3][0], corners_px[3][1], vp_w, vp_h),
+        ];
+        if !ndc.iter().flatten().all(|v| v.is_finite())
+            || !uvs.iter().flatten().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        let mk = |i: usize| UiBatchVertex {
+            pos_ndc: ndc[i],
+            uv: uvs[i],
+            color: col,
+            chnl_mask: [0.0; 4],
+        };
+        let start = self.vertices.len();
+        self.vertices
+            .extend_from_slice(&[mk(0), mk(3), mk(2), mk(0), mk(2), mk(1)]);
+        let end = self.vertices.len();
+        if let Some(last) = self.draw_calls.last_mut() {
+            if last.texture_id == texture_id
+                && last.scissor == sc
+                && last.vertex_range.end == start
+            {
+                last.vertex_range.end = end;
+                return true;
+            }
+        }
+        self.draw_calls.push(UiDrawCall {
+            texture_id,
+            scissor: sc,
+            vertex_range: start..end,
+        });
+        true
+    }
+
+    /// Splits this compiled batch into chunks whose vertex buffers each fit within
+    /// `max_buffer_bytes` (aligned to 6-vertex quad boundaries).
+    pub fn split_by_buffer_limit(&self, max_buffer_bytes: u64) -> Result<Vec<UiCompiledBatch>, String> {
+        let v_size = std::mem::size_of::<UiBatchVertex>() as u64;
+        let max_verts = (max_buffer_bytes / v_size) as usize;
+        let aligned_max = (max_verts / 6) * 6;
+        if aligned_max < 6 {
+            return Err(format!(
+                "max_buffer_bytes={max_buffer_bytes} cannot fit a single UI quad ({} bytes)",
+                6 * v_size
+            ));
+        }
+        if (self.vertices.len() as u64) * v_size <= max_buffer_bytes {
+            return Ok(vec![self.clone()]);
+        }
+        let mut chunks = Vec::new();
+        let mut cur = UiCompiledBatch {
+            retained_atlases: self.retained_atlases.clone(),
+            skipped_items: self.skipped_items,
+            ..Default::default()
+        };
+        for dc in &self.draw_calls {
+            let mut cursor = dc.vertex_range.start;
+            let end = dc.vertex_range.end.min(self.vertices.len());
+            while cursor < end {
+                if cur.vertices.len() + 6 > aligned_max && !cur.vertices.is_empty() {
+                    chunks.push(std::mem::replace(
+                        &mut cur,
+                        UiCompiledBatch {
+                            retained_atlases: self.retained_atlases.clone(),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                let avail = ((aligned_max - cur.vertices.len()) / 6) * 6;
+                let rem = end - cursor;
+                let take = rem.min(avail.max(6));
+                if take == 0 || take > rem {
+                    return Err("draw call vertex range is not quad-aligned".to_string());
+                }
+                let dst_start = cur.vertices.len();
+                cur.vertices
+                    .extend_from_slice(&self.vertices[cursor..cursor + take]);
+                let dst_end = cur.vertices.len();
+                cur.draw_calls.push(UiDrawCall {
+                    texture_id: dc.texture_id.clone(),
+                    scissor: dc.scissor,
+                    vertex_range: dst_start..dst_end,
+                });
+                cursor += take;
+            }
+        }
+        if !cur.vertices.is_empty() {
+            chunks.push(cur);
+        }
+        Ok(chunks)
+    }
+
+    /// Appends a rotated quad using an explicit BMFont channel mask.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_rect_quad_chnl(
+        &mut self,
+        texture_id: UiTextureKey,
+        scissor: Option<UiScissorPx>,
+        rect_px: [f32; 4],
+        uv: UiAtlasUv,
+        rotation_rad: f32,
+        color: [f32; 4],
+        chnl_mask: [f32; 4],
+        vp_w: u32,
+        vp_h: u32,
+    ) -> bool {
+        let Some(sc) = resolve_scissor(scissor, vp_w, vp_h) else {
+            return false;
+        };
+        let Some(rect) = sanitize_rect(rect_px) else {
+            return false;
+        };
+        let col = sanitize_color(color);
+        if col[3] <= 0.0 {
+            return false;
+        }
+        push_quad_chnl(
+            self,
+            texture_id,
+            sc,
+            rect,
+            uv,
+            rotation_rad,
+            col,
+            chnl_mask,
+            vp_w,
+            vp_h,
+        )
+    }
 }
 
 /// Top-down `wgpu` UV rectangle (`v0` is top edge, `v1` is bottom edge).
@@ -727,6 +921,7 @@ pub struct UiGlyph {
     pub y_offset: f32,
     pub x_advance: f32,
     pub page: u32,
+    pub chnl: u8,
     pub uv: UiAtlasUv,
 }
 
@@ -744,6 +939,7 @@ pub struct UiFontPageTexture {
 pub struct UiPlacedGlyph {
     pub ch: char,
     pub page: u32,
+    pub chnl: u8,
     pub rect_px: [f32; 4],
     pub uv: UiAtlasUv,
 }
@@ -827,6 +1023,7 @@ impl UiBitmapFont {
                 y_offset: 0.0,
                 x_advance: if is_fallback { 7.0 } else { 6.0 },
                 page: 0,
+                chnl: 15,
                 uv,
             };
             if !is_fallback {
@@ -846,6 +1043,7 @@ impl UiBitmapFont {
             y_offset: 0.0,
             x_advance: 7.0,
             page: 0,
+            chnl: 15,
             uv: UiAtlasUv {
                 u0: fb_cell_x as f32 / tex_w as f32,
                 v0: fb_cell_y as f32 / tex_h as f32,
@@ -965,6 +1163,10 @@ impl UiBitmapFont {
         self.pages.get(&page)
     }
 
+    pub fn pages(&self) -> impl Iterator<Item = (u32, &UiFontPageTexture)> {
+        self.pages.iter().map(|(&id, tex)| (id, tex))
+    }
+
     pub fn kerning(&self, first: char, second: char) -> f32 {
         self.kernings
             .get(&(first as u32, second as u32))
@@ -1031,6 +1233,7 @@ impl UiBitmapFont {
                         glyphs.push(UiPlacedGlyph {
                             ch,
                             page: g.page,
+                            chnl: g.chnl,
                             rect_px: [
                                 cursor_x + g.x_offset * scale,
                                 line_y + g.y_offset * scale,
@@ -1230,7 +1433,7 @@ fn parse_bmfont_xml(xml: &str, font_key: String) -> Result<UiBitmapFont, UiFontE
     let mut scale_h = 0.0f32;
     let mut kernings = HashMap::new();
     let mut page_files = HashMap::new();
-    let mut raw_chars = Vec::<(u32, f32, f32, f32, f32, f32, f32, f32, u32)>::new();
+    let mut raw_chars = Vec::<(u32, f32, f32, f32, f32, f32, f32, f32, u32, u8)>::new();
 
     let mut cursor = 0usize;
     while let Some(rel) = xml[cursor..].find('<') {
@@ -1279,7 +1482,8 @@ fn parse_bmfont_xml(xml: &str, font_key: String) -> Result<UiBitmapFont, UiFontE
             let yo = parse_attr_f32(attrs, "yoffset").unwrap_or(0.0);
             let xa = parse_attr_f32(attrs, "xadvance").unwrap_or(w);
             let page = parse_attr_u32(attrs, "page").unwrap_or(0);
-            raw_chars.push((id, x, y, w, h, xo, yo, xa, page));
+            let chnl = parse_attr_u32(attrs, "chnl").unwrap_or(15).min(255) as u8;
+            raw_chars.push((id, x, y, w, h, xo, yo, xa, page, chnl));
         } else if tag.eq_ignore_ascii_case("kerning") {
             if let (Some(first), Some(second), Some(amount)) = (
                 parse_attr_u32(attrs, "first"),
@@ -1312,7 +1516,7 @@ fn parse_bmfont_text(src: &str, font_key: String) -> Result<UiBitmapFont, UiFont
     let mut scale_h = 0.0f32;
     let mut kernings = HashMap::new();
     let mut page_files = HashMap::new();
-    let mut raw_chars = Vec::<(u32, f32, f32, f32, f32, f32, f32, f32, u32)>::new();
+    let mut raw_chars = Vec::<(u32, f32, f32, f32, f32, f32, f32, f32, u32, u8)>::new();
 
     for line in src.lines() {
         let line = line.trim();
@@ -1356,7 +1560,8 @@ fn parse_bmfont_text(src: &str, font_key: String) -> Result<UiBitmapFont, UiFont
                 let yo = parse_kv_f32(attrs, "yoffset").unwrap_or(0.0);
                 let xa = parse_kv_f32(attrs, "xadvance").unwrap_or(w);
                 let page = parse_kv_u32(attrs, "page").unwrap_or(0);
-                raw_chars.push((id, x, y, w, h, xo, yo, xa, page));
+                let chnl = parse_kv_u32(attrs, "chnl").unwrap_or(15).min(255) as u8;
+                raw_chars.push((id, x, y, w, h, xo, yo, xa, page, chnl));
             }
             "kerning" => {
                 if let (Some(first), Some(second), Some(amount)) = (
@@ -1392,7 +1597,7 @@ fn finalize_bmfont(
     line_height_px: f32,
     scale_w: f32,
     scale_h: f32,
-    raw_chars: Vec<(u32, f32, f32, f32, f32, f32, f32, f32, u32)>,
+    raw_chars: Vec<(u32, f32, f32, f32, f32, f32, f32, f32, u32, u8)>,
     kernings: HashMap<(u32, u32), f32>,
     page_files: HashMap<u32, String>,
 ) -> Result<UiBitmapFont, UiFontError> {
@@ -1415,7 +1620,7 @@ fn finalize_bmfont(
         effective_line_h
     };
     let mut glyphs = HashMap::with_capacity(raw_chars.len());
-    for (id, x, y, width, height, x_offset, y_offset, x_advance, page) in raw_chars {
+    for (id, x, y, width, height, x_offset, y_offset, x_advance, page, chnl) in raw_chars {
         if ![x, y, width, height, x_offset, y_offset, x_advance]
             .iter()
             .all(|v| v.is_finite())
@@ -1440,6 +1645,7 @@ fn finalize_bmfont(
                 y_offset,
                 x_advance: x_advance.max(0.0),
                 page,
+                chnl,
                 uv,
             },
         );
@@ -1734,7 +1940,7 @@ impl UiBatchCompiler {
                         let Some(safe_rect) = sanitize_rect(rect) else {
                             continue;
                         };
-                        let _ = push_quad(
+                        let _ = push_quad_chnl(
                             &mut batch,
                             UiTextureKey::BitmapFont {
                                 font_key: self.font.font_key.clone(),
@@ -1745,6 +1951,7 @@ impl UiBatchCompiler {
                             g.uv,
                             0.0,
                             col,
+                            chnl_mask_for(g.chnl),
                             vp_w,
                             vp_h,
                         );
@@ -1820,6 +2027,33 @@ fn push_quad(
     vp_w: u32,
     vp_h: u32,
 ) -> bool {
+    push_quad_chnl(
+        batch,
+        texture_id,
+        scissor,
+        rect_px,
+        uv,
+        rotation_rad,
+        color,
+        [0.0; 4],
+        vp_w,
+        vp_h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_quad_chnl(
+    batch: &mut UiCompiledBatch,
+    texture_id: UiTextureKey,
+    scissor: UiScissorPx,
+    rect_px: [f32; 4],
+    uv: UiAtlasUv,
+    rotation_rad: f32,
+    color: [f32; 4],
+    chnl_mask: [f32; 4],
+    vp_w: u32,
+    vp_h: u32,
+) -> bool {
     let [x, y, w, h] = rect_px;
     let (p_tl, p_tr, p_bl, p_br) = if rotation_rad == 0.0 {
         (
@@ -1850,21 +2084,25 @@ fn push_quad(
         pos_ndc: p_tl,
         uv: [uv.u0, uv.v0],
         color,
+        chnl_mask,
     };
     let tr = UiBatchVertex {
         pos_ndc: p_tr,
         uv: [uv.u1, uv.v0],
         color,
+        chnl_mask,
     };
     let bl = UiBatchVertex {
         pos_ndc: p_bl,
         uv: [uv.u0, uv.v1],
         color,
+        chnl_mask,
     };
     let br = UiBatchVertex {
         pos_ndc: p_br,
         uv: [uv.u1, uv.v1],
         color,
+        chnl_mask,
     };
     let start = batch.vertices.len();
     batch.vertices.extend_from_slice(&[tl, bl, br, tl, br, tr]);
@@ -1959,14 +2197,32 @@ impl UiSoftwareRasterizer {
         atlas_cache: &UiAtlasCache,
         font: &UiBitmapFont,
     ) -> usize {
+        Self::rasterize_into_checked(batch, vp_w, vp_h, dst_rgba, atlas_cache, font, None, None)
+            .unwrap_or(0)
+    }
+
+    /// Strict reference rasterizer matching `UI_BATCH_WGSL` channel-packed glyph
+    /// coverage math and resolving extra fonts / `AnimTexture` bindings. Returns
+    /// `Err` if any draw call references an unbound texture instead of skipping silently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_into_checked(
+        batch: &UiCompiledBatch,
+        vp_w: u32,
+        vp_h: u32,
+        dst_rgba: &mut [u8],
+        atlas_cache: &UiAtlasCache,
+        font: &UiBitmapFont,
+        extra_fonts: Option<&HashMap<String, UiBitmapFont>>,
+        anim_textures: Option<&HashMap<u32, (u32, u32, &[u8])>>,
+    ) -> Result<usize, String> {
         let Some(expected) = (vp_w as usize)
             .checked_mul(vp_h as usize)
             .and_then(|n| n.checked_mul(4))
         else {
-            return 0;
+            return Err("viewport RGBA byte size overflow".to_string());
         };
         if vp_w == 0 || vp_h == 0 || dst_rgba.len() < expected {
-            return 0;
+            return Err("invalid rasterizer target buffer dimensions".to_string());
         }
         let mut written = 0usize;
         for dc in &batch.draw_calls {
@@ -1986,14 +2242,27 @@ impl UiSoftwareRasterizer {
                     .map(Arc::as_ref)
                     .or_else(|| atlas_cache.texture_by_id(*texture_id))
                     .map(|t| (t.width, t.height, t.rgba.as_slice())),
-                UiTextureKey::BitmapFont { page, .. } => font
-                    .page_texture(*page)
-                    .map(|p| (p.width, p.height, p.rgba.as_slice())),
+                UiTextureKey::BitmapFont { font_key, page } => {
+                    let f = if font.font_key == *font_key {
+                        Some(font)
+                    } else {
+                        extra_fonts.and_then(|m| m.get(font_key))
+                    };
+                    f.and_then(|fm| fm.page_texture(*page))
+                        .map(|p| (p.width, p.height, p.rgba.as_slice()))
+                }
+                UiTextureKey::AnimTexture { texture_id } => {
+                    anim_textures.and_then(|m| m.get(texture_id).copied())
+                }
             };
-            if matches!(dc.texture_id, UiTextureKey::Atlas { .. } | UiTextureKey::BitmapFont { .. })
-                && tex_ref.is_none()
+            if matches!(
+                dc.texture_id,
+                UiTextureKey::Atlas { .. }
+                    | UiTextureKey::BitmapFont { .. }
+                    | UiTextureKey::AnimTexture { .. }
+            ) && tex_ref.is_none()
             {
-                continue;
+                return Err(format!("unbound UI texture key: {:?}", dc.texture_id));
             }
             let sc_x0 = i64::from(sc.x);
             let sc_y0 = i64::from(sc.y);
@@ -2046,6 +2315,8 @@ impl UiSoftwareRasterizer {
                 }
                 let inv_area = 1.0 / area;
                 let tint = tri[0].color;
+                let chnl_mask = tri[0].chnl_mask;
+                let mask_sum = chnl_mask[0] + chnl_mask[1] + chnl_mask[2] + chnl_mask[3];
                 for py in start_y..end_y {
                     let cy = py as f32 + 0.5;
                     for px in start_x..end_x {
@@ -2059,9 +2330,18 @@ impl UiSoftwareRasterizer {
                         }
                         let u = tri[0].uv[0] * w0 + tri[1].uv[0] * w1 + tri[2].uv[0] * w2;
                         let v = tri[0].uv[1] * w0 + tri[1].uv[1] * w1 + tri[2].uv[1] * w2;
-                        let sample = match tex_ref {
+                        let raw_sample = match tex_ref {
                             None => [1.0, 1.0, 1.0, 1.0],
                             Some((tw, th, bytes)) => sample_nearest(tw, th, bytes, u, v),
+                        };
+                        let sample = if mask_sum > 0.5 {
+                            let cov = raw_sample[0] * chnl_mask[0]
+                                + raw_sample[1] * chnl_mask[1]
+                                + raw_sample[2] * chnl_mask[2]
+                                + raw_sample[3] * chnl_mask[3];
+                            [1.0, 1.0, 1.0, cov]
+                        } else {
+                            raw_sample
                         };
                         let sa = (sample[3] * tint[3]).clamp(0.0, 1.0);
                         if sa <= 0.0 {
@@ -2083,7 +2363,7 @@ impl UiSoftwareRasterizer {
                 }
             }
         }
-        written
+        Ok(written)
     }
 }
 
@@ -2848,5 +3128,121 @@ kerning first=65 second=86 amount=-2
         assert!((left.glyphs[0].rect_px[0] - 0.0).abs() < 1e-4);
         let right = font.layout_text("AV", 16.0, 2, None);
         assert!((right.glyphs[0].rect_px[0] - (-18.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn buffer_limit_split_and_checked_rasterizer_chnl_mask() {
+        let mut cache = UiAtlasCache::with_limits(2, 64, 4);
+        let compiler = UiBatchCompiler::default();
+        let items: Vec<UiBatchItem> = (0..5)
+            .map(|i| UiBatchItem::SolidQuad {
+                rect_px: [i as f32 * 4.0, 0.0, 4.0, 4.0],
+                color: [1.0, 0.5, 0.25, 1.0],
+                scissor: None,
+                z_order: 0,
+            })
+            .collect();
+        let batch = compiler.compile(&items, 32, 8, &mut cache, None);
+        let two_quad_bytes = (12 * std::mem::size_of::<UiBatchVertex>()) as u64;
+        let chunks = batch.split_by_buffer_limit(two_quad_bytes).expect("split");
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|c| c.vertices.len() <= 12));
+
+        let mut font = UiBitmapFont::builtin();
+        font.attach_page_texture(0, 1, 1, vec![0, 128, 0, 0]).expect("attach");
+        let mut chnl_batch = UiCompiledBatch::default();
+        chnl_batch.push_rect_quad_chnl(
+            UiTextureKey::BitmapFont {
+                font_key: font.font_key.clone(),
+                page: 0,
+            },
+            None,
+            [0.0, 0.0, 2.0, 2.0],
+            UiAtlasUv { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 },
+            0.0,
+            [1.0, 1.0, 1.0, 1.0],
+            chnl_mask_for(2),
+            4,
+            4,
+        );
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        let written = UiSoftwareRasterizer::rasterize_into_checked(
+            &chnl_batch,
+            4,
+            4,
+            &mut rgba,
+            &cache,
+            &font,
+            None,
+            None,
+        )
+        .expect("checked chnl raster");
+        assert!(written >= 4, "expected >= 4 pixel writes for 2x2 quad, got {written}");
+        for py in 0..2usize {
+            for px in 0..2usize {
+                let a = rgba[(py * 4 + px) * 4 + 3] as i32;
+                assert!(a > 100 && a < 220, "expected green chnl coverage at ({px},{py}), got alpha={a}");
+            }
+        }
+
+        let mut bad_anim = UiCompiledBatch::default();
+        bad_anim.push_polygon_quad(
+            UiTextureKey::AnimTexture { texture_id: 9999 },
+            UiScissorPx::full_viewport(4, 4),
+            [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            [1.0; 4],
+            4,
+            4,
+        );
+        let err = UiSoftwareRasterizer::rasterize_into_checked(
+            &bad_anim,
+            4,
+            4,
+            &mut rgba,
+            &cache,
+            &font,
+            None,
+            None,
+        );
+        assert!(err.is_err(), "unbound AnimTexture must fail checked rasterizer");
+    }
+
+    #[test]
+    fn repeated_over_budget_atlas_eviction_keeps_residency_bounded() {
+        let mut cache = UiAtlasCache::with_limits(2, 64, 4);
+        for i in 1..=10u32 {
+            let key = format!("images/evict_{i}.xml");
+            cache.insert_entry(
+                key.clone(),
+                Arc::new(UiAtlasTexture {
+                    id: i,
+                    key,
+                    texture_path: format!("evict_{i}.tex"),
+                    width: 2,
+                    height: 2,
+                    rgba: vec![255; 16],
+                    elements: HashMap::new(),
+                }),
+            );
+            assert!(cache.len() <= 2);
+            assert!(cache.byte_size() <= 64);
+        }
+        let evicted = cache.drain_evicted_ids();
+        assert_eq!(evicted.len(), 8);
+    }
+
+    #[test]
+    fn ktex_dimension_limit_rejects_oversized_header() {
+        let mut fake = Vec::new();
+        fake.extend_from_slice(b"KTEX");
+        let packed = (4u32 << 4) | (1u32 << 12);
+        fake.extend_from_slice(&packed.to_le_bytes());
+        fake.extend_from_slice(&4096u16.to_le_bytes());
+        fake.extend_from_slice(&4096u16.to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+        fake.extend_from_slice(&0u32.to_le_bytes());
+        let res = validate_ktex_budget_with_dim(&fake, 1024, 128 * 1024 * 1024, 2048);
+        assert!(res.is_err(), "4096x4096 must be rejected under max_dim=2048");
     }
 }

@@ -268,6 +268,8 @@ enum MixerCmd {
         volume: f32,
         source_xz: (f32, f32),
         named_key: Option<(u32, String)>,
+        is_3d: bool,
+        is_vorbis: bool,
     },
     StopNamedVoice {
         guid: u32,
@@ -460,6 +462,8 @@ impl MixerCore {
         volume: f32,
         source_xz: (f32, f32),
         named_key: Option<(u32, String)>,
+        is_3d: bool,
+        is_vorbis: bool,
     ) -> SpawnOutcome {
         if clip.len() < 2 {
             return SpawnOutcome::Culled;
@@ -472,9 +476,14 @@ impl MixerCore {
         if safe_vol <= 0.0 {
             return SpawnOutcome::Culled;
         }
-        let safe_listener = sanitize_xz(self.listener_xz, (0.0, 0.0));
-        let safe_source = sanitize_xz(source_xz, safe_listener);
-        let (gain_l, gain_r) = compute_pan_gains(safe_source, safe_listener, safe_vol);
+        let (gain_l, gain_r) = if is_3d {
+            let safe_listener = sanitize_xz(self.listener_xz, (0.0, 0.0));
+            let safe_source = sanitize_xz(source_xz, safe_listener);
+            compute_pan_gains(safe_source, safe_listener, safe_vol)
+        } else {
+            // 2D / non-spatial events bypass distance falloff and pan (atten=1.0, center pan=0.0).
+            (FRAC_PI_4.cos() * safe_vol, FRAC_PI_4.sin() * safe_vol)
+        };
         if !gain_l.is_finite() || !gain_r.is_finite() || gain_l + gain_r <= 0.001 {
             return SpawnOutcome::Culled;
         }
@@ -517,7 +526,11 @@ impl MixerCore {
             }
         }
         self.voices.push(voice);
-        SpawnOutcome::Pcm
+        if is_vorbis {
+            SpawnOutcome::Vorbis
+        } else {
+            SpawnOutcome::Pcm
+        }
     }
 
     fn stop_named_voice(&mut self, guid: u32, name: &str) -> bool {
@@ -845,13 +858,31 @@ impl AudioEngine {
     /// Queue a decoded 44.1 kHz interleaved stereo PCM clip with spatial panning and
     /// an optional `(entity_guid, sound_name)` handle for targeted stopping.
     ///
-    /// Works identically in both live threaded (`winmm`) and synchronous `new_headless` modes.
+    /// Delegates to [`Self::play_decoded_pcm_spatial_ex`] with `is_3d = true, is_vorbis = false`.
     pub fn play_decoded_pcm_spatial(
         &mut self,
         clip: Arc<[f32]>,
         volume: f32,
         source_xz: (f32, f32),
         named_key: Option<(u32, String)>,
+    ) -> bool {
+        self.play_decoded_pcm_spatial_ex(clip, volume, source_xz, named_key, true, false)
+    }
+
+    /// Queue a decoded 44.1 kHz interleaved stereo PCM clip with explicit 3D spatialization
+    /// and Vorbis telemetry attribution.
+    ///
+    /// When `is_3d` is `false`, distance attenuation and stereo panning are bypassed
+    /// (unity attenuation, center pan). Works identically in both live threaded (`winmm`)
+    /// and synchronous `new_headless` modes.
+    pub fn play_decoded_pcm_spatial_ex(
+        &mut self,
+        clip: Arc<[f32]>,
+        volume: f32,
+        source_xz: (f32, f32),
+        named_key: Option<(u32, String)>,
+        is_3d: bool,
+        is_vorbis: bool,
     ) -> bool {
         if clip.len() < 2 || !volume.is_finite() {
             return false;
@@ -864,7 +895,8 @@ impl AudioEngine {
         let safe_source = sanitize_xz(source_xz, safe_listener);
 
         if let Some(core) = &mut self.offline_core {
-            let outcome = core.spawn_pcm_clip(clip, safe_vol, safe_source, named_key);
+            let outcome =
+                core.spawn_pcm_clip(clip, safe_vol, safe_source, named_key, is_3d, is_vorbis);
             self.shared.record_spawn(outcome);
             self.shared
                 .active_voices
@@ -872,9 +904,11 @@ impl AudioEngine {
             return outcome != SpawnOutcome::Culled;
         }
         if let Some(tx) = &self.tx {
-            let (gl, gr) = compute_pan_gains(safe_source, safe_listener, safe_vol);
-            if !gl.is_finite() || !gr.is_finite() || gl + gr <= 0.001 {
-                return false;
+            if is_3d {
+                let (gl, gr) = compute_pan_gains(safe_source, safe_listener, safe_vol);
+                if !gl.is_finite() || !gr.is_finite() || gl + gr <= 0.001 {
+                    return false;
+                }
             }
             return tx
                 .send(MixerCmd::PlayPcmClip {
@@ -882,6 +916,8 @@ impl AudioEngine {
                     volume: safe_vol,
                     source_xz: safe_source,
                     named_key,
+                    is_3d,
+                    is_vorbis,
                 })
                 .is_ok();
         }
@@ -1135,9 +1171,11 @@ pub(crate) fn resample_to_44k_stereo(pcm: &[f32], src_channels: u16, src_rate: u
         (l, r)
     };
 
+    let max_frames = (SAMPLE_RATE as usize).saturating_mul(30);
     if src_rate == SAMPLE_RATE {
-        let mut out = Vec::with_capacity(src_frames.saturating_mul(2));
-        for f in 0..src_frames {
+        let dst_frames = src_frames.min(max_frames);
+        let mut out = Vec::with_capacity(dst_frames.saturating_mul(2));
+        for f in 0..dst_frames {
             let (l, r) = frame_lr(f);
             out.push(l);
             out.push(r);
@@ -1146,7 +1184,6 @@ pub(crate) fn resample_to_44k_stereo(pcm: &[f32], src_channels: u16, src_rate: u
     }
 
     let dst_frames_f = (src_frames as f64) * (SAMPLE_RATE as f64) / (src_rate as f64);
-    let max_frames = (SAMPLE_RATE as usize).saturating_mul(30);
     let dst_frames = (dst_frames_f.round() as usize).clamp(1, max_frames);
     let ratio = (src_rate as f64) / (SAMPLE_RATE as f64);
 
@@ -1386,8 +1423,11 @@ fn mixer_thread_main(rx: Receiver<MixerCmd>, shared: Arc<SharedTelemetry>, initi
                     volume,
                     source_xz,
                     named_key,
+                    is_3d,
+                    is_vorbis,
                 }) => {
-                    let outcome = core.spawn_pcm_clip(clip, volume, source_xz, named_key);
+                    let outcome =
+                        core.spawn_pcm_clip(clip, volume, source_xz, named_key, is_3d, is_vorbis);
                     shared.record_spawn(outcome);
                     shared
                         .active_voices
@@ -1923,5 +1963,48 @@ mod tests {
             tel.voices_played
         );
         assert!(rms > 0.01);
+    }
+
+    #[test]
+    fn resampler_caps_44k_fast_path_at_thirty_seconds() {
+        let over_30s = vec![0.25f32; (SAMPLE_RATE as usize) * 32];
+        let out = resample_to_44k_stereo(&over_30s, 1, SAMPLE_RATE);
+        let expected_samples = (SAMPLE_RATE as usize) * 30 * 2;
+        assert_eq!(out.len(), expected_samples);
+    }
+
+    #[test]
+    fn play_decoded_pcm_spatial_ex_tracks_vorbis_and_bypasses_3d_for_2d() {
+        let clip: Arc<[f32]> = Arc::from(vec![0.5f32; 512 * 2]);
+
+        let mut engine_3d = AudioEngine::new_headless(false);
+        engine_3d.set_ambient(AmbientBed::None, 0.0);
+        // Far away 3D voice is culled cleanly.
+        assert!(!engine_3d.play_decoded_pcm_spatial_ex(
+            Arc::clone(&clip),
+            1.0,
+            (500.0, 0.0),
+            None,
+            true,
+            true,
+        ));
+        assert_eq!(engine_3d.telemetry().vorbis_decoded_real_count, 0);
+
+        let mut engine_2d = AudioEngine::new_headless(false);
+        engine_2d.set_ambient(AmbientBed::None, 0.0);
+        // Far away 2D voice ignores distance attenuation and stereo pan.
+        assert!(engine_2d.play_decoded_pcm_spatial_ex(
+            Arc::clone(&clip),
+            1.0,
+            (500.0, 0.0),
+            None,
+            false,
+            true,
+        ));
+        let pcm = engine_2d.mix_block_for_test(64);
+        assert!(pcm.iter().any(|&s| s.abs() > 1000));
+        // Equal L/R verifies center pan (no right-only panning at x = +500).
+        assert_eq!(pcm[0], pcm[1]);
+        assert_eq!(engine_2d.telemetry().vorbis_decoded_real_count, 1);
     }
 }

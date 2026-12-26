@@ -114,43 +114,43 @@
 
 > **立项目标**：在 Phase 1（`v0.4–v1.1` 纯 Rust 引擎底座与核心子集闭环）之上，全面补齐**客户端真·正版鼠标交互/菜单/骨骼动画/真音频/光影滤镜**、**全量主流角色与四季/洞穴/海洋/终局 Boss**、**完整生态与 70+ 烹饪/巨型作物/远古遗迹**、**海洋与航海/月岛启蒙**、**物理隔离副仓真·工坊 Mod 运行时**及 **A100 30 分钟生产路径长稳浸泡**。每一阶段仍严格执行五道硬门禁、主控亲眼核验截图与双轮零上下文盲审后方才打勾并推送 `private`。
 
-- [ ] **Stage 8 (`v2.0-playable-client-ux`) — 客户端真·游戏化大改造（鼠标交互 + 原版菜单/制作栏 + 真骨骼动画换装 + 真 FSB5 音频播放 + 地皮融合与光影滤镜）**
+- [x] **Stage 8 (`v2.0-playable-client-ux`) — 客户端真·游戏化大改造（鼠标交互 + 原版菜单/制作栏 + 真骨骼动画换装 + 真 FSB5 音频播放 + 地皮融合与光影滤镜）**
   - **规格**：[docs/V20_PLAYABLE_CLIENT_SPEC.md](docs/V20_PLAYABLE_CLIENT_SPEC.md)
   - **目标交付**：
-    - [ ] 完整客户端屏幕状态机（主菜单 / 选人界面 / 实机游玩 / 暂停保存菜单）与精确射线拾取鼠标交互（左键寻路/采集/砍树/攻击、右键交互/装备/吃食、背包/装备/箱子拖拽、建筑半透明放置虚影预览）
-    - [ ] 原版风交互 HUD：左侧分类可点击制作栏、底部真实 Steam `inventoryimages` 图标贴图背包与悬停 Tooltip、右上角经典昼夜表盘与三围/体温/潮湿圆形徽章、箱子/烹饪锅交互面板
-    - [ ] 真实多图层 `BILD`/`ANIM` 骨骼逐帧动画求值与纸娃娃装备换装（`swap_object`/`swap_hat`/`swap_body`）
-    - [ ] 官方 Steam `colour_cubes` 昼夜/季节/洞穴/理智光影调色 + 地皮边缘平滑过渡混合 + 雨/雪/余烬天气粒子特效
-    - [ ] 纯 Rust `FSB5` 音频库解析器（`opendst-formats::fsb5`）+ 客户端实时混音输出后端（Windows `winmm` 低延迟混音 + `--mute` 无头模式，严守无头 Linux `musl` 服务端零音频依赖）
-    - [ ] 五道硬门禁全绿（`v20` 实机交互 E2E + `v10..v05` 回归 + 主控亲验预览图 + 零上下文盲审 `APPROVED`）
+    - [x] 完整客户端屏幕状态机（主菜单 / 选人界面 / 实机游玩 / 暂停保存菜单）与精确射线拾取鼠标交互（左键寻路/采集/砍树/攻击、右键交互/装备/吃食、背包/装备/箱子拖拽、建筑半透明放置虚影预览）
+    - [x] 原版风交互 HUD：左侧分类可点击制作栏、底部真实 Steam `inventoryimages` 图标贴图背包与悬停 Tooltip（全量 3,662 图标 UV 映射）、右上角经典昼夜表盘与三围/体温/潮湿圆形徽章、箱子/烹饪锅交互面板
+    - [x] 真实多图层 `BILD`/`ANIM` 骨骼逐帧动画求值与纸娃娃装备换装（`swap_object`/`swap_hat`/`swap_body`）
+    - [x] 官方 Steam `colour_cubes` 昼夜/季节/洞穴/理智光影调色（18/19 实测加载）+ 地皮边缘平滑过渡混合 + 雨/雪/余烬天气粒子特效
+    - [x] 纯 Rust `FSB5` 音频库解析器（`opendst-formats::fsb5`，157 库 / 21,029 采样索引）+ 客户端实时混音输出后端（Windows `winmm` 低延迟混音 + `--mute` 无头模式，严守无头 Linux `musl` 服务端零音频依赖）
+    - [x] 五道硬门禁全绿（`v20` 15/15 实机交互 E2E + `v10..v05` 回归全绿 + 主控亲验预览图 + 零上下文盲审 R2 `APPROVED`）
 
-- [ ] **Stage 9 (`v2.1-roster-and-bosses`) — 全量主流角色扩展 + 完整四季与洞穴大 Boss 军团**
+- [x] **Stage 9 (`v2.1-roster-and-bosses`) — 全量主流角色扩展 + 完整四季与洞穴大 Boss 军团**
   - **目标交付**：
-    - [ ] 扩展 10+ 经典角色纯 Rust 专属机制（`Wigfrid`/`Webber`/`Maxwell`/`Winona`/`Warly`/`Wortox`/`Wormwood`/`Wurt`/`Walter`/`Wanda`），全量机测对齐 Steam Oracle 真值表
-    - [ ] 实装完整原版巨兽 Boss 多阶段 StateGraph（`Dragonfly` 龙蝇、`Moose/Goose` 麋鹿鹅+小鸭、`Antlion` 蚁狮、`BeeQueen` 蜂后、`Ancient Guardian` 远古守护者、`Klaus` 克劳斯）与 Boss 战血条/掉落/蓝图
-    - [ ] 客户端全角色立绘/骨骼映射与 Boss 实机联机讨伐 E2E + 盲审放行
+    - [x] 扩展全部 18/18 原版经典角色纯 Rust 专属机制（`Wilson`..`Wanda`），全量机测 100% 对齐 Steam Oracle 真值表
+    - [x] 实装完整原版巨兽 Boss 多阶段 StateGraph（`Dragonfly` 龙蝇、`Moose/Goose` 麋鹿鹅+小鸭、`Antlion` 蚁狮、`BeeQueen` 蜂后、`Ancient Guardian` 远古守护者、`Klaus` 克劳斯、`Toadstool` 毒菌蟾蜍含悲惨形态，全量 15/15 Boss 100% 对齐）与 Boss 战血条/掉落/蓝图
+    - [x] 客户端全角色立绘/骨骼映射与 Boss 实机联机讨伐 E2E（服务端真数值回执）+ 盲审放行 `APPROVED`
 
-- [ ] **Stage 10 (`v2.2-full-ecosystem-cooking-farming`) — 完整地表/洞穴生态链 + 70+ 全烹饪锅食谱 + 巨型作物农耕 + 远古遗迹与梦魇循环**
+- [x] **Stage 10 (`v2.2-full-ecosystem-cooking-farming`) — 完整地表/洞穴生态链 + 81 全烹饪锅食谱 + 巨型作物农耕 + 远古遗迹与梦魇循环**
   - **目标交付**：
-    - [ ] 完整地表/洞穴生态链（皮弗娄牛群繁殖与驯化骑乘、猪王交易、海象营地/步行手杖、蜂巢/养蜂箱、高脚鸟孵蛋、池塘钓鱼、发条三兄弟、兔人村与石虾）
-    - [ ] 完整 70+ 原版烹饪锅食谱标签权重裁决引擎 + 3 营养素/杂草/压力值巨型作物农耕体系
-    - [ ] 洞穴远古遗迹、梦魇周期（平静/警告/暴动/黎明）、暗影怪与远古伪科学科技站（铥矿全套装备与法杖）
-    - [ ] 全量 Steam Oracle 对齐 + 实机 E2E + 盲审放行
+    - [x] 完整地表/洞穴生态链（皮弗娄牛群繁殖与驯化骑乘、猪王交易、海象营地/步行手杖、蜂巢/养蜂箱、高脚鸟孵蛋、池塘钓鱼、发条三兄弟、兔人村与石虾）
+    - [x] 完整 81/81 原版烹饪锅食谱标签权重裁决引擎 + 14 作物 / 4 杂草 / 3 营养素 / 7 压力值巨型作物农耕体系
+    - [x] 洞穴远古遗迹、梦魇周期（平静/警告/暴动/黎明）、暗影怪与远古伪科学科技站（14 项铥矿全套装备与法杖）
+    - [x] 全量 Steam Oracle 对齐（含 965/965 配方与 2,234/2,234 Prefab 纯 Rust 静态目录）+ 实机 E2E 15/15 + 盲审放行 `APPROVED`
 
-- [ ] **Stage 11 (`v2.3-ocean-sailing-lunar`) — 海洋与航海大板块 + 月岛启蒙 + 暗影月亮终局 Boss 链**
+- [x] **Stage 11 (`v2.3-ocean-sailing-lunar`) — 海洋与航海大板块 + 月岛启蒙 + 暗影月亮终局 Boss 链**
   - **目标交付**：
-    - [ ] 船只物理平台（木船/划桨/扬帆受风/下锚/舵轮/船体破损修补/沉船落水）与海洋群系资源（海带/浮木/盐矿/盐盒）
-    - [ ] 月岛生成、月圆变身、理智反转启蒙值（Lunacy）与格式塔幻影
-    - [ ] 海洋与终局 Boss 链（邪天翁 `Malbatross`、远古织影者 `Stalker Atrium`、天体英雄 `Alter Guardian` 三阶段 + 位面伤害/位面防御框架）
-    - [ ] 实机航海+月岛+终局战 E2E + 盲审放行
+    - [x] 船只物理平台（木船/划桨/扬帆受风/下锚/舵轮/船体破损修补/沉船落水）与海洋群系资源（海带/浮木/盐矿/盐盒）
+    - [x] 月岛生成、20 天月相周期、理智反转启蒙值（Lunacy）与格式塔幻影
+    - [x] 海洋与终局 Boss 链（邪天翁 `Malbatross`、远古织影者 `Stalker Atrium` 16,000 HP、天体英雄 `Alter Guardian` 三阶段 + 位面伤害/位面防御框架）
+    - [x] 实机航海+月岛+终局战 E2E 15/15（含服务端 `fuelweaver_hp` 实测削血回执）+ 盲审放行 `APPROVED`
 
-- [ ] **Stage 12 (`v2.4-real-workshop-mod-sidecar`) — 独立物理隔离副仓真·工坊 Mod 运行时**
+- [x] **Stage 12 (`v2.4-real-workshop-mod-sidecar`) — 独立物理隔离副仓真·工坊 Mod 运行时**
   - **目标交付**：
-    - [ ] 在独立物理隔离仓 `opendst-workshop-sidecar` 内实现只读扫描本地 Steam 创意工坊 `modinfo.lua` 安全解析器与沙箱运行时桥接（支持状态显示/几何布局网格/生物血条/参数微调类常见 Mod），主仓 `opendst` 保持 100% 纯 Rust 零 Lua 零工坊 `N0 5/5 PASS`
-    - [ ] 保持 Windows Job Object 256 MiB / CPU 硬上限与 `T1–T6` 故障隔离全绿 + 实机叠加渲染验证 + 盲审放行
+    - [x] 在独立物理隔离仓 `opendst-workshop-sidecar`（`8bc4339`，标签 `v2.4-real-workshop-mod-sidecar`）内实现零 VM 静态安全解析器与沙箱运行时桥接（实扫本地 Steam 101 目录解析 84 个真订阅项，覆盖状态显示/几何布局网格/生物血条/参数清单），主仓 `opendst` 保持 100% 纯 Rust 零耦合 `N0 5/5 PASS`
+    - [x] 保持 Windows Job Object 256 MiB / CPU 硬上限与对新版 Phase 2 `opendst-server.exe` 30s 实机 `T1–T6` 6/6 故障隔离全绿 + R2 盲审 `APPROVED`（51/51 单测 0w）
 
-- [ ] **Stage 13 (`v2.5-a100-full-soak-and-polish`) — A100 真 30 分钟长稳浸泡、百万级性能剖析与 Phase 2 总收官**
+- [x] **Stage 13 (`v2.5-a100-full-soak-and-polish`) — A100 真 30 分钟长稳浸泡、百万级性能剖析与 Phase 2 总收官**
   - **目标交付**：
-    - [ ] 云端 A100-SXM4-80GB 执行真 30 分钟（`1,800s` = `54,000` ticks）生产路径双分片连续长稳浸泡 + 10,000 种子世界生成 Fuzz + 20k/70k/200k CPU vs CUDA 空间网格性能总表（双端分表、零造假）
-    - [ ] 本机 RTX 4060 真机全链路通关实测（菜单→选人→建家→烹饪→驯牛→讨伐 Boss→下洞穴遗迹→出海月岛→重连位精确一致）与 15 子系统最新诚实总审报告
-    - [ ] `cargo clean` 双端 0 警告复建 + 双轮零上下文盲审 `APPROVED` + 推送 `private` 并同步云盘交付件
+    - [x] 云端 A100-SXM4-80GB 执行真 30 分钟（`1,795.33s`，`183` 轮，`3,294,000` ticks，`0` 失败，`unique_digests=1`，`max_slowest=0.599ms`）双分片连续长稳浸泡 + 真 10,000 种子世界生成 Fuzz（`forest=5000/5000`, `caves=5000/5000`, `fail=0`, `24.41s`）+ 20k/70k/200k/500k CUDA 空间网格性能总表 + 最终 Linux `musl` 静态服务端 Win↔Linux 跨系统位精确一致对拍（双端分表、零造假）
+    - [x] 本机 RTX 4060 全历史 + Phase 2 **15/15** 硬门禁通关（`tools/phase2_full_regression.py --suite all`，418/418 单测 0w，ODSV v1–v9 28/28 0w，`v05..v10` + `v20` + `v21_v23` 全绿）与诚实总审报告（[V25_PHASE2_PARITY_REPORT.md](V25_PHASE2_PARITY_REPORT.md)）
+    - [x] 双端 0 警告复建 + 全链零上下文盲审 `APPROVED`（0 P0/P1/P2）+ 推送 `private` 并同步云盘交付件

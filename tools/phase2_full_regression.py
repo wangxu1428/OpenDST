@@ -656,11 +656,24 @@ def evaluate_e2e_report(report_path: Optional[str], returncode: int) -> Tuple[st
     if isinstance(failed_gates, list):
         details["failed_gates"] = failed_gates
     if isinstance(gates_obj, list):
-        passed_n = sum(1 for g in gates_obj if isinstance(g, dict) and (g.get("ok") is True or str(g.get("status", "")).upper() == "PASS"))
+        passed_n = sum(
+            1
+            for g in gates_obj
+            if isinstance(g, dict)
+            and (g.get("ok") is True or g.get("passed") is True or str(g.get("status", "")).upper() == "PASS")
+        )
         details["gates_passed"] = passed_n
         details["gates_total"] = len(gates_obj)
     elif isinstance(gates_obj, dict):
-        passed_n = sum(1 for g in gates_obj.values() if isinstance(g, dict) and (g.get("ok") is True or str(g.get("status", "")).upper() == "PASS"))
+        passed_n = sum(
+            1
+            for g in gates_obj.values()
+            if (g is True)
+            or (
+                isinstance(g, dict)
+                and (g.get("ok") is True or g.get("passed") is True or str(g.get("status", "")).upper() == "PASS")
+            )
+        )
         details["gates_passed"] = passed_n
         details["gates_total"] = len(gates_obj)
 
@@ -717,11 +730,12 @@ def evaluate_linux_elf_report(report_path: Optional[str], returncode: int) -> Tu
     except Exception as exc:
         return "FAIL", f"Invalid ELF audit JSON: {exc}", details
     if isinstance(data, dict):
-        details.update({k: data[k] for k in ("format", "is_x86_64", "is_static_musl", "pt_interp", "dt_needed", "size_bytes") if k in data})
-        if data.get("is_static_musl") is True and data.get("is_x86_64") is True:
+        elf_obj = data.get("elf") if isinstance(data.get("elf"), dict) else data
+        details.update({k: elf_obj[k] for k in ("format", "elf_class", "is_x86_64", "is_static_musl", "pt_interp", "dt_needed", "size_bytes", "pass") if k in elf_obj})
+        if elf_obj.get("is_static_musl") is True and elf_obj.get("is_x86_64") is True:
             return "PASS", "Static x86_64 ELF64 musl binary verified", details
-        if data.get("is_static_musl") is False or data.get("is_x86_64") is False:
-            return "FAIL", f"ELF is not static x86_64 musl (static={data.get('is_static_musl')}, x86_64={data.get('is_x86_64')})", details
+        if elf_obj.get("is_static_musl") is False or elf_obj.get("is_x86_64") is False:
+            return "FAIL", f"ELF is not static x86_64 musl (static={elf_obj.get('is_static_musl')}, x86_64={elf_obj.get('is_x86_64')})", details
     return "UNKNOWN", "ELF audit JSON missing static/arch fields", details
 
 

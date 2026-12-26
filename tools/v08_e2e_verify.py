@@ -973,6 +973,7 @@ def run_live_e2e(
         [
             "--serve", addr1,
             "--scenario", "v08_raid_coop",
+            "--allow-scenario-commands",
             "--save-dir", str(save_dir),
             "--time-scale", str(time_scale),
             "--seed", str(seed),

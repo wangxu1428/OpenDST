@@ -6457,15 +6457,40 @@ pub fn run_v10_e2e(addr: &str, screenshots_dir: &Path) -> Result<serde_json::Val
 
     // Re-equip NightSword and strike nearby Spider to exercise live server-replicated `attack` clip & AudioEvent::Swing/Hit
     v10_equip_item(&mut client, ItemKind::NightSword as u8, Duration::from_secs(4))?;
-    if let Some((_, sx_mob, sz_mob, _)) = nearest_entity(&client, 45) {
-        walk_to_pos(&mut client, sx_mob - 1.6, sz_mob, 1.2, Duration::from_secs(10))?;
-        client.send_command(NetCommandKind::AttackNearest)?;
-        let (h_atk, v_atk) = v10_wait_until(
-            &mut client,
-            Duration::from_secs(4),
-            "live server-replicated Attack anim state",
-            |_, _, rep| rep.values().any(|e| e.prefab_id == 1 && (e.sg_and_facing >> 2) == 8),
-        )?;
+    if nearest_entity(&client, 45).is_some() {
+        let atk_deadline = Instant::now() + Duration::from_secs(12);
+        let mut last_atk_cmd = Instant::now() - Duration::from_secs(1);
+        let mut captured_atk: Option<(PlayerHudSnapshot, V10ParitySnapshot)> = None;
+        while Instant::now() < atk_deadline {
+            client.pump()?;
+            if let (Some(hud), Some(v10)) = (client.last_hud.as_ref(), client.last_v10.as_ref()) {
+                if client.client_replica.values().any(|e| e.prefab_id == 1 && (e.sg_and_facing >> 2) == 8) {
+                    captured_atk = Some((hud.clone(), v10.clone()));
+                    break;
+                }
+                if let Some((_, mx, mz, dist)) = nearest_entity(&client, 45) {
+                    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+                    if dist > 1.75 {
+                        let len = dist.max(0.001);
+                        client.send_command(NetCommandKind::MoveIntent {
+                            x: (mx - px) / len,
+                            z: (mz - pz) / len,
+                        })?;
+                    } else {
+                        client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                        if last_atk_cmd.elapsed() >= Duration::from_millis(220) {
+                            client.send_command(NetCommandKind::AttackNearest)?;
+                            last_atk_cmd = Instant::now();
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(6));
+        }
+        let _ = client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 });
+        let (h_atk, v_atk) = captured_atk.ok_or_else(|| {
+            "timed out waiting for v1.0 condition: live server-replicated Attack anim state".to_string()
+        })?;
         step_v10_anim_preview(&h_atk, &v_atk, &client.client_replica, &mut scene, &mut camera);
     }
 

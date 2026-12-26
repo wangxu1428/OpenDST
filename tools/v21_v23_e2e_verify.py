@@ -700,7 +700,7 @@ def _boss_engagement_confirmed(play_doc: Dict[str, Any], bosses: Any) -> Tuple[b
         return False, details
     if not (_is_int(active_kind) and _is_finite_number(active_hp) and float(active_hp) >= 0.0 and _is_int(defeated_mask) and int(defeated_mask) >= 0):
         return False, details
-    if _is_int(tick_before) and _is_int(tick_after) and int(tick_after) <= int(tick_before):
+    if not (_is_int(tick_before) and _is_int(tick_after) and int(tick_after) > int(tick_before)):
         return False, details
 
     fw_delta_ok = (

@@ -221,13 +221,25 @@ pub(crate) fn force_retire_entity_and_netvars(lua: &Lua, bridge: &SimWorldBridge
     if let Ok(mut nv) = bridge.netvars.lock() {
         nv.remove_entity(guid);
     }
+    let g_i64 = guid as i64;
+    // P2-02: read `had_lua_entry` BEFORE `OnRemoveEntity(guid)` runs (because `OnRemoveEntity`
+    // deletes `Ents[guid]` and decrements `NumEnts` when `Ents[guid]` was present), avoiding
+    // double-decrement on failed spawns.
+    let had_lua_entry = lua
+        .globals()
+        .raw_get::<Value>("Ents")
+        .ok()
+        .and_then(|v| match v {
+            Value::Table(ents) => ents.raw_get::<Value>(g_i64).ok(),
+            _ => None,
+        })
+        .is_some_and(|v| !matches!(v, Value::Nil));
     if was_live {
         let _ = clear_entity_aux_state(lua, guid);
         if let Ok(Value::Function(on_remove)) = lua.globals().get::<Value>("OnRemoveEntity") {
-            let _ = on_remove.call::<()>(guid as i64);
+            let _ = on_remove.call::<()>(g_i64);
         }
     }
-    let g_i64 = guid as i64;
     for tbl_name in [
         "UpdatingEnts",
         "NewUpdatingEnts",
@@ -241,9 +253,8 @@ pub(crate) fn force_retire_entity_and_netvars(lua: &Lua, bridge: &SimWorldBridge
         }
     }
     if let Ok(Value::Table(ents)) = lua.globals().raw_get::<Value>("Ents") {
-        let had_lua_entry = !matches!(ents.raw_get::<Value>(g_i64).unwrap_or(Value::Nil), Value::Nil);
         let _ = ents.raw_set(g_i64, Value::Nil);
-        // P2-05: reconcile `NumEnts` even when a failing constructor deleted `Ents[guid]`
+        // Reconcile `NumEnts` only when a failing constructor deleted `Ents[guid]`
         // before throwing (skipping `OnRemoveEntity`'s decrement).
         if was_live && !had_lua_entry {
             if let Ok(Value::Integer(n)) = lua.globals().raw_get::<Value>("NumEnts") {

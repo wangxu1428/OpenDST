@@ -911,8 +911,24 @@ pub(crate) fn run_worldgen_main(
     config: &WorldGenConfig,
     exec_script: impl FnOnce(&str) -> Result<Value, LuaError>,
 ) -> Result<WorldGenOutput, LuaError> {
+    run_worldgen_main_with_hook(lua, config, |_| Ok(()), exec_script)
+}
+
+/// Executes official DST `scripts/worldgen_main.lua` after installing worldgen globals
+/// and `WorldSim`, invoking `pre_gen_hook(lua)` inside the prepared worldgen VM before
+/// `scripts/worldgen_main.lua` runs.
+pub(crate) fn run_worldgen_main_with_hook<F>(
+    lua: &Lua,
+    config: &WorldGenConfig,
+    pre_gen_hook: F,
+    exec_script: impl FnOnce(&str) -> Result<Value, LuaError>,
+) -> Result<WorldGenOutput, LuaError>
+where
+    F: FnOnce(&Lua) -> Result<(), LuaError>,
+{
     worldgen_env::install_worldgen_globals(lua, config)?;
     let ws_ref = install_worldsim_with_echo(lua, config.seed as u64, false)?;
+    pre_gen_hook(lua)?;
     let result = exec_script("scripts/worldgen_main.lua")?;
     match worldgen_env::extract_worldgen_output(lua, result, config) {
         Ok(out) => Ok(out),

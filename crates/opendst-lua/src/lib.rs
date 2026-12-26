@@ -199,6 +199,21 @@ impl LuaRuntime {
         worldsim::run_worldgen_main(&self.lua, config, |path| self.exec_script(path))
     }
 
+    /// Runs `scripts/worldgen_main.lua` after installing worldgen globals and `WorldSim`,
+    /// invoking `pre_gen_hook` inside the prepared worldgen VM before generation begins.
+    pub fn generate_world_with_hook<F>(
+        &self,
+        config: &WorldGenConfig,
+        pre_gen_hook: F,
+    ) -> Result<WorldGenOutput, LuaError>
+    where
+        F: FnOnce(&Lua) -> Result<(), LuaError>,
+    {
+        worldsim::run_worldgen_main_with_hook(&self.lua, config, pre_gen_hook, |path| {
+            self.exec_script(path)
+        })
+    }
+
     /// Loads and executes a single script path through this runtime's [`ScriptProvider`].
     pub fn exec_script(&self, path: &str) -> Result<Value, LuaError> {
         let canonical = normalize_script_path(path);

@@ -57,6 +57,10 @@ pub struct ConnectedClient {
     pub colour: [f32; 4],
 }
 
+/// Per-VM handle exposing native [`ServerRuntimeState`] for host-side rollback journals.
+#[derive(Clone)]
+pub(crate) struct NativeSimStateHandle(pub(crate) Arc<Mutex<ServerRuntimeState>>);
+
 /// Mutable per-world runtime state backing `TheSim`, `TheNet`, `TheShard`, and `TheSystemService`.
 #[derive(Debug, Clone)]
 pub struct ServerRuntimeState {
@@ -790,6 +794,7 @@ pub fn install_server_env_with_bridge(
         PathfinderHandle::new(Arc::clone(&bridge.pathfinder), Arc::clone(&bridge.map)),
     )?;
 
+    lua.set_app_data(NativeSimStateHandle(Arc::clone(&bridge.state)));
     install_the_sim(
         lua,
         bridge.persistent_store.clone(),

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use opendst_lua::{
-    DedicatedServerConfig, LuaRuntime, ModConfigOverride, ModdedSimHost, ScriptProvider,
-    WorldGenConfig, WorkshopModRuntime,
+    DedicatedServerConfig, LuaRuntime, ModConfigOverride, ModConfigValue, ModdedSimHost,
+    ScriptProvider, WorldGenConfig, WorkshopModRuntime,
 };
 use opendst_vfs::{discover_workshop_root, DstInstallation, VirtualFs};
 use opendst_world::world::ShardKind;
@@ -29,6 +29,18 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
 fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
     let mut out = Vec::new();
     let mut central = Vec::new();
@@ -36,6 +48,7 @@ fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let name_bytes = name.as_bytes();
         let offset = out.len() as u32;
         let len = data.len() as u32;
+        let crc = crc32_ieee(data);
         // Local file header (method 0 = stored).
         out.extend_from_slice(&0x04034b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
@@ -43,7 +56,7 @@ fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused for empty or minimal check below)
+        out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
@@ -58,7 +71,7 @@ fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
         central.extend_from_slice(&len.to_le_bytes());
         central.extend_from_slice(&len.to_le_bytes());
         central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
@@ -832,8 +845,8 @@ fn real_steam_workshop_five_popular_mods_e2e() {
     assert_eq!(spawn_count, 1, "ms_playerspawn must fire strictly once, got {spawn_count}");
 
     // P1-03 & P1-05: force a mid-constructor failure AFTER creating a native netvar, inserting
-    // into `AllPlayers`, and deleting `Ents[guid]` — verify Lua, native entity, AND netvar rollback!
-    let (pre_all, pre_ents): (i64, i64) = host
+    // into `AllPlayers`, and deleting `Ents[guid]` — verify Lua, native entity, NumEnts, AND netvar rollback!
+    let (pre_all, pre_ents, pre_num_ents): (i64, i64, i64) = host
         .runtime()
         .lua()
         .load(
@@ -849,7 +862,7 @@ fn real_steam_workshop_five_popular_mods_e2e() {
                 error("m44_mid_ctor_boom")
             end))
             local n = 0; for _ in pairs(Ents) do n = n + 1 end
-            return #AllPlayers, n
+            return #AllPlayers, n, rawget(_G, "NumEnts") or 0
             "#,
         )
         .eval()
@@ -860,10 +873,10 @@ fn real_steam_workshop_five_popular_mods_e2e() {
     let fail_res = host.spawn_player("m44_fail_player", "KU_M44_FAIL", "FailPlayer");
     let fail_err = fail_res.expect_err("expected mid-constructor spawn failure").to_string();
     assert!(fail_err.contains("m44_mid_ctor_boom"), "unexpected fail error: {fail_err}");
-    let (post_all, post_ents, fail_guid): (i64, i64, i64) = host
+    let (post_all, post_ents, post_num_ents, fail_guid): (i64, i64, i64, i64) = host
         .runtime()
         .lua()
-        .load("local n = 0; for _ in pairs(Ents) do n = n + 1 end; return #AllPlayers, n, rawget(_G, '_M44_FAIL_GUID') or 0")
+        .load("local n = 0; for _ in pairs(Ents) do n = n + 1 end; return #AllPlayers, n, rawget(_G, 'NumEnts') or 0, rawget(_G, '_M44_FAIL_GUID') or 0")
         .eval()
         .expect("read post-rollback counts");
     let post_clients = host.bridge().state.lock().unwrap().connected_clients.len();
@@ -893,9 +906,9 @@ fn real_steam_workshop_five_popular_mods_e2e() {
         .expect("check update tables after rollback");
     assert!(update_clean, "failed GUID leaked into Ents or update registries");
     assert_eq!(
-        (post_all, post_ents, post_clients, post_native_live, post_netvars),
-        (pre_all, pre_ents, pre_clients, pre_native_live, pre_netvars),
-        "orphaned player/entity/netvar left after mid-constructor failure!"
+        (post_all, post_ents, post_num_ents, post_clients, post_native_live, post_netvars),
+        (pre_all, pre_ents, pre_num_ents, pre_clients, pre_native_live, pre_netvars),
+        "orphaned player/entity/NumEnts/netvar left after mid-constructor failure!"
     );
 
     // P2-09: verify compatible `RunInSandboxSafeCatchInfiniteLoops` stays installed after `util.lua`.
@@ -1504,6 +1517,20 @@ end)
         end })
         local orig_existing = { name = "existing_pf", marker = "keep_me" }
         Prefabs = { existing_pf = orig_existing }
+        package.loaded.modutil = {
+            InsertPostInitFunctions = function(env)
+                env.postinitfns = env.postinitfns or {}
+                env.postinitfns.SimPostInit = {}
+                env.AddSimPostInit = function(fn) table.insert(env.postinitfns.SimPostInit, fn) end
+                env.AddAction = function(id, str, fn)
+                    local act = { id = id, str = str, fn = fn, mod_name = env.modname }
+                    ACTIONS[id] = act
+                    STRINGS.ACTIONS[id] = str
+                    return act
+                end
+                env.AddModRPCHandler = _G.AddModRPCHandler
+            end,
+        }
         function LoadPrefabFile(path)
             local fn, err = loadfile(path)
             assert(fn, err)
@@ -1513,6 +1540,16 @@ end)
         "#,
     ).exec().unwrap();
     p_rt.load_into_lua(p_lua.lua(), p_vfs_arc).unwrap();
+    // P1-01(c): assert RPC was ACTUALLY installed BEFORE prefab failure (not a no-op fallback!).
+    let rpc_installed_before: bool = p_lua
+        .lua()
+        .load("return MOD_RPC.badpfns ~= nil and ACTIONS.BAD_PF_ACT ~= nil")
+        .eval()
+        .unwrap();
+    assert!(
+        rpc_installed_before,
+        "expected MOD_RPC.badpfns and ACTIONS.BAD_PF_ACT installed before RegisterPrefabs"
+    );
     p_lua.lua().load("ModManager.loadedprefabs = {}").exec().unwrap();
     p_lua.lua().load("ModManager:RegisterPrefabs()").exec().unwrap();
     p_rt.fire_post_inits(p_lua.lua(), None).unwrap();
@@ -1542,4 +1579,401 @@ end)
 
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(p_root);
+}
+
+#[test]
+fn r7_regression_delta_rollback_native_journal_callable_rpc_worldgen_and_modinfo_exclusion() {
+    // 1. P1-01(a), P2-03, P2-04, P2-06: Mod A fails in RegisterPrefabs via plain non-callable `{}`
+    //    Prefab.fn AFTER registering action, shared action, package.loaded module, server RPC (+5),
+    //    and a prefab-time TheInput handler; healthy Mod B succeeds -> ALL of Mod B survives!
+    let root = unique_temp_dir("r7_delta_ab");
+    let install = make_minimal_install(&root);
+    let ws = root.join("workshop");
+
+    let mod_a = ws.join("930001");
+    fs::create_dir_all(mod_a.join("scripts/prefabs")).unwrap();
+    fs::write(mod_a.join("modinfo.lua"), "name='ModA'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
+    fs::write(
+        mod_a.join("modmain.lua"),
+        r#"
+AddAction("A_ONLY_ACT", "A Only", function() end)
+AddAction("SHARED_ACT", "Shared A", function() end)
+GLOBAL.package.loaded.mod_a_only = { owner = "A" }
+AddModRPCHandler("NsA", "Op", function() end)
+PrefabFiles = { "noncallable_pf" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_a.join("scripts/prefabs/noncallable_pf.lua"),
+        r#"
+TheInput:AddKeyDownHandler(120, function() end)
+return Prefab("bad_noncallable_pf", {})
+"#,
+    )
+    .unwrap();
+
+    let mod_b = ws.join("930002");
+    fs::create_dir_all(mod_b.join("scripts/prefabs")).unwrap();
+    fs::write(mod_b.join("modinfo.lua"), "name='ModB'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=1\n").unwrap();
+    fs::write(
+        mod_b.join("modmain.lua"),
+        r#"
+AddAction("B_ONLY_ACT", "B Only", function() end)
+AddAction("SHARED_ACT", "Shared B", function() end)
+GLOBAL.package.loaded.mod_b_only = { owner = "B" }
+AddModRPCHandler("NsB", "Op", function() end)
+PrefabFiles = { "good_b_pf" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_b.join("scripts/prefabs/good_b_pf.lua"),
+        "return Prefab('good_b_entity', function() return {} end)\n",
+    )
+    .unwrap();
+
+    let mut vfs = VirtualFs::open(install).unwrap();
+    let mut rt = WorkshopModRuntime::from_workshop_dir(&ws, None).unwrap();
+    rt.mount_into_vfs(&mut vfs).unwrap();
+    let vfs_arc = Arc::new(vfs);
+    let lua_rt = LuaRuntime::new(Arc::clone(&vfs_arc) as Arc<dyn ScriptProvider>).unwrap();
+    lua_rt.lua().load(
+        r#"
+        ACTIONS = {}; STRINGS = { ACTIONS = {} }; ACTION_MOD_IDS = {}; MOD_ACTIONS_BY_ACTION_CODE = {}
+        local function __index_lower(t, k) return rawget(t, string.lower(k)) end
+        local function __newindex_lower(t, k, v) rawset(t, string.lower(k), v) end
+        local function setmetadata(tab) setmetatable(tab, { __index = __index_lower, __newindex = __newindex_lower }) end
+        MOD_RPC = {}; MOD_RPC_HANDLERS = {}; setmetadata(MOD_RPC); setmetadata(MOD_RPC_HANDLERS)
+        local RPC_QUEUE_RATE_LIMIT = 20
+        function AddModRPCHandler(ns, name, fn)
+            if MOD_RPC[ns] == nil then MOD_RPC[ns] = {}; MOD_RPC_HANDLERS[ns] = {}; setmetadata(MOD_RPC[ns]); setmetadata(MOD_RPC_HANDLERS[ns]) end
+            table.insert(MOD_RPC_HANDLERS[ns], fn); MOD_RPC[ns][name] = { namespace = ns, id = #MOD_RPC_HANDLERS[ns] }; setmetadata(MOD_RPC[ns][name])
+            RPC_QUEUE_RATE_LIMIT = RPC_QUEUE_RATE_LIMIT + 5
+        end
+        function _G.__test_get_rate_limit() return RPC_QUEUE_RATE_LIMIT end
+        _G.PREFAB_INPUT_REMOVED = 0
+        TheInput = {
+            AddKeyDownHandler = function(_self, _k, _cb)
+                return { Remove = function() _G.PREFAB_INPUT_REMOVED = _G.PREFAB_INPUT_REMOVED + 1 end }
+            end,
+        }
+        TheNet = { GetServerModNames = function() return {} end }
+        TheSim = { LoadPrefabs = function() end, GetModDirectoryNames = function() return {} end }
+        local mt = {}
+        Prefab = setmetatable({
+            is_instance = function(obj) return type(obj) == "table" and getmetatable(obj) == mt end,
+        }, { __call = function(_cls, name, fn, assets, deps)
+            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {} }, mt)
+        end })
+        Prefabs = {}
+        PREFABDEFINITIONS = {}
+        _G.REG_CALLS = 0
+        function LoadPrefabFile(path)
+            local fn, err = loadfile(path)
+            assert(fn, err)
+            return { fn() }
+        end
+        function RegisterSinglePrefab(p)
+            _G.REG_CALLS = _G.REG_CALLS + 1
+            Prefabs[p.name] = p
+        end
+        package.loaded.modutil = {
+            InsertPostInitFunctions = function(env)
+                env.postinitfns = env.postinitfns or {}
+                env.AddAction = function(id, str, fn)
+                    local act = { id = id, str = str, fn = fn, mod_name = env.modname }
+                    ACTIONS[id] = act
+                    STRINGS.ACTIONS[id] = str
+                    return act
+                end
+                env.AddModRPCHandler = _G.AddModRPCHandler
+            end,
+        }
+        "#,
+    ).exec().unwrap();
+    rt.load_into_lua(lua_rt.lua(), vfs_arc).unwrap();
+    let pre_ok: bool = lua_rt.lua().load(
+        r#"
+        assert(ACTIONS.A_ONLY_ACT ~= nil and ACTIONS.B_ONLY_ACT ~= nil)
+        assert(MOD_RPC.nsa ~= nil and MOD_RPC.nsb ~= nil)
+        assert(__test_get_rate_limit() == 30, "expected 30 before rollback, got " .. tostring(__test_get_rate_limit()))
+        return true
+        "#,
+    ).eval().unwrap();
+    assert!(pre_ok);
+    lua_rt.lua().load("ModManager.loadedprefabs = {}; ModManager:RegisterPrefabs()").exec().unwrap();
+    let reg_calls_once: i64 = lua_rt.lua().load("return _G.REG_CALLS").eval().unwrap();
+    // P2-04: calling RegisterPrefabs() a second time MUST be idempotent for already-published Mod B!
+    lua_rt.lua().load("ModManager:RegisterPrefabs()").exec().unwrap();
+    let post_ok: bool = lua_rt.lua().load(
+        r#"
+        assert(ACTIONS.A_ONLY_ACT == nil, "Mod A action leaked")
+        assert(package.loaded.mod_a_only == nil, "Mod A package.loaded leaked")
+        assert(MOD_RPC.nsa == nil, "Mod A RPC leaked")
+        assert(_G.PREFAB_INPUT_REMOVED == 1, "expected prefab-time input handle removed, got " .. tostring(_G.PREFAB_INPUT_REMOVED))
+        assert(Prefabs.bad_noncallable_pf == nil, "non-callable table Prefab.fn was published!")
+        assert(ACTIONS.B_ONLY_ACT ~= nil, "Mod B action clobbered!")
+        assert(ACTIONS.SHARED_ACT ~= nil and ACTIONS.SHARED_ACT.str == "Shared B", "Mod B shared action clobbered!")
+        assert(package.loaded.mod_b_only ~= nil and package.loaded.mod_b_only.owner == "B", "Mod B package.loaded clobbered!")
+        assert(MOD_RPC.nsb ~= nil, "Mod B RPC clobbered!")
+        assert(__test_get_rate_limit() == 25, "expected RPC rate limit 25 (20 + B's 5), got " .. tostring(__test_get_rate_limit()))
+        assert(Prefabs.good_b_entity ~= nil, "Mod B prefab missing!")
+        for _, n in ipairs(TheNet:GetServerModNames()) do
+            assert(n ~= "workshop-930001", "rolled-back Mod A still in TheNet:GetServerModNames")
+        end
+        return true
+        "#,
+    ).eval().unwrap();
+    assert!(post_ok);
+    let reg_calls_twice: i64 = lua_rt.lua().load("return _G.REG_CALLS").eval().unwrap();
+    assert_eq!(reg_calls_twice, reg_calls_once, "RegisterPrefabs must be idempotent for published mods");
+    let rep = rt.sync_report();
+    assert!(rep.find("930001").unwrap().error.as_deref().unwrap_or("").contains("non-callable fn"));
+    assert_eq!(rep.find("930002").unwrap().prefab_files_registered, 1);
+
+    // 2. P1-01(b) + P1-03: Both A and B fail sequentially (zero resurrection!) + native
+    //    `registered_prefabs` / `loaded_prefabs` and distinct `PREFABDEFINITIONS` rollback!
+    let root2 = unique_temp_dir("r7_seq_fail_and_native");
+    let install2 = make_minimal_install(&root2);
+    let ws2 = root2.join("workshop");
+    let seq_a = ws2.join("930101");
+    fs::create_dir_all(seq_a.join("scripts/prefabs")).unwrap();
+    fs::write(seq_a.join("modinfo.lua"), "name='SeqA'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
+    fs::write(seq_a.join("modmain.lua"), "AddAction('RESURRECT_ACT', 'A', function() end)\nPrefabFiles = { 'a_pf' }\n").unwrap();
+    fs::write(seq_a.join("scripts/prefabs/a_pf.lua"), "return Prefab('a_pf_bad', {})\n").unwrap();
+    let seq_b = ws2.join("930102");
+    fs::create_dir_all(seq_b.join("scripts/prefabs")).unwrap();
+    fs::write(seq_b.join("modinfo.lua"), "name='SeqB'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=1\n").unwrap();
+    fs::write(seq_b.join("modmain.lua"), "AddAction('RESURRECT_ACT', 'B', function() end)\nPrefabFiles = { 'b_pf' }\n").unwrap();
+    fs::write(seq_b.join("scripts/prefabs/b_pf.lua"), "return Prefab('shared_def', function() return {} end)\n").unwrap();
+
+    let mut vfs2 = VirtualFs::open(install2).unwrap();
+    let mut rt2 = WorkshopModRuntime::from_workshop_dir(&ws2, None).unwrap();
+    rt2.mount_into_vfs(&mut vfs2).unwrap();
+    let vfs2_arc = Arc::new(vfs2);
+    let lua2 = LuaRuntime::new(Arc::clone(&vfs2_arc) as Arc<dyn ScriptProvider>).unwrap();
+    let srv_cfg2 = DedicatedServerConfig {
+        shard_kind: ShardKind::Master,
+        shard_id: "1".to_string(),
+        session_id: "R7_NATIVE_JOURNAL".to_string(),
+        world_save_lua: "r7_native.lua".to_string(),
+        world_name: "R7-Native-Journal".to_string(),
+        seed: 7,
+    };
+    let bridge2 = opendst_lua::SimWorldBridge::new(
+        Arc::new(std::sync::Mutex::new(opendst_lua::EntityStore::new())),
+        Arc::new(std::sync::Mutex::new(opendst_world::map_grid::ServerMap::from_raw(0, 0, Vec::new()))),
+        Arc::new(std::sync::Mutex::new(opendst_world::map_grid::Pathfinder::new())),
+        Arc::new(std::sync::Mutex::new(opendst_world::netvars::NetVarStore::new())),
+        Arc::new(std::sync::Mutex::new(opendst_lua::ServerRuntimeState::from_config(&srv_cfg2))),
+        opendst_lua::PersistentStore::new(),
+    );
+    opendst_lua::install_server_env_with_bridge(lua2.lua(), &srv_cfg2, &bridge2).unwrap();
+    lua2.lua().load(
+        r#"
+        ACTIONS = {}; STRINGS = { ACTIONS = {} }; ACTION_MOD_IDS = {}; MOD_ACTIONS_BY_ACTION_CODE = {}
+        local mt = {}
+        Prefab = setmetatable({
+            is_instance = function(obj) return type(obj) == "table" and getmetatable(obj) == mt end,
+        }, { __call = function(_cls, name, fn, assets, deps)
+            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {} }, mt)
+        end })
+        local pf_sentinel = { name = "shared_def", from = "prefabs" }
+        local def_sentinel = { name = "shared_def", from = "prefabdefinitions" }
+        Prefabs = { shared_def = pf_sentinel }
+        PREFABDEFINITIONS = { shared_def = def_sentinel }
+        function LoadPrefabFile(path)
+            local fn, err = loadfile(path)
+            assert(fn, err)
+            return { fn() }
+        end
+        function RegisterSinglePrefab(p)
+            TheSim:RegisterPrefab(p.name, p.assets, p.deps)
+            Prefabs[p.name] = p
+        end
+        local orig_load = TheSim.LoadPrefabs
+        TheSim.LoadPrefabs = function(self, list)
+            orig_load(self, list)
+            error("load_prefabs_partial_boom")
+        end
+        package.loaded.modutil = {
+            InsertPostInitFunctions = function(env)
+                env.postinitfns = env.postinitfns or {}
+                env.AddAction = function(id, str, fn)
+                    local act = { id = id, str = str, fn = fn, mod_name = env.modname }
+                    ACTIONS[id] = act
+                    STRINGS.ACTIONS[id] = str
+                    return act
+                end
+            end,
+        }
+        "#,
+    ).exec().unwrap();
+    let pre_native_reg = bridge2.state.lock().unwrap().registered_prefabs.len();
+    let pre_native_load = bridge2.state.lock().unwrap().loaded_prefabs.len();
+    rt2.load_into_lua(lua2.lua(), vfs2_arc).unwrap();
+    lua2.lua().load("ModManager.loadedprefabs = {}; ModManager:RegisterPrefabs()").exec().unwrap();
+    let post_native_reg = bridge2.state.lock().unwrap().registered_prefabs.len();
+    let post_native_load = bridge2.state.lock().unwrap().loaded_prefabs.len();
+    assert_eq!(post_native_reg, pre_native_reg, "native registered_prefabs leaked on partial publication failure");
+    assert_eq!(post_native_load, pre_native_load, "native loaded_prefabs leaked on partial publication failure");
+    let seq_ok: bool = lua2.lua().load(
+        r#"
+        assert(ACTIONS.RESURRECT_ACT == nil, "dead Mod A action resurrected after Mod B failed!")
+        assert(STRINGS.ACTIONS.RESURRECT_ACT == nil, "dead Mod A STRINGS.ACTIONS resurrected!")
+        assert(Prefabs.shared_def.from == "prefabs", "Prefabs.shared_def not restored!")
+        assert(PREFABDEFINITIONS.shared_def.from == "prefabdefinitions", "PREFABDEFINITIONS.shared_def not restored accurately!")
+        return true
+        "#,
+    ).eval().unwrap();
+    assert!(seq_ok);
+
+    // 3. P2-01 (strict 3-arg RPC reject) + P2-05 (failed modinfo excluded from mount & worldgen).
+    let root3 = unique_temp_dir("r7_rpc_and_badinfo");
+    let install3 = make_minimal_install(&root3);
+    let ws3 = root3.join("workshop");
+    let bad_rpc = ws3.join("930200");
+    fs::create_dir_all(&bad_rpc).unwrap();
+    fs::write(bad_rpc.join("modinfo.lua"), "name='BadRpc'\nversion='1'\napi_version_dst=10\ndst_compatible=true\n").unwrap();
+    fs::write(bad_rpc.join("modmain.lua"), "AddModRPCHandler('Ns', 'MissingHandler')\n").unwrap();
+    let bad_info = ws3.join("930201");
+    fs::create_dir_all(bad_info.join("scripts")).unwrap();
+    fs::write(bad_info.join("modinfo.lua"), "error('bad_modinfo_boom')\n").unwrap();
+    fs::write(bad_info.join("modworldgenmain.lua"), "GLOBAL._BAD_INFO_WG_RAN = true\n").unwrap();
+    fs::write(bad_info.join("scripts/poison.lua"), "return 'poison'\n").unwrap();
+
+    let mut vfs3 = VirtualFs::open(install3).unwrap();
+    let mut rt3 = WorkshopModRuntime::from_workshop_dir(&ws3, None).unwrap();
+    rt3.mount_into_vfs(&mut vfs3).unwrap();
+    assert!(
+        !vfs3.exists_exact("mods/workshop-930201/scripts/poison.lua")
+            && vfs3.read_script_bytes("poison").is_err(),
+        "failed-modinfo mod must not be mounted into VFS"
+    );
+    let vfs3_arc = Arc::new(vfs3);
+    let lua3 = LuaRuntime::new(Arc::clone(&vfs3_arc) as Arc<dyn ScriptProvider>).unwrap();
+    rt3.run_worldgen_mods(lua3.lua(), &vfs3_arc).unwrap();
+    let bad_wg_ran: bool = lua3.lua().load("return rawget(_G, '_BAD_INFO_WG_RAN') == true").eval().unwrap();
+    assert!(!bad_wg_ran, "failed-modinfo mod must not execute modworldgenmain.lua");
+    lua3.lua().load(
+        r#"
+        _G.ORIG_RPC_CALLS = 0
+        package.loaded.modutil = {
+            InsertPostInitFunctions = function(env)
+                env.postinitfns = env.postinitfns or {}
+                env.AddModRPCHandler = function() _G.ORIG_RPC_CALLS = _G.ORIG_RPC_CALLS + 1 end
+                env.AddClientModRPCHandler = function() _G.ORIG_RPC_CALLS = _G.ORIG_RPC_CALLS + 1 end
+                env.AddShardModRPCHandler = function() _G.ORIG_RPC_CALLS = _G.ORIG_RPC_CALLS + 1 end
+            end,
+        }
+        "#,
+    ).exec().unwrap();
+    rt3.load_into_lua(lua3.lua(), vfs3_arc).unwrap();
+    let orig_rpc_calls: i64 = lua3.lua().load("return _G.ORIG_RPC_CALLS").eval().unwrap();
+    assert_eq!(orig_rpc_calls, 0, "malformed 2-arg RPC call must be rejected before calling registrar");
+    let rep3 = rt3.sync_report();
+    assert!(rep3.find("930200").unwrap().error.as_deref().unwrap_or("").contains("expected exactly 3 arguments"));
+    assert!(rep3.find("930201").unwrap().error.as_deref().unwrap_or("").contains("bad_modinfo_boom"));
+
+    // 4. P1-04: Worldgen mod runs inside prepared worldgen VM (WorldSim live), uses modimport +
+    //    GetModConfigData + AddLevelPreInitAny, and produces an observable generated-world change!
+    let root4 = unique_temp_dir("r7_worldgen_hook");
+    let wg_mods_script = br#"
+ModManager = { mods = {}, modnames = {}, enabledmods = {}, LoadMods = function(self) self.wiped = true end }
+return ModManager
+"#;
+    let wg_main_script = br#"
+require("mods")
+ModManager:LoadMods(true)
+local level = { overrides = { world_size = "default" } }
+for _, fn in ipairs(ModManager:GetPostInitFns("LevelPreInitAny")) do
+    fn(level)
+end
+WorldSim:SetWorldSize(16, 16)
+WorldSim:SetTile(0, 0, 6)
+local tiles, tiledata, nav, _adj, nodeid = WorldSim:GetEncodedMap(false)
+return {
+    mods = level.overrides.tag or "unmodified",
+    map = {
+        width = 16,
+        height = 16,
+        tiles = tiles,
+        tiledata = tiledata,
+        nav = nav,
+        nodeidtilemap = nodeid,
+        prefab = "forest",
+    },
+    meta = {
+        seed = SEED,
+        session_identifier = level.overrides.tag or "unmodified",
+    },
+}
+"#;
+    let wg_zip_path = root4.join("data/databundles/scripts.zip");
+    fs::create_dir_all(wg_zip_path.parent().unwrap()).unwrap();
+    write_stored_zip(
+        &wg_zip_path,
+        &[
+            ("scripts/mods.lua", wg_mods_script.as_slice()),
+            ("scripts/worldgen_main.lua", wg_main_script.as_slice()),
+        ],
+    );
+    let wg_install = DstInstallation::from_root(root4.clone()).unwrap();
+    let ws4 = root4.join("workshop");
+    let wg_mod = ws4.join("930301");
+    fs::create_dir_all(wg_mod.join("scripts")).unwrap();
+    fs::write(
+        wg_mod.join("modinfo.lua"),
+        r#"
+name = 'WgBiomeMod'
+version = '1'
+api_version_dst = 10
+dst_compatible = true
+configuration_options = {
+    { name = 'biome_tag', options = { { description = 'default', data = 'mod_default' }, { description = 'custom', data = 'mod_custom' } }, default = 'mod_default' }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(wg_mod.join("scripts/wg_helper.lua"), "return function(tag) return 'wg_' .. tag end\n").unwrap();
+    fs::write(
+        wg_mod.join("modworldgenmain.lua"),
+        r#"
+assert(GLOBAL.WorldSim ~= nil, "WorldSim must be live when modworldgenmain.lua executes!")
+local fmt = modimport("scripts/wg_helper")
+local tag = GetModConfigData("biome_tag")
+GLOBAL.WorldSim:LuaPrint("wg_mod_tag=" .. tostring(tag))
+AddLevelPreInitAny(function(level)
+    level.overrides = level.overrides or {}
+    level.overrides.tag = "wg_" .. tostring(tag)
+end)
+"#,
+    )
+    .unwrap();
+    let mut wg_cfg_ov = ModConfigOverride::default();
+    wg_cfg_ov.set("biome_tag", ModConfigValue::Str("override_ok".into()));
+    let mut wg_vfs = VirtualFs::open(wg_install.clone()).unwrap();
+    let mut wg_rt_mod = WorkshopModRuntime::from_workshop_dir(&ws4, None)
+        .unwrap()
+        .with_config_override("930301", wg_cfg_ov);
+    wg_rt_mod.evaluate_and_sort_modinfos();
+    wg_rt_mod.mount_into_vfs(&mut wg_vfs).unwrap();
+    let wg_vfs_arc = Arc::new(wg_vfs);
+    let base_vfs4 = Arc::new(VirtualFs::open(wg_install).unwrap());
+    let lua4 = LuaRuntime::new(Arc::clone(&base_vfs4) as Arc<dyn ScriptProvider>).unwrap();
+    let wg_cfg = WorldGenConfig::forest(12345);
+    let out4 = lua4
+        .generate_world_with_hook(&wg_cfg, |lua| wg_rt_mod.run_worldgen_mods(lua, &wg_vfs_arc))
+        .unwrap();
+    assert_eq!(out4.session_identifier, "wg_override_ok");
+    assert_eq!(
+        out4.raw_savedata_lua_sections.get("mods").map(String::as_str),
+        Some("wg_override_ok")
+    );
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root2);
+    let _ = fs::remove_dir_all(root3);
+    let _ = fs::remove_dir_all(root4);
 }

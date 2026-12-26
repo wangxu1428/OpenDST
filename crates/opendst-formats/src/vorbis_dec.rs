@@ -38,6 +38,22 @@ impl DecodedPcm {
     }
 }
 
+/// Compute a safe, bounded initial capacity for decoded PCM samples so an
+/// untrusted `expected_frames` header can never trigger an OOM pre-allocation.
+#[cfg(feature = "vorbis")]
+fn compute_initial_pcm_capacity(
+    packet_count: usize,
+    out_channels: usize,
+    expected_values: Option<usize>,
+) -> usize {
+    let target_values = expected_values.unwrap_or(MAX_DECODED_SAMPLES);
+    packet_count
+        .saturating_mul(2048)
+        .saturating_mul(out_channels)
+        .min(64 * 1024)
+        .min(target_values)
+}
+
 /// Reconstruct Vorbis I headers and decode length-prefixed FSB5 Mode-15 packets.
 #[cfg(feature = "vorbis")]
 pub fn decode_vorbis_packets_f32(
@@ -87,7 +103,9 @@ pub fn decode_vorbis_packets_f32(
 
     let out_channels = usize::from(ident.audio_channels.max(1));
     let expected_values = (expected_frames as usize).checked_mul(out_channels);
-    let initial_cap = expected_values.map(|v| v.min(MAX_DECODED_SAMPLES)).unwrap_or(0);
+    // Avoid pre-allocating untrusted `expected_frames` (up to 256 MiB); grow lazily
+    // during packet decoding while enforcing `MAX_DECODED_SAMPLES` as the hard ceiling.
+    let initial_cap = compute_initial_pcm_capacity(packets.len(), out_channels, expected_values);
     let mut out = Vec::with_capacity(initial_cap);
     let mut pwr = PreviousWindowRight::new();
 
@@ -149,4 +167,25 @@ pub fn decode_vorbis_packets_f32(
     Err(FormatError::Unsupported(format!(
         "FSB5 Vorbis decoding (CRC32 0x{crc32:08X}) requires feature 'vorbis'"
     )))
+}
+
+#[cfg(all(test, feature = "vorbis"))]
+mod tests {
+    use super::*;
+    use crate::vorbis_headers::KNOWN_SETUP_CRCS;
+
+    #[test]
+    fn huge_expected_frames_uses_bounded_initial_capacity_without_oom() {
+        let crc = KNOWN_SETUP_CRCS[0];
+        let max_expected = (u32::MAX as usize).checked_mul(2);
+        assert_eq!(compute_initial_pcm_capacity(1, 2, max_expected), 4096);
+        assert_eq!(compute_initial_pcm_capacity(10_000, 2, None), 64 * 1024);
+        assert_eq!(compute_initial_pcm_capacity(100, 1, Some(512)), 512);
+        assert!(compute_initial_pcm_capacity(1, 1, Some(0)) == 0);
+
+        // Single corrupt length-prefixed packet claiming u32::MAX frames must fail cleanly.
+        let single_corrupt_packet = [4u8, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+        let err = decode_vorbis_packets_f32(crc, 1, 44_100, u32::MAX, &single_corrupt_packet);
+        assert!(err.is_err(), "corrupt single packet with u32::MAX frames must fail cleanly");
+    }
 }

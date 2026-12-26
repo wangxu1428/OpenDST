@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zip::ZipArchive;
 
+pub mod workshop;
+
+pub use workshop::{
+    discover_workshop_root, parse_modinfo_metadata, ParsedModInfo, WorkshopModInfo,
+    WorkshopModRegistry, MAX_MODINFO_BYTES,
+};
+
 #[derive(Debug, Error)]
 pub enum VfsError {
     #[error("未找到正版饥荒联机版安装目录")]
@@ -87,16 +94,33 @@ fn steam_libraries() -> Vec<PathBuf> {
     out
 }
 
+/// Maximum bytes read from a single Workshop mod Lua script (16 MiB).
+pub const MAX_MOD_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes read from a single zip archive entry (64 MiB).
+pub const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Clone)]
 struct EntrySource {
     archive: PathBuf,
     name: String,
+    owner_root: Option<PathBuf>,
+    workshop_id: Option<String>,
+    priority: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountedWorkshopMod {
+    pub workshop_id: String,
+    pub mod_dir_name: String,
+    pub priority: f64,
+    pub root_path: PathBuf,
 }
 
 pub struct VirtualFs {
     install: DstInstallation,
     entries: HashMap<String, Vec<EntrySource>>,
     mod_roots: Vec<PathBuf>,
+    workshop_mods: Vec<MountedWorkshopMod>,
 }
 
 impl VirtualFs {
@@ -121,11 +145,17 @@ impl VirtualFs {
             for path in walk_files(&anim_dir)? {
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
                     let rel = path.strip_prefix(&install.data_dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                    entries.entry(rel.to_ascii_lowercase()).or_default().push(EntrySource { archive: path.clone(), name: String::new() });
+                    entries.entry(rel.to_ascii_lowercase()).or_default().push(EntrySource {
+                        archive: path.clone(),
+                        name: String::new(),
+                        owner_root: Some(fs::canonicalize(&install.data_dir).unwrap_or_else(|_| install.data_dir.clone())),
+                        workshop_id: None,
+                        priority: f64::NEG_INFINITY,
+                    });
                 }
             }
         }
-        Ok(Self { install, entries, mod_roots: Vec::new() })
+        Ok(Self { install, entries, mod_roots: Vec::new(), workshop_mods: Vec::new() })
     }
 
     pub fn entry_count(&self) -> usize {
@@ -137,19 +167,26 @@ impl VirtualFs {
         if !mod_path.is_dir() {
             return Err(VfsError::NotFound(mod_path.display().to_string()));
         }
-        let canonical = fs::canonicalize(mod_path).unwrap_or_else(|_| mod_path.to_path_buf());
+        let canonical = fs::canonicalize(mod_path)?;
         if !self.mod_roots.iter().any(|p| p == &canonical) {
             self.mod_roots.push(canonical.clone());
         }
         let anim_dir = canonical.join("anim");
-        if anim_dir.is_dir() {
+        if anim_dir.is_dir() && is_within_root(&canonical, &anim_dir) {
             for path in walk_files(&anim_dir)? {
                 if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
                     && is_within_root(&canonical, &path)
                 {
                     let rel = path.strip_prefix(&canonical).unwrap_or(&path).to_string_lossy().replace('\\', "/");
                     let slot = self.entries.entry(rel.to_ascii_lowercase()).or_default();
-                    slot.insert(0, EntrySource { archive: path, name: String::new() });
+                    slot.retain(|s| s.archive != path);
+                    slot.insert(0, EntrySource {
+                        archive: path,
+                        name: String::new(),
+                        owner_root: Some(canonical.clone()),
+                        workshop_id: None,
+                        priority: f64::INFINITY,
+                    });
                 }
             }
         }
@@ -160,66 +197,241 @@ impl VirtualFs {
         &self.mod_roots
     }
 
+    pub fn mounted_workshop_mods(&self) -> &[MountedWorkshopMod] {
+        &self.workshop_mods
+    }
+
+    /// Mounts a scanned Workshop mod as a read-only overlay ordered by `(priority desc, workshop_id asc)`.
+    /// Builds and validates all archive entries BEFORE mutating VFS state so any error leaves
+    /// existing mounts and entries completely untouched (atomic remount).
+    pub fn mount_workshop_mod(&mut self, mod_info: &WorkshopModInfo) -> Result<(), VfsError> {
+        if !mod_info.root_path.is_dir() {
+            return Err(VfsError::NotFound(mod_info.root_path.display().to_string()));
+        }
+        let canonical = fs::canonicalize(&mod_info.root_path)?;
+        let priority = if mod_info.priority.is_finite() {
+            mod_info.priority
+        } else {
+            0.0
+        };
+
+        // Stage and validate all replacement anim archive entries before mutating `self`.
+        let mut staged_entries: Vec<(String, EntrySource)> = Vec::new();
+        let anim_dir = canonical.join("anim");
+        if anim_dir.is_dir() && is_within_root(&canonical, &anim_dir) {
+            for path in walk_files(&anim_dir)? {
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    && is_within_root(&canonical, &path)
+                {
+                    let canon_zip = fs::canonicalize(&path)?;
+                    if !canon_zip.starts_with(&canonical) {
+                        return Err(VfsError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("workshop archive escapes mod root: {}", path.display()),
+                        )));
+                    }
+                    // Validate archive header before committing mount swap.
+                    let zf = File::open(&canon_zip)?;
+                    let _ = ZipArchive::new(zf).map_err(|e| VfsError::Zip(e.to_string()))?;
+                    let rel = path
+                        .strip_prefix(&canonical)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    staged_entries.push((
+                        rel.to_ascii_lowercase(),
+                        EntrySource {
+                            archive: canon_zip,
+                            name: String::new(),
+                            owner_root: Some(canonical.clone()),
+                            workshop_id: Some(mod_info.workshop_id.clone()),
+                            priority,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Commit atomically (infallible in-memory swap after all I/O validation passed).
+        let removed_roots: Vec<PathBuf> = self
+            .workshop_mods
+            .iter()
+            .filter(|m| m.workshop_id == mod_info.workshop_id || m.root_path == canonical)
+            .map(|m| m.root_path.clone())
+            .collect();
+        self.workshop_mods
+            .retain(|m| m.workshop_id != mod_info.workshop_id && m.root_path != canonical);
+        for list in self.entries.values_mut() {
+            list.retain(|src| {
+                if src.workshop_id.as_deref() == Some(mod_info.workshop_id.as_str()) {
+                    return false;
+                }
+                if let Some(ref owner) = src.owner_root {
+                    if removed_roots.iter().any(|r| r == owner) {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        self.entries.retain(|_, list| !list.is_empty());
+
+        self.workshop_mods.push(MountedWorkshopMod {
+            workshop_id: mod_info.workshop_id.clone(),
+            mod_dir_name: mod_info.mod_dir_name.clone(),
+            priority,
+            root_path: canonical,
+        });
+        self.workshop_mods.sort_by(|a, b| {
+            b.priority
+                .total_cmp(&a.priority)
+                .then_with(|| a.workshop_id.cmp(&b.workshop_id))
+        });
+
+        for (key, entry) in staged_entries {
+            let slot = self.entries.entry(key).or_default();
+            if !slot.iter().any(|s| s.archive == entry.archive) {
+                slot.push(entry);
+                slot.sort_by(|a, b| {
+                    b.priority
+                        .total_cmp(&a.priority)
+                        .then_with(|| a.workshop_id.cmp(&b.workshop_id))
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Mounts multiple scanned Workshop mods in deterministic priority order.
+    pub fn mount_workshop_mods(&mut self, mods: &[WorkshopModInfo]) -> Result<(), VfsError> {
+        for mod_info in mods {
+            self.mount_workshop_mod(mod_info)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves a read-only file inside a specific mounted Workshop mod (`mod_name` accepts
+    /// `mod_dir_name`, numeric `workshop_id`, or `workshop-<id>`).
+    pub fn resolve_mod_file(&self, mod_name: &str, rel_path: &str) -> Result<Vec<u8>, VfsError> {
+        self.resolve_mod_file_bounded(mod_name, rel_path, MAX_ZIP_ENTRY_BYTES)
+    }
+
+    /// Bounded variant of [`Self::resolve_mod_file`] enforcing `max_bytes` via `Read::take(max_bytes + 1)`.
+    pub fn resolve_mod_file_bounded(
+        &self,
+        mod_name: &str,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, VfsError> {
+        let norm = normalize(rel_path);
+        if norm.is_empty() || norm.contains('\0') || !is_safe_relative(&norm) {
+            return Err(VfsError::NotFound(format!("mods/{mod_name}/{rel_path}")));
+        }
+        let Some(mounted) = self.find_mounted_workshop_mod(mod_name) else {
+            return Err(VfsError::NotFound(format!("mods/{mod_name}/{rel_path}")));
+        };
+        match read_within_root_bounded(&mounted.root_path, &norm, max_bytes)? {
+            Some(bytes) => Ok(bytes),
+            None => Err(VfsError::NotFound(format!("mods/{mod_name}/{rel_path}"))),
+        }
+    }
+
+    fn find_mounted_workshop_mod(&self, mod_name: &str) -> Option<&MountedWorkshopMod> {
+        let needle = mod_name.to_ascii_lowercase();
+        self.workshop_mods.iter().find(|m| {
+            m.mod_dir_name.eq_ignore_ascii_case(&needle)
+                || m.workshop_id.eq_ignore_ascii_case(&needle)
+                || format!("workshop-{}", m.workshop_id).eq_ignore_ascii_case(&needle)
+        })
+    }
+
     pub fn install(&self) -> &DstInstallation { &self.install }
 
     pub fn read_file(&self, rel_path: &str) -> Result<Vec<u8>, VfsError> {
-        self.read_file_bounded(rel_path, MAX_ZIP_ENTRY_BYTES as usize)
+        self.read_file_bounded(rel_path, MAX_ZIP_ENTRY_BYTES)
     }
 
     /// Reads a VFS file enforcing `max_bytes` strictly on both loose disk files
     /// and compressed archive entries before unbounded allocation occurs.
     pub fn read_file_bounded(&self, rel_path: &str, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
+        let effective_limit = max_bytes.min(MAX_ZIP_ENTRY_BYTES);
         let norm = normalize(rel_path);
-        if !is_safe_relative(&norm) {
+        if !is_safe_relative(&norm) || norm.contains('\0') {
             return Err(VfsError::NotFound(rel_path.to_owned()));
+        }
+        if let Some(rest) = strip_mods_prefix(&norm) {
+            if let Some((mod_name, inner)) = rest.split_once('/') {
+                return self.resolve_mod_file_bounded(mod_name, inner, effective_limit);
+            }
+            return Err(VfsError::NotFound(rel_path.to_owned()));
+        }
+        // 优先查找高优先级已挂载的创意工坊 Mod 覆盖层（仅在真实 NotFound 时继续回退）
+        for mod_entry in &self.workshop_mods {
+            if let Some(bytes) =
+                read_within_root_bounded(&mod_entry.root_path, &norm, effective_limit)?
+            {
+                return Ok(bytes);
+            }
         }
         // 优先查找最新挂载的 Mod 覆盖层（后挂载优先）
         for mod_root in self.mod_roots.iter().rev() {
-            let candidate = mod_root.join(&norm);
-            if candidate.is_file() && is_within_root(mod_root, &candidate) {
-                return read_disk_bounded(&candidate, max_bytes);
-            }
-            if let Some(found) = find_case_insensitive(mod_root, &norm) {
-                if found.is_file() && is_within_root(mod_root, &found) {
-                    return read_disk_bounded(&found, max_bytes);
-                }
+            if let Some(bytes) = read_within_root_bounded(mod_root, &norm, effective_limit)? {
+                return Ok(bytes);
             }
         }
         let disk = self.install.data_dir.join(&norm);
         if disk.is_file() && is_within_root(&self.install.data_dir, &disk) {
-            return read_disk_bounded(&disk, max_bytes);
+            return read_file_bounded(&disk, effective_limit);
         }
         if let Some(found) = find_case_insensitive(&self.install.data_dir, &norm) {
             if found.is_file() && is_within_root(&self.install.data_dir, &found) {
-                return read_disk_bounded(&found, max_bytes);
+                return read_file_bounded(&found, effective_limit);
             }
         }
         let key = norm.to_ascii_lowercase();
         let source = self.entries.get(&key).and_then(|v| v.first())
             .or_else(|| self.entries.iter().find(|(k, _)| k.ends_with(&format!("/{key}"))).and_then(|(_, v)| v.first()));
         if let Some(source) = source {
-            if source.name.is_empty() {
-                return read_disk_bounded(&source.archive, max_bytes);
+            if let Some(ref owner) = source.owner_root {
+                if !is_within_root(owner, &source.archive) {
+                    return Err(VfsError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("archive escapes mounted root: {rel_path}"),
+                    )));
+                }
             }
-            return read_zip_entry_bounded(&source.archive, &source.name, max_bytes as u64);
+            if source.name.is_empty() {
+                return read_file_bounded(&source.archive, effective_limit);
+            }
+            return read_zip_entry_bounded(&source.archive, &source.name, effective_limit as u64);
         }
         Err(VfsError::NotFound(rel_path.to_owned()))
     }
 
     pub fn exists(&self, rel_path: &str) -> bool {
         let norm = normalize(rel_path);
-        if norm.is_empty() || !is_safe_relative(&norm) {
+        if norm.is_empty() || !is_safe_relative(&norm) || norm.contains('\0') {
             return false;
         }
-        for mod_root in self.mod_roots.iter().rev() {
-            let candidate = mod_root.join(&norm);
-            if candidate.is_file() && is_within_root(mod_root, &candidate) {
+        if let Some(rest) = strip_mods_prefix(&norm) {
+            let Some((mod_name, inner)) = rest.split_once('/') else {
+                return false;
+            };
+            if inner.is_empty() || !is_safe_relative(inner) {
+                return false;
+            }
+            return self
+                .find_mounted_workshop_mod(mod_name)
+                .is_some_and(|m| exists_within_root(&m.root_path, inner));
+        }
+        for mod_entry in &self.workshop_mods {
+            if exists_within_root(&mod_entry.root_path, &norm) {
                 return true;
             }
-            if let Some(found) = find_case_insensitive(mod_root, &norm) {
-                if found.is_file() && is_within_root(mod_root, &found) {
-                    return true;
-                }
+        }
+        for mod_root in self.mod_roots.iter().rev() {
+            if exists_within_root(mod_root, &norm) {
+                return true;
             }
         }
         let key = norm.to_ascii_lowercase();
@@ -240,6 +452,37 @@ impl VirtualFs {
         false
     }
 
+    /// Exact normalized path existence check with NO suffix fallback (used by asset
+    /// resolvers so `"main.lua"` / `"empty"` do not alias `"scripts/main.lua"`).
+    pub fn exists_exact(&self, rel: &str) -> bool {
+        let norm = normalize(rel);
+        if norm.is_empty() || norm.contains('\0') {
+            return false;
+        }
+        for mod_entry in &self.workshop_mods {
+            if exists_within_root(&mod_entry.root_path, &norm) {
+                return true;
+            }
+        }
+        for mod_root in self.mod_roots.iter().rev() {
+            if exists_within_root(mod_root, &norm) {
+                return true;
+            }
+        }
+        let key = norm.to_ascii_lowercase();
+        if self.entries.contains_key(&key) {
+            return true;
+        }
+        let disk = self.install.data_dir.join(&norm);
+        if disk.is_file() && is_within_root(&self.install.data_dir, &disk) {
+            return true;
+        }
+        if let Some(found) = find_case_insensitive(&self.install.data_dir, &norm) {
+            return found.is_file() && is_within_root(&self.install.data_dir, &found);
+        }
+        false
+    }
+
     /// Reads raw script bytes without inflating Latin-1 bytes (`0x80..=0xFF`) into
     /// multi-byte UTF-8. Strips a leading UTF-8 BOM if present and explicitly rejects
     /// compiled Lua bytecode (`\x1b`).
@@ -252,6 +495,12 @@ impl VirtualFs {
             path.push_str(".lua");
         }
         let mut bytes = self.read_file(&path)?;
+        if bytes.len() > MAX_MOD_SCRIPT_BYTES {
+            return Err(VfsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("script exceeds {MAX_MOD_SCRIPT_BYTES} byte limit: {path}"),
+            )));
+        }
         if bytes.starts_with(b"\xef\xbb\xbf") {
             bytes.drain(..3);
         }
@@ -376,7 +625,6 @@ fn is_safe_relative(path: &str) -> bool {
 }
 
 pub const MAX_ZIP_ENTRIES: usize = 65_536;
-pub const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 fn index_archive(path: &Path, entries: &mut HashMap<String, Vec<EntrySource>>) -> Result<(), VfsError> {
     let file = File::open(path)?;
@@ -392,13 +640,19 @@ fn index_archive(path: &Path, entries: &mut HashMap<String, Vec<EntrySource>>) -
         let entry = archive.by_index(i).map_err(|e| VfsError::Zip(e.to_string()))?;
         let name = entry.name().replace('\\', "/");
         if !entry.is_dir() {
-            entries.entry(name.to_ascii_lowercase()).or_default().push(EntrySource { archive: path.to_path_buf(), name });
+            entries.entry(name.to_ascii_lowercase()).or_default().push(EntrySource {
+                archive: path.to_path_buf(),
+                name,
+                owner_root: None,
+                workshop_id: None,
+                priority: f64::NEG_INFINITY,
+            });
         }
     }
     Ok(())
 }
 
-fn read_disk_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VfsError> {
     let limit = max_bytes as u64;
     let file = File::open(path)?;
     if let Ok(meta) = file.metadata() {
@@ -415,10 +669,10 @@ fn read_disk_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VfsError>
     }
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
+    if bytes.len() > max_bytes {
         return Err(VfsError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("file '{}' size exceeds limit {limit}", path.display()),
+            format!("file exceeds {max_bytes} byte limit: {}", path.display()),
         )));
     }
     Ok(bytes)
@@ -426,11 +680,11 @@ fn read_disk_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, VfsError>
 
 #[cfg(test)]
 fn read_zip_entry(path: &Path, name: &str) -> Result<Vec<u8>, VfsError> {
-    read_zip_entry_bounded(path, name, MAX_ZIP_ENTRY_BYTES)
+    read_zip_entry_bounded(path, name, MAX_ZIP_ENTRY_BYTES as u64)
 }
 
 fn read_zip_entry_bounded(path: &Path, name: &str, max_bytes: u64) -> Result<Vec<u8>, VfsError> {
-    let limit = max_bytes.min(MAX_ZIP_ENTRY_BYTES);
+    let limit = max_bytes.min(MAX_ZIP_ENTRY_BYTES as u64);
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file).map_err(|e| VfsError::Zip(e.to_string()))?;
     let entry = archive.by_name(name).map_err(|e| VfsError::Zip(e.to_string()))?;
@@ -466,6 +720,58 @@ fn walk_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+fn strip_mods_prefix(norm: &str) -> Option<&str> {
+    let prefix = b"mods/";
+    let bytes = norm.as_bytes();
+    if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&norm[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn read_within_root_bounded(
+    root: &Path,
+    norm: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, VfsError> {
+    let candidate = root.join(norm);
+    if fs::symlink_metadata(&candidate).is_ok() {
+        if !is_within_root(root, &candidate) {
+            return Err(VfsError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path escapes mounted mod root: {norm}"),
+            )));
+        }
+        if candidate.is_file() {
+            return read_file_bounded(&candidate, max_bytes).map(Some);
+        }
+    }
+    let Some(found) = find_case_insensitive_checked(root, norm)? else {
+        return Ok(None);
+    };
+    if !is_within_root(root, &found) {
+        return Err(VfsError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("path escapes mounted mod root: {norm}"),
+        )));
+    }
+    if found.is_file() {
+        read_file_bounded(&found, max_bytes).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn exists_within_root(root: &Path, norm: &str) -> bool {
+    let candidate = root.join(norm);
+    if candidate.is_file() && is_within_root(root, &candidate) {
+        return true;
+    }
+    find_case_insensitive(root, norm)
+        .is_some_and(|found| found.is_file() && is_within_root(root, &found))
+}
+
 fn is_within_root(root: &Path, candidate: &Path) -> bool {
     let Ok(canon_root) = fs::canonicalize(root) else {
         return false;
@@ -476,20 +782,40 @@ fn is_within_root(root: &Path, candidate: &Path) -> bool {
     canon_candidate.starts_with(&canon_root)
 }
 
-fn find_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
-    let canon_root = fs::canonicalize(root).ok()?;
+fn find_case_insensitive_checked(root: &Path, rel: &str) -> Result<Option<PathBuf>, VfsError> {
+    let canon_root = fs::canonicalize(root)?;
     let mut current = canon_root.clone();
     for part in Path::new(rel).components() {
         let wanted = part.as_os_str().to_string_lossy();
-        let found = fs::read_dir(&current).ok()?.filter_map(Result::ok).find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&wanted))?;
-        current = found.path();
-        let canon_cur = fs::canonicalize(&current).ok()?;
+        let found = fs::read_dir(&current)?
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&wanted));
+        let Some(entry) = found else {
+            return Ok(None);
+        };
+        current = entry.path();
+        let canon_cur = match fs::canonicalize(&current) {
+            Ok(p) => p,
+            Err(_) => {
+                return Err(VfsError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("unresolvable or escaping path inside mod root: {rel}"),
+                )));
+            }
+        };
         if !canon_cur.starts_with(&canon_root) {
-            return None;
+            return Err(VfsError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path escapes mounted mod root: {rel}"),
+            )));
         }
         current = canon_cur;
     }
-    Some(current)
+    Ok(Some(current))
+}
+
+fn find_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
+    find_case_insensitive_checked(root, rel).ok().flatten()
 }
 
 fn sorted_entries(entries: &HashMap<String, Vec<EntrySource>>, pred: impl Fn(&EntrySource) -> bool) -> Vec<String> {
@@ -714,7 +1040,10 @@ mod tests {
         let mut vfs = VirtualFs::open(DstInstallation::from_root(&root).unwrap()).unwrap();
         vfs.mount_mod_root(&mod_dir).unwrap();
         if linked {
-            assert!(matches!(vfs.read_file("escape.txt"), Err(VfsError::NotFound(_))));
+            assert!(matches!(
+                vfs.read_file("escape.txt"),
+                Err(VfsError::NotFound(_) | VfsError::Io(_))
+            ));
         } else {
             // Unprivileged Windows without symlink privilege: still verify helper rejects outside canonical path.
             assert!(!is_within_root(&mod_dir, &secret_file));
@@ -851,7 +1180,7 @@ mod tests {
                 .compression_method(zip::CompressionMethod::Deflated);
             zw.start_file("huge.bin", opts).expect("start_file");
             let chunk = vec![0u8; 64 * 1024];
-            let target = (MAX_ZIP_ENTRY_BYTES as usize) + 1;
+            let target = MAX_ZIP_ENTRY_BYTES + 1;
             let mut written = 0usize;
             while written < target {
                 let n = (target - written).min(chunk.len());
@@ -863,5 +1192,63 @@ mod tests {
         let err = read_zip_entry(&zip_path, "huge.bin").expect_err("oversized entry must fail");
         assert!(matches!(err, VfsError::Zip(_)), "unexpected error: {err:?}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn utf8_multibyte_paths_bounded_reads_and_stale_workshop_remount_cleanup() {
+        let tmp = temp_root("m44_vfs_audit");
+        let mod_a = tmp.join("ws/100");
+        let mod_b = tmp.join("ws/200");
+        fs::create_dir_all(mod_a.join("anim")).unwrap();
+        fs::create_dir_all(&mod_b).unwrap();
+        let mut empty_zip = Vec::from(b"PK\x05\x06".as_slice());
+        empty_zip.extend_from_slice(&[0u8; 18]);
+        fs::write(mod_a.join("anim/stale.zip"), &empty_zip).unwrap();
+        fs::write(mod_a.join("big.lua"), vec![b'a'; 128]).unwrap();
+        fs::write(mod_b.join("中文.tex"), b"KTEXutf8").unwrap();
+        make_mock_install(&tmp, &[], &[]);
+
+        let mut vfs = VirtualFs::open(DstInstallation::from_root(&tmp).unwrap()).unwrap();
+        // Must never panic on multibyte UTF-8 paths in `strip_mods_prefix`.
+        assert!(matches!(vfs.read_file("中文/a.tex"), Err(VfsError::NotFound(_))));
+        assert!(!vfs.exists("中文/a.tex"));
+
+        let info_a = WorkshopModInfo {
+            workshop_id: "100".to_string(),
+            mod_dir_name: "100".to_string(),
+            root_path: mod_a.clone(),
+            name: "A".to_string(),
+            author: String::new(),
+            version: "1".to_string(),
+            api_version: Some(10),
+            dst_compatible: true,
+            client_only_mod: false,
+            all_clients_require_mod: true,
+            priority: 1.0,
+            has_modmain: false,
+            has_modworldgenmain: false,
+            has_scripts_dir: false,
+            asset_files_count: 0,
+        };
+        let info_b = WorkshopModInfo {
+            workshop_id: "200".to_string(),
+            mod_dir_name: "200".to_string(),
+            root_path: mod_b.clone(),
+            priority: 5.0,
+            ..info_a.clone()
+        };
+        vfs.mount_workshop_mods(&[info_a.clone(), info_b]).unwrap();
+        assert!(vfs.exists("anim/stale.zip"));
+        assert_eq!(vfs.resolve_mod_file("200", "中文.tex").unwrap(), b"KTEXutf8");
+
+        // Bounded read rejects file exceeding limit.
+        assert!(vfs.resolve_mod_file_bounded("100", "big.lua", 64).is_err());
+
+        // Delete `anim/stale.zip` and remount mod 100 -> stale archive entry must be purged.
+        fs::remove_file(mod_a.join("anim/stale.zip")).unwrap();
+        vfs.mount_workshop_mod(&info_a).unwrap();
+        assert!(!vfs.exists("anim/stale.zip"));
+
+        let _ = fs::remove_dir_all(tmp);
     }
 }

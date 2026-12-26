@@ -7,6 +7,7 @@
 pub mod anim_sound_net;
 pub mod entity_bridge;
 pub mod entity_store;
+pub mod mod_runtime;
 pub mod netvar_bindings;
 pub mod save_loader;
 pub mod server_env;
@@ -18,6 +19,10 @@ pub mod worldsim;
 
 pub use anim_sound_net::{install_anim_sound_net, tick_animations_and_dispatch};
 pub use entity_bridge::install_entity_bridge;
+pub use mod_runtime::{
+    ModConfigOverride, ModConfigValue, ModLoadReport, ModRuntimeReport, ModdedSimHost,
+    WorkshopModMetadata, WorkshopModRuntime,
+};
 pub use entity_store::{
     attach_to_lua_inst, extract_guid, install_class_table, lock_entities, make_component_instance,
     AnimStateData, DynamicShadowData, EntityRecord, EntityStore, FollowerData, GroundCreepData,
@@ -229,6 +234,21 @@ impl LuaRuntime {
         worldsim::run_worldgen_main(&self.lua, config, |path| self.exec_script(path))
     }
 
+    /// Runs `scripts/worldgen_main.lua` after installing worldgen globals and `WorldSim`,
+    /// invoking `pre_gen_hook` inside the prepared worldgen VM before generation begins.
+    pub fn generate_world_with_hook<F>(
+        &self,
+        config: &WorldGenConfig,
+        pre_gen_hook: F,
+    ) -> Result<WorldGenOutput, LuaError>
+    where
+        F: FnOnce(&Lua) -> Result<(), LuaError>,
+    {
+        worldsim::run_worldgen_main_with_hook(&self.lua, config, pre_gen_hook, |path| {
+            self.exec_script(path)
+        })
+    }
+
     /// Loads and executes a single script path through this runtime's [`ScriptProvider`].
     pub fn exec_script(&self, path: &str) -> Result<Value, LuaError> {
         let canonical = normalize_script_path(path);
@@ -314,8 +334,24 @@ impl LuaRuntime {
     }
 }
 
+/// Trusted host-only access to raw Lua `debug.getupvalue` / `debug.setupvalue`, captured
+/// before [`restrict_debug_sandbox`] locks down `_G.debug` for Lua scripts.
+#[derive(Clone)]
+pub(crate) struct RawDebugUpvalues {
+    pub getup: Function,
+    pub setup: Function,
+}
+
 fn restrict_debug_sandbox(lua: &Lua) -> Result<(), LuaError> {
     let globals = lua.globals();
+    if let Value::Table(raw_debug) = globals.get::<Value>("debug")? {
+        if let (Ok(Value::Function(getup)), Ok(Value::Function(setup))) = (
+            raw_debug.get::<Value>("getupvalue"),
+            raw_debug.get::<Value>("setupvalue"),
+        ) {
+            lua.set_app_data(RawDebugUpvalues { getup, setup });
+        }
+    }
     let allowed = lua.create_table()?;
     if let Value::Table(raw_debug) = globals.get::<Value>("debug")? {
         for name in ["getinfo", "getlocal", "getupvalue", "traceback"] {

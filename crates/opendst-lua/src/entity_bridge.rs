@@ -192,11 +192,12 @@ fn clear_entity_aux_state(lua: &Lua, guid: u32) -> mlua::Result<()> {
 }
 
 /// Retires `guid` inside `EntityStore` and removes its UI subtree from
-/// `UiWidgetGraph` (releasing all locks before calling Lua), then invokes
-/// global `OnRemoveEntity(guid)` once if the entity was live.
+/// `UiWidgetGraph` (releasing all locks before touching netvars or Lua),
+/// removes all netvars owned by `guid`, and invokes global `OnRemoveEntity(guid)` once if live.
 fn retire_entity_and_notify(
     lua: &Lua,
     entities: &Arc<Mutex<EntityStore>>,
+    netvars: &Arc<Mutex<opendst_world::netvars::NetVarStore>>,
     guid: u32,
 ) -> mlua::Result<()> {
     let was_live = {
@@ -212,6 +213,9 @@ fn retire_entity_and_notify(
     }
     if !was_live {
         return Ok(());
+    }
+    if let Ok(mut nv) = netvars.lock() {
+        nv.remove_entity(guid);
     }
     clear_entity_aux_state(lua, guid)?;
     if let Value::Function(on_remove) = lua.globals().get::<Value>("OnRemoveEntity")? {
@@ -262,6 +266,75 @@ fn with_live_ui_graph_mut<R>(
         return Ok(None);
     }
     with_ui_graph_mut(lua, f)
+}
+
+/// Unconditionally retires a native entity and purges its UI subtree, netvars, and aux state
+/// (used during failure rollback even when Lua `ent:Remove()` threw). Keeps `Ents[guid]` intact
+/// while `OnRemoveEntity(guid)` runs so official `NumEnts` and update registries clean up properly.
+/// When `already_decremented_in_lua` is true (e.g. `ent:Remove()` ran `OnRemoveEntity` and
+/// cleared `Ents[guid]` before throwing), skips `OnRemoveEntity` and fallback `NumEnts` decrement.
+pub(crate) fn force_retire_entity_and_netvars_with_flag(
+    lua: &Lua,
+    bridge: &SimWorldBridge,
+    guid: u32,
+    already_decremented_in_lua: bool,
+) {
+    let was_live = lock_entities(&bridge.entities)
+        .map(|mut store| store.retire(guid))
+        .unwrap_or(false);
+    if let Some(handles) = get_ui_bridge_handles(lua) {
+        if let Ok(mut g) = handles.graph.lock() {
+            g.remove_subtree(guid);
+        }
+    }
+    if let Ok(mut nv) = bridge.netvars.lock() {
+        nv.remove_entity(guid);
+    }
+    let g_i64 = guid as i64;
+    // P2-02 / P2-04: read `had_lua_entry` BEFORE `OnRemoveEntity(guid)` runs, and skip
+    // calling `OnRemoveEntity` or fallback decrement if Lua already ran `OnRemoveEntity`
+    // for this GUID before throwing.
+    let had_lua_entry = lua
+        .globals()
+        .raw_get::<Value>("Ents")
+        .ok()
+        .and_then(|v| match v {
+            Value::Table(ents) => ents.raw_get::<Value>(g_i64).ok(),
+            _ => None,
+        })
+        .is_some_and(|v| !matches!(v, Value::Nil));
+    if was_live {
+        let _ = clear_entity_aux_state(lua, guid);
+        if !already_decremented_in_lua {
+            if let Ok(Value::Function(on_remove)) = lua.globals().get::<Value>("OnRemoveEntity") {
+                let _ = on_remove.call::<()>(g_i64);
+            }
+        }
+    }
+    for tbl_name in [
+        "UpdatingEnts",
+        "NewUpdatingEnts",
+        "WallUpdatingEnts",
+        "NewWallUpdatingEnts",
+        "StaticUpdatingEnts",
+        "NewStaticUpdatingEnts",
+    ] {
+        if let Ok(Value::Table(tbl)) = lua.globals().raw_get::<Value>(tbl_name) {
+            let _ = tbl.raw_set(g_i64, Value::Nil);
+        }
+    }
+    if let Ok(Value::Table(ents)) = lua.globals().raw_get::<Value>("Ents") {
+        let _ = ents.raw_set(g_i64, Value::Nil);
+        // Reconcile `NumEnts` only when a failing constructor deleted `Ents[guid]`
+        // before throwing without ever invoking `OnRemoveEntity`.
+        if was_live && !had_lua_entry && !already_decremented_in_lua {
+            if let Ok(Value::Integer(n)) = lua.globals().raw_get::<Value>("NumEnts") {
+                let _ = lua.globals().raw_set("NumEnts", (n - 1).max(0));
+            } else if let Ok(Value::Number(n)) = lua.globals().raw_get::<Value>("NumEnts") {
+                let _ = lua.globals().raw_set("NumEnts", (n - 1.0).max(0.0));
+            }
+        }
+    }
 }
 
 /// Resolves summed ancestor yaw rotation (degrees) up to depth 16.
@@ -1017,21 +1090,23 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     }
     {
         let e = Arc::clone(&bridge.entities);
+        let nv = Arc::clone(&bridge.netvars);
         proto.set(
             "Retire",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                retire_entity_and_notify(lua, &e, guid)
+                retire_entity_and_notify(lua, &e, &nv, guid)
             })?,
         )?;
     }
     {
         let e = Arc::clone(&bridge.entities);
+        let nv = Arc::clone(&bridge.netvars);
         proto.set(
             "Remove",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                retire_entity_and_notify(lua, &e, guid)
+                retire_entity_and_notify(lua, &e, &nv, guid)
             })?,
         )?;
     }

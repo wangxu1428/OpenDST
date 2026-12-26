@@ -1,6 +1,6 @@
 //! Multi-layer Klei `BILD`/`ANIM` skeletal evaluator and equipment paperdoll override engine.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use glam::Vec3;
@@ -8,6 +8,7 @@ use opendst_formats::anim::{
     klei_hash, load_anim_zip, AnimClip, AnimElement, AnimFrame, BuildSymbol, BuildSymbolFrame,
     KleiAnimBank, KleiBuild,
 };
+use opendst_formats::dyn_anim::DynAnimPackage;
 use opendst_vfs::VirtualFs;
 
 use crate::types::{SpriteBatch, SpriteVertex, TextureUpload};
@@ -83,12 +84,18 @@ impl SymbolOverride {
     }
 }
 
+/// Bounded dynamic asset cache limits preventing unbounded growth over long sessions.
+const MAX_CACHED_BUILDS: usize = 256;
+const MAX_CACHED_BANKS: usize = 128;
+const MAX_NEGATIVE_LOOKUPS: usize = 2048;
+
 /// Maps Klei slot symbol hashes (`swap_object`, `swap_hat`, `swap_body`, `beard`, ...) to
 /// override `(BuildAssetId, symbol_hash, frame_offset)` entries and optional hidden slot masks.
 #[derive(Debug, Clone, Default)]
 pub struct SymbolOverrideMap {
     overrides: HashMap<u32, SymbolOverride>,
     hidden: HashSet<u32>,
+    hidden_layers: HashSet<u32>,
     hat_hides_hair: bool,
 }
 
@@ -171,6 +178,14 @@ impl SymbolOverrideMap {
 
     pub fn is_hidden(&self, symbol_hash: u32) -> bool {
         self.hidden.contains(&symbol_hash)
+    }
+
+    pub fn hide_layer_name(&mut self, layer_name: &str) {
+        self.hidden_layers.insert(klei_hash(layer_name));
+    }
+
+    pub fn is_layer_hidden(&self, hash: u32) -> bool {
+        self.hidden_layers.contains(&hash)
     }
 }
 
@@ -1055,11 +1070,17 @@ impl AnimPackage {
 /// Asset cache for parsed `BILD` builds, multi-bank `ANIM` packages, and pending atlas uploads.
 pub struct SkeletonCache {
     vfs: Option<Arc<VirtualFs>>,
-    builds: Vec<CachedBuild>,
+    builds: Vec<Option<CachedBuild>>,
+    live_build_count: usize,
+    free_build_slots: Vec<u32>,
+    pinned_build_ids: HashSet<BuildAssetId>,
+    dynamic_build_lru: VecDeque<(String, BuildAssetId)>,
     build_ids_by_zip: HashMap<String, BuildAssetId>,
     packages: HashMap<String, AnimPackage>,
     bank_cache: HashMap<String, Arc<KleiAnimBank>>,
+    bank_lru: VecDeque<String>,
     missing_zips: HashSet<String>,
+    missing_order: VecDeque<String>,
     failed_packages: HashSet<String>,
     pending_textures: Vec<TextureUpload>,
     next_tex_id: u32,
@@ -1070,10 +1091,16 @@ impl SkeletonCache {
         Self {
             vfs: Some(vfs),
             builds: Vec::new(),
+            live_build_count: 0,
+            free_build_slots: Vec::new(),
+            pinned_build_ids: HashSet::new(),
+            dynamic_build_lru: VecDeque::new(),
             build_ids_by_zip: HashMap::new(),
             packages: HashMap::new(),
             bank_cache: HashMap::new(),
+            bank_lru: VecDeque::new(),
             missing_zips: HashSet::new(),
+            missing_order: VecDeque::new(),
             failed_packages: HashSet::new(),
             pending_textures: Vec::new(),
             next_tex_id: 10_000,
@@ -1085,10 +1112,16 @@ impl SkeletonCache {
         Self {
             vfs: None,
             builds: Vec::new(),
+            live_build_count: 0,
+            free_build_slots: Vec::new(),
+            pinned_build_ids: HashSet::new(),
+            dynamic_build_lru: VecDeque::new(),
             build_ids_by_zip: HashMap::new(),
             packages: HashMap::new(),
             bank_cache: HashMap::new(),
+            bank_lru: VecDeque::new(),
             missing_zips: HashSet::new(),
+            missing_order: VecDeque::new(),
             failed_packages: HashSet::new(),
             pending_textures: Vec::new(),
             next_tex_id: 10_000,
@@ -1105,7 +1138,11 @@ impl SkeletonCache {
     }
 
     pub fn build_count(&self) -> usize {
-        self.builds.len()
+        self.live_build_count
+    }
+
+    pub fn bank_count(&self) -> usize {
+        self.bank_cache.len()
     }
 
     pub fn package_count(&self) -> usize {
@@ -1116,6 +1153,96 @@ impl SkeletonCache {
         std::mem::take(&mut self.pending_textures)
     }
 
+    fn record_missing_zip(&mut self, norm: String) {
+        if self.missing_zips.contains(&norm) {
+            return;
+        }
+        while self.missing_zips.len() >= MAX_NEGATIVE_LOOKUPS {
+            if let Some(evicted) = self.missing_order.pop_front() {
+                self.missing_zips.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.missing_order.push_back(norm.clone());
+        self.missing_zips.insert(norm);
+    }
+
+    fn insert_bank_bounded(&mut self, norm: String, bank: Arc<KleiAnimBank>) {
+        if !self.bank_cache.contains_key(&norm) {
+            while self.bank_cache.len() >= MAX_CACHED_BANKS {
+                if let Some(evicted) = self.bank_lru.pop_front() {
+                    self.bank_cache.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.bank_lru.push_back(norm.clone());
+        }
+        self.bank_cache.insert(norm, bank);
+    }
+
+    fn evict_one_dynamic_build(&mut self, protected: &[BuildAssetId]) -> bool {
+        let len = self.dynamic_build_lru.len();
+        for _ in 0..len {
+            let Some((key, id)) = self.dynamic_build_lru.pop_front() else {
+                return false;
+            };
+            if protected.contains(&id) || self.pinned_build_ids.contains(&id) {
+                self.dynamic_build_lru.push_back((key, id));
+                continue;
+            }
+            self.build_ids_by_zip.remove(&key);
+            if let Some(slot) = self.builds.get_mut(id.0 as usize) {
+                if slot.take().is_some() {
+                    self.live_build_count = self.live_build_count.saturating_sub(1);
+                    self.free_build_slots.push(id.0);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn insert_build_internal(
+        &mut self,
+        key: impl Into<String>,
+        build: KleiBuild,
+        atlas_texture_ids: Vec<u32>,
+        pinned: bool,
+        protected: &[BuildAssetId],
+    ) -> BuildAssetId {
+        let key_owned = key.into();
+        let norm = key_owned.to_ascii_lowercase();
+        if !pinned {
+            while self.live_build_count >= MAX_CACHED_BUILDS {
+                if !self.evict_one_dynamic_build(protected) {
+                    break;
+                }
+            }
+        }
+        let id = if let Some(slot_idx) = self.free_build_slots.pop() {
+            BuildAssetId(slot_idx)
+        } else {
+            let idx = self.builds.len() as u32;
+            self.builds.push(None);
+            BuildAssetId(idx)
+        };
+        let cached = CachedBuild::new(id, key_owned, build, atlas_texture_ids);
+        let was_empty = self.builds[id.0 as usize].is_none();
+        self.builds[id.0 as usize] = Some(cached);
+        if was_empty {
+            self.live_build_count = self.live_build_count.saturating_add(1);
+        }
+        self.build_ids_by_zip.insert(norm.clone(), id);
+        if pinned {
+            self.pinned_build_ids.insert(id);
+        } else {
+            self.dynamic_build_lru.push_back((norm, id));
+        }
+        id
+    }
+
     /// Insert an already-parsed build into the cache and return its stable [`BuildAssetId`].
     pub fn insert_build(
         &mut self,
@@ -1123,17 +1250,11 @@ impl SkeletonCache {
         build: KleiBuild,
         atlas_texture_ids: Vec<u32>,
     ) -> BuildAssetId {
-        let key_owned = key.into();
-        let id = BuildAssetId(self.builds.len() as u32);
-        let cached = CachedBuild::new(id, key_owned.clone(), build, atlas_texture_ids);
-        self.builds.push(cached);
-        self.build_ids_by_zip
-            .insert(key_owned.to_ascii_lowercase(), id);
-        id
+        self.insert_build_internal(key, build, atlas_texture_ids, true, &[])
     }
 
     pub fn get_build(&self, id: BuildAssetId) -> Option<&CachedBuild> {
-        self.builds.get(id.0 as usize)
+        self.builds.get(id.0 as usize).and_then(|slot| slot.as_ref())
     }
 
     pub fn get_package(&self, key: &str) -> Option<&AnimPackage> {
@@ -1142,8 +1263,20 @@ impl SkeletonCache {
 
     /// Load and cache a `BILD` (and optional `ANIM` bank) from a Steam DST `anim/*.zip`.
     pub fn load_build_zip(&mut self, zip_name: &str) -> Option<BuildAssetId> {
+        self.load_build_zip_inner(zip_name, true, &[])
+    }
+
+    fn load_build_zip_inner(
+        &mut self,
+        zip_name: &str,
+        pinned: bool,
+        protected: &[BuildAssetId],
+    ) -> Option<BuildAssetId> {
         let norm = zip_name.to_ascii_lowercase();
         if let Some(&id) = self.build_ids_by_zip.get(&norm) {
+            if pinned {
+                self.pinned_build_ids.insert(id);
+            }
             return Some(id);
         }
         if self.missing_zips.contains(&norm) {
@@ -1151,15 +1284,15 @@ impl SkeletonCache {
         }
         let vfs = self.vfs.clone()?;
         let Ok(bytes) = vfs.read_anim_zip(zip_name) else {
-            self.missing_zips.insert(norm);
+            self.record_missing_zip(norm);
             return None;
         };
         let Ok(loaded) = load_anim_zip(&bytes) else {
-            self.missing_zips.insert(norm);
+            self.record_missing_zip(norm);
             return None;
         };
         if let Some(bank) = loaded.bank {
-            self.bank_cache.insert(norm.clone(), Arc::new(bank));
+            self.insert_bank_bounded(norm.clone(), Arc::new(bank));
         }
         let build = loaded.build?;
         let mut atlas_texture_ids = Vec::with_capacity(loaded.textures.len());
@@ -1175,7 +1308,57 @@ impl SkeletonCache {
             });
             atlas_texture_ids.push(id);
         }
-        Some(self.insert_build(norm, build, atlas_texture_ids))
+        Some(self.insert_build_internal(norm, build, atlas_texture_ids, pinned, protected))
+    }
+
+    fn load_dyn_build_inner(
+        &mut self,
+        stem: &str,
+        protected: &[BuildAssetId],
+    ) -> Option<BuildAssetId> {
+        let cache_key = format!("dyn:{stem}");
+        if let Some(&id) = self.build_ids_by_zip.get(&cache_key) {
+            return Some(id);
+        }
+        if self.missing_zips.contains(&cache_key) {
+            return None;
+        }
+        let vfs = self.vfs.clone()?;
+        let dyn_bytes = vfs
+            .read_file(&format!("anim/dynamic/{stem}.dyn"))
+            .or_else(|_| vfs.read_anim_dynamic_zip(stem))
+            .ok();
+        let Some(bytes) = dyn_bytes else {
+            self.record_missing_zip(cache_key);
+            return None;
+        };
+        // Validate with M4.0's zip-bomb-safe `DynAnimPackage` parser first.
+        let Ok(dyn_pkg) = DynAnimPackage::parse_zip(&bytes) else {
+            self.record_missing_zip(cache_key);
+            return None;
+        };
+        let mut atlas_texture_ids = Vec::new();
+        if !dyn_pkg.atlas_headers.is_empty() {
+            if let Ok(loaded) = load_anim_zip(&bytes) {
+                atlas_texture_ids.reserve(loaded.textures.len());
+                for (idx, tex) in loaded.textures.into_iter().enumerate() {
+                    let id = self.next_tex_id;
+                    self.next_tex_id = self.next_tex_id.saturating_add(1);
+                    self.pending_textures.push(TextureUpload {
+                        id,
+                        label: format!("skeleton:{cache_key}:atlas{idx}"),
+                        width: tex.width,
+                        height: tex.height,
+                        rgba: tex.rgba,
+                    });
+                    atlas_texture_ids.push(id);
+                }
+                if let Some(bank) = loaded.bank {
+                    self.insert_bank_bounded(cache_key.clone(), Arc::new(bank));
+                }
+            }
+        }
+        Some(self.insert_build_internal(cache_key, dyn_pkg.build, atlas_texture_ids, false, protected))
     }
 
     fn load_bank_zip(&mut self, zip_name: &str) -> Option<Arc<KleiAnimBank>> {
@@ -1188,11 +1371,11 @@ impl SkeletonCache {
         }
         let vfs = self.vfs.clone()?;
         let Ok(bytes) = vfs.read_anim_zip(zip_name) else {
-            self.missing_zips.insert(norm);
+            self.record_missing_zip(norm);
             return None;
         };
         let Ok(loaded) = load_anim_zip(&bytes) else {
-            self.missing_zips.insert(norm);
+            self.record_missing_zip(norm);
             return None;
         };
         if let Some(build) = loaded.build {
@@ -1210,12 +1393,216 @@ impl SkeletonCache {
                     });
                     atlas_texture_ids.push(id);
                 }
-                self.insert_build(norm.clone(), build, atlas_texture_ids);
+                self.insert_build_internal(norm.clone(), build, atlas_texture_ids, false, &[]);
             }
         }
         let bank = Arc::new(loaded.bank?);
-        self.bank_cache.insert(norm, Arc::clone(&bank));
+        self.insert_bank_bounded(norm, Arc::clone(&bank));
         Some(bank)
+    }
+
+    fn normalize_asset_stem(name: &str) -> String {
+        let mut s = name.trim().replace('\\', "/").to_ascii_lowercase();
+        if let Some(rest) = s.strip_prefix("data/") {
+            s = rest.to_string();
+        }
+        if let Some(rest) = s.strip_prefix("anim/dynamic/") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_prefix("anim/") {
+            s = rest.to_string();
+        }
+        if let Some(rest) = s.strip_suffix(".zip") {
+            s = rest.to_string();
+        } else if let Some(rest) = s.strip_suffix(".dyn") {
+            s = rest.to_string();
+        }
+        s
+    }
+
+    fn resolve_live_build(
+        &mut self,
+        name: &str,
+        protected: &[BuildAssetId],
+    ) -> Option<BuildAssetId> {
+        let stem = Self::normalize_asset_stem(name);
+        if stem.is_empty() {
+            return None;
+        }
+        let zip_name = format!("{stem}.zip");
+        if let Some(id) = self.load_build_zip_inner(&zip_name, false, protected) {
+            return Some(id);
+        }
+        if let Some(id) = self.load_dyn_build_inner(&stem, protected) {
+            return Some(id);
+        }
+        if let Some(spec) = entity_skeleton_spec(&stem) {
+            if let Some(id) = self.load_build_zip_inner(spec.build_zip, false, protected) {
+                return Some(id);
+            }
+            if let Some(fb) = spec.fallback_build_zip {
+                if let Some(id) = self.load_build_zip_inner(fb, false, protected) {
+                    return Some(id);
+                }
+            }
+        }
+        if let Some(char_id) = character_id_by_key(&stem) {
+            let (_, char_zip) = character_build_spec(char_id);
+            if let Some(id) = self.load_build_zip_inner(char_zip, false, protected) {
+                return Some(id);
+            }
+            if let Some(id) = self.load_build_zip_inner("wilson.zip", false, protected) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Dynamically evaluates any official DST entity's live `AnimState` across `anim/*.zip`,
+    /// `anim/dynamic/*.dyn` / `anim_dynamic.zip`, and registered character/entity specs with
+    /// bounded build/bank/negative caches, live `override_symbols`, and hidden symbol/layer masks.
+    ///
+    /// Returns `(EvaluatedSkeleton, override_swaps_applied)` on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_live_anim(
+        &mut self,
+        evaluator: &SkeletonEvaluator,
+        prefab: &str,
+        bank: &str,
+        build: &str,
+        skin_build: Option<&str>,
+        anim: &str,
+        time_sec: f32,
+        looping: bool,
+        facing: FacingDir,
+        override_symbols: &[(Arc<str>, Arc<str>, Arc<str>)],
+        hidden_symbols: &[Arc<str>],
+        hidden_layers: &[Arc<str>],
+        tint: [f32; 4],
+    ) -> Option<(EvaluatedSkeleton, u32)> {
+        let base_build_id = skin_build
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| self.resolve_live_build(s, &[]))
+            .or_else(|| (!build.trim().is_empty()).then(|| self.resolve_live_build(build, &[])).flatten())
+            .or_else(|| (!prefab.trim().is_empty()).then(|| self.resolve_live_build(prefab, &[])).flatten())?;
+
+        // Build ordered bank zip candidate list without duplicates.
+        let mut bank_candidates: Vec<String> = Vec::with_capacity(8);
+        let mut push_bank = |raw: &str| {
+            let stem = Self::normalize_asset_stem(raw);
+            if stem.is_empty() {
+                return;
+            }
+            let z = format!("{stem}.zip");
+            if !bank_candidates.iter().any(|c| c == &z) {
+                bank_candidates.push(z);
+            }
+        };
+        if !bank.trim().is_empty() {
+            push_bank(bank);
+        }
+        if !build.trim().is_empty() {
+            push_bank(build);
+        }
+        if let Some(spec) = entity_skeleton_spec(prefab) {
+            for z in spec.bank_zips {
+                push_bank(z);
+            }
+        }
+        if character_id_by_key(prefab).is_some() || bank.eq_ignore_ascii_case("wilson") {
+            for z in PLAYER_BANKS {
+                push_bank(z);
+            }
+        }
+        if let Some(spec) = entity_skeleton_spec(build) {
+            for z in spec.bank_zips {
+                push_bank(z);
+            }
+        }
+
+        let mut loaded_banks: Vec<Arc<KleiAnimBank>> = Vec::with_capacity(bank_candidates.len());
+        let mut chosen: Option<(Arc<KleiAnimBank>, String)> = None;
+        let requested_anim = anim.trim();
+        let req_loop = format!("{requested_anim}_loop");
+
+        for zip_name in &bank_candidates {
+            let Some(bank_arc) = self.load_bank_zip(zip_name) else {
+                continue;
+            };
+            if !requested_anim.is_empty() {
+                if let Some((clip, _)) = find_clip_for_facing(&bank_arc, requested_anim, facing) {
+                    let clip_name = clip.name.clone();
+                    chosen = Some((bank_arc, clip_name));
+                    break;
+                }
+                if let Some((clip, _)) = find_clip_for_facing(&bank_arc, &req_loop, facing) {
+                    let clip_name = clip.name.clone();
+                    chosen = Some((bank_arc, clip_name));
+                    break;
+                }
+            }
+            loaded_banks.push(bank_arc);
+        }
+
+        if chosen.is_none() {
+            for fallback_clip in ["idle_loop", "idle"] {
+                for bank_arc in &loaded_banks {
+                    if let Some((clip, _)) = find_clip_for_facing(bank_arc, fallback_clip, facing) {
+                        chosen = Some((Arc::clone(bank_arc), clip.name.clone()));
+                        break;
+                    }
+                }
+                if chosen.is_some() {
+                    break;
+                }
+            }
+        }
+
+        // Fall back to first available clip in bank when anim name uses a dynamic state alias.
+        if chosen.is_none() {
+            if let Some(bank_arc) = loaded_banks.first() {
+                if let Some(clip) = bank_arc.clips.first() {
+                    chosen = Some((Arc::clone(bank_arc), clip.name.clone()));
+                }
+            }
+        }
+
+        let (bank_arc, clip_name) = chosen?;
+        let clip = bank_arc.clips.iter().find(|c| c.name == clip_name)?;
+
+        let mut overrides = SymbolOverrideMap::new();
+        let mut protected_ids = Vec::with_capacity(1 + override_symbols.len());
+        protected_ids.push(base_build_id);
+        let mut swaps_applied = 0u32;
+        for (target_symbol, swap_build, swap_symbol) in override_symbols {
+            if let Some(ov_build_id) = self.resolve_live_build(swap_build, &protected_ids) {
+                protected_ids.push(ov_build_id);
+                let has_sym = self
+                    .get_build(ov_build_id)
+                    .is_some_and(|b| b.has_symbol(swap_symbol));
+                overrides.set_override_name(target_symbol, ov_build_id, swap_symbol, 0);
+                if has_sym {
+                    swaps_applied = swaps_applied.saturating_add(1);
+                }
+            }
+        }
+        for sym in hidden_symbols {
+            overrides.hide_symbol_name(sym);
+        }
+        for layer in hidden_layers {
+            overrides.hide_layer_name(layer);
+        }
+
+        let evaluated = evaluator.evaluate(
+            self,
+            base_build_id,
+            clip,
+            time_sec,
+            looping,
+            facing,
+            &overrides,
+            tint,
+        );
+        Some((evaluated, swaps_applied))
     }
 
     /// Load a complete [`AnimPackage`] pairing one build zip with one or more animation bank zips.
@@ -1619,7 +2006,10 @@ impl SkeletonEvaluator {
         let mut bounds = SkeletonBounds::empty();
 
         for (_, elem0) in sorted_elems {
-            if overrides.is_hidden(elem0.symbol_hash) {
+            if overrides.is_hidden(elem0.symbol_hash)
+                || overrides.is_layer_hidden(elem0.folder_hash)
+                || overrides.is_layer_hidden(elem0.symbol_hash)
+            {
                 continue;
             }
             if is_default_hidden_element(

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::lighting::DynamicLightSpec;
+pub use crate::hybrid_scene::HybridAnimMeta;
 
 /// Squared world-unit movement threshold per single 30Hz tick above which interpolation snaps.
 /// 8.0^2 = 64.0 wu^2 prevents teleports/cave-hops from smearing across the map.
@@ -38,6 +39,9 @@ pub struct RenderSnapshot {
     pub camera_zoom: f32,
     pub entities: Vec<SnapshotEntity>,
     pub lights: Vec<DynamicLightSpec>,
+    pub hybrid_meta: Vec<HybridAnimMeta>,
+    pub ambient_light: Option<[f32; 3]>,
+    pub season: Arc<str>,
 }
 
 impl Default for RenderSnapshot {
@@ -51,6 +55,9 @@ impl Default for RenderSnapshot {
             camera_zoom: 22.0,
             entities: Vec::new(),
             lights: Vec::new(),
+            hybrid_meta: Vec::new(),
+            ambient_light: None,
+            season: Arc::from("autumn"),
         }
     }
 }
@@ -82,6 +89,9 @@ pub struct InterpolatedFrame {
     pub camera_zoom: f32,
     pub entities: Vec<InterpolatedEntity>,
     pub lights: Vec<DynamicLightSpec>,
+    pub hybrid_meta: Vec<HybridAnimMeta>,
+    pub ambient_light: Option<[f32; 3]>,
+    pub season: Arc<str>,
 }
 
 struct TripleBufferInner {
@@ -117,6 +127,7 @@ impl RenderSnapshotChannel {
             has_curr: false,
             has_prev: false,
             anim_phase_sec: 0.0,
+            subframe_elapsed_sec: 0.0,
         };
         (producer, consumer)
     }
@@ -136,6 +147,7 @@ impl SnapshotProducer {
     pub fn publish(&mut self, mut snapshot: RenderSnapshot) {
         snapshot.entities.sort_unstable_by_key(|e| e.entity_id);
         snapshot.lights.sort_unstable_by_key(|l| l.id);
+        snapshot.hybrid_meta.sort_unstable_by_key(|m| m.entity_id);
         // SAFETY: `self.write_idx` is exclusively owned by this producer until swapped into `middle_state`.
         unsafe {
             *self.inner.slots[self.write_idx as usize].get() = snapshot;
@@ -154,6 +166,7 @@ impl SnapshotProducer {
         build(slot);
         slot.entities.sort_unstable_by_key(|e| e.entity_id);
         slot.lights.sort_unstable_by_key(|l| l.id);
+        slot.hybrid_meta.sort_unstable_by_key(|m| m.entity_id);
         let prev_mid = self.inner.middle_state.swap(self.write_idx | READY_BIT, Ordering::AcqRel);
         self.write_idx = prev_mid & INDEX_MASK;
     }
@@ -167,6 +180,7 @@ pub struct SnapshotConsumer {
     has_curr: bool,
     has_prev: bool,
     anim_phase_sec: f64,
+    subframe_elapsed_sec: f32,
 }
 
 // SAFETY: `SnapshotConsumer` has unique ownership of `read_idx` and its local `prev`/`curr` copies.
@@ -188,6 +202,7 @@ impl SnapshotConsumer {
         }
         self.curr.clone_from(latest);
         self.has_curr = true;
+        self.subframe_elapsed_sec = 0.0;
         true
     }
 
@@ -212,6 +227,7 @@ impl SnapshotConsumer {
     pub fn sample(&mut self, now_alpha: f32, wall_dt: f32) -> InterpolatedFrame {
         let dt = if wall_dt.is_finite() && wall_dt > 0.0 { wall_dt as f64 } else { 0.0 };
         self.anim_phase_sec += dt;
+        self.subframe_elapsed_sec = (self.subframe_elapsed_sec + dt.min(0.25) as f32).min(0.5);
 
         let alpha = if now_alpha.is_finite() { now_alpha.clamp(0.0, 1.0) } else { 1.0 };
         if !self.has_curr {
@@ -227,6 +243,9 @@ impl SnapshotConsumer {
                 camera_zoom: 22.0,
                 entities: Vec::new(),
                 lights: Vec::new(),
+                hybrid_meta: Vec::new(),
+                ambient_light: None,
+                season: Arc::from("autumn"),
             };
         }
 
@@ -246,6 +265,9 @@ impl SnapshotConsumer {
                     snapped: true,
                 })
                 .collect();
+            let hybrid_meta =
+                advance_hybrid_meta(&self.curr.hybrid_meta, &self.curr.entities, self.subframe_elapsed_sec);
+            let ambient_light = sanitize_ambient(self.curr.ambient_light);
             return InterpolatedFrame {
                 prev_tick: self.curr.sim_tick,
                 curr_tick: self.curr.sim_tick,
@@ -258,6 +280,9 @@ impl SnapshotConsumer {
                 camera_zoom: self.curr.camera_zoom,
                 entities,
                 lights: self.curr.lights.clone(),
+                hybrid_meta,
+                ambient_light,
+                season: Arc::clone(&self.curr.season),
             };
         }
 
@@ -270,6 +295,10 @@ impl SnapshotConsumer {
 
         let entities = merge_interpolate_entities(&self.prev.entities, &self.curr.entities, alpha);
         let lights = merge_interpolate_lights(&self.prev.lights, &self.curr.lights, alpha);
+        let hybrid_meta =
+            advance_hybrid_meta(&self.curr.hybrid_meta, &self.curr.entities, self.subframe_elapsed_sec);
+        let ambient_light =
+            interpolate_ambient(self.prev.ambient_light, self.curr.ambient_light, alpha);
 
         InterpolatedFrame {
             prev_tick: self.prev.sim_tick,
@@ -283,6 +312,9 @@ impl SnapshotConsumer {
             camera_zoom,
             entities,
             lights,
+            hybrid_meta,
+            ambient_light,
+            season: Arc::clone(&self.curr.season),
         }
     }
 }
@@ -480,6 +512,77 @@ fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     [lerp1(a[0], b[0], t), lerp1(a[1], b[1], t), lerp1(a[2], b[2], t), lerp1(a[3], b[3], t)]
 }
 
+#[inline]
+fn sanitize_ambient(amb: Option<[f32; 3]>) -> Option<[f32; 3]> {
+    amb.filter(|rgb| rgb.iter().all(|v| v.is_finite()))
+}
+
+fn interpolate_ambient(
+    prev: Option<[f32; 3]>,
+    curr: Option<[f32; 3]>,
+    alpha: f32,
+) -> Option<[f32; 3]> {
+    match (sanitize_ambient(prev), sanitize_ambient(curr)) {
+        (Some(p), Some(c)) => Some(lerp3(p, c, alpha)),
+        (None, Some(c)) => Some(c),
+        (Some(p), None) => Some(p),
+        (None, None) => None,
+    }
+}
+
+fn advance_hybrid_meta(
+    meta: &[HybridAnimMeta],
+    entities: &[SnapshotEntity],
+    subframe_dt: f32,
+) -> Vec<HybridAnimMeta> {
+    if meta.is_empty() {
+        return Vec::new();
+    }
+    let dt = if subframe_dt.is_finite() && subframe_dt > 0.0 {
+        subframe_dt
+    } else {
+        0.0
+    };
+    let mut out = Vec::with_capacity(meta.len());
+    let mut ent_idx = 0usize;
+    for m in meta {
+        while ent_idx < entities.len() && entities[ent_idx].entity_id < m.entity_id {
+            ent_idx += 1;
+        }
+        let ent_speed = if ent_idx < entities.len() && entities[ent_idx].entity_id == m.entity_id {
+            let s = entities[ent_idx].anim_speed;
+            if s.is_finite() && s >= 0.0 { s } else { 1.0 }
+        } else {
+            1.0
+        };
+        let effective_speed = if m.looping {
+            if ent_speed > 0.0 { ent_speed } else { 1.0 }
+        } else {
+            ent_speed
+        };
+        let base_t = if m.anim_time_sec.is_finite() && m.anim_time_sec >= 0.0 {
+            m.anim_time_sec
+        } else {
+            0.0
+        };
+        let mut cloned = m.clone();
+        cloned.anim_time_sec = base_t + dt * effective_speed;
+        cloned.scale_xyz = [
+            if m.scale_xyz[0].is_finite() && m.scale_xyz[0] > 0.0 { m.scale_xyz[0] } else { 1.0 },
+            if m.scale_xyz[1].is_finite() && m.scale_xyz[1] > 0.0 { m.scale_xyz[1] } else { 1.0 },
+            if m.scale_xyz[2].is_finite() && m.scale_xyz[2] > 0.0 { m.scale_xyz[2] } else { 1.0 },
+        ];
+        cloned.add_colour = [
+            if m.add_colour[0].is_finite() { m.add_colour[0] } else { 0.0 },
+            if m.add_colour[1].is_finite() { m.add_colour[1] } else { 0.0 },
+            if m.add_colour[2].is_finite() { m.add_colour[2] } else { 0.0 },
+            if m.add_colour[3].is_finite() { m.add_colour[3] } else { 0.0 },
+        ];
+        out.push(cloned);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +621,7 @@ mod tests {
                 flicker_amp: 0.1,
                 flicker_hz: 2.0,
             }],
+            ..Default::default()
         });
         assert!(rx.poll_latest());
         tx.publish(RenderSnapshot {
@@ -537,6 +641,7 @@ mod tests {
                 flicker_amp: 0.1,
                 flicker_hz: 2.0,
             }],
+            ..Default::default()
         });
         assert!(rx.poll_latest());
 
@@ -659,6 +764,7 @@ mod tests {
                     camera_zoom: 22.0,
                     entities,
                     lights: vec![DynamicLightSpec::campfire(1, [0.0, 1.5, 0.0])],
+                    ..Default::default()
                 });
                 thread::sleep(Duration::from_millis(2));
             }

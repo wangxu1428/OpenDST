@@ -4,6 +4,7 @@ pub mod camera;
 pub mod catalog;
 pub mod colour_cube;
 pub mod hud;
+pub mod hybrid_scene;
 pub mod input;
 pub mod interp;
 pub mod inventory_icon_gen;

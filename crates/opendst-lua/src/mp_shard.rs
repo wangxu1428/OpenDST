@@ -1,8 +1,10 @@
 // License: LicenseRef-Freeware-Non-Commercial
 //! Stage M4.5 Phase A: Multi-client `TheNet`/`TheShard` non-blocking loopback
-//! synchronization, true 2PC seamless Forest <-> Caves shard migration with
-//! lost-ACK reconciliation & recursive `irreplaceable` container handling,
-//! and real O(1) `FlatSpatialGrid` vs O(N) linear scan spatial benchmark.
+//! synchronization, strict 2PC seamless Forest <-> Caves shard migration with
+//! lost-Prepare/Commit-ACK reconciliation, `MigratedAway` cluster ownership
+//! fencing, fixed-point Lua+native cleanup, transaction-scoped roster undo,
+//! recursive `irreplaceable` container handling, and real O(1) vs O(N) spatial
+//! benchmark.
 //!
 //! Strictly per-world / per-cluster isolated (zero process-global statics).
 //! All wire frames are length-prefixed UTF-8 JSON capped at [`MAX_FRAME_BYTES`]
@@ -49,10 +51,13 @@ const MAX_LUA_VALUE_NODES: usize = 65_536;
 /// Maximum queued outbound wire frames per non-blocking client connection.
 const MAX_CLIENT_OUTBOUND_QUEUE: usize = 16;
 
+/// Maximum fixed-point passes when cleaning up entities spawned in `OnRemove`.
+const MAX_CLEANUP_FIXPOINT_PASSES: usize = 8;
+
 /// Maximum allowed player movement delta per single client Move RPC (world units).
 const MAX_MOVE_STEP: f32 = 4.0;
 
-/// Per-tick I/O budget when flushing non-blocking client broadcast queues.
+/// Per-tick I/O budget when exporting/flushing non-blocking client broadcasts.
 const MAX_TICK_IO_BUDGET: Duration = Duration::from_millis(50);
 
 /// Default spatial query radius used for cross-client `HybridSimFrame` broadcasts.
@@ -113,8 +118,7 @@ impl TypedSlotKey {
     }
 }
 
-/// Deterministic 128-bit digest (dual independent FNV-1a lanes + length mix)
-/// binding migration transfer identity to immutable payload contents.
+/// Deterministic 128-bit digest (dual independent FNV-1a lanes + length mix).
 pub fn compute_payload_hash_hex(bytes: &[u8]) -> String {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
@@ -130,6 +134,41 @@ pub fn compute_payload_hash_hex(bytes: &[u8]) -> String {
     h2 ^= len.rotate_left(17);
     h2 = h2.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     format!("{h1:016x}{h2:016x}")
+}
+
+/// Computes the canonical 128-bit `payload_hash` for a [`MigratePreparePacket`]
+/// identically on both source and destination shards.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_prepare_payload_hash(
+    from_shard_id: &str,
+    to_shard_id: &str,
+    target_portal_id: u32,
+    transfer_id: u64,
+    ownership_generation: u64,
+    userid: &str,
+    prefab: &str,
+    expected_inventory: &[InventoryParityEntry],
+    save_record: &TypedLuaValue,
+    expected_health: f64,
+    expected_hunger: f64,
+    expected_sanity: f64,
+) -> Result<String, LuaError> {
+    let mut hash_input = serde_json::to_vec(&(
+        from_shard_id,
+        to_shard_id,
+        target_portal_id,
+        transfer_id,
+        ownership_generation,
+        userid,
+        prefab,
+        expected_inventory,
+        save_record,
+    ))
+    .map_err(|e| LuaError::Runtime(format!("payload hash serialize error: {e}")))?;
+    hash_input.extend_from_slice(&expected_health.to_le_bytes());
+    hash_input.extend_from_slice(&expected_hunger.to_le_bytes());
+    hash_input.extend_from_slice(&expected_sanity.to_le_bytes());
+    Ok(compute_payload_hash_hex(&hash_input))
 }
 
 /// Encodes a Lua value losslessly into [`TypedLuaValue`].
@@ -380,7 +419,7 @@ pub fn accept_with_timeout(
     }
 }
 
-/// Canonical cross-shard inventory parity key preserving recursive container
+/// Canonical cross-shard inventory parity entry preserving recursive container
 /// path, exact typed slot keys, prefab name, and stack count.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct InventoryParityEntry {
@@ -475,8 +514,10 @@ pub enum ServerWireMessage {
 pub enum TransferState {
     PendingIn,
     Committed,
+    RetiredOwner,
     Aborted,
     Rejected,
+    NotFound,
 }
 
 /// Phase-1 2PC migration prepare packet carrying save record + expected parity.
@@ -549,6 +590,17 @@ pub enum ShardLinkMessage {
     Ack(MigrateAck),
 }
 
+/// Outcome returned by [`HybridShardNode::reconcile_outbound_migration`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    Committed {
+        new_guid: u32,
+        reservation_token: u64,
+    },
+    RolledBack,
+    StillUncertain(String),
+}
+
 /// Live snapshot of a player's state extracted directly from official Lua.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerVitalSnapshot {
@@ -573,14 +625,18 @@ impl PlayerVitalSnapshot {
     }
 }
 
-/// Ownership lifecycle state enforcing unique single active owner per `userid`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ownership lifecycle state enforcing cluster-wide single active ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnershipPhase {
     Joining,
     Active,
     PendingIn,
     PendingOut,
-    PendingRedirect,
+    MigratedAway {
+        target_shard_id: String,
+        transfer_id: u64,
+        generation: u64,
+    },
     Retired,
 }
 
@@ -592,6 +648,14 @@ struct OwnershipRecord {
     reservation_token: Option<u64>,
 }
 
+/// Transaction-scoped roster delta so aborting/rolling back one transaction
+/// never overwrites concurrent joins/disconnects of unrelated players.
+#[derive(Debug, Clone)]
+struct RosterDelta {
+    userid: String,
+    prior_entry: Option<ConnectedClient>,
+}
+
 #[derive(Debug, Clone)]
 struct DetachedIrreplaceable {
     owner_guid: u32,
@@ -599,26 +663,35 @@ struct DetachedIrreplaceable {
     slot_key: TypedSlotKey,
     guid: u32,
     prefab: String,
+    detached: bool,
     restored: bool,
+    removed_from_parent: bool,
+    returned_to_scene: bool,
+    positioned: bool,
+    dropped_callback_fired: bool,
     dropped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutboundJournalState {
+pub enum OutboundJournalState {
     Preparing,
     Prepared,
+    PrepareUncertain,
     CommitUncertain,
+    AbortedRemote,
     Committing,
     RollingBack,
 }
 
 struct PendingOutboundJournal {
+    to_shard_id: String,
     userid: String,
     guid: u32,
     generation: u64,
     payload_hash: String,
     detached_items: Vec<DetachedIrreplaceable>,
     state: OutboundJournalState,
+    disconnected_during_pending_out: bool,
     despawned: bool,
 }
 
@@ -627,15 +700,14 @@ struct InboundTransferRecord {
     payload_hash: String,
     generation: u64,
     spawned_new_guids: Vec<u32>,
-    prev_clients: Vec<ConnectedClient>,
-    prev_in_world: bool,
-    prev_all_players_guids: HashSet<u32>,
+    roster_delta: Option<RosterDelta>,
+    pre_all_players_guids: HashSet<u32>,
     state: TransferState,
     ack: MigrateAck,
 }
 
-/// Pending client handoff record preserved until destination confirms attach.
-#[derive(Debug, Clone)]
+/// Pending client handoff record preserved until flush & destination attach.
+#[derive(Debug)]
 pub struct PendingRedirectRecord {
     pub client_id: u32,
     pub userid: String,
@@ -645,8 +717,12 @@ pub struct PendingRedirectRecord {
     pub new_guid: u32,
     pub generation: u64,
     pub reservation_token: u64,
+    pub flushed: bool,
+    stream: Option<TcpStream>,
+    io: Option<NonBlockingFrameState>,
 }
 
+#[derive(Debug)]
 struct NonBlockingFrameState {
     in_len_buf: [u8; 4],
     in_len_pos: usize,
@@ -712,9 +788,7 @@ impl NonBlockingFrameState {
         loop {
             if self.in_len_pos < 4 {
                 match stream.read(&mut self.in_len_buf[self.in_len_pos..]) {
-                    Ok(0) => {
-                        return Err(LuaError::Runtime("client socket EOF".to_string()));
-                    }
+                    Ok(0) => return Err(LuaError::Runtime("client socket EOF".to_string())),
                     Ok(n) => {
                         self.in_len_pos += n;
                         if self.in_len_pos < 4 {
@@ -771,9 +845,9 @@ struct ConnectedClientConn {
     io: NonBlockingFrameState,
 }
 
-/// Authoritative shard node wrapping one isolated [`OfficialSimHost`], a
-/// client-facing TCP listener, an inter-shard 2PC migration TCP listener,
-/// ownership registry, and recoverable transaction journals.
+/// Authoritative shard node wrapping one isolated [`OfficialSimHost`],
+/// non-blocking client TCP listener, 2PC shard-link listener, ownership
+/// registry, and recoverable transaction journals.
 pub struct HybridShardNode {
     pub host: OfficialSimHost,
     pub shard_id: String,
@@ -783,22 +857,19 @@ pub struct HybridShardNode {
     next_client_id: u32,
     next_generation: u64,
     next_reservation_token: u64,
+    rr_cursor: usize,
     clients: HashMap<u32, ConnectedClientConn>,
     ownership: HashMap<String, OwnershipRecord>,
     inbound_transfers: HashMap<(String, u64), InboundTransferRecord>,
     pending_outbound: HashMap<u64, PendingOutboundJournal>,
     pending_redirects: HashMap<u32, PendingRedirectRecord>,
-    /// Optional test fault injection: simulate dropping the `Commit` ACK after
-    /// destination promotes `PendingIn -> Active`.
+    // Deterministic fault-injection hooks for tests.
+    simulate_lost_prepare_ack: bool,
     simulate_lost_commit_ack: bool,
-    /// Optional test fault injection: force a Lua error in destination staging
-    /// AFTER `SpawnSaveRecord()` runs.
     inject_dst_post_spawn_error: bool,
-    /// Optional test fault injection: force an error in `prepare_outbound_migration`
-    /// AFTER detaching `irreplaceable` items.
+    inject_detach_fail_on_index: Option<usize>,
+    inject_commit_fail_after_first_drop: bool,
     inject_outbound_after_detach_error: bool,
-    /// Optional test fault injection: force an error in `accept_and_join_client`
-    /// AFTER spawning the player entity.
     inject_join_after_spawn_error: bool,
 }
 
@@ -838,16 +909,24 @@ impl HybridShardNode {
             next_client_id: 1,
             next_generation: 1,
             next_reservation_token: 1001,
+            rr_cursor: 0,
             clients: HashMap::new(),
             ownership: HashMap::new(),
             inbound_transfers: HashMap::new(),
             pending_outbound: HashMap::new(),
             pending_redirects: HashMap::new(),
+            simulate_lost_prepare_ack: false,
             simulate_lost_commit_ack: false,
             inject_dst_post_spawn_error: false,
+            inject_detach_fail_on_index: None,
+            inject_commit_fail_after_first_drop: false,
             inject_outbound_after_detach_error: false,
             inject_join_after_spawn_error: false,
         })
+    }
+
+    pub fn set_simulate_lost_prepare_ack(&mut self, enable: bool) {
+        self.simulate_lost_prepare_ack = enable;
     }
 
     pub fn set_simulate_lost_commit_ack(&mut self, enable: bool) {
@@ -856,6 +935,14 @@ impl HybridShardNode {
 
     pub fn set_inject_dst_post_spawn_error(&mut self, enable: bool) {
         self.inject_dst_post_spawn_error = enable;
+    }
+
+    pub fn set_inject_detach_fail_on_index(&mut self, idx: Option<usize>) {
+        self.inject_detach_fail_on_index = idx;
+    }
+
+    pub fn set_inject_commit_fail_after_first_drop(&mut self, enable: bool) {
+        self.inject_commit_fail_after_first_drop = enable;
     }
 
     pub fn set_inject_outbound_after_detach_error(&mut self, enable: bool) {
@@ -900,21 +987,37 @@ impl HybridShardNode {
         self.pending_outbound.contains_key(&transfer_id)
     }
 
+    pub fn pending_outbound_state(&self, transfer_id: u64) -> Option<OutboundJournalState> {
+        self.pending_outbound.get(&transfer_id).map(|j| j.state)
+    }
+
     pub fn ownership_phase(&self, userid: &str) -> Option<OwnershipPhase> {
-        self.ownership.get(userid).map(|r| r.phase)
+        self.ownership.get(userid).map(|r| r.phase.clone())
     }
 
-    pub fn ownership_generation(&self, userid: &str) -> Option<u64> {
-        self.ownership.get(userid).map(|r| r.generation)
+    pub fn ownership_reservation_token(&self, userid: &str) -> Option<u64> {
+        self.ownership
+            .get(userid)
+            .and_then(|r| r.reservation_token)
     }
 
-    /// Registers a directly-spawned player (used by tests / local host setup)
-    /// into the ownership table if not already active.
+    /// Explicitly releases a `MigratedAway` fence (e.g. cluster-wide disconnect).
+    pub fn release_migrated_away(&mut self, userid: &str) -> bool {
+        if let Some(rec) = self.ownership.get_mut(userid) {
+            if matches!(rec.phase, OwnershipPhase::MigratedAway { .. }) {
+                rec.phase = OwnershipPhase::Retired;
+                rec.reservation_token = None;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn register_active_owner(&mut self, userid: &str, guid: u32) -> Result<u64, LuaError> {
         if let Some(rec) = self.ownership.get(userid) {
             if rec.phase != OwnershipPhase::Retired {
                 return Err(LuaError::Runtime(format!(
-                    "userid '{userid}' already has live ownership ({:?})",
+                    "userid '{userid}' already has ownership ({:?})",
                     rec.phase
                 )));
             }
@@ -958,6 +1061,11 @@ impl HybridShardNode {
         Ok(set)
     }
 
+    fn snapshot_native_guids(&self) -> Result<HashSet<u32>, LuaError> {
+        let store = lock_entities(&self.host.bridge().entities)?;
+        Ok(store.iter_live().map(|r| r.guid).collect())
+    }
+
     fn snapshot_all_players_guids(&self) -> Result<HashSet<u32>, LuaError> {
         let tbl: Table = self
             .host
@@ -984,78 +1092,151 @@ impl HybridShardNode {
         Ok(set)
     }
 
-    fn rollback_new_entities_and_roster(
-        &mut self,
-        pre_ent_guids: &HashSet<u32>,
-        pre_all_players_guids: &HashSet<u32>,
-        prev_clients: Vec<ConnectedClient>,
-        prev_in_world: bool,
-    ) -> Result<(), LuaError> {
-        let cur_guids = self.snapshot_ent_guids()?;
-        let mut new_guids: Vec<u32> = cur_guids.difference(pre_ent_guids).copied().collect();
-        new_guids.sort_unstable();
-
-        let lua = self.host.runtime().lua();
-        let new_tbl = lua.create_table()?;
-        for (i, g) in new_guids.iter().enumerate() {
-            new_tbl.raw_set(i + 1, *g as i64)?;
-        }
-        let keep_ap_tbl = lua.create_table()?;
-        for (i, g) in pre_all_players_guids.iter().enumerate() {
-            keep_ap_tbl.raw_set(i + 1, *g as i64)?;
-        }
-
-        lua.load(
-            r#"
-            local new_guids, keep_ap = ...
-            local keep = {}
-            for _, g in ipairs(keep_ap) do keep[g] = true end
-            local remove_set = {}
-            for _, g in ipairs(new_guids) do remove_set[g] = true end
-            if type(rawget(_G, "AllPlayers")) == "table" then
-                for i = #AllPlayers, 1, -1 do
-                    local p = AllPlayers[i]
-                    if p == nil or (remove_set[p.GUID] and not keep[p.GUID]) then
-                        table.remove(AllPlayers, i)
-                    end
-                end
-            end
-            for _, g in ipairs(new_guids) do
-                local e = Ents[g]
-                if e ~= nil then
-                    if e.components ~= nil and e.components.inventory ~= nil then
-                        e.components.inventory.itemslots = {}
-                        e.components.inventory.equipslots = {}
-                        e.components.inventory.activeitem = nil
-                    end
-                    if type(e.IsValid) == "function" and e:IsValid() then
-                        if type(e.Remove) == "function" then
-                            pcall(e.Remove, e)
-                        end
-                    end
-                    if Ents[g] ~= nil then
-                        Ents[g] = nil
-                    end
-                end
-            end
-            "#,
-        )
-        .call::<()>((new_tbl, keep_ap_tbl))?;
-
+    /// Transaction-scoped roster delta capture for a single `userid`.
+    fn apply_roster_upsert(&self, client: ConnectedClient) -> Result<RosterDelta, LuaError> {
         let mut st = self
             .host
             .bridge()
             .state
             .lock()
             .map_err(|_| LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string()))?;
-        st.connected_clients = prev_clients;
-        st.client_in_world = prev_in_world;
+        let prior_entry = st
+            .connected_clients
+            .iter()
+            .position(|c| c.userid == client.userid)
+            .map(|idx| st.connected_clients.remove(idx));
+        let userid = client.userid.clone();
+        st.connected_clients.push(client);
+        st.client_in_world = !st.connected_clients.is_empty();
+        Ok(RosterDelta {
+            userid,
+            prior_entry,
+        })
+    }
+
+    /// Reverts ONLY this transaction's `userid` roster entry without touching
+    /// concurrent joins/disconnects of unrelated players.
+    fn undo_roster_delta(&self, delta: RosterDelta) -> Result<(), LuaError> {
+        let mut st = self
+            .host
+            .bridge()
+            .state
+            .lock()
+            .map_err(|_| LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string()))?;
+        st.connected_clients.retain(|c| c.userid != delta.userid);
+        if let Some(prev) = delta.prior_entry {
+            st.connected_clients.push(prev);
+        }
+        st.client_in_world = !st.connected_clients.is_empty();
         Ok(())
     }
 
+    /// Bounded fixed-point cleanup retiring ALL Lua `Ents` AND native
+    /// `EntityStore` entities created after `(pre_lua_guids, pre_rust_guids)`,
+    /// including any child entities spawned inside `OnRemove` callbacks.
+    /// Propagates errors if cleanup fails or leaks remain.
+    fn rollback_new_entities_fixed_point(
+        &mut self,
+        pre_lua_guids: &HashSet<u32>,
+        pre_rust_guids: &HashSet<u32>,
+        pre_all_players_guids: &HashSet<u32>,
+        roster_delta: Option<RosterDelta>,
+    ) -> Result<(), LuaError> {
+        let mut remove_errors: Vec<String> = Vec::new();
+        for _pass in 0..MAX_CLEANUP_FIXPOINT_PASSES {
+            let cur_lua = self.snapshot_ent_guids()?;
+            let cur_rust = self.snapshot_native_guids()?;
+            let mut new_guids: HashSet<u32> =
+                cur_lua.difference(pre_lua_guids).copied().collect();
+            for g in cur_rust.difference(pre_rust_guids) {
+                new_guids.insert(*g);
+            }
+            if new_guids.is_empty() {
+                if let Some(delta) = roster_delta {
+                    self.undo_roster_delta(delta)?;
+                }
+                if !remove_errors.is_empty() {
+                    return Err(LuaError::Runtime(format!(
+                        "entity cleanup encountered errors: {}",
+                        remove_errors.join("; ")
+                    )));
+                }
+                return Ok(());
+            }
+
+            let mut sorted: Vec<u32> = new_guids.into_iter().collect();
+            sorted.sort_unstable();
+            let lua = self.host.runtime().lua();
+            let new_tbl = lua.create_table()?;
+            for (i, g) in sorted.iter().enumerate() {
+                new_tbl.raw_set(i + 1, *g as i64)?;
+            }
+            let keep_ap_tbl = lua.create_table()?;
+            for (i, g) in pre_all_players_guids.iter().enumerate() {
+                keep_ap_tbl.raw_set(i + 1, *g as i64)?;
+            }
+
+            let errs_tbl: Table = lua
+                .load(
+                    r#"
+                    local new_guids, keep_ap = ...
+                    local errs = {}
+                    local keep = {}
+                    for _, g in ipairs(keep_ap) do keep[g] = true end
+                    local remove_set = {}
+                    for _, g in ipairs(new_guids) do remove_set[g] = true end
+                    if type(rawget(_G, "AllPlayers")) == "table" then
+                        for i = #AllPlayers, 1, -1 do
+                            local p = AllPlayers[i]
+                            if p == nil or (remove_set[p.GUID] and not keep[p.GUID]) then
+                                table.remove(AllPlayers, i)
+                            end
+                        end
+                    end
+                    for _, g in ipairs(new_guids) do
+                        local e = Ents[g]
+                        if e ~= nil then
+                            if e.components ~= nil and e.components.inventory ~= nil then
+                                e.components.inventory.itemslots = {}
+                                e.components.inventory.equipslots = {}
+                                e.components.inventory.activeitem = nil
+                            end
+                            if type(e.IsValid) == "function" and e:IsValid() and type(e.Remove) == "function" then
+                                local ok, err = pcall(e.Remove, e)
+                                if not ok then
+                                    table.insert(errs, "guid=" .. tostring(g) .. ":" .. tostring(err))
+                                end
+                            end
+                            Ents[g] = nil
+                        end
+                    end
+                    return errs
+                    "#,
+                )
+                .call((new_tbl, keep_ap_tbl))?;
+
+            for e in errs_tbl.sequence_values::<String>() {
+                remove_errors.push(e?);
+            }
+            // Explicitly retire any lingering native EntityStore record even if Lua Remove() failed.
+            {
+                let mut store = lock_entities(&self.host.bridge().entities)?;
+                for g in &sorted {
+                    if store.is_valid(*g) {
+                        store.retire(*g);
+                    }
+                }
+            }
+        }
+        Err(LuaError::Runtime(format!(
+            "fixed-point cleanup did not converge after {MAX_CLEANUP_FIXPOINT_PASSES} passes; errors={}",
+            remove_errors.join("; ")
+        )))
+    }
+
     /// Accepts one client TCP connection (`Join` or `AttachMigrated`), enforcing
-    /// unique active ownership, single-use attach reservation tokens, and full
-    /// transactional rollback on any provisional join error.
+    /// cluster-wide `MigratedAway` fencing, unique active ownership, single-use
+    /// attach reservation tokens, and fixed-point rollback on failure.
     pub fn accept_and_join_client(&mut self) -> Result<(u32, u32), LuaError> {
         let (mut stream, _peer) = accept_with_timeout(&self.client_listener, DEFAULT_IO_TIMEOUT)?;
         let msg: ClientWireMessage = read_wire_frame(&mut stream)?;
@@ -1068,7 +1249,7 @@ impl HybridShardNode {
                 if let Some(rec) = self.ownership.get(&userid) {
                     if rec.phase != OwnershipPhase::Retired {
                         let err_msg = format!(
-                            "duplicate active userid '{userid}' rejected (phase={:?})",
+                            "duplicate or fenced userid '{userid}' rejected on Join (phase={:?})",
                             rec.phase
                         );
                         let _ = write_wire_frame(
@@ -1080,13 +1261,17 @@ impl HybridShardNode {
                         return Err(LuaError::Runtime(err_msg));
                     }
                 }
-                let pre_guids = self.snapshot_ent_guids()?;
-                let pre_all_players = self.snapshot_all_players_guids()?;
-                let (prev_clients, prev_in_world) = {
+                let pre_lua = self.snapshot_ent_guids()?;
+                let pre_rust = self.snapshot_native_guids()?;
+                let pre_ap = self.snapshot_all_players_guids()?;
+                let prior_roster = {
                     let st = self.host.bridge().state.lock().map_err(|_| {
                         LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string())
                     })?;
-                    (st.connected_clients.clone(), st.client_in_world)
+                    st.connected_clients
+                        .iter()
+                        .find(|c| c.userid == userid)
+                        .cloned()
                 };
                 let gen = self.alloc_generation();
                 self.ownership.insert(
@@ -1099,14 +1284,19 @@ impl HybridShardNode {
                     },
                 );
 
-                let join_res = (|| -> Result<(u32, u32, [f32; 3], u64), LuaError> {
+                let join_res = (|| -> Result<(u32, u32), LuaError> {
                     let player_guid = self.host.spawn_player(&prefab, &userid, &display_name)?;
                     if self.inject_join_after_spawn_error {
                         return Err(LuaError::Runtime(
                             "injected provisional join error after spawn".to_string(),
                         ));
                     }
-                    let initial_pos = self.read_player_vitals(player_guid)?.pos;
+                    let snap = self.read_player_vitals(player_guid)?;
+                    if snap.userid != userid {
+                        return Err(LuaError::Runtime(
+                            "spawned player userid mismatch during join".to_string(),
+                        ));
+                    }
                     let sim_tick = self.current_tick()?;
                     let client_id = self.next_client_id;
                     self.next_client_id = self.next_client_id.saturating_add(1);
@@ -1118,21 +1308,25 @@ impl HybridShardNode {
                             player_guid,
                             generation: gen,
                             sim_tick,
-                            initial_pos,
+                            initial_pos: snap.pos,
                         },
                     )?;
                     configure_nonblocking_stream(&stream)?;
-                    Ok((client_id, player_guid, initial_pos, sim_tick))
+                    Ok((client_id, player_guid))
                 })();
 
-                let (client_id, player_guid, _, _) = match join_res {
+                let (client_id, player_guid) = match join_res {
                     Ok(v) => v,
                     Err(err) => {
-                        let _ = self.rollback_new_entities_and_roster(
-                            &pre_guids,
-                            &pre_all_players,
-                            prev_clients,
-                            prev_in_world,
+                        let delta = RosterDelta {
+                            userid: userid.clone(),
+                            prior_entry: prior_roster,
+                        };
+                        let cleanup_res = self.rollback_new_entities_fixed_point(
+                            &pre_lua,
+                            &pre_rust,
+                            &pre_ap,
+                            Some(delta),
                         );
                         self.ownership.remove(&userid);
                         let _ = write_wire_frame(
@@ -1141,6 +1335,9 @@ impl HybridShardNode {
                                 message: err.to_string(),
                             },
                         );
+                        if let Err(ce) = cleanup_res {
+                            return Err(LuaError::Runtime(format!("{err}; cleanup failed: {ce}")));
+                        }
                         return Err(err);
                     }
                 };
@@ -1175,7 +1372,7 @@ impl HybridShardNode {
                 reservation_token,
             } => {
                 let Some(own) = self.ownership.get(&userid).cloned() else {
-                    let err_msg = format!("no active migrated owner for userid '{userid}'");
+                    let err_msg = format!("no active owner for userid '{userid}'");
                     let _ = write_wire_frame(
                         &mut stream,
                         &ServerWireMessage::Error {
@@ -1189,9 +1386,7 @@ impl HybridShardNode {
                     || own.generation != generation
                     || own.reservation_token != Some(reservation_token)
                 {
-                    let err_msg = format!(
-                        "invalid or already-used attach reservation for '{userid}'"
-                    );
+                    let err_msg = format!("invalid or consumed attach reservation for '{userid}'");
                     let _ = write_wire_frame(
                         &mut stream,
                         &ServerWireMessage::Error {
@@ -1202,10 +1397,7 @@ impl HybridShardNode {
                 }
                 let snap = self.read_player_vitals(expected_guid)?;
                 if snap.userid != userid {
-                    let err_msg = format!(
-                        "AttachMigrated userid mismatch for guid {expected_guid}: expected {userid}, got {}",
-                        snap.userid
-                    );
+                    let err_msg = format!("AttachMigrated userid mismatch for {expected_guid}");
                     let _ = write_wire_frame(
                         &mut stream,
                         &ServerWireMessage::Error {
@@ -1229,7 +1421,6 @@ impl HybridShardNode {
                     },
                 )?;
                 configure_nonblocking_stream(&stream)?;
-                // Consume single-use reservation token AFTER Welcome succeeds.
                 if let Some(rec) = self.ownership.get_mut(&userid) {
                     rec.reservation_token = None;
                 }
@@ -1259,8 +1450,19 @@ impl HybridShardNode {
         }
     }
 
-    /// Reads one RPC from each requested client (polling non-blocking sockets
-    /// up to `wait_budget` so one stalled peer never blocks healthy peers!).
+    fn rotated_client_ids(&mut self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.clients.keys().copied().collect();
+        ids.sort_unstable();
+        if !ids.is_empty() {
+            let rot = self.rr_cursor % ids.len();
+            ids.rotate_left(rot);
+            self.rr_cursor = self.rr_cursor.wrapping_add(1);
+        }
+        ids
+    }
+
+    /// Reads one RPC from requested clients using round-robin order and a hard
+    /// deadline so one stalled client cannot starve or block healthy peers.
     pub fn process_client_rpcs(&mut self, client_ids: &[u32]) -> Result<usize, LuaError> {
         self.process_client_rpcs_with_budget(client_ids, Duration::from_millis(250))
     }
@@ -1272,47 +1474,44 @@ impl HybridShardNode {
     ) -> Result<usize, LuaError> {
         let mut applied = 0usize;
         let mut retire_ids = Vec::new();
-        let mut pending: HashSet<u32> = client_ids
-            .iter()
-            .copied()
-            .filter(|id| self.clients.contains_key(id))
+        let allowed: HashSet<u32> = client_ids.iter().copied().collect();
+        let mut pending: Vec<u32> = self
+            .rotated_client_ids()
+            .into_iter()
+            .filter(|id| allowed.contains(id))
             .collect();
         let deadline = Instant::now() + wait_budget;
 
         while !pending.is_empty() && Instant::now() < deadline {
             let mut progressed = false;
-            let ordered: Vec<u32> = {
-                let mut v: Vec<u32> = pending.iter().copied().collect();
-                v.sort_unstable();
-                v
-            };
-            for cid in ordered {
+            let mut next_pending = Vec::with_capacity(pending.len());
+            for cid in pending {
+                if Instant::now() >= deadline {
+                    next_pending.push(cid);
+                    continue;
+                }
                 let read_res = {
                     let Some(conn) = self.clients.get_mut(&cid) else {
-                        pending.remove(&cid);
                         continue;
                     };
                     conn.io.try_read::<ClientWireMessage>(&mut conn.stream)
                 };
                 match read_res {
-                    Ok(None) => continue,
+                    Ok(None) => next_pending.push(cid),
                     Err(err) => {
                         eprintln!("[m45-mp] isolating disconnected client {cid}: {err}");
-                        pending.remove(&cid);
                         retire_ids.push(cid);
                         progressed = true;
                     }
                     Ok(Some(msg)) => {
-                        pending.remove(&cid);
                         progressed = true;
                         let (guid, gen, userid) = {
                             let c = &self.clients[&cid];
                             (c.player_guid, c.generation, c.userid.clone())
                         };
-                        let is_frozen = self
-                            .ownership
-                            .get(&userid)
-                            .is_some_and(|r| r.phase == OwnershipPhase::PendingOut);
+                        let phase = self.ownership.get(&userid).map(|r| r.phase.clone());
+                        let is_active = matches!(phase, Some(OwnershipPhase::Active));
+                        let is_pending_out = matches!(phase, Some(OwnershipPhase::PendingOut));
                         match msg {
                             ClientWireMessage::Move {
                                 client_id,
@@ -1320,13 +1519,15 @@ impl HybridShardNode {
                                 dx,
                                 dz,
                             } if client_id == cid => {
-                                if is_frozen {
+                                if !is_active {
                                     if let Some(conn) = self.clients.get_mut(&cid) {
                                         if let Ok(b) = encode_frame_bytes(&ServerWireMessage::Error {
-                                            message: "movement blocked while player is PendingOut".to_string(),
+                                            message: format!(
+                                                "movement blocked in ownership phase {phase:?}"
+                                            ),
                                         }) {
                                             let _ = conn.io.enqueue_frame(b);
-                                            let _ = conn.io.flush(&mut conn.stream, Instant::now() + Duration::from_millis(5));
+                                            let _ = conn.io.flush(&mut conn.stream, deadline);
                                         }
                                     }
                                     continue;
@@ -1361,8 +1562,8 @@ impl HybridShardNode {
                                 applied += 1;
                             }
                             ClientWireMessage::Leave { client_id } if client_id == cid => {
-                                if is_frozen {
-                                    // Preserve PendingOut owner until 2PC completes; drop socket only.
+                                if is_pending_out {
+                                    self.mark_disconnected_during_pending_out(&userid, gen);
                                     self.clients.remove(&cid);
                                 } else {
                                     retire_ids.push(cid);
@@ -1378,6 +1579,7 @@ impl HybridShardNode {
                     }
                 }
             }
+            pending = next_pending;
             if !progressed && !pending.is_empty() {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -1385,15 +1587,19 @@ impl HybridShardNode {
 
         for cid in retire_ids {
             if let Some(conn) = self.clients.remove(&cid) {
-                let is_pending_out = self
-                    .ownership
-                    .get(&conn.userid)
-                    .is_some_and(|r| r.phase == OwnershipPhase::PendingOut && r.generation == conn.generation);
-                if !is_pending_out {
+                let is_pending_out = self.ownership.get(&conn.userid).is_some_and(|r| {
+                    r.phase == OwnershipPhase::PendingOut && r.generation == conn.generation
+                });
+                if is_pending_out {
+                    // P2-03: record disconnect so rollback grants reconnect reservation!
+                    self.mark_disconnected_during_pending_out(&conn.userid, conn.generation);
+                } else {
                     let _ = self.despawn_player_scoped(
                         conn.player_guid,
                         &conn.userid,
                         conn.generation,
+                        false,
+                        None,
                     );
                 }
             }
@@ -1401,9 +1607,17 @@ impl HybridShardNode {
         Ok(applied)
     }
 
-    /// Sends a `RedirectToShard` frame and tracks a `PendingRedirect` handoff
-    /// until destination attach is confirmed (`confirm_redirect_completed`) or
-    /// abandoned (`abandon_pending_redirect`).
+    fn mark_disconnected_during_pending_out(&mut self, userid: &str, gen: u64) {
+        for j in self.pending_outbound.values_mut() {
+            if j.userid == userid && j.generation == gen {
+                j.disconnected_during_pending_out = true;
+            }
+        }
+    }
+
+    /// Installs `PendingRedirect` BEFORE enqueueing/flushing `RedirectToShard`,
+    /// retaining the socket & unsent bytes until `flush()` completes (`Ok(true)`).
+    #[allow(clippy::too_many_arguments)]
     pub fn redirect_and_detach_client(
         &mut self,
         client_id: u32,
@@ -1413,7 +1627,7 @@ impl HybridShardNode {
         new_guid: u32,
         generation: u64,
         reservation_token: u64,
-    ) -> Result<(), LuaError> {
+    ) -> Result<bool, LuaError> {
         let Some(mut conn) = self.clients.remove(&client_id) else {
             return Err(LuaError::Runtime(format!(
                 "redirect_and_detach_client: client {client_id} not connected"
@@ -1427,10 +1641,7 @@ impl HybridShardNode {
             generation,
             reservation_token,
         })?;
-        conn.io.enqueue_frame(framed)?;
-        let _ = conn
-            .io
-            .flush(&mut conn.stream, Instant::now() + Duration::from_secs(2))?;
+        // Install recoverable handoff BEFORE transmitting!
         self.pending_redirects.insert(
             client_id,
             PendingRedirectRecord {
@@ -1442,9 +1653,56 @@ impl HybridShardNode {
                 new_guid,
                 generation,
                 reservation_token,
+                flushed: false,
+                stream: None,
+                io: None,
             },
         );
-        Ok(())
+        conn.io.enqueue_frame(framed)?;
+        let flushed = conn
+            .io
+            .flush(&mut conn.stream, Instant::now() + Duration::from_secs(2))?;
+        if let Some(rec) = self.pending_redirects.get_mut(&client_id) {
+            rec.flushed = flushed;
+            if !flushed {
+                // Retain live socket & unsent buffer across ticks until fully flushed!
+                rec.stream = Some(conn.stream);
+                rec.io = Some(conn.io);
+            }
+        }
+        Ok(flushed)
+    }
+
+    /// Continues flushing any partially written `PendingRedirect` sockets.
+    pub fn flush_pending_redirects(&mut self, deadline: Instant) -> usize {
+        let mut completed = 0usize;
+        let ids: Vec<u32> = self.pending_redirects.keys().copied().collect();
+        for cid in ids {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Some(rec) = self.pending_redirects.get_mut(&cid) {
+                if !rec.flushed {
+                    if let (Some(stream), Some(io)) = (rec.stream.as_mut(), rec.io.as_mut()) {
+                        match io.flush(stream, deadline) {
+                            Ok(true) => {
+                                rec.flushed = true;
+                                rec.stream = None;
+                                rec.io = None;
+                                completed += 1;
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                // Keep handoff metadata (target_addr/token) for recovery; close dead socket.
+                                rec.stream = None;
+                                rec.io = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        completed
     }
 
     pub fn confirm_redirect_completed(&mut self, client_id: u32) -> Option<PendingRedirectRecord> {
@@ -1455,8 +1713,7 @@ impl HybridShardNode {
         self.pending_redirects.remove(&client_id)
     }
 
-    /// Collects live [`PlayerNetState`] isolating any corrupt player owner
-    /// without aborting healthy broadcasts.
+    /// Collects live [`PlayerNetState`] isolating any invalid/non-active owner.
     pub fn collect_player_states(&mut self) -> Result<Vec<PlayerNetState>, LuaError> {
         let mut out = Vec::with_capacity(self.clients.len());
         let ids = self.connected_client_ids();
@@ -1472,6 +1729,12 @@ impl HybridShardNode {
                 )
             };
             if guid == 0 {
+                continue;
+            }
+            let is_active = self.ownership.get(&userid).is_some_and(|r| {
+                r.phase == OwnershipPhase::Active && r.generation == gen && r.guid == guid
+            });
+            if !is_active {
                 continue;
             }
             match self.read_player_vitals(guid) {
@@ -1496,15 +1759,16 @@ impl HybridShardNode {
         }
         for cid in retire_ids {
             if let Some(conn) = self.clients.remove(&cid) {
-                let frozen = self
-                    .ownership
-                    .get(&conn.userid)
-                    .is_some_and(|r| r.phase == OwnershipPhase::PendingOut && r.generation == conn.generation);
+                let frozen = self.ownership.get(&conn.userid).is_some_and(|r| {
+                    r.phase == OwnershipPhase::PendingOut && r.generation == conn.generation
+                });
                 if !frozen {
                     let _ = self.despawn_player_scoped(
                         conn.player_guid,
                         &conn.userid,
                         conn.generation,
+                        false,
+                        None,
                     );
                 }
             }
@@ -1512,10 +1776,12 @@ impl HybridShardNode {
         Ok(out)
     }
 
-    /// Broadcasts per-recipient AOI [`HybridSimFrame`]s via bounded non-blocking
-    /// queues with an absolute per-tick I/O deadline so one stalled client never
-    /// blocks healthy clients.
+    /// Broadcasts per-recipient AOI [`HybridSimFrame`]s in round-robin order
+    /// with per-iteration deadline checks, per-recipient encode error isolation,
+    /// and bounded non-blocking queues.
     pub fn broadcast_frame(&mut self) -> Result<Vec<PlayerNetState>, LuaError> {
+        let tick_deadline = Instant::now() + MAX_TICK_IO_BUDGET;
+        let _ = self.flush_pending_redirects(tick_deadline);
         let players = self.collect_player_states()?;
         let (sim_tick, sim_time_sec, fallback_season) = {
             let st = self
@@ -1577,10 +1843,12 @@ impl HybridShardNode {
                 .collect()
         };
 
-        let tick_deadline = Instant::now() + MAX_TICK_IO_BUDGET;
-        let ids = self.connected_client_ids();
+        let ids = self.rotated_client_ids();
         let mut retire_ids = Vec::new();
         for cid in ids {
+            if Instant::now() >= tick_deadline {
+                break;
+            }
             let Some(p) = players.iter().find(|p| p.client_id == cid) else {
                 continue;
             };
@@ -1608,7 +1876,15 @@ impl HybridShardNode {
                 frame,
                 players: players.clone(),
             };
-            let framed = encode_frame_bytes(&msg)?;
+            // P2-02: isolate encode_frame_bytes errors per recipient.
+            let framed = match encode_frame_bytes(&msg) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    eprintln!("[m45-mp] isolating frame encode failure for client {cid}: {err}");
+                    retire_ids.push(cid);
+                    continue;
+                }
+            };
             if let Some(conn) = self.clients.get_mut(&cid) {
                 if let Err(err) = conn.io.enqueue_frame(framed) {
                     eprintln!("[m45-mp] isolating slow client {cid}: {err}");
@@ -1623,15 +1899,18 @@ impl HybridShardNode {
         }
         for cid in retire_ids {
             if let Some(conn) = self.clients.remove(&cid) {
-                let frozen = self
-                    .ownership
-                    .get(&conn.userid)
-                    .is_some_and(|r| r.phase == OwnershipPhase::PendingOut && r.generation == conn.generation);
-                if !frozen {
+                let frozen = self.ownership.get(&conn.userid).is_some_and(|r| {
+                    r.phase == OwnershipPhase::PendingOut && r.generation == conn.generation
+                });
+                if frozen {
+                    self.mark_disconnected_during_pending_out(&conn.userid, conn.generation);
+                } else {
                     let _ = self.despawn_player_scoped(
                         conn.player_guid,
                         &conn.userid,
                         conn.generation,
+                        false,
+                        None,
                     );
                 }
             }
@@ -1696,8 +1975,8 @@ impl HybridShardNode {
     }
 
     /// Reads live vitals, position, and canonical RECURSIVE inventory snapshot
-    /// (including nested carried containers such as backpacks) preserving exact
-    /// typed slot keys and `irreplaceable` flags.
+    /// using ancestry-only cycle guards (`in_stack`) and explicit errors on
+    /// cycles or nesting depth overflow.
     pub fn read_player_vitals(&self, guid: u32) -> Result<PlayerVitalSnapshot, LuaError> {
         let tbl: Table = self
             .host
@@ -1720,11 +1999,17 @@ impl HybridShardNode {
                 end
                 local items = {}
                 local has_axe = false
-                local visited = {}
+                local in_stack = {}
                 local function walk_item(owner_guid, container_kind, path_prefix, slot_key, it, depth)
                     if it == nil or not it:IsValid() or it.prefab == nil then return end
-                    if visited[it.GUID] then return end
-                    visited[it.GUID] = true
+                    if in_stack[it.GUID] then
+                        error("cyclic carried container detected: guid=" .. tostring(it.GUID), 0)
+                    end
+                    local has_children = (it.components ~= nil and it.components.container ~= nil and type(it.components.container.slots) == "table" and next(it.components.container.slots) ~= nil)
+                    if has_children and depth >= max_depth then
+                        error("carried container nesting exceeded max depth " .. tostring(max_depth), 0)
+                    end
+                    in_stack[it.GUID] = true
                     local stack = 1
                     if it.components ~= nil and it.components.stackable ~= nil and type(it.components.stackable.StackSize) == "function" then
                         stack = tonumber(it.components.stackable:StackSize()) or 1
@@ -1745,7 +2030,7 @@ impl HybridShardNode {
                         stack_size = math.max(1, math.floor(stack)),
                         irreplaceable = irrep,
                     })
-                    if depth < max_depth and it.components ~= nil and it.components.container ~= nil and type(it.components.container.slots) == "table" then
+                    if has_children then
                         local child_prefix = {}
                         for i, seg in ipairs(full_path) do child_prefix[i] = seg end
                         table.insert(child_prefix, "container")
@@ -1753,6 +2038,7 @@ impl HybridShardNode {
                             walk_item(it.GUID, "container", child_prefix, ck, cit, depth + 1)
                         end
                     end
+                    in_stack[it.GUID] = nil
                 end
                 if p.components ~= nil and p.components.inventory ~= nil then
                     local inv = p.components.inventory
@@ -1799,17 +2085,13 @@ impl HybridShardNode {
             for pv in path_tbl.sequence_values::<Value>() {
                 path.push(TypedSlotKey::from_lua_value(&pv?)?);
             }
-            let slot_key_val: Value = e.get("slot_key")?;
-            let slot_key = TypedSlotKey::from_lua_value(&slot_key_val)?;
-            let container_kind: String = e.get("container_kind")?;
-            let prefab: String = e.get("prefab")?;
-            let stack_size: u32 = e.get("stack_size")?;
+            let slot_key = TypedSlotKey::from_lua_value(&e.get::<Value>("slot_key")?)?;
             items.push(InventorySnapshotItem {
                 parity: InventoryParityEntry {
                     path,
-                    container_kind,
-                    prefab,
-                    stack_size,
+                    container_kind: e.get("container_kind")?,
+                    prefab: e.get("prefab")?,
+                    stack_size: e.get("stack_size")?,
                 },
                 owner_guid: e.get::<i64>("owner_guid")? as u32,
                 slot_key,
@@ -1832,10 +2114,7 @@ impl HybridShardNode {
         })
     }
 
-    /// Stage 1 of outbound 2PC: verifies ownership identity, freezes player as
-    /// `PendingOut`, records the recoverable journal BEFORE the first Lua slot
-    /// mutation, recursively detaches `irreplaceable` items (including inside
-    /// carried containers!), captures `GetSaveRecord()`, and hashes the payload.
+    /// Stage 1 of outbound 2PC with per-item `detached` journaling.
     pub fn prepare_outbound_migration(
         &mut self,
         transfer_id: u64,
@@ -1850,7 +2129,7 @@ impl HybridShardNode {
             )));
         }
         let before = self.read_player_vitals(guid)?;
-        if before.userid != expected_userid {
+        if before.userid.is_empty() || before.userid != expected_userid {
             return Err(LuaError::Runtime(format!(
                 "identity mismatch on prepare_outbound_migration: expected '{expected_userid}', live '{}'",
                 before.userid
@@ -1893,7 +2172,6 @@ impl HybridShardNode {
             }
         };
 
-        // Build exact recoverable detach list BEFORE mutating any Lua slot.
         let detached_items: Vec<DetachedIrreplaceable> = before
             .items
             .iter()
@@ -1904,11 +2182,21 @@ impl HybridShardNode {
                 slot_key: it.slot_key.clone(),
                 guid: it.guid,
                 prefab: it.parity.prefab.clone(),
+                detached: false,
                 restored: false,
+                removed_from_parent: false,
+                returned_to_scene: false,
+                positioned: false,
+                dropped_callback_fired: false,
                 dropped: false,
             })
             .collect();
-        let detached_guids: HashSet<u32> = detached_items.iter().map(|d| d.guid).collect();
+        let detached_keys: HashSet<(u32, Vec<TypedSlotKey>)> = before
+            .items
+            .iter()
+            .filter(|it| it.irreplaceable)
+            .map(|it| (it.guid, it.parity.path.clone()))
+            .collect();
         let mut irrep_prefabs: Vec<String> =
             detached_items.iter().map(|d| d.prefab.clone()).collect();
         irrep_prefabs.sort();
@@ -1917,72 +2205,87 @@ impl HybridShardNode {
         self.pending_outbound.insert(
             transfer_id,
             PendingOutboundJournal {
+                to_shard_id: to_shard_id.to_string(),
                 userid: before.userid.clone(),
                 guid,
                 generation,
                 payload_hash: String::new(),
                 detached_items,
                 state: OutboundJournalState::Preparing,
+                disconnected_during_pending_out: false,
                 despawned: false,
             },
         );
 
         let prep_res = (|| -> Result<TypedLuaValue, LuaError> {
-            let lua = self.host.runtime().lua();
-            let list = lua.create_table()?;
-            if let Some(journal) = self.pending_outbound.get(&transfer_id) {
-                for (i, d) in journal.detached_items.iter().enumerate() {
-                    let e = lua.create_table()?;
-                    e.set("owner_guid", d.owner_guid as i64)?;
-                    e.set("container_kind", d.container_kind.as_str())?;
-                    e.set("slot_key", d.slot_key.to_lua_value(lua)?)?;
-                    e.set("guid", d.guid as i64)?;
-                    list.raw_set(i + 1, e)?;
+            let detach_count = self
+                .pending_outbound
+                .get(&transfer_id)
+                .map(|j| j.detached_items.len())
+                .unwrap_or(0);
+            for idx in 0..detach_count {
+                if self.inject_detach_fail_on_index == Some(idx) {
+                    return Err(LuaError::Runtime(format!(
+                        "injected detach failure on item index {idx}"
+                    )));
                 }
-            }
-            let record_val: Value = lua
-                .load(
+                let d = self.pending_outbound[&transfer_id].detached_items[idx].clone();
+                let lua = self.host.runtime().lua();
+                let slot_val = d.slot_key.to_lua_value(lua)?;
+                lua.load(
                     r#"
-                    local guid, userid, list = ...
-                    local p = Ents[guid]
-                    assert(p ~= nil and p:IsValid() and p.userid == userid, "invalid player during detach")
-                    assert(type(p.GetSaveRecord) == "function", "player missing GetSaveRecord")
-                    for _, d in ipairs(list) do
-                        local owner = Ents[d.owner_guid]
-                        if owner ~= nil and owner:IsValid() then
-                            if d.container_kind == "inv" and owner.components ~= nil and owner.components.inventory ~= nil then
-                                local cur = owner.components.inventory.itemslots[d.slot_key]
-                                if cur ~= nil and cur.GUID == d.guid then
-                                    owner.components.inventory.itemslots[d.slot_key] = nil
-                                end
-                            elseif d.container_kind == "equip" and owner.components ~= nil and owner.components.inventory ~= nil then
-                                local cur = owner.components.inventory.equipslots[d.slot_key]
-                                if cur ~= nil and cur.GUID == d.guid then
-                                    owner.components.inventory.equipslots[d.slot_key] = nil
-                                end
-                            elseif d.container_kind == "active" and owner.components ~= nil and owner.components.inventory ~= nil then
-                                local cur = owner.components.inventory.activeitem
-                                if cur ~= nil and cur.GUID == d.guid then
-                                    owner.components.inventory.activeitem = nil
-                                end
-                            elseif d.container_kind == "container" and owner.components ~= nil and owner.components.container ~= nil then
-                                local cur = owner.components.container.slots[d.slot_key]
-                                if cur ~= nil and cur.GUID == d.guid then
-                                    owner.components.container.slots[d.slot_key] = nil
-                                end
-                            end
-                        end
+                    local owner_guid, kind, slot_key, item_guid = ...
+                    local owner = Ents[owner_guid]
+                    assert(owner ~= nil and owner:IsValid(), "owner invalid on detach")
+                    if kind == "inv" then
+                        local cur = owner.components.inventory.itemslots[slot_key]
+                        assert(cur ~= nil and cur.GUID == item_guid, "inv slot changed before detach")
+                        owner.components.inventory.itemslots[slot_key] = nil
+                    elseif kind == "equip" then
+                        local cur = owner.components.inventory.equipslots[slot_key]
+                        assert(cur ~= nil and cur.GUID == item_guid, "equip slot changed before detach")
+                        owner.components.inventory.equipslots[slot_key] = nil
+                    elseif kind == "active" then
+                        local cur = owner.components.inventory.activeitem
+                        assert(cur ~= nil and cur.GUID == item_guid, "activeitem changed before detach")
+                        owner.components.inventory.activeitem = nil
+                    elseif kind == "container" then
+                        local cur = owner.components.container.slots[slot_key]
+                        assert(cur ~= nil and cur.GUID == item_guid, "container slot changed before detach")
+                        owner.components.container.slots[slot_key] = nil
+                    else
+                        error("unknown container kind: " .. tostring(kind))
                     end
-                    return p:GetSaveRecord()
                     "#,
                 )
-                .call((guid as i64, before.userid.as_str(), list))?;
+                .call::<()>((
+                    d.owner_guid as i64,
+                    d.container_kind.as_str(),
+                    slot_val,
+                    d.guid as i64,
+                ))?;
+                if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
+                    j.detached_items[idx].detached = true;
+                }
+            }
 
             if self.inject_outbound_after_detach_error {
                 return Err(LuaError::Runtime(
                     "injected outbound failure after detach".to_string(),
                 ));
             }
+            let lua = self.host.runtime().lua();
+            let record_val: Value = lua
+                .load(
+                    r#"
+                    local guid, userid = ...
+                    local p = Ents[guid]
+                    assert(p ~= nil and p:IsValid() and p.userid == userid, "invalid player before GetSaveRecord")
+                    assert(type(p.GetSaveRecord) == "function", "player missing GetSaveRecord")
+                    return p:GetSaveRecord()
+                    "#,
+                )
+                .call((guid as i64, before.userid.as_str()))?;
             let mut nodes = 0usize;
             let mut active = HashSet::new();
             encode_lua_value(record_val, 0, &mut nodes, &mut active)
@@ -1996,22 +2299,21 @@ impl HybridShardNode {
             }
         };
 
-        // Exclude detached items strictly by exact GUID/path identity (NOT prefab name!).
+        // P2-01: subtract ONLY exact detached `(guid, path)` occurrences (and their descendants).
         let mut expected_inventory: Vec<InventoryParityEntry> = before
             .items
             .iter()
             .filter(|it| {
-                !detached_guids.contains(&it.guid)
-                    && !before
-                        .items
+                !detached_keys.contains(&(it.guid, it.parity.path.clone()))
+                    && !detached_keys
                         .iter()
-                        .any(|d| detached_guids.contains(&d.guid) && it.parity.path.starts_with(&d.parity.path))
+                        .any(|(_, dp)| it.parity.path.len() > dp.len() && it.parity.path.starts_with(dp))
             })
             .map(|it| it.parity.clone())
             .collect();
         expected_inventory.sort();
 
-        let mut hash_input = serde_json::to_vec(&(
+        let payload_hash = compute_prepare_payload_hash(
             &self.shard_id,
             to_shard_id,
             target_portal_id,
@@ -2021,15 +2323,14 @@ impl HybridShardNode {
             &before.prefab,
             &expected_inventory,
             &save_record,
-        ))
+            before.health,
+            before.hunger,
+            before.sanity,
+        )
         .map_err(|e| {
             let _ = self.rollback_outbound_migration(transfer_id);
-            LuaError::Runtime(format!("payload hash serialize error: {e}"))
+            e
         })?;
-        hash_input.extend_from_slice(&before.health.to_le_bytes());
-        hash_input.extend_from_slice(&before.hunger.to_le_bytes());
-        hash_input.extend_from_slice(&before.sanity.to_le_bytes());
-        let payload_hash = compute_payload_hash_hex(&hash_input);
 
         if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
             j.payload_hash = payload_hash.clone();
@@ -2055,23 +2356,39 @@ impl HybridShardNode {
         Ok((pkt, before, irrep_prefabs))
     }
 
-    /// Rolls back an outbound migration journal WITHOUT removing it until every
-    /// detached `irreplaceable` item is safely verified restored into its exact
-    /// original owner slot (never overwriting an unexpectedly occupied slot!).
+    /// Strict legal outbound rollback: FORBIDDEN from `CommitUncertain`,
+    /// `PrepareUncertain`, or `Committing` (must reconcile via `Status` first!).
     pub fn rollback_outbound_migration(&mut self, transfer_id: u64) -> Result<(), LuaError> {
-        let (guid, userid, generation, detached_snapshot) = {
+        let (guid, userid, generation, detached_snapshot, was_disconnected) = {
             let Some(j) = self.pending_outbound.get_mut(&transfer_id) else {
                 return Err(LuaError::Runtime(format!(
                     "rollback_outbound_migration: unknown transfer_id {transfer_id}"
                 )));
             };
+            match j.state {
+                OutboundJournalState::Preparing
+                | OutboundJournalState::Prepared
+                | OutboundJournalState::AbortedRemote
+                | OutboundJournalState::RollingBack => {}
+                other => {
+                    return Err(LuaError::Runtime(format!(
+                        "rollback forbidden in outbound state {other:?}; reconcile via MigrateStatus first"
+                    )));
+                }
+            }
             j.state = OutboundJournalState::RollingBack;
-            (j.guid, j.userid.clone(), j.generation, j.detached_items.clone())
+            (
+                j.guid,
+                j.userid.clone(),
+                j.generation,
+                j.detached_items.clone(),
+                j.disconnected_during_pending_out,
+            )
         };
 
         let lua = self.host.runtime().lua();
         for (idx, d) in detached_snapshot.iter().enumerate() {
-            if d.restored {
+            if !d.detached || d.restored {
                 continue;
             }
             if d.dropped {
@@ -2081,6 +2398,7 @@ impl HybridShardNode {
                 )));
             }
             let slot_val = d.slot_key.to_lua_value(lua)?;
+            // P1-04: idempotent self-slot restoration; still rejects unrelated occupant!
             lua.load(
                 r#"
                 local owner_guid, kind, slot_key, item_guid = ...
@@ -2089,40 +2407,59 @@ impl HybridShardNode {
                 assert(owner ~= nil and owner:IsValid(), "owner invalid during rollback")
                 assert(it ~= nil and it:IsValid(), "detached item invalid during rollback")
                 if kind == "inv" then
-                    assert(owner.components.inventory.itemslots[slot_key] == nil, "rollback refused: inv slot occupied")
+                    local cur = owner.components.inventory.itemslots[slot_key]
+                    assert(cur == nil or cur.GUID == item_guid, "rollback refused: inv slot occupied by unrelated entity")
                     owner.components.inventory.itemslots[slot_key] = it
                 elseif kind == "equip" then
-                    assert(owner.components.inventory.equipslots[slot_key] == nil, "rollback refused: equip slot occupied")
+                    local cur = owner.components.inventory.equipslots[slot_key]
+                    assert(cur == nil or cur.GUID == item_guid, "rollback refused: equip slot occupied by unrelated entity")
                     owner.components.inventory.equipslots[slot_key] = it
                 elseif kind == "active" then
-                    assert(owner.components.inventory.activeitem == nil, "rollback refused: activeitem occupied")
+                    local cur = owner.components.inventory.activeitem
+                    assert(cur == nil or cur.GUID == item_guid, "rollback refused: activeitem occupied by unrelated entity")
                     owner.components.inventory.activeitem = it
                 elseif kind == "container" then
-                    assert(owner.components.container.slots[slot_key] == nil, "rollback refused: container slot occupied")
+                    local cur = owner.components.container.slots[slot_key]
+                    assert(cur == nil or cur.GUID == item_guid, "rollback refused: container slot occupied by unrelated entity")
                     owner.components.container.slots[slot_key] = it
                 else
                     error("unknown container kind: " .. tostring(kind))
                 end
                 "#,
             )
-            .call::<()>((d.owner_guid as i64, d.container_kind.as_str(), slot_val, d.guid as i64))?;
+            .call::<()>((
+                d.owner_guid as i64,
+                d.container_kind.as_str(),
+                slot_val,
+                d.guid as i64,
+            ))?;
             if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
                 j.detached_items[idx].restored = true;
             }
         }
 
+        // P2-03: if client dropped while PendingOut, issue reconnect reservation token
+        // so the player is NOT permanently locked out after rollback!
+        let reconnect_token = if was_disconnected {
+            Some(self.alloc_reservation_token())
+        } else {
+            None
+        };
         if let Some(rec) = self.ownership.get_mut(&userid) {
             if rec.generation == generation && rec.guid == guid {
                 rec.phase = OwnershipPhase::Active;
+                if reconnect_token.is_some() {
+                    rec.reservation_token = reconnect_token;
+                }
             }
         }
         self.pending_outbound.remove(&transfer_id);
         Ok(())
     }
 
-    /// Commits an outbound migration journal: keeps the journal retained until
-    /// every detached `irreplaceable` item is dropped onto source ground AND
-    /// the migrated source player is cleanly despawned.
+    /// Idempotent outbound commit: tracks per-item drop sub-steps so retries
+    /// NEVER invoke `OnDropped` twice, then transitions ownership to
+    /// `MigratedAway` (blocking duplicate local `Join` on source shard!).
     pub fn commit_outbound_migration(
         &mut self,
         transfer_id: u64,
@@ -2130,7 +2467,7 @@ impl HybridShardNode {
         ack_payload_hash: &str,
         ack_generation: u64,
     ) -> Result<(), LuaError> {
-        let (guid, userid, generation, detached_snapshot, already_despawned) = {
+        let (to_shard_id, guid, userid, generation, detached_snapshot, already_despawned) = {
             let Some(j) = self.pending_outbound.get_mut(&transfer_id) else {
                 return Err(LuaError::Runtime(format!(
                     "commit_outbound_migration: no pending journal for transfer {transfer_id}"
@@ -2146,6 +2483,7 @@ impl HybridShardNode {
             }
             j.state = OutboundJournalState::Committing;
             (
+                j.to_shard_id.clone(),
                 j.guid,
                 j.userid.clone(),
                 j.generation,
@@ -2159,43 +2497,93 @@ impl HybridShardNode {
             if d.dropped {
                 continue;
             }
-            lua.load(
-                r#"
-                local pguid, item_guid = ...
-                local p = Ents[pguid]
-                local x, y, z = 0, 0, 0
-                if p ~= nil and p:IsValid() and p.Transform ~= nil then
-                    x, y, z = p.Transform:GetWorldPosition()
-                end
-                local it = Ents[item_guid]
-                assert(it ~= nil and it:IsValid(), "detached irreplaceable missing during commit drop")
-                if it.entity ~= nil and it.entity.SetParent ~= nil then
-                    it.entity:SetParent(nil)
-                end
-                if it.ReturnToScene ~= nil then
-                    it:ReturnToScene()
-                end
-                if it.Transform ~= nil then
-                    it.Transform:SetPosition(x, 0, z)
-                end
-                if it.components ~= nil and it.components.inventoryitem ~= nil then
-                    if it.components.inventoryitem.RemoveFromOwner ~= nil then
+            // Sub-step 1: RemoveFromOwner / detach parent.
+            if !d.removed_from_parent {
+                lua.load(
+                    r#"
+                    local item_guid = ...
+                    local it = Ents[item_guid]
+                    assert(it ~= nil and it:IsValid(), "detached irreplaceable missing during RemoveFromOwner")
+                    if it.entity ~= nil and it.entity.SetParent ~= nil then it.entity:SetParent(nil) end
+                    if it.components ~= nil and it.components.inventoryitem ~= nil and it.components.inventoryitem.RemoveFromOwner ~= nil then
                         it.components.inventoryitem:RemoveFromOwner(true)
                     end
-                    if it.components.inventoryitem.OnDropped ~= nil then
+                    "#,
+                )
+                .call::<()>(d.guid as i64)?;
+                if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
+                    j.detached_items[idx].removed_from_parent = true;
+                }
+            }
+            // Sub-step 2: ReturnToScene.
+            if !d.returned_to_scene {
+                lua.load(
+                    r#"
+                    local item_guid = ...
+                    local it = Ents[item_guid]
+                    assert(it ~= nil and it:IsValid(), "item missing during ReturnToScene")
+                    if it.ReturnToScene ~= nil then it:ReturnToScene() end
+                    "#,
+                )
+                .call::<()>(d.guid as i64)?;
+                if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
+                    j.detached_items[idx].returned_to_scene = true;
+                }
+            }
+            // Sub-step 3: Position on source world ground.
+            if !d.positioned {
+                lua.load(
+                    r#"
+                    local pguid, item_guid = ...
+                    local p = Ents[pguid]
+                    local x, z = 0, 0
+                    if p ~= nil and p:IsValid() and p.Transform ~= nil then x, _, z = p.Transform:GetWorldPosition() end
+                    local it = Ents[item_guid]
+                    assert(it ~= nil and it:IsValid(), "item missing during position")
+                    if it.Transform ~= nil then it.Transform:SetPosition(x, 0, z) end
+                    "#,
+                )
+                .call::<()>((guid as i64, d.guid as i64))?;
+                if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
+                    j.detached_items[idx].positioned = true;
+                }
+            }
+            // Sub-step 4: Fire OnDropped AT MOST ONCE across retries!
+            if !d.dropped_callback_fired {
+                lua.load(
+                    r#"
+                    local item_guid = ...
+                    local it = Ents[item_guid]
+                    assert(it ~= nil and it:IsValid(), "item missing during OnDropped")
+                    if it.components ~= nil and it.components.inventoryitem ~= nil and it.components.inventoryitem.OnDropped ~= nil then
                         it.components.inventoryitem:OnDropped(true)
                     end
-                end
-                "#,
-            )
-            .call::<()>((guid as i64, d.guid as i64))?;
-            if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
+                    "#,
+                )
+                .call::<()>(d.guid as i64)?;
+                if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
+                    j.detached_items[idx].dropped_callback_fired = true;
+                    j.detached_items[idx].dropped = true;
+                }
+                if self.inject_commit_fail_after_first_drop && idx == 0 {
+                    self.inject_commit_fail_after_first_drop = false;
+                    return Err(LuaError::Runtime(
+                        "injected commit failure after first item drop".to_string(),
+                    ));
+                }
+            } else if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
                 j.detached_items[idx].dropped = true;
             }
         }
 
         if !already_despawned {
-            self.despawn_player_scoped(guid, &userid, generation)?;
+            self.despawn_player_scoped(
+                guid,
+                &userid,
+                generation,
+                true,
+                Some((to_shard_id, transfer_id)),
+            )?;
             if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
                 j.despawned = true;
             }
@@ -2204,17 +2592,132 @@ impl HybridShardNode {
         Ok(())
     }
 
-    /// Removes a player cleanly scoped to `(guid, userid, generation)`.
+    /// Reconciles an uncertain outbound journal (`PrepareUncertain` or
+    /// `CommitUncertain`) directly against `dst` via `MigrateStatus` / `Abort`.
+    pub fn reconcile_outbound_migration(
+        &mut self,
+        dst: &mut HybridShardNode,
+        transfer_id: u64,
+    ) -> Result<ReconcileOutcome, LuaError> {
+        let (to_shard_id, userid, payload_hash, generation) = {
+            let Some(j) = self.pending_outbound.get(&transfer_id) else {
+                return Err(LuaError::Runtime(format!(
+                    "reconcile_outbound_migration: no journal for {transfer_id}"
+                )));
+            };
+            (
+                j.to_shard_id.clone(),
+                j.userid.clone(),
+                j.payload_hash.clone(),
+                j.generation,
+            )
+        };
+        let Ok(dst_addr) = dst.shard_link_addr() else {
+            return Ok(ReconcileOutcome::StillUncertain(
+                "dst shard_link_addr unavailable".to_string(),
+            ));
+        };
+        let status_msg = ShardLinkMessage::Status {
+            from_shard_id: self.shard_id.clone(),
+            to_shard_id: to_shard_id.clone(),
+            transfer_id,
+            userid: userid.clone(),
+            payload_hash: payload_hash.clone(),
+            ownership_generation: generation,
+        };
+        let (_sres, cres) = send_shard_rpc_blocking(dst_addr, dst, status_msg);
+        let ack = match cres {
+            Ok(a) => a,
+            Err(e) => return Ok(ReconcileOutcome::StillUncertain(e)),
+        };
+        if ack.transfer_id != transfer_id
+            || ack.userid != userid
+            || ack.payload_hash != payload_hash
+            || ack.ownership_generation != generation
+        {
+            return Err(LuaError::Runtime(
+                "reconcile status identity/hash/generation mismatch".to_string(),
+            ));
+        }
+        match ack.state {
+            TransferState::Committed => {
+                let token = ack.reservation_token.ok_or_else(|| {
+                    LuaError::Runtime("reconciled Committed missing reservation_token".to_string())
+                })?;
+                self.commit_outbound_migration(transfer_id, &userid, &payload_hash, generation)?;
+                Ok(ReconcileOutcome::Committed {
+                    new_guid: ack.new_guid,
+                    reservation_token: token,
+                })
+            }
+            TransferState::PendingIn => {
+                let abort_msg = ShardLinkMessage::Abort {
+                    from_shard_id: self.shard_id.clone(),
+                    to_shard_id,
+                    transfer_id,
+                    userid,
+                    payload_hash,
+                    ownership_generation: generation,
+                };
+                let (_as, ac) = send_shard_rpc_blocking(dst_addr, dst, abort_msg);
+                match ac {
+                    Ok(a)
+                        if matches!(
+                            a.state,
+                            TransferState::Aborted | TransferState::Rejected | TransferState::NotFound
+                        ) =>
+                    {
+                        if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
+                            j.state = OutboundJournalState::AbortedRemote;
+                        }
+                        self.rollback_outbound_migration(transfer_id)?;
+                        Ok(ReconcileOutcome::RolledBack)
+                    }
+                    Ok(a) => Ok(ReconcileOutcome::StillUncertain(format!(
+                        "abort returned unexpected state {:?}",
+                        a.state
+                    ))),
+                    Err(e) => Ok(ReconcileOutcome::StillUncertain(format!(
+                        "abort transport error: {e}"
+                    ))),
+                }
+            }
+            TransferState::Aborted | TransferState::Rejected | TransferState::NotFound => {
+                if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
+                    j.state = OutboundJournalState::AbortedRemote;
+                }
+                self.rollback_outbound_migration(transfer_id)?;
+                Ok(ReconcileOutcome::RolledBack)
+            }
+            TransferState::RetiredOwner => Err(LuaError::Runtime(
+                "reconcile hit RetiredOwner — manual cluster intervention required".to_string(),
+            )),
+        }
+    }
+
+    /// Strict `(guid, userid, generation)`-verified despawn.
     pub fn despawn_player_scoped(
         &mut self,
         guid: u32,
         userid: &str,
         generation: u64,
+        mark_migrated_away: bool,
+        migrated_target: Option<(String, u64)>,
     ) -> Result<(), LuaError> {
-        let should_clear_owner = self
+        if userid.is_empty() {
+            return Err(LuaError::Runtime(
+                "despawn_player_scoped refused empty userid".to_string(),
+            ));
+        }
+        let owner_matches = self
             .ownership
             .get(userid)
-            .is_some_and(|r| r.generation == generation);
+            .is_some_and(|r| r.guid == guid && r.generation == generation);
+        if !owner_matches {
+            return Err(LuaError::Runtime(format!(
+                "despawn_player_scoped refused: tuple ({guid}, '{userid}', {generation}) does not match active owner"
+            )));
+        }
 
         self.host
             .runtime()
@@ -2223,6 +2726,7 @@ impl HybridShardNode {
                 r#"
                 local guid, userid = ...
                 local p = Ents[guid]
+                assert(p == nil or p.userid == userid, "despawn refused: live entity userid mismatch")
                 if type(AllPlayers) == "table" then
                     for i = #AllPlayers, 1, -1 do
                         local ap = AllPlayers[i]
@@ -2231,13 +2735,13 @@ impl HybridShardNode {
                         end
                     end
                 end
-                if p ~= nil and p:IsValid() and (p.userid == nil or p.userid == userid) then
+                if p ~= nil and p:IsValid() then
                     if p.components ~= nil and p.components.inventory ~= nil then
                         local inv = p.components.inventory
-                        local visited = {}
+                        local in_stack = {}
                         local function remove_item_tree(it)
-                            if it == nil or visited[it.GUID] then return end
-                            visited[it.GUID] = true
+                            if it == nil or in_stack[it.GUID] then return end
+                            in_stack[it.GUID] = true
                             if it.components ~= nil and it.components.container ~= nil and type(it.components.container.slots) == "table" then
                                 for ck, cit in pairs(it.components.container.slots) do
                                     it.components.container.slots[ck] = nil
@@ -2245,6 +2749,7 @@ impl HybridShardNode {
                                 end
                             end
                             if it:IsValid() then it:Remove() end
+                            in_stack[it.GUID] = nil
                         end
                         if type(inv.itemslots) == "table" then
                             for k, it in pairs(inv.itemslots) do
@@ -2273,30 +2778,45 @@ impl HybridShardNode {
             )
             .call::<()>((guid as i64, userid))?;
 
-        if should_clear_owner {
-            if let Some(rec) = self.ownership.get_mut(userid) {
-                rec.phase = OwnershipPhase::Retired;
-                rec.reservation_token = None;
-            }
-            let mut st = self
-                .host
-                .bridge()
-                .state
-                .lock()
-                .map_err(|_| LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string()))?;
-            st.connected_clients.retain(|c| c.userid != userid);
-            st.client_in_world = !st.connected_clients.is_empty();
+        if let Some(rec) = self.ownership.get_mut(userid) {
+            rec.reservation_token = None;
+            rec.phase = if mark_migrated_away {
+                let (target_shard_id, transfer_id) =
+                    migrated_target.unwrap_or_else(|| ("unknown".to_string(), 0));
+                OwnershipPhase::MigratedAway {
+                    target_shard_id,
+                    transfer_id,
+                    generation,
+                }
+            } else {
+                OwnershipPhase::Retired
+            };
         }
+        let mut st = self
+            .host
+            .bridge()
+            .state
+            .lock()
+            .map_err(|_| LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string()))?;
+        st.connected_clients.retain(|c| c.userid != userid);
+        st.client_in_world = !st.connected_clients.is_empty();
         Ok(())
     }
 
-    fn rejected_ack(pkt: &MigratePreparePacket, err: String) -> MigrateAck {
+    fn make_ack(
+        transfer_id: u64,
+        userid: &str,
+        payload_hash: &str,
+        ownership_generation: u64,
+        state: TransferState,
+        error: Option<String>,
+    ) -> MigrateAck {
         MigrateAck {
-            transfer_id: pkt.transfer_id,
-            userid: pkt.userid.clone(),
-            payload_hash: pkt.payload_hash.clone(),
-            ownership_generation: pkt.ownership_generation,
-            state: TransferState::Rejected,
+            transfer_id,
+            userid: userid.to_string(),
+            payload_hash: payload_hash.to_string(),
+            ownership_generation,
+            state,
             new_guid: 0,
             reservation_token: None,
             prefab: String::new(),
@@ -2306,59 +2826,142 @@ impl HybridShardNode {
             has_axe: false,
             inventory: Vec::new(),
             placed_at_portal_id: None,
-            error: Some(err),
+            error,
         }
     }
 
-    /// Handles Phase-1 `MigratePrepare` idempotently with full pre-spawn
-    /// snapshot rollback, unique ownership enforcement, `to_shard_id` validation,
-    /// and pre-commit canonical recursive inventory + vitals parity verification.
+    /// Centralized validator checking historical terminal state + live owner
+    /// tuple uniformly across `Prepare`, `Commit`, `Abort`, and `Status`.
+    fn validate_existing_inbound(
+        &self,
+        rec: &InboundTransferRecord,
+        to_shard_id: &str,
+        userid: &str,
+        payload_hash: &str,
+        generation: u64,
+    ) -> MigrateAck {
+        if to_shard_id != self.shard_id
+            || rec.userid != userid
+            || rec.payload_hash != payload_hash
+            || rec.generation != generation
+        {
+            return Self::make_ack(
+                rec.ack.transfer_id,
+                userid,
+                payload_hash,
+                generation,
+                TransferState::Rejected,
+                Some("identity/shard/hash/generation conflict on existing transfer".to_string()),
+            );
+        }
+        if rec.state == TransferState::Committed {
+            let still_live = self.ownership.get(&rec.userid).is_some_and(|r| {
+                r.phase == OwnershipPhase::Active
+                    && r.generation == rec.generation
+                    && r.guid == rec.ack.new_guid
+            });
+            if !still_live {
+                return Self::make_ack(
+                    rec.ack.transfer_id,
+                    userid,
+                    payload_hash,
+                    generation,
+                    TransferState::RetiredOwner,
+                    Some("transfer previously committed but ownership retired/moved".to_string()),
+                );
+            }
+        }
+        rec.ack.clone()
+    }
+
+    fn record_terminal_reject(&mut self, pkt: &MigratePreparePacket, err: String) -> MigrateAck {
+        let ack = Self::make_ack(
+            pkt.transfer_id,
+            &pkt.userid,
+            &pkt.payload_hash,
+            pkt.ownership_generation,
+            TransferState::Rejected,
+            Some(err),
+        );
+        let key = (pkt.from_shard_id.clone(), pkt.transfer_id);
+        self.inbound_transfers.entry(key).or_insert_with(|| {
+            InboundTransferRecord {
+                userid: pkt.userid.clone(),
+                payload_hash: pkt.payload_hash.clone(),
+                generation: pkt.ownership_generation,
+                spawned_new_guids: Vec::new(),
+                roster_delta: None,
+                pre_all_players_guids: HashSet::new(),
+                state: TransferState::Rejected,
+                ack: ack.clone(),
+            }
+        });
+        ack
+    }
+
+    /// Handles Phase-1 `MigratePrepare` with recomputed `payload_hash`,
+    /// `to_shard_id` check, transaction-scoped roster delta, fixed-point
+    /// Lua+native cleanup, and pre-commit canonical parity verification.
     pub fn handle_inbound_prepare(&mut self, pkt: &MigratePreparePacket) -> MigrateAck {
         if pkt.to_shard_id != self.shard_id {
-            return Self::rejected_ack(
-                pkt,
-                format!(
-                    "destination shard mismatch: pkt to_shard_id='{}' != local '{}'",
+            return Self::make_ack(
+                pkt.transfer_id,
+                &pkt.userid,
+                &pkt.payload_hash,
+                pkt.ownership_generation,
+                TransferState::Rejected,
+                Some(format!(
+                    "destination shard mismatch: pkt='{}' local='{}'",
                     pkt.to_shard_id, self.shard_id
-                ),
+                )),
             );
         }
         let key = (pkt.from_shard_id.clone(), pkt.transfer_id);
         if let Some(existing) = self.inbound_transfers.get(&key) {
-            if existing.userid != pkt.userid
-                || existing.payload_hash != pkt.payload_hash
-                || existing.generation != pkt.ownership_generation
-            {
-                return Self::rejected_ack(
-                    pkt,
-                    format!(
-                        "conflicting reuse of ({}, {})",
-                        pkt.from_shard_id, pkt.transfer_id
-                    ),
-                );
-            }
-            // If already committed but player subsequently migrated away/retired,
-            // never return a stale authorization that could destroy a live owner.
-            if existing.state == TransferState::Committed {
-                let still_ours = self.ownership.get(&existing.userid).is_some_and(|r| {
-                    r.phase == OwnershipPhase::Active
-                        && r.generation == existing.generation
-                        && r.guid == existing.ack.new_guid
-                });
-                if !still_ours {
-                    return Self::rejected_ack(
-                        pkt,
-                        "transfer previously committed but ownership already retired/moved"
-                            .to_string(),
-                    );
-                }
-            }
-            return existing.ack.clone();
+            return self.validate_existing_inbound(
+                existing,
+                &pkt.to_shard_id,
+                &pkt.userid,
+                &pkt.payload_hash,
+                pkt.ownership_generation,
+            );
         }
 
+        // P1-02: recompute canonical 128-bit payload_hash at destination!
+        let computed_hash = match compute_prepare_payload_hash(
+            &pkt.from_shard_id,
+            &pkt.to_shard_id,
+            pkt.target_portal_id,
+            pkt.transfer_id,
+            pkt.ownership_generation,
+            &pkt.userid,
+            &pkt.prefab,
+            &pkt.expected_inventory,
+            &pkt.save_record,
+            pkt.expected_health,
+            pkt.expected_hunger,
+            pkt.expected_sanity,
+        ) {
+            Ok(h) => h,
+            Err(e) => return self.record_terminal_reject(pkt, e.to_string()),
+        };
+        if computed_hash != pkt.payload_hash {
+            return self.record_terminal_reject(
+                pkt,
+                format!(
+                    "payload_hash mismatch: pkt='{}' computed='{}'",
+                    pkt.payload_hash, computed_hash
+                ),
+            );
+        }
+
+        // Allow returning player ONLY if Retired or MigratedAway (never Active/PendingIn/PendingOut!).
         if let Some(rec) = self.ownership.get(&pkt.userid) {
-            if rec.phase != OwnershipPhase::Retired {
-                return Self::rejected_ack(
+            if !matches!(
+                rec.phase,
+                OwnershipPhase::Retired | OwnershipPhase::MigratedAway { .. }
+            ) {
+                return self.record_terminal_reject(
                     pkt,
                     format!(
                         "userid '{}' already active/in-flight on destination (phase={:?})",
@@ -2368,21 +2971,20 @@ impl HybridShardNode {
             }
         }
 
-        let pre_guids = match self.snapshot_ent_guids() {
+        let pre_lua = match self.snapshot_ent_guids() {
             Ok(g) => g,
-            Err(e) => return Self::rejected_ack(pkt, e.to_string()),
+            Err(e) => return self.record_terminal_reject(pkt, e.to_string()),
         };
-        let pre_all_players = match self.snapshot_all_players_guids() {
+        let pre_rust = match self.snapshot_native_guids() {
             Ok(g) => g,
-            Err(e) => return Self::rejected_ack(pkt, e.to_string()),
+            Err(e) => return self.record_terminal_reject(pkt, e.to_string()),
         };
-        let (prev_clients, prev_in_world) = match self.host.bridge().state.lock() {
-            Ok(st) => (st.connected_clients.clone(), st.client_in_world),
-            Err(_) => {
-                return Self::rejected_ack(pkt, "ServerRuntimeState mutex poisoned".to_string());
-            }
+        let pre_ap = match self.snapshot_all_players_guids() {
+            Ok(g) => g,
+            Err(e) => return self.record_terminal_reject(pkt, e.to_string()),
         };
 
+        let mut roster_delta: Option<RosterDelta> = None;
         let stage_res = (|| -> Result<(PlayerVitalSnapshot, Option<u32>, Vec<u32>), LuaError> {
             let lua = self.host.runtime().lua();
             let mut nodes = 0usize;
@@ -2402,21 +3004,15 @@ impl HybridShardNode {
                 )));
             }
 
-            {
-                let mut st = self.host.bridge().state.lock().map_err(|_| {
-                    LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string())
-                })?;
-                st.connected_clients.retain(|c| c.userid != pkt.userid);
-                st.connected_clients.push(ConnectedClient {
-                    userid: pkt.userid.clone(),
-                    name: pkt.display_name.clone(),
-                    prefab: pkt.prefab.clone(),
-                    admin: true,
-                    performance: 0,
-                    colour: [1.0, 1.0, 1.0, 1.0],
-                });
-                st.client_in_world = true;
-            }
+            // P1-08: record transaction-scoped delta ONLY for pkt.userid!
+            roster_delta = Some(self.apply_roster_upsert(ConnectedClient {
+                userid: pkt.userid.clone(),
+                name: pkt.display_name.clone(),
+                prefab: pkt.prefab.clone(),
+                admin: true,
+                performance: 0,
+                colour: [1.0, 1.0, 1.0, 1.0],
+            })?);
 
             let res: Table = lua
                 .load(
@@ -2456,9 +3052,7 @@ impl HybridShardNode {
                     end
                     if placed_portal == nil then
                         local x, _, z = 0, 0, 0
-                        if player.Transform ~= nil then
-                            x, _, z = player.Transform:GetWorldPosition()
-                        end
+                        if player.Transform ~= nil then x, _, z = player.Transform:GetWorldPosition() end
                         if TheWorld ~= nil and TheWorld.Map ~= nil and not TheWorld.Map:IsPassableAtPoint(x, 0, z) then
                             if TheWorld.components ~= nil and TheWorld.components.playerspawner ~= nil then
                                 TheWorld.components.playerspawner:SpawnAtNextLocation(TheWorld, player)
@@ -2493,13 +3087,13 @@ impl HybridShardNode {
             let new_guid = extract_guid(&guid_val)
                 .map_err(|e| LuaError::Runtime(format!("invalid migrated player GUID: {e}")))?;
             let snap = self.read_player_vitals(new_guid)?;
-            if snap.prefab != pkt.prefab {
+            // P1-10: validate live userid AFTER all staging callbacks ran!
+            if snap.userid != pkt.userid || snap.prefab != pkt.prefab {
                 return Err(LuaError::Runtime(format!(
-                    "restored prefab mismatch: expected '{}', got '{}'",
-                    pkt.prefab, snap.prefab
+                    "post-staging identity/prefab mismatch: expected ('{}','{}'), got ('{}','{}')",
+                    pkt.userid, pkt.prefab, snap.userid, snap.prefab
                 )));
             }
-            // P1-11: validate canonical recursive inventory & vitals BEFORE PendingIn/Commit!
             let got_inv = snap.parity_inventory();
             if got_inv != pkt.expected_inventory {
                 return Err(LuaError::Runtime(format!(
@@ -2511,22 +3105,32 @@ impl HybridShardNode {
             assert_vitals_close("hunger", pkt.expected_hunger, snap.hunger, 1.0)?;
             assert_vitals_close("sanity", pkt.expected_sanity, snap.sanity, 1.0)?;
 
-            let post_guids = self.snapshot_ent_guids()?;
-            let mut spawned_new: Vec<u32> = post_guids.difference(&pre_guids).copied().collect();
-            spawned_new.sort_unstable();
-            Ok((snap, portal, spawned_new))
+            let post_lua = self.snapshot_ent_guids()?;
+            let post_rust = self.snapshot_native_guids()?;
+            let mut spawned_new: HashSet<u32> =
+                post_lua.difference(&pre_lua).copied().collect();
+            for g in post_rust.difference(&pre_rust) {
+                spawned_new.insert(*g);
+            }
+            let mut spawned_sorted: Vec<u32> = spawned_new.into_iter().collect();
+            spawned_sorted.sort_unstable();
+            Ok((snap, portal, spawned_sorted))
         })();
 
         let (snap, portal, spawned_new_guids) = match stage_res {
             Ok(ok) => ok,
             Err(err) => {
-                let _ = self.rollback_new_entities_and_roster(
-                    &pre_guids,
-                    &pre_all_players,
-                    prev_clients,
-                    prev_in_world,
+                let cleanup_res = self.rollback_new_entities_fixed_point(
+                    &pre_lua,
+                    &pre_rust,
+                    &pre_ap,
+                    roster_delta,
                 );
-                return Self::rejected_ack(pkt, err.to_string());
+                let msg = match cleanup_res {
+                    Ok(()) => err.to_string(),
+                    Err(ce) => format!("{err}; CLEANUP_ERROR: {ce}"),
+                };
+                return self.record_terminal_reject(pkt, msg);
             }
         };
 
@@ -2563,9 +3167,8 @@ impl HybridShardNode {
                 payload_hash: pkt.payload_hash.clone(),
                 generation: pkt.ownership_generation,
                 spawned_new_guids,
-                prev_clients,
-                prev_in_world,
-                prev_all_players_guids: pre_all_players,
+                roster_delta,
+                pre_all_players_guids: pre_ap,
                 state: TransferState::PendingIn,
                 ack: ack.clone(),
             },
@@ -2583,70 +3186,84 @@ impl HybridShardNode {
         generation: u64,
     ) -> MigrateAck {
         if to_shard_id != self.shard_id {
-            return MigrateAck {
+            return Self::make_ack(
                 transfer_id,
-                userid: userid.to_string(),
-                payload_hash: payload_hash.to_string(),
-                ownership_generation: generation,
-                state: TransferState::Rejected,
-                new_guid: 0,
-                reservation_token: None,
-                prefab: String::new(),
-                health: 0.0,
-                hunger: 0.0,
-                sanity: 0.0,
-                has_axe: false,
-                inventory: Vec::new(),
-                placed_at_portal_id: None,
-                error: Some("commit destination shard mismatch".to_string()),
-            };
+                userid,
+                payload_hash,
+                generation,
+                TransferState::Rejected,
+                Some("commit destination shard mismatch".to_string()),
+            );
         }
         let key = (from_shard_id.to_string(), transfer_id);
-        let needs_token = match self.inbound_transfers.get(&key) {
-            Some(rec)
-                if rec.userid == userid
-                    && rec.payload_hash == payload_hash
-                    && rec.generation == generation =>
-            {
-                if rec.state == TransferState::Committed {
-                    return rec.ack.clone();
+        let pending_guid = match self.inbound_transfers.get(&key) {
+            Some(rec) => {
+                let checked = self.validate_existing_inbound(
+                    rec,
+                    to_shard_id,
+                    userid,
+                    payload_hash,
+                    generation,
+                );
+                if checked.state != TransferState::PendingIn {
+                    return checked;
                 }
-                if rec.state != TransferState::PendingIn {
-                    return rec.ack.clone();
-                }
-                true
+                rec.ack.new_guid
             }
-            _ => {
-                return MigrateAck {
+            None => {
+                return Self::make_ack(
                     transfer_id,
-                    userid: userid.to_string(),
-                    payload_hash: payload_hash.to_string(),
-                    ownership_generation: generation,
-                    state: TransferState::Rejected,
-                    new_guid: 0,
-                    reservation_token: None,
-                    prefab: String::new(),
-                    health: 0.0,
-                    hunger: 0.0,
-                    sanity: 0.0,
-                    has_axe: false,
-                    inventory: Vec::new(),
-                    placed_at_portal_id: None,
-                    error: Some("unknown or mismatched pending transfer on commit".to_string()),
-                };
+                    userid,
+                    payload_hash,
+                    generation,
+                    TransferState::Rejected,
+                    Some("unknown transfer on commit".to_string()),
+                );
             }
         };
-        let token = if needs_token {
-            Some(self.alloc_reservation_token())
-        } else {
-            None
-        };
+
+        // P1-10: re-validate PendingIn owner tuple, live entity, userid, & parity right before Commit!
+        let own_ok = self.ownership.get(userid).is_some_and(|r| {
+            r.phase == OwnershipPhase::PendingIn
+                && r.guid == pending_guid
+                && r.generation == generation
+        });
+        if !own_ok {
+            return Self::make_ack(
+                transfer_id,
+                userid,
+                payload_hash,
+                generation,
+                TransferState::Rejected,
+                Some("PendingIn ownership tuple no longer matches on commit".to_string()),
+            );
+        }
+        let expected_inv = self.inbound_transfers[&key].ack.inventory.clone();
+        let expected_prefab = self.inbound_transfers[&key].ack.prefab.clone();
+        match self.read_player_vitals(pending_guid) {
+            Ok(snap)
+                if snap.userid == userid
+                    && snap.prefab == expected_prefab
+                    && snap.parity_inventory() == expected_inv => {}
+            _ => {
+                return Self::make_ack(
+                    transfer_id,
+                    userid,
+                    payload_hash,
+                    generation,
+                    TransferState::Rejected,
+                    Some("live PendingIn entity failed pre-commit re-validation".to_string()),
+                );
+            }
+        }
+
+        let token = Some(self.alloc_reservation_token());
         let rec = self.inbound_transfers.get_mut(&key).unwrap();
         rec.state = TransferState::Committed;
         rec.ack.state = TransferState::Committed;
         rec.ack.reservation_token = token;
         if let Some(own) = self.ownership.get_mut(userid) {
-            if own.generation == generation {
+            if own.generation == generation && own.guid == pending_guid {
                 own.phase = OwnershipPhase::Active;
                 own.reservation_token = token;
             }
@@ -2663,70 +3280,80 @@ impl HybridShardNode {
         payload_hash: &str,
         generation: u64,
     ) -> MigrateAck {
+        if to_shard_id != self.shard_id {
+            return Self::make_ack(
+                transfer_id,
+                userid,
+                payload_hash,
+                generation,
+                TransferState::Rejected,
+                Some("abort destination shard mismatch".to_string()),
+            );
+        }
         let key = (from_shard_id.to_string(), transfer_id);
         let rollback_info = {
             let Some(rec) = self.inbound_transfers.get(&key) else {
-                return MigrateAck {
+                // Record terminal Aborted entry so an old Prepare cannot resurrect this key later!
+                let ack = Self::make_ack(
                     transfer_id,
-                    userid: userid.to_string(),
-                    payload_hash: payload_hash.to_string(),
-                    ownership_generation: generation,
-                    state: TransferState::Aborted,
-                    new_guid: 0,
-                    reservation_token: None,
-                    prefab: String::new(),
-                    health: 0.0,
-                    hunger: 0.0,
-                    sanity: 0.0,
-                    has_axe: false,
-                    inventory: Vec::new(),
-                    placed_at_portal_id: None,
-                    error: None,
-                };
+                    userid,
+                    payload_hash,
+                    generation,
+                    TransferState::Aborted,
+                    None,
+                );
+                self.inbound_transfers.insert(
+                    key,
+                    InboundTransferRecord {
+                        userid: userid.to_string(),
+                        payload_hash: payload_hash.to_string(),
+                        generation,
+                        spawned_new_guids: Vec::new(),
+                        roster_delta: None,
+                        pre_all_players_guids: HashSet::new(),
+                        state: TransferState::Aborted,
+                        ack: ack.clone(),
+                    },
+                );
+                return ack;
             };
-            if to_shard_id != self.shard_id
-                || rec.userid != userid
-                || rec.payload_hash != payload_hash
-                || rec.generation != generation
-            {
-                return MigrateAck {
-                    transfer_id,
-                    userid: userid.to_string(),
-                    payload_hash: payload_hash.to_string(),
-                    ownership_generation: generation,
-                    state: TransferState::Rejected,
-                    new_guid: 0,
-                    reservation_token: None,
-                    prefab: String::new(),
-                    health: 0.0,
-                    hunger: 0.0,
-                    sanity: 0.0,
-                    has_axe: false,
-                    inventory: Vec::new(),
-                    placed_at_portal_id: None,
-                    error: Some("mismatched abort parameters".to_string()),
-                };
-            }
-            if rec.state == TransferState::Committed || rec.state == TransferState::Aborted {
-                return rec.ack.clone();
+            let checked = self.validate_existing_inbound(
+                rec,
+                to_shard_id,
+                userid,
+                payload_hash,
+                generation,
+            );
+            if checked.state != TransferState::PendingIn {
+                return checked;
             }
             (
                 rec.spawned_new_guids.clone(),
-                rec.prev_all_players_guids.clone(),
-                rec.prev_clients.clone(),
-                rec.prev_in_world,
+                rec.pre_all_players_guids.clone(),
+                rec.roster_delta.clone(),
             )
         };
 
-        let all_cur = self.snapshot_ent_guids().unwrap_or_default();
+        let all_lua = self.snapshot_ent_guids().unwrap_or_default();
+        let all_rust = self.snapshot_native_guids().unwrap_or_default();
         let spawned_set: HashSet<u32> = rollback_info.0.into_iter().collect();
-        let pre_keep: HashSet<u32> = all_cur.difference(&spawned_set).copied().collect();
-        let _ = self.rollback_new_entities_and_roster(
-            &pre_keep,
+        let keep_lua: HashSet<u32> = all_lua.difference(&spawned_set).copied().collect();
+        let keep_rust: HashSet<u32> = all_rust.difference(&spawned_set).copied().collect();
+        if let Err(ce) = self.rollback_new_entities_fixed_point(
+            &keep_lua,
+            &keep_rust,
             &rollback_info.1,
             rollback_info.2,
-            rollback_info.3,
-        );
+        ) {
+            return Self::make_ack(
+                transfer_id,
+                userid,
+                payload_hash,
+                generation,
+                TransferState::Rejected,
+                Some(format!("inbound abort cleanup failed: {ce}")),
+            );
+        }
         if let Some(own) = self.ownership.get_mut(userid) {
             if own.generation == generation && own.phase == OwnershipPhase::PendingIn {
                 own.phase = OwnershipPhase::Retired;
@@ -2737,6 +3364,7 @@ impl HybridShardNode {
         rec.state = TransferState::Aborted;
         rec.ack.state = TransferState::Aborted;
         rec.ack.reservation_token = None;
+        rec.roster_delta = None;
         rec.ack.clone()
     }
 
@@ -2749,55 +3377,37 @@ impl HybridShardNode {
         payload_hash: &str,
         generation: u64,
     ) -> MigrateAck {
+        if to_shard_id != self.shard_id {
+            return Self::make_ack(
+                transfer_id,
+                userid,
+                payload_hash,
+                generation,
+                TransferState::Rejected,
+                Some("status destination shard mismatch".to_string()),
+            );
+        }
         let key = (from_shard_id.to_string(), transfer_id);
         match self.inbound_transfers.get(&key) {
-            Some(rec)
-                if to_shard_id == self.shard_id
-                    && rec.userid == userid
-                    && rec.payload_hash == payload_hash
-                    && rec.generation == generation =>
-            {
-                rec.ack.clone()
-            }
-            Some(_) => MigrateAck {
+            Some(rec) => self.validate_existing_inbound(
+                rec,
+                to_shard_id,
+                userid,
+                payload_hash,
+                generation,
+            ),
+            None => Self::make_ack(
                 transfer_id,
-                userid: userid.to_string(),
-                payload_hash: payload_hash.to_string(),
-                ownership_generation: generation,
-                state: TransferState::Rejected,
-                new_guid: 0,
-                reservation_token: None,
-                prefab: String::new(),
-                health: 0.0,
-                hunger: 0.0,
-                sanity: 0.0,
-                has_axe: false,
-                inventory: Vec::new(),
-                placed_at_portal_id: None,
-                error: Some("status identity/hash/generation mismatch".to_string()),
-            },
-            None => MigrateAck {
-                transfer_id,
-                userid: userid.to_string(),
-                payload_hash: payload_hash.to_string(),
-                ownership_generation: generation,
-                state: TransferState::Aborted,
-                new_guid: 0,
-                reservation_token: None,
-                prefab: String::new(),
-                health: 0.0,
-                hunger: 0.0,
-                sanity: 0.0,
-                has_axe: false,
-                inventory: Vec::new(),
-                placed_at_portal_id: None,
-                error: None,
-            },
+                userid,
+                payload_hash,
+                generation,
+                TransferState::NotFound,
+                None,
+            ),
         }
     }
 
-    /// Accepts and handles one 2PC shard-link RPC (`Prepare`, `Commit`, `Abort`,
-    /// or `Status`) with bounded accept deadline.
+    /// Accepts and handles one 2PC shard-link RPC with bounded deadline.
     pub fn accept_one_shard_rpc(&mut self) -> Result<MigrateAck, LuaError> {
         let (mut stream, _) = accept_with_timeout(&self.shard_listener, DEFAULT_IO_TIMEOUT)?;
         let msg: ShardLinkMessage = read_wire_frame(&mut stream)?;
@@ -2854,6 +3464,11 @@ impl HybridShardNode {
                 )));
             }
         };
+        if self.simulate_lost_prepare_ack && ack.state == TransferState::PendingIn {
+            self.simulate_lost_prepare_ack = false;
+            drop(stream);
+            return Ok(ack);
+        }
         if self.simulate_lost_commit_ack && ack.state == TransferState::Committed {
             self.simulate_lost_commit_ack = false;
             drop(stream);
@@ -2952,8 +3567,8 @@ fn send_shard_rpc_blocking(
     (server_res, client_res)
 }
 
-/// Executes a full 2PC migration (`Prepare` -> `Commit` / `Abort` with
-/// `Status` reconciliation on lost/uncertain ACK) over loopback TCP.
+/// Executes a strict 2PC migration with lost-Prepare-ACK and lost-Commit-ACK
+/// reconciliation via `MigrateStatus` + confirmed `MigrateAbort`.
 pub fn migrate_player_over_shard_link(
     src: &mut HybridShardNode,
     dst: &mut HybridShardNode,
@@ -2989,7 +3604,7 @@ pub fn migrate_player_over_shard_link(
         }
     };
 
-    // Phase 1: Prepare on destination.
+    // Phase 1: Prepare (reconcile via Status/Abort if Prepare ACK is lost!).
     let (_ps_res, pc_res) =
         send_shard_rpc_blocking(dst_addr, dst, ShardLinkMessage::Prepare(pkt));
     let prep_ack = match pc_res {
@@ -3002,7 +3617,12 @@ pub fn migrate_player_over_shard_link(
         {
             ack
         }
-        Ok(ack) => {
+        Ok(ack)
+            if matches!(ack.state, TransferState::Rejected | TransferState::Aborted) =>
+        {
+            if let Some(j) = src.pending_outbound.get_mut(&transfer_id) {
+                j.state = OutboundJournalState::AbortedRemote;
+            }
             let _ = src.rollback_outbound_migration(transfer_id);
             return Err(LuaError::Runtime(format!(
                 "migration prepare rejected ({:?}): {:?}",
@@ -3010,12 +3630,28 @@ pub fn migrate_player_over_shard_link(
             )));
         }
         Err(err) => {
-            let _ = src.rollback_outbound_migration(transfer_id);
-            return Err(LuaError::Runtime(format!("migration prepare transport error: {err}")));
+            // P1-03: DO NOT blindly rollback source — reconcile remote PendingIn first!
+            if let Some(j) = src.pending_outbound.get_mut(&transfer_id) {
+                j.state = OutboundJournalState::PrepareUncertain;
+            }
+            let rec = src.reconcile_outbound_migration(dst, transfer_id)?;
+            return Err(LuaError::Runtime(format!(
+                "migration prepare ACK lost ({err}); reconciled={rec:?}"
+            )));
+        }
+        Ok(ack) => {
+            if let Some(j) = src.pending_outbound.get_mut(&transfer_id) {
+                j.state = OutboundJournalState::PrepareUncertain;
+            }
+            let _ = src.reconcile_outbound_migration(dst, transfer_id)?;
+            return Err(LuaError::Runtime(format!(
+                "unexpected prepare response ({:?}): {:?}",
+                ack.state, ack.error
+            )));
         }
     };
 
-    // Phase 2: Commit on destination (with Status reconciliation on lost ACK).
+    // Phase 2: Commit (reconcile via Status if Commit ACK is lost!).
     let commit_msg = ShardLinkMessage::Commit {
         from_shard_id: src.shard_id.clone(),
         to_shard_id: dst.shard_id.clone(),
@@ -3041,49 +3677,64 @@ pub fn migrate_player_over_shard_link(
             if let Some(j) = src.pending_outbound.get_mut(&transfer_id) {
                 j.state = OutboundJournalState::CommitUncertain;
             }
-            let status_msg = ShardLinkMessage::Status {
-                from_shard_id: src.shard_id.clone(),
-                to_shard_id: dst.shard_id.clone(),
-                transfer_id,
-                userid: before.userid.clone(),
-                payload_hash: payload_hash.clone(),
-                ownership_generation: generation,
-            };
-            let (_ss_res, sc_res) = send_shard_rpc_blocking(dst_addr, dst, status_msg);
-            match sc_res {
-                Ok(ack) if ack.state == TransferState::Committed => ack,
-                Ok(ack) if ack.state == TransferState::PendingIn => {
-                    let abort_msg = ShardLinkMessage::Abort {
+            match src.reconcile_outbound_migration(dst, transfer_id)? {
+                ReconcileOutcome::Committed {
+                    new_guid,
+                    reservation_token,
+                } => {
+                    let src_ents_after = src.live_entity_count()?;
+                    let dst_ents_after = dst.live_entity_count()?;
+                    let src_ghost_present = src.is_entity_valid(player_guid)?
+                        || src.has_player_userid(&before.userid)?;
+                    let arrived = dst.read_player_vitals(new_guid)?;
+                    return Ok(MigrationLegReport {
+                        transfer_id,
                         from_shard_id: src.shard_id.clone(),
                         to_shard_id: dst.shard_id.clone(),
-                        transfer_id,
-                        userid: before.userid.clone(),
-                        payload_hash: payload_hash.clone(),
                         ownership_generation: generation,
-                    };
-                    let _ = send_shard_rpc_blocking(dst_addr, dst, abort_msg);
-                    let _ = src.rollback_outbound_migration(transfer_id);
+                        reservation_token,
+                        src_guid_before: player_guid,
+                        dst_guid_after: new_guid,
+                        src_ents_before,
+                        src_ents_after,
+                        dst_ents_before,
+                        dst_ents_after,
+                        src_ghost_present,
+                        prefab_preserved: arrived.prefab.clone(),
+                        has_axe_before: before.has_axe,
+                        has_axe_after: arrived.has_axe,
+                        health_before: before.health,
+                        health_after: arrived.health,
+                        hunger_before: before.hunger,
+                        hunger_after: arrived.hunger,
+                        sanity_before: before.sanity,
+                        sanity_after: arrived.sanity,
+                        inventory_before: expected_inventory,
+                        inventory_after: arrived.parity_inventory(),
+                        dropped_irreplaceables,
+                        placed_at_portal_id: prep_ack.placed_at_portal_id,
+                        save_record_bytes,
+                        reconciled_lost_ack,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+                ReconcileOutcome::RolledBack => {
                     return Err(LuaError::Runtime(
-                        "migration commit uncertain, destination aborted cleanly".to_string(),
+                        "migration commit lost ACK; reconciled and rolled back cleanly".to_string(),
                     ));
                 }
-                Ok(ack) => {
-                    let _ = src.rollback_outbound_migration(transfer_id);
+                ReconcileOutcome::StillUncertain(reason) => {
                     return Err(LuaError::Runtime(format!(
-                        "migration reconciled non-committed state: {:?}",
-                        ack.state
-                    )));
-                }
-                Err(status_err) => {
-                    // Retain pending_outbound journal intact — NEVER blindly destroy or unlock!
-                    return Err(LuaError::Runtime(format!(
-                        "migration outcome uncertain (journal retained): {status_err}"
+                        "migration commit outcome still uncertain (journal retained): {reason}"
                     )));
                 }
             }
         }
         Ok(ack) => {
-            let _ = src.rollback_outbound_migration(transfer_id);
+            if let Some(j) = src.pending_outbound.get_mut(&transfer_id) {
+                j.state = OutboundJournalState::CommitUncertain;
+            }
+            let _ = src.reconcile_outbound_migration(dst, transfer_id)?;
             return Err(LuaError::Runtime(format!(
                 "migration commit rejected ({:?}): {:?}",
                 ack.state, ack.error
@@ -3212,8 +3863,8 @@ fn assert_vitals_close(label: &str, before: f64, after: f64, tol: f64) -> Result
 }
 
 /// Runs the full M4.5 Phase A multi-client `TheNet` sync + 2PC seamless
-/// Forest <-> Caves (with verified `RedirectToShard` + live Caves movement) <->
-/// Forest E2E on real Steam `scripts.zip`.
+/// Forest <-> Caves (with strict `RedirectToShard`, Caves movement, AOI cull
+/// verification, and empty `pending_redirects` check) <-> Forest E2E.
 pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2EReport, LuaError> {
     let total_start = Instant::now();
 
@@ -3340,10 +3991,15 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
     .sqrt();
     let client1_saw_client2_in_frame_ents = last_c1_frame_ents.contains(&willow_guid);
     let client2_saw_client1_in_frame_ents = last_c2_frame_ents.contains(&wilson_guid);
-    if !client1_saw_client2 || !client2_saw_client1 {
-        return Err(LuaError::Runtime(
-            "cross-client visibility parity failed".to_string(),
-        ));
+    // P2-04: enforce BOTH roster AND frame.entities mutual visibility!
+    if !client1_saw_client2
+        || !client2_saw_client1
+        || !client1_saw_client2_in_frame_ents
+        || !client2_saw_client1_in_frame_ents
+    {
+        return Err(LuaError::Runtime(format!(
+            "cross-client visibility parity failed: roster=({client1_saw_client2},{client2_saw_client1}) frame=({client1_saw_client2_in_frame_ents},{client2_saw_client1_in_frame_ents})"
+        )));
     }
     if client1_moved_distance < 1.0 || client2_moved_distance < 1.0 {
         return Err(LuaError::Runtime(format!(
@@ -3441,9 +4097,16 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
             "Leg 1 Forest->Caves post-condition failed".to_string(),
         ));
     }
+    if !matches!(
+        forest.ownership_phase("KU_client_1"),
+        Some(OwnershipPhase::MigratedAway { ref target_shard_id, transfer_id: 1, .. }) if target_shard_id == "2"
+    ) {
+        return Err(LuaError::Runtime(
+            "Forest must fence Wilson as MigratedAway after commit".to_string(),
+        ));
+    }
 
-    // P2-05: parse & validate RedirectToShard strictly from the Forest socket.
-    forest.redirect_and_detach_client(
+    let _ = forest.redirect_and_detach_client(
         c1_id,
         &caves.shard_id,
         caves_client_addr,
@@ -3462,7 +4125,12 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
                 generation,
                 reservation_token,
             } => {
-                if transfer_id != 1 || to_shard_id != "2" {
+                if transfer_id != 1
+                    || to_shard_id != "2"
+                    || new_guid != forest_to_caves.dst_guid_after
+                    || generation != forest_to_caves.ownership_generation
+                    || reservation_token != forest_to_caves.reservation_token
+                {
                     return Err(LuaError::Runtime("invalid RedirectToShard F->C fields".to_string()));
                 }
                 let addr: SocketAddr = target_addr
@@ -3487,12 +4155,19 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
         r1_tok,
     );
     let (caves_c1_id, caves_wilson_guid) = caves.accept_and_join_client()?;
-    let (mut caves_c1_stream, _, caves_welcome_shard, caves_welcome_guid, caves_welcome_gen, caves_pos0) =
-        caves_c1_join
-            .join()
-            .map_err(|_| LuaError::Runtime("caves c1 attach thread panicked".to_string()))?
-            .map_err(LuaError::Runtime)?;
-    if caves_welcome_shard != r1_shard
+    let (
+        mut caves_c1_stream,
+        caves_welcome_cid,
+        caves_welcome_shard,
+        caves_welcome_guid,
+        caves_welcome_gen,
+        caves_pos0,
+    ) = caves_c1_join
+        .join()
+        .map_err(|_| LuaError::Runtime("caves c1 attach thread panicked".to_string()))?
+        .map_err(LuaError::Runtime)?;
+    if caves_welcome_cid != caves_c1_id
+        || caves_welcome_shard != r1_shard
         || caves_welcome_guid != r1_guid
         || caves_welcome_gen != r1_gen
     {
@@ -3533,7 +4208,11 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
                 players,
                 ..
             } => {
-                if shard_id == "2" && frame.total_world_entities > 500 {
+                // P2-04: require Wilson's GUID explicitly inside Caves frame.entities!
+                if shard_id == "2"
+                    && frame.total_world_entities > 500
+                    && frame.entities.iter().any(|e| e.guid == caves_wilson_guid)
+                {
                     caves_wilson_received_frames = true;
                 }
                 if let Some(w) = players.iter().find(|p| p.userid == "KU_client_1") {
@@ -3577,8 +4256,7 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
         ));
     }
 
-    // P2-05: parse & validate RedirectToShard strictly from Caves socket.
-    caves.redirect_and_detach_client(
+    let _ = caves.redirect_and_detach_client(
         caves_c1_id,
         &forest.shard_id,
         forest_client_addr,
@@ -3597,7 +4275,12 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
                 generation,
                 reservation_token,
             } => {
-                if transfer_id != 2 || to_shard_id != "1" {
+                if transfer_id != 2
+                    || to_shard_id != "1"
+                    || new_guid != caves_to_forest.dst_guid_after
+                    || generation != caves_to_forest.ownership_generation
+                    || reservation_token != caves_to_forest.reservation_token
+                {
                     return Err(LuaError::Runtime("invalid RedirectToShard C->F fields".to_string()));
                 }
                 let addr: SocketAddr = target_addr
@@ -3621,13 +4304,20 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
         r2_gen,
         r2_tok,
     );
-    let (_back_c1_id, back_wilson_guid) = forest.accept_and_join_client()?;
-    let (mut back_c1_stream, _, back_welcome_shard, back_welcome_guid, back_welcome_gen, _) =
-        back_join
-            .join()
-            .map_err(|_| LuaError::Runtime("forest return c1 attach panicked".to_string()))?
-            .map_err(LuaError::Runtime)?;
-    if back_welcome_shard != r2_shard
+    let (back_c1_id, back_wilson_guid) = forest.accept_and_join_client()?;
+    let (
+        mut back_c1_stream,
+        back_welcome_cid,
+        back_welcome_shard,
+        back_welcome_guid,
+        back_welcome_gen,
+        _,
+    ) = back_join
+        .join()
+        .map_err(|_| LuaError::Runtime("forest return c1 attach panicked".to_string()))?
+        .map_err(LuaError::Runtime)?;
+    if back_welcome_cid != back_c1_id
+        || back_welcome_shard != r2_shard
         || back_welcome_guid != r2_guid
         || back_welcome_gen != r2_gen
     {
@@ -3635,10 +4325,12 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
     }
     caves.confirm_redirect_completed(caves_c1_id);
     assert_eq!(back_wilson_guid, caves_to_forest.dst_guid_after);
+    if forest.pending_redirect_count() != 0 || caves.pending_redirect_count() != 0 {
+        return Err(LuaError::Runtime(
+            "pending_redirects must be empty after both redirects confirm".to_string(),
+        ));
+    }
 
-    // If the real Forest cave-entrance portal (`worldmigrator.id == 1`) is beyond
-    // Willow's 64-unit AOI radius, verify AOI culling first, then bring Willow to
-    // the portal so we verify returned Wilson inside Willow's recipient frame.entities!
     let (wilson_ret_pos, willow_cur_pos) = (
         forest.read_player_vitals(back_wilson_guid)?.pos,
         forest.read_player_vitals(willow_guid)?.pos,
@@ -3648,13 +4340,24 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
     .sqrt();
     if arrival_dist > DEFAULT_MP_CULL_RADIUS {
         forest.broadcast_frame()?;
-        let _c1_far = read_wire_frame::<ServerWireMessage>(&mut back_c1_stream)?;
+        let _c1_far = match read_wire_frame::<ServerWireMessage>(&mut back_c1_stream)? {
+            ServerWireMessage::FrameBroadcast { .. } => {}
+            other => {
+                return Err(LuaError::Runtime(format!(
+                    "expected FrameBroadcast for Wilson far AOI check, got {other:?}"
+                )));
+            }
+        };
         let willow_far_sees = match read_wire_frame::<ServerWireMessage>(&mut c2_stream)? {
             ServerWireMessage::FrameBroadcast { frame, .. } => frame
                 .entities
                 .iter()
                 .any(|e| e.guid == caves_to_forest.dst_guid_after),
-            _ => false,
+            other => {
+                return Err(LuaError::Runtime(format!(
+                    "expected FrameBroadcast for Willow far AOI check, got {other:?}"
+                )));
+            }
         };
         if willow_far_sees {
             return Err(LuaError::Runtime(format!(
@@ -3670,7 +4373,14 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
     }
 
     forest.broadcast_frame()?;
-    let _c1_post = read_wire_frame::<ServerWireMessage>(&mut back_c1_stream)?;
+    let _c1_post = match read_wire_frame::<ServerWireMessage>(&mut back_c1_stream)? {
+        ServerWireMessage::FrameBroadcast { .. } => {}
+        other => {
+            return Err(LuaError::Runtime(format!(
+                "expected final FrameBroadcast for Wilson, got {other:?}"
+            )));
+        }
+    };
     let (wilson_returned_visible_to_willow, wilson_returned_in_willow_frame_ents) =
         match read_wire_frame::<ServerWireMessage>(&mut c2_stream)? {
             ServerWireMessage::FrameBroadcast { frame, players, .. } => (
@@ -3682,7 +4392,11 @@ pub fn run_hybrid_mp_e2e(vfs: Arc<VirtualFs>, seed: u32) -> Result<HybridMpE2ERe
                     .iter()
                     .any(|e| e.guid == caves_to_forest.dst_guid_after),
             ),
-            _ => (false, false),
+            other => {
+                return Err(LuaError::Runtime(format!(
+                    "expected final FrameBroadcast for Willow, got {other:?}"
+                )));
+            }
         };
     if !wilson_returned_visible_to_willow || !wilson_returned_in_willow_frame_ents {
         return Err(LuaError::Runtime(format!(

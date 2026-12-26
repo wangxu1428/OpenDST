@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 opendst-vfs = { path = "../opendst-vfs" }
-opendst-formats = { path = "../opendst-formats" }
+opendst-formats = { path = "../opendst-formats", features = ["vorbis"] }
 opendst-world = { path = "../opendst-world" }
 opendst-sim = { path = "../opendst-sim" }
 opendst-persistence = { path = "../opendst-persistence" }

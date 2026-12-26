@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_4, TAU};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -28,6 +29,9 @@ const DIST_HALF_SCALE: f32 = 12.0;
 const PAN_SCALE: f32 = 18.0;
 const MAX_DECODED_PCM_BANK_BYTES: u64 = 3 * 1024 * 1024;
 const MAX_DECODED_SAMPLES_PER_BANK: usize = 16;
+const MAX_LRU_CLIPS: usize = 64;
+const MAX_LRU_PCM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VORBIS_SAMPLE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Client-side Foley categories tuned to *Don't Starve Together* sound design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -126,6 +130,10 @@ pub struct AudioTelemetry {
     pub voices_played: u64,
     pub samples_mixed: u64,
     pub active_voices: usize,
+    /// Number of played voices backed by real decoded FSB5 Mode-15 Vorbis PCM.
+    pub vorbis_decoded_real_count: u64,
+    /// Number of played voices that honestly fell back to procedural Foley synthesis.
+    pub foley_fallback_count: u64,
 }
 
 /// Indexed metadata for a mounted FSB5 bank.
@@ -137,9 +145,114 @@ pub struct AudioCatalogEntry {
     pub sample_names: Vec<String>,
 }
 
+#[derive(Clone)]
 struct DecodedClip {
-    samples: Arc<[f32]>,
-    sample_rate: u32,
+    /// Interleaved stereo `f32` PCM already resampled to `SAMPLE_RATE` (44.1 kHz).
+    samples_stereo: Arc<[f32]>,
+    is_vorbis: bool,
+}
+
+impl DecodedClip {
+    fn byte_size(&self) -> usize {
+        self.samples_stereo.len() * std::mem::size_of::<f32>()
+    }
+}
+
+struct LruEntry {
+    clip: DecodedClip,
+    last_used: u64,
+}
+
+struct PcmLruCache {
+    entries: HashMap<String, LruEntry>,
+    total_bytes: usize,
+    clock: u64,
+    max_clips: usize,
+    max_bytes: usize,
+}
+
+impl PcmLruCache {
+    fn new(max_clips: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+            max_clips,
+            max_bytes,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn get(&mut self, key: &str) -> Option<DecodedClip> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.clip.clone())
+    }
+
+    fn insert(&mut self, key: String, clip: DecodedClip) {
+        let new_bytes = clip.byte_size();
+        if self.max_clips == 0 || new_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.clip.byte_size());
+        }
+        while self.entries.len() >= self.max_clips
+            || self.total_bytes.saturating_add(new_bytes) > self.max_bytes
+        {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = oldest_key else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.clip.byte_size());
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+        self.entries.insert(
+            key,
+            LruEntry {
+                clip,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    fn find_contains(&mut self, needle: &str) -> Option<DecodedClip> {
+        let key = self
+            .entries
+            .keys()
+            .find(|k| k.contains(needle))
+            .cloned()?;
+        self.get(&key)
+    }
+}
+
+struct BankIndexEntry {
+    path: PathBuf,
+    bank: Fsb5Bank,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpawnOutcome {
+    Culled,
+    Vorbis,
+    Pcm,
+    FoleyFallback,
 }
 
 enum MixerCmd {
@@ -165,6 +278,8 @@ struct SharedTelemetry {
     voices_played: AtomicU64,
     samples_mixed: AtomicU64,
     active_voices: AtomicUsize,
+    vorbis_decoded_real_count: AtomicU64,
+    foley_fallback_count: AtomicU64,
 }
 
 impl SharedTelemetry {
@@ -177,6 +292,25 @@ impl SharedTelemetry {
             voices_played: AtomicU64::new(0),
             samples_mixed: AtomicU64::new(0),
             active_voices: AtomicUsize::new(0),
+            vorbis_decoded_real_count: AtomicU64::new(0),
+            foley_fallback_count: AtomicU64::new(0),
+        }
+    }
+
+    fn record_spawn(&self, outcome: SpawnOutcome) {
+        match outcome {
+            SpawnOutcome::Culled => {}
+            SpawnOutcome::Vorbis => {
+                self.voices_played.fetch_add(1, Ordering::Relaxed);
+                self.vorbis_decoded_real_count.fetch_add(1, Ordering::Relaxed);
+            }
+            SpawnOutcome::Pcm => {
+                self.voices_played.fetch_add(1, Ordering::Relaxed);
+            }
+            SpawnOutcome::FoleyFallback => {
+                self.voices_played.fetch_add(1, Ordering::Relaxed);
+                self.foley_fallback_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -189,16 +323,17 @@ impl SharedTelemetry {
             voices_played: self.voices_played.load(Ordering::Relaxed),
             samples_mixed: self.samples_mixed.load(Ordering::Relaxed),
             active_voices: self.active_voices.load(Ordering::Relaxed),
+            vorbis_decoded_real_count: self.vorbis_decoded_real_count.load(Ordering::Relaxed),
+            foley_fallback_count: self.foley_fallback_count.load(Ordering::Relaxed),
         }
     }
 }
 
 enum VoiceSource {
     Synth(FoleyKind),
-    Pcm {
-        samples: Arc<[f32]>,
-        cursor: f64,
-        step: f64,
+    PcmStereo {
+        samples_stereo: Arc<[f32]>,
+        frame_cursor: usize,
     },
 }
 
@@ -246,10 +381,10 @@ impl MixerCore {
         listener_xz: (f32, f32),
         gain: f32,
         clip: Option<DecodedClip>,
-    ) -> bool {
+    ) -> SpawnOutcome {
         let (gain_l, gain_r) = compute_pan_gains(world_xz, listener_xz, gain);
         if gain_l + gain_r <= 0.001 {
-            return false;
+            return SpawnOutcome::Culled;
         }
         let seed = self
             .next_seed
@@ -257,19 +392,29 @@ impl MixerCore {
             .wrapping_add(0x1405_7B7E_F767_814F);
         self.next_seed = self.next_seed.wrapping_add(1);
 
-        let (source, max_samples) = if let Some(c) = clip {
-            let step = (c.sample_rate.max(1) as f64) / (SAMPLE_RATE as f64);
-            let len = ((c.samples.len() as f64) / step).ceil().max(1.0) as u32;
+        let (source, max_samples, outcome) = if let Some(c) = clip {
+            let frames = (c.samples_stereo.len() / 2)
+                .max(1)
+                .min((SAMPLE_RATE * 6) as usize) as u32;
+            let outcome = if c.is_vorbis {
+                SpawnOutcome::Vorbis
+            } else {
+                SpawnOutcome::Pcm
+            };
             (
-                VoiceSource::Pcm {
-                    samples: c.samples,
-                    cursor: 0.0,
-                    step,
+                VoiceSource::PcmStereo {
+                    samples_stereo: c.samples_stereo,
+                    frame_cursor: 0,
                 },
-                len.min(SAMPLE_RATE * 6),
+                frames,
+                outcome,
             )
         } else {
-            (VoiceSource::Synth(kind), foley_duration_samples(kind))
+            (
+                VoiceSource::Synth(kind),
+                foley_duration_samples(kind),
+                SpawnOutcome::FoleyFallback,
+            )
         };
 
         let voice = Voice {
@@ -294,7 +439,7 @@ impl MixerCore {
             }
         }
         self.voices.push(voice);
-        true
+        outcome
     }
 
     fn mix_into(&mut self, out_interleaved: &mut [i16]) -> (u64, usize) {
@@ -327,27 +472,31 @@ impl MixerCore {
                 if v.age_samples >= v.max_samples {
                     continue;
                 }
-                let s = match &mut v.source {
-                    VoiceSource::Synth(kind) => synth_foley(
-                        *kind,
-                        v.age_samples,
-                        v.max_samples,
-                        &mut v.phase,
-                        &mut v.rng,
-                    ),
-                    VoiceSource::Pcm {
-                        samples,
-                        cursor,
-                        step,
+                let (sl, sr) = match &mut v.source {
+                    VoiceSource::Synth(kind) => {
+                        let s = synth_foley(
+                            *kind,
+                            v.age_samples,
+                            v.max_samples,
+                            &mut v.phase,
+                            &mut v.rng,
+                        );
+                        (s, s)
+                    }
+                    VoiceSource::PcmStereo {
+                        samples_stereo,
+                        frame_cursor,
                     } => {
-                        let idx = *cursor as usize;
-                        *cursor += *step;
-                        samples.get(idx).copied().unwrap_or(0.0)
+                        let idx = (*frame_cursor).saturating_mul(2);
+                        *frame_cursor = frame_cursor.saturating_add(1);
+                        let vl = samples_stereo.get(idx).copied().unwrap_or(0.0);
+                        let vr = samples_stereo.get(idx + 1).copied().unwrap_or(vl);
+                        (vl, vr)
                     }
                 };
                 v.age_samples = v.age_samples.saturating_add(1);
-                l += s * v.gain_l * sfx_gain;
-                r += s * v.gain_r * sfx_gain;
+                l += sl * v.gain_l * sfx_gain;
+                r += sr * v.gain_r * sfx_gain;
             }
 
             // Soft limiter prevents harsh digital clipping when stacking 32 voices.
@@ -369,7 +518,8 @@ pub struct AudioEngine {
     worker: Option<JoinHandle<()>>,
     offline_core: Option<MixerCore>,
     catalog: Vec<AudioCatalogEntry>,
-    decoded_clips: HashMap<String, DecodedClip>,
+    decoded_clips: PcmLruCache,
+    bank_index: HashMap<String, BankIndexEntry>,
     listener_xz: (f32, f32),
     muted: bool,
 }
@@ -397,7 +547,8 @@ impl AudioEngine {
             worker,
             offline_core: None,
             catalog: Vec::new(),
-            decoded_clips: HashMap::new(),
+            decoded_clips: PcmLruCache::new(MAX_LRU_CLIPS, MAX_LRU_PCM_BYTES),
+            bank_index: HashMap::new(),
             listener_xz: (0.0, 0.0),
             muted,
         }
@@ -411,7 +562,8 @@ impl AudioEngine {
             worker: None,
             offline_core: Some(MixerCore::new(muted)),
             catalog: Vec::new(),
-            decoded_clips: HashMap::new(),
+            decoded_clips: PcmLruCache::new(MAX_LRU_CLIPS, MAX_LRU_PCM_BYTES),
+            bank_index: HashMap::new(),
             listener_xz: (0.0, 0.0),
             muted,
         }
@@ -522,10 +674,18 @@ impl AudioEngine {
             self.record_catalog(&bank_name, &bank);
             mounted += 1;
 
+            if bank.header.codec == Fsb5Codec::Vorbis {
+                self.bank_index.insert(
+                    bank_name.to_ascii_lowercase(),
+                    BankIndexEntry { path, bank },
+                );
+                continue;
+            }
+
             // Opportunistically decode small PCM16 banks for authentic decoded samples.
             if bank.header.codec == Fsb5Codec::Pcm16
                 && meta.len() <= MAX_DECODED_PCM_BANK_BYTES
-                && self.decoded_clips.len() < 64
+                && self.decoded_clips.len() < MAX_LRU_CLIPS
             {
                 if let Ok(full_bytes) = std::fs::read(&path) {
                     self.cache_decoded_samples(&bank_name, &bank, &full_bytes);
@@ -556,7 +716,7 @@ impl AudioEngine {
         self.decoded_clips.len()
     }
 
-    /// Trigger a spatialized Foley sound effect (or decoded PCM clip when matched).
+    /// Trigger a spatialized Foley sound effect (or real decoded FSB5 PCM clip when matched).
     pub fn play_foley(
         &mut self,
         kind: FoleyKind,
@@ -565,14 +725,13 @@ impl AudioEngine {
         gain: f32,
     ) {
         self.listener_xz = listener_xz;
-        let clip = self.lookup_clip_for_foley(kind);
+        let clip = self.lookup_or_decode_clip_for_foley(kind);
         if let Some(core) = &mut self.offline_core {
-            if core.spawn_voice(kind, world_xz, listener_xz, gain, clip) {
-                self.shared.voices_played.fetch_add(1, Ordering::Relaxed);
-                self.shared
-                    .active_voices
-                    .store(core.voices.len(), Ordering::Relaxed);
-            }
+            let outcome = core.spawn_voice(kind, world_xz, listener_xz, gain, clip);
+            self.shared.record_spawn(outcome);
+            self.shared
+                .active_voices
+                .store(core.voices.len(), Ordering::Relaxed);
             return;
         }
         if let Some(tx) = &self.tx {
@@ -648,19 +807,13 @@ impl AudioEngine {
     }
 
     fn cache_decoded_samples(&mut self, bank_name: &str, bank: &Fsb5Bank, full_bytes: &[u8]) {
+        let is_vorbis = bank.header.codec == Fsb5Codec::Vorbis;
         for (i, sample) in bank.samples.iter().take(MAX_DECODED_SAMPLES_PER_BANK).enumerate() {
             if let Ok(pcm) = bank.decode_sample_f32(full_bytes, i) {
-                if pcm.is_empty() {
+                let stereo = resample_to_44k_stereo(&pcm, sample.channels, sample.sample_rate);
+                if stereo.is_empty() {
                     continue;
                 }
-                let ch = usize::from(sample.channels.max(1));
-                let mono: Vec<f32> = if ch == 1 {
-                    pcm
-                } else {
-                    pcm.chunks(ch)
-                        .map(|frame| frame.iter().copied().sum::<f32>() / (frame.len() as f32))
-                        .collect()
-                };
                 let key = format!(
                     "{}/{}",
                     bank_name.to_ascii_lowercase(),
@@ -673,27 +826,68 @@ impl AudioEngine {
                 self.decoded_clips.insert(
                     key,
                     DecodedClip {
-                        samples: Arc::from(mono),
-                        sample_rate: sample.sample_rate.max(8_000),
+                        samples_stereo: Arc::from(stereo),
+                        is_vorbis,
                     },
                 );
             }
         }
     }
 
-    fn lookup_clip_for_foley(&self, kind: FoleyKind) -> Option<DecodedClip> {
+    fn decode_vorbis_from_disk(&mut self, bank_name: &str, sample_name: &str) -> Option<DecodedClip> {
+        let bank_key = bank_name.to_ascii_lowercase();
+        let cache_key = format!("{bank_key}/{}", sample_name.to_ascii_lowercase());
+        if let Some(hit) = self.decoded_clips.get(&cache_key) {
+            return Some(hit);
+        }
+        let entry = self.bank_index.get(&bank_key)?;
+        let sample_idx = entry.bank.find_sample_index(sample_name)?;
+        let sample = entry.bank.samples.get(sample_idx)?;
+        let payload_len = sample.data_range.len();
+        if payload_len == 0 || payload_len > MAX_VORBIS_SAMPLE_PAYLOAD_BYTES {
+            return None;
+        }
+        let abs_start = entry
+            .bank
+            .header
+            .data_offset
+            .checked_add(sample.data_range.start)?;
+        let mut file = File::open(&entry.path).ok()?;
+        file.seek(SeekFrom::Start(abs_start as u64)).ok()?;
+        let mut payload = vec![0u8; payload_len];
+        file.read_exact(&mut payload).ok()?;
+        let decoded = entry
+            .bank
+            .decode_vorbis_sample_payload(sample_idx, &payload)
+            .ok()?;
+        let stereo = resample_to_44k_stereo(
+            &decoded.samples_f32,
+            decoded.channels,
+            decoded.sample_rate,
+        );
+        if stereo.is_empty() {
+            return None;
+        }
+        let clip = DecodedClip {
+            samples_stereo: Arc::from(stereo),
+            is_vorbis: true,
+        };
+        self.decoded_clips.insert(cache_key, clip.clone());
+        Some(clip)
+    }
+
+    fn lookup_or_decode_clip_for_foley(&mut self, kind: FoleyKind) -> Option<DecodedClip> {
+        for &(bank_name, sample_name) in foley_vorbis_candidates(kind) {
+            if let Some(clip) = self.decode_vorbis_from_disk(bank_name, sample_name) {
+                return Some(clip);
+            }
+        }
         let needle = match kind {
             FoleyKind::UiClick => "ui",
             FoleyKind::Prototype => "proto",
             _ => return None,
         };
-        self.decoded_clips
-            .iter()
-            .find(|(k, _)| k.contains(needle))
-            .map(|(_, v)| DecodedClip {
-                samples: Arc::clone(&v.samples),
-                sample_rate: v.sample_rate,
-            })
+        self.decoded_clips.find_contains(needle)
     }
 }
 
@@ -706,6 +900,97 @@ impl Drop for AudioEngine {
             let _ = handle.join();
         }
     }
+}
+
+fn foley_vorbis_candidates(kind: FoleyKind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        FoleyKind::Footstep => &[("together", "Clay_Stone_footstep_01")],
+        FoleyKind::Chop => &[("common", "chop_tree_1")],
+        FoleyKind::Mine => &[("wilson", "pickaxe_hitrock_v2")],
+        FoleyKind::WeaponSwing => &[("grotto_sfx", "Torch_swing_1")],
+        FoleyKind::HitImpact => &[("common", "nightarmour_hit_1")],
+        FoleyKind::Hurt => &[("wilson", "WilsonVoice_hurt_1")],
+        FoleyKind::Eat => &[("wilson", "eat_1")],
+        FoleyKind::Craft => &[("common", "ancient_crafttable_craft")],
+        FoleyKind::Deploy => &[
+            ("together", "dragonfly_furnace_place"),
+            ("common", "shrine_click_1"),
+        ],
+        FoleyKind::CampfireIgnite => &[("common", "Fire_addFuelFlare")],
+        FoleyKind::CookFinish => &[("common", "Cookingpot_rattle_1")],
+        FoleyKind::Thunder => &[("forest_stream", "thunder_close_1")],
+        FoleyKind::BossRoar => &[
+            ("together", "Staker_Roar_01"),
+            ("deerclops", "deerclops_attack_1"),
+        ],
+        FoleyKind::PortalHum => &[("common", "SpawnPortal_armmove_1")],
+        FoleyKind::Prototype => &[("common", "Research_unlock_v2")],
+        FoleyKind::UiClick => &[
+            ("WX_rework", "toolclick_UI_DST"),
+            ("common", "shrine_click_1"),
+        ],
+        FoleyKind::PhaseChange | FoleyKind::PerkProc => &[],
+    }
+}
+
+fn sanitize_pcm_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Resample interleaved `f32` PCM into 44.1 kHz interleaved stereo (`L, R`).
+fn resample_to_44k_stereo(pcm: &[f32], src_channels: u16, src_rate: u32) -> Vec<f32> {
+    let ch = usize::from(src_channels);
+    if ch == 0 || src_rate == 0 || pcm.is_empty() {
+        return Vec::new();
+    }
+    let src_frames = pcm.len() / ch;
+    if src_frames == 0 {
+        return Vec::new();
+    }
+
+    let frame_lr = |f: usize| -> (f32, f32) {
+        let base = f * ch;
+        let l = sanitize_pcm_sample(pcm[base]);
+        let r = if ch >= 2 {
+            sanitize_pcm_sample(pcm[base + 1])
+        } else {
+            l
+        };
+        (l, r)
+    };
+
+    if src_rate == SAMPLE_RATE {
+        let mut out = Vec::with_capacity(src_frames.saturating_mul(2));
+        for f in 0..src_frames {
+            let (l, r) = frame_lr(f);
+            out.push(l);
+            out.push(r);
+        }
+        return out;
+    }
+
+    let dst_frames_f = (src_frames as f64) * (SAMPLE_RATE as f64) / (src_rate as f64);
+    let max_frames = (SAMPLE_RATE as usize).saturating_mul(30);
+    let dst_frames = (dst_frames_f.round() as usize).clamp(1, max_frames);
+    let ratio = (src_rate as f64) / (SAMPLE_RATE as f64);
+
+    let mut out = Vec::with_capacity(dst_frames.saturating_mul(2));
+    let last_frame = src_frames - 1;
+    for i in 0..dst_frames {
+        let pos = (i as f64) * ratio;
+        let idx = (pos.floor() as usize).min(last_frame);
+        let next = (idx + 1).min(last_frame);
+        let frac = (pos - idx as f64).clamp(0.0, 1.0) as f32;
+        let (l0, r0) = frame_lr(idx);
+        let (l1, r1) = frame_lr(next);
+        out.push(l0 + (l1 - l0) * frac);
+        out.push(r0 + (r1 - r0) * frac);
+    }
+    out
 }
 
 fn compute_pan_gains(world_xz: (f32, f32), listener_xz: (f32, f32), gain: f32) -> (f32, f32) {
@@ -908,9 +1193,8 @@ fn mixer_thread_main(rx: Receiver<MixerCmd>, shared: Arc<SharedTelemetry>, initi
                     gain,
                     clip,
                 }) => {
-                    if core.spawn_voice(kind, world_xz, listener_xz, gain, clip) {
-                        shared.voices_played.fetch_add(1, Ordering::Relaxed);
-                    }
+                    let outcome = core.spawn_voice(kind, world_xz, listener_xz, gain, clip);
+                    shared.record_spawn(outcome);
                 }
                 Ok(MixerCmd::SetMuted(m)) => {
                     core.muted = m;
@@ -1325,5 +1609,116 @@ mod tests {
         let tel = engine.telemetry();
         assert_eq!(tel.fsb_banks_indexed as usize, count);
         assert!(tel.fsb_samples_indexed > 500);
+    }
+
+    #[test]
+    fn resampler_converts_mono_and_stereo_to_44k_stereo_safely() {
+        assert!(resample_to_44k_stereo(&[], 1, 44_100).is_empty());
+        assert!(resample_to_44k_stereo(&[0.5], 0, 44_100).is_empty());
+        assert!(resample_to_44k_stereo(&[0.5], 1, 0).is_empty());
+
+        let mono = [0.25f32, f32::NAN, -2.0, 0.5];
+        let out_same = resample_to_44k_stereo(&mono, 1, SAMPLE_RATE);
+        assert_eq!(out_same, vec![0.25, 0.25, 0.0, 0.0, -1.0, -1.0, 0.5, 0.5]);
+
+        let stereo_22k = [0.0f32, 1.0, 1.0, 0.0];
+        let out_up = resample_to_44k_stereo(&stereo_22k, 2, 22_050);
+        assert_eq!(out_up.len(), 8); // 2 frames @ 22.05k -> 4 stereo frames @ 44.1k
+        assert!((out_up[0] - 0.0).abs() < 1e-4 && (out_up[1] - 1.0).abs() < 1e-4);
+        assert!((out_up[2] - 0.5).abs() < 1e-4 && (out_up[3] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lru_cache_evicts_oldest_and_respects_bounds() {
+        let mut cache = PcmLruCache::new(2, 16); // max 2 clips, 16 bytes (4 f32s)
+        let mk = |v: f32| DecodedClip {
+            samples_stereo: Arc::from(vec![v, v]), // 8 bytes
+            is_vorbis: true,
+        };
+        cache.insert("a".into(), mk(0.1));
+        cache.insert("b".into(), mk(0.2));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 16);
+        assert!(cache.get("a").is_some()); // touch "a", so "b" is oldest
+        cache.insert("c".into(), mk(0.3));
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("b").is_none());
+        assert!(cache.total_bytes() <= 16);
+
+        // Oversized single entry must be ignored safely.
+        cache.insert(
+            "huge".into(),
+            DecodedClip {
+                samples_stereo: Arc::from(vec![0.0; 10]),
+                is_vorbis: true,
+            },
+        );
+        assert!(cache.get("huge").is_none());
+    }
+
+    #[test]
+    fn plays_real_steam_vorbis_audio_with_honest_telemetry_if_present() {
+        let Ok(install) = opendst_vfs::DstInstallation::discover() else {
+            return;
+        };
+        let Ok(vfs) = VirtualFs::open(install) else {
+            return;
+        };
+        let mut engine = AudioEngine::new_headless(false);
+        engine.set_ambient(AmbientBed::None, 0.0);
+        let mounted = engine.mount_vfs(&vfs);
+        assert!(mounted > 50);
+
+        let vorbis_kinds = [
+            FoleyKind::Chop,
+            FoleyKind::Mine,
+            FoleyKind::WeaponSwing,
+            FoleyKind::HitImpact,
+            FoleyKind::Hurt,
+            FoleyKind::Eat,
+            FoleyKind::Craft,
+            FoleyKind::Deploy,
+            FoleyKind::CampfireIgnite,
+            FoleyKind::CookFinish,
+            FoleyKind::Thunder,
+            FoleyKind::BossRoar,
+            FoleyKind::PortalHum,
+            FoleyKind::Prototype,
+            FoleyKind::UiClick,
+            FoleyKind::Footstep,
+        ];
+        for kind in vorbis_kinds {
+            engine.play_foley(kind, (0.0, 0.0), (0.0, 0.0), 1.0);
+        }
+        // These two intentionally have no mapped sample and must fall back honestly.
+        engine.play_foley(FoleyKind::PhaseChange, (0.0, 0.0), (0.0, 0.0), 1.0);
+        engine.play_foley(FoleyKind::PerkProc, (0.0, 0.0), (0.0, 0.0), 1.0);
+
+        let mixed = engine.mix_block_for_test(4096);
+        let sum_sq: f64 = mixed
+            .iter()
+            .map(|&s| {
+                let n = f64::from(s) / 32768.0;
+                n * n
+            })
+            .sum();
+        let rms = (sum_sq / mixed.len() as f64).sqrt();
+        let tel = engine.telemetry();
+        eprintln!(
+            "AudioEngine real-Steam report: voices={}, vorbis_real={}, foley_fallback={}, rms={rms:.4}, lru_clips={}",
+            tel.voices_played,
+            tel.vorbis_decoded_real_count,
+            tel.foley_fallback_count,
+            engine.decoded_clip_count()
+        );
+        assert_eq!(tel.voices_played, (vorbis_kinds.len() + 2) as u64);
+        assert!(tel.vorbis_decoded_real_count >= 12);
+        assert!(tel.foley_fallback_count >= 2);
+        assert_eq!(
+            tel.vorbis_decoded_real_count + tel.foley_fallback_count,
+            tel.voices_played
+        );
+        assert!(rms > 0.01);
     }
 }

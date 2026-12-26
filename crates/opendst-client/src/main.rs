@@ -6,13 +6,18 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use opendst_client::camera::{fixed_camera_path, DstCamera};
+use opendst_client::minimap::MinimapFogOfWar;
+use opendst_client::network::{
+    build_v07_minimap_overlay, gameplay_hud, gameplay_hud_v07, phase_time, spawn_host_server,
+    NetworkClient,
+};
 use opendst_client::renderer::WgpuRenderer;
 use opendst_client::scene::WorldScene;
-use opendst_client::network::{gameplay_hud, phase_time, spawn_host_server, NetworkClient};
 use opendst_client::timing::{percentile_summary, PresentationClock, WORLD_SIM_HZ};
 use opendst_client::types::{CameraMode, HudStats, TimeOfDay};
 use opendst_formats::save::parse_dst_save_bytes;
 use opendst_vfs::{discover_local_saves, DstInstallation, SaveClusterInfo, VirtualFs};
+use opendst_world::ServerMap;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -129,6 +134,12 @@ struct Args {
     /// Verify restored v0.6 live state after a cold server restart
     #[arg(long)]
     play_v06_reconnect_check: bool,
+    /// Run the real UDP and Vulkan v0.7 worldgen/seasons/climate/containers/farming playthrough driver
+    #[arg(long)]
+    play_v07_e2e: bool,
+    /// Verify restored v0.7 live state after a cold server restart
+    #[arg(long)]
+    play_v07_reconnect_check: bool,
     /// Output directory for E2E PNG captures
     #[arg(long)]
     screenshots_dir: Option<PathBuf>,
@@ -584,6 +595,7 @@ struct InteractiveApp {
     last_triangles: usize,
     keys_held: [bool; 4], // W, S, A, D
     network: Option<NetworkClient>,
+    v07_minimap: Option<(ServerMap, MinimapFogOfWar)>,
     last_move_sent: Instant,
     _host_server: Option<JoinHandle<()>>,
     window: Option<Arc<Window>>,
@@ -773,6 +785,9 @@ impl ApplicationHandler for InteractiveApp {
                         let blend = 1.0 - (-8.0 * dt).exp();
                         self.camera.target_x += (px - self.camera.target_x) * blend;
                         self.camera.target_z += (pz - self.camera.target_z) * blend;
+                        if let Some((map, fog)) = &mut self.v07_minimap {
+                            fog.reveal_world_radius(map, px, pz, 28.0);
+                        }
                         self.scene.sync_from_net_entities(&network.client_replica);
                     }
                 } else {
@@ -813,7 +828,23 @@ impl ApplicationHandler for InteractiveApp {
                     if !uploads.is_empty() {
                         r.upload_sprite_textures(&uploads);
                     }
-                    let gameplay = self.network.as_ref().and_then(|network| network.last_hud.as_ref().map(gameplay_hud));
+                    let gameplay = self.network.as_ref().and_then(|network| {
+                        network.last_hud.as_ref().map(|hud| {
+                            if let Some((map, fog)) = &self.v07_minimap {
+                                let minimap_verts = build_v07_minimap_overlay(
+                                    map,
+                                    fog,
+                                    &network.client_replica,
+                                    hud,
+                                    w,
+                                    h,
+                                );
+                                gameplay_hud_v07(hud, minimap_verts, false)
+                            } else {
+                                gameplay_hud(hud)
+                            }
+                        })
+                    });
                     let hud = HudStats {
                         fps: 1000.0 / avg_ms.max(0.1),
                         p1_low_fps: 1000.0 / p99_ms.max(0.1),
@@ -860,7 +891,9 @@ fn main() {
     let driver_count = usize::from(args.play_day1_e2e)
         + usize::from(args.play_day1_reconnect_check)
         + usize::from(args.play_v06_e2e)
-        + usize::from(args.play_v06_reconnect_check);
+        + usize::from(args.play_v06_reconnect_check)
+        + usize::from(args.play_v07_e2e)
+        + usize::from(args.play_v07_reconnect_check);
     if driver_count > 1 {
         eprintln!("[OpenDST] choose only one E2E driver mode");
         std::process::exit(2);
@@ -869,7 +902,7 @@ fn main() {
         eprintln!("[OpenDST] E2E driver modes require --connect <ADDR>");
         std::process::exit(2);
     }
-    if (args.play_day1_e2e || args.play_v06_e2e) && args.screenshots_dir.is_none() {
+    if (args.play_day1_e2e || args.play_v06_e2e || args.play_v07_e2e) && args.screenshots_dir.is_none() {
         eprintln!("[OpenDST] E2E playthrough mode requires --screenshots-dir <PATH>");
         std::process::exit(2);
     }
@@ -879,6 +912,10 @@ fn main() {
     }
     if args.play_v06_reconnect_check && args.screenshots_dir.is_none() && args.screenshot_out.is_none() {
         eprintln!("[OpenDST] --play-v06-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
+        std::process::exit(2);
+    }
+    if args.play_v07_reconnect_check && args.screenshots_dir.is_none() && args.screenshot_out.is_none() {
+        eprintln!("[OpenDST] --play-v07-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
         std::process::exit(2);
     }
     if args.host_play && args.connect.is_some() {
@@ -940,11 +977,40 @@ fn main() {
         }
         return;
     }
+    if args.play_v07_e2e {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v07_e2e(address, args.screenshots_dir.as_deref().unwrap()) {
+            Ok(report) => println!("{}", report),
+            Err(error) => {
+                eprintln!("[OpenDST] v0.7 E2E failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v07_reconnect_check {
+        let address = args.connect.as_deref().unwrap_or_default();
+        let shot_path = args.screenshot_out.clone().unwrap_or_else(|| {
+            args.screenshots_dir
+                .as_ref()
+                .expect("checked above")
+                .join("06_reconnected_v07.png")
+        });
+        match opendst_client::network::run_v07_reconnect_check(address, &shot_path) {
+            Ok(report) => println!("{}", report),
+            Err(error) => {
+                eprintln!("[OpenDST] v0.7 reconnect check failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
 
     let legacy_render = args.screenshot.is_some() || args.bench_frames.is_some();
     let networked_window = !legacy_render && (args.host_play || args.connect.is_some());
     let mut host_server = None;
     let mut network = None;
+    let mut v07_minimap = None;
     let (scene, mode) = if networked_window {
         let address = if args.host_play {
             let (address, server) = spawn_host_server(1337).unwrap_or_else(|error| {
@@ -956,11 +1022,25 @@ fn main() {
         } else {
             args.connect.clone().unwrap_or_default()
         };
-        network = Some(NetworkClient::connect(&address, "opendst-client", Duration::from_secs(20)).unwrap_or_else(|error| {
+        let client = NetworkClient::connect(&address, "opendst-client", Duration::from_secs(20)).unwrap_or_else(|error| {
             eprintln!("[OpenDST] UDP connect failed: {error}");
             std::process::exit(3);
-        }));
-        let scene = WorldScene::build_day1_ground_scene(args.dst_dir.as_deref());
+        });
+        let scene = if let Some(welcome) = client.welcome.as_ref().filter(|w| w.world_w == 128 && w.world_h == 128) {
+            let (v07_scene, server_map, (sx, sz)) = WorldScene::build_v07_world_scene(
+                welcome.world_seed,
+                welcome.world_w,
+                welcome.world_h,
+                args.dst_dir.as_deref(),
+            );
+            let mut fog = MinimapFogOfWar::for_map(&server_map);
+            fog.reveal_world_radius(&server_map, sx, sz, 28.0);
+            v07_minimap = Some((server_map, fog));
+            v07_scene
+        } else {
+            WorldScene::build_day1_ground_scene(args.dst_dir.as_deref())
+        };
+        network = Some(client);
         (scene, CameraMode::Base)
     } else {
         let install = match args.dst_dir {
@@ -1017,6 +1097,7 @@ fn main() {
         last_triangles: 0,
         keys_held: [false; 4],
         network,
+        v07_minimap,
         last_move_sent: Instant::now() - Duration::from_millis(33),
         _host_server: host_server,
         window: None,

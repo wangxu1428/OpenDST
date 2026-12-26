@@ -6,3 +6,4 @@ pub mod hud;
 pub mod renderer;
 pub mod timing;
 pub mod network;
+pub mod minimap;

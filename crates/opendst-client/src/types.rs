@@ -115,6 +115,13 @@ pub struct SpriteBatch {
     pub vertex_count: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct HudVertex {
+    pub pos: [f32; 2],
+    pub color: [f32; 4],
+}
+
 /// 交给渲染器的 HUD 遥测快照（纯 ASCII 友好，内置 5x7 位图字体零外依赖渲染）
 #[derive(Debug, Clone)]
 pub struct HudStats {
@@ -130,6 +137,26 @@ pub struct HudStats {
     pub time_of_day: TimeOfDay,
     pub world_label: String,
     pub gameplay: Option<GameplayHudState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct V07HudState {
+    pub season: u8,
+    pub season_day: u16,
+    pub ambient_temp_c_x10: i16,
+    pub player_temp_c_x10: i16,
+    pub wetness_u8: u8,
+    pub rain_rate_u8: u8,
+    pub current_tile_id: u16,
+    pub head_item: u8,
+    pub head_uses: u16,
+    pub backpack_item_count: u8,
+    pub chest_item_count: u8,
+    pub farm_stage: u8,
+    pub farm_growth_u8: u8,
+    pub biomes_visited_mask: u16,
+    pub minimap_vertices: Vec<HudVertex>,
+    pub reconnected_banner: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +186,7 @@ pub struct GameplayHudState {
     pub cookpot_progress_u8: u8,
     pub cookpot_result: u8,
     pub kills: u16,
+    pub v07: Option<V07HudState>,
 }
 
 /// 每帧由 Scene 构建、交给 wgpu Renderer 绘制的完整只读数据包

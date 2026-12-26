@@ -27,7 +27,7 @@ use opendst_persistence::{
 };
 use opendst_sim::{
     build_thread_pool, compute_world_digest, ShardManager, ShardTickReport, SimEngine,
-    CraftRecipe, Day1World, SimCommand, SurvivalCommand, ThreadBudget,
+    CraftRecipe, Day1World, SimCommand, SurvivalCommand, SurvivalScenario, ThreadBudget,
     TickOutcome,
 };
 use opendst_vfs::{DstInstallation, VirtualFs};
@@ -51,6 +51,9 @@ struct Cli {
     /// Live server scenario.
     #[arg(long, default_value = "day1_survival")]
     scenario: Option<String>,
+    /// Allow debug/scenario climate override commands (`ScenarioAdvanceClimate`) on `v07_world`.
+    #[arg(long, default_value_t = false)]
+    allow_scenario_commands: bool,
     /// Directory for Day-1 save and resume data.
     #[arg(long)]
     save_dir: Option<PathBuf>,
@@ -1657,6 +1660,7 @@ fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSna
         .map(|slot| (slot.item as u8, slot.count));
     let (cookpot_slots, cookpot_progress_u8, cookpot_result) = world.cookpot_hud_state(player_slot);
     let (player_x_q16, player_z_q16) = QuantizedEntityNetState::from_world_pos(player.x, player.z);
+    let v07 = world.v07_hud_fields(player_slot);
     Some(PlayerHudSnapshot {
         server_tick: world.tick as u32,
         player_entity_id: player.entity_id,
@@ -1669,8 +1673,8 @@ fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSna
         sanity: player.sanity,
         max_sanity: opendst_sim::survival::tuning::WILSON_SANITY,
         day_count: world.clock.day,
-        phase: world.clock.phase() as u8,
-        phase_progress_u16: (world.clock.phase_progress() * u16::MAX as f32).round() as u16,
+        phase: world.current_phase() as u8,
+        phase_progress_u16: (world.current_phase_progress() * u16::MAX as f32).round() as u16,
         charlie_warning: player.charlie_warning,
         in_light: player.in_light,
         alive: player.alive,
@@ -1690,6 +1694,20 @@ fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSna
         cookpot_result,
         kills: player.kills,
         world_digest: world.survival_digest(),
+        season: v07.season,
+        season_day: v07.season_day,
+        ambient_temp_c_x10: v07.ambient_temp_c_x10,
+        player_temp_c_x10: v07.player_temp_c_x10,
+        wetness_u8: v07.wetness_u8,
+        rain_rate_u8: v07.rain_rate_u8,
+        current_tile_id: v07.current_tile_id,
+        head_item: v07.head_item,
+        head_uses: v07.head_uses,
+        backpack_item_count: v07.backpack_item_count,
+        chest_item_count: v07.chest_item_count,
+        farm_stage: v07.farm_stage,
+        farm_growth_u8: v07.farm_growth_u8,
+        biomes_visited_mask: v07.biomes_visited_mask,
     })
 }
 
@@ -1744,7 +1762,7 @@ fn send_day1_snapshots(
             sanity_pct: ((player.sanity / opendst_sim::survival::tuning::WILSON_SANITY)
                 .clamp(0.0, 1.0)
                 * 100.0) as u8,
-            temp_c_i8: 20,
+            temp_c_i8: player.temperature_c.round().clamp(-128.0, 127.0) as i8,
         };
         let frames = peer.tracker.build_delta_chunks(
             tick,
@@ -1774,12 +1792,16 @@ fn send_day1_welcome(
     peer: &mut LivePeer,
     world: &Day1World,
 ) -> Result<(), String> {
+    let (world_w, world_h) = world
+        .v07
+        .as_ref()
+        .map_or((240, 240), |v07| (v07.map_width, v07.map_height));
     let welcome = ServerWelcome {
         client_id: peer.player_slot.saturating_add(1),
         player_slot: peer.player_slot,
         world_seed: world.seed,
-        world_w: 240,
-        world_h: 240,
+        world_w,
+        world_h,
     };
     let packet = encode_packet(
         PacketKind::ServerWelcome,
@@ -1799,7 +1821,12 @@ fn send_day1_welcome(
     send_day1_snapshots(server, peer_id, peer, world)
 }
 
-fn map_day1_command(command: NetCommandKind, player_slot: u32) -> Option<SurvivalCommand> {
+fn map_day1_command(
+    command: NetCommandKind,
+    player_slot: u32,
+    scenario: SurvivalScenario,
+    allow_scenario_commands: bool,
+) -> Option<SurvivalCommand> {
     match command {
         NetCommandKind::MoveIntent { x, z } => {
             Some(SurvivalCommand::MoveIntent { player_slot, x, z })
@@ -1819,6 +1846,36 @@ fn map_day1_command(command: NetCommandKind, player_slot: u32) -> Option<Surviva
         NetCommandKind::AttackNearest => Some(SurvivalCommand::AttackNearest { player_slot }),
         NetCommandKind::AttackEntity { target_raw } => u32::try_from(target_raw).ok().map(|entity_id| SurvivalCommand::AttackEntity { player_slot, entity_id }),
         NetCommandKind::CookpotInsert { slot } => Some(SurvivalCommand::CookpotInsert { player_slot, slot }),
+        NetCommandKind::ContainerTransfer { container_id, slot, to_container } => {
+            Some(SurvivalCommand::ContainerTransfer {
+                player_slot,
+                container_id,
+                slot,
+                to_container,
+            })
+        }
+        NetCommandKind::FarmInteract { plot_id, action, item_slot } => {
+            Some(SurvivalCommand::FarmInteract {
+                player_slot,
+                plot_id,
+                action,
+                item_slot,
+            })
+        }
+        NetCommandKind::ScenarioAdvanceClimate { season, season_day, rain_rate_u8 } => {
+            if scenario != SurvivalScenario::V07World || !allow_scenario_commands {
+                log::warn!(
+                    "rejecting ScenarioAdvanceClimate from player_slot={player_slot}: scenario={scenario:?}, allow_scenario_commands={allow_scenario_commands}"
+                );
+                return None;
+            }
+            Some(SurvivalCommand::ScenarioAdvanceClimate {
+                player_slot,
+                season,
+                season_day,
+                rain_rate_u8,
+            })
+        }
         NetCommandKind::HarvestResource { .. }
         | NetCommandKind::ChatPing { .. }
         | NetCommandKind::RequestSave => None,
@@ -1826,22 +1883,7 @@ fn map_day1_command(command: NetCommandKind, player_slot: u32) -> Option<Surviva
 }
 
 fn craft_recipe_from_code(code: u8) -> Option<CraftRecipe> {
-    match code {
-        1 => Some(CraftRecipe::Axe),
-        2 => Some(CraftRecipe::Campfire),
-        3 => Some(CraftRecipe::Pickaxe),
-        4 => Some(CraftRecipe::Torch),
-        5 => Some(CraftRecipe::ArmorGrass),
-        6 => Some(CraftRecipe::ResearchLab),
-        7 => Some(CraftRecipe::Firepit),
-        8 => Some(CraftRecipe::Rope),
-        9 => Some(CraftRecipe::Boards),
-        10 => Some(CraftRecipe::CutStone),
-        11 => Some(CraftRecipe::Spear),
-        12 => Some(CraftRecipe::ArmorWood),
-        13 => Some(CraftRecipe::Cookpot),
-        _ => None,
-    }
+    opendst_sim::craft_recipe_from_code(code)
 }
 
 fn run_live_day1_server(cli: &Cli) -> Result<(), String> {
@@ -1857,17 +1899,22 @@ fn run_live_day1_server_inner(
         .as_deref()
         .ok_or_else(|| "live server requires --serve".to_owned())?;
     let scenario = cli.scenario.as_deref().unwrap_or("day1_survival");
-    if scenario != "day1_survival" && scenario != "v06_survival" {
-        return Err(format!("unsupported live scenario {scenario:?}; expected day1_survival or v06_survival"));
+    if scenario != "day1_survival" && scenario != "v06_survival" && scenario != "v07_world" {
+        return Err(format!(
+            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, or v07_world"
+        ));
     }
     if cli.resume_day1 && cli.save_dir.is_none() {
         return Err("--resume-day1 requires --save-dir".into());
     }
     let world = if cli.resume_day1 {
         load_day1_world(cli.save_dir.as_deref().expect("checked above"))?
+    } else if scenario == "v07_world" {
+        Day1World::new_v07_world(cli.seed)
+    } else if scenario == "v06_survival" {
+        Day1World::new_v06_clearing(cli.seed)
     } else {
-        if scenario == "v06_survival" { Day1World::new_v06_clearing(cli.seed) }
-        else { Day1World::new_day1_clearing(cli.seed) }
+        Day1World::new_day1_clearing(cli.seed)
     };
     let server = UdpServerTransport::bind(address)
         .map_err(|error| format!("failed to bind UDP server at {address}: {error}"))?;
@@ -1915,8 +1962,9 @@ fn run_live_day1_server_transport(
         for event in events {
             match event {
                 TransportEvent::Disconnected(peer_id) => {
-                    peers.remove(&peer_id);
-                    next_tick = Instant::now() + LIVE_TICK_INTERVAL;
+                    if peers.remove(&peer_id).is_some() {
+                        next_tick = Instant::now() + LIVE_TICK_INTERVAL;
+                    }
                 }
                 TransportEvent::Connected(_) => {}
                 TransportEvent::Message { peer: peer_id, payload } => {
@@ -1924,20 +1972,28 @@ fn run_live_day1_server_transport(
                         Ok(decoded) => decoded,
                         Err(error) => {
                             log::debug!("discarding malformed UDP packet from {peer_id:?}: {error}");
+                            if !peers.contains_key(&peer_id) {
+                                let _ = server.disconnect(peer_id);
+                            }
                             continue;
                         }
                     };
                     let (header, body) = decoded;
                     if header.kind == PacketKind::ClientReconnect && !peers.contains_key(&peer_id) {
                         let Ok(request) = ClientReconnect::decode(body) else {
+                            let _ = server.disconnect(peer_id);
                             continue;
                         };
                         let slot = world.players.iter().find_map(|player| {
                             (live_session_token(world.seed, player.player_slot) == request.session_token)
                                 .then_some(player.player_slot)
                         });
-                        let Some(slot) = slot else { continue };
+                        let Some(slot) = slot else {
+                            let _ = server.disconnect(peer_id);
+                            continue;
+                        };
                         if peers.values().any(|peer| peer.player_slot == slot) {
+                            let _ = server.disconnect(peer_id);
                             continue;
                         }
                         let mut peer = new_live_peer(slot);
@@ -1982,6 +2038,7 @@ fn run_live_day1_server_transport(
                         }
                         peer.last_seen = Instant::now();
                         let was_empty = peers.is_empty();
+                        server.mark_peer_authenticated(peer_id);
                         peers.insert(peer_id, peer);
                         if was_empty {
                             next_tick = Instant::now() + Duration::from_millis(150);
@@ -1991,6 +2048,7 @@ fn run_live_day1_server_transport(
                     if header.kind == PacketKind::ClientHello {
                         if !peers.contains_key(&peer_id) {
                             if ClientHello::decode(body).is_err() {
+                                let _ = server.disconnect(peer_id);
                                 continue;
                             }
                             let mut slot = 0u32;
@@ -2008,6 +2066,7 @@ fn run_live_day1_server_transport(
                                 let _ = server.disconnect(peer_id);
                                 continue;
                             }
+                            server.mark_peer_authenticated(peer_id);
                             peers.insert(peer_id, peer);
                             if was_empty {
                                 next_tick = Instant::now() + Duration::from_millis(150);
@@ -2031,6 +2090,7 @@ fn run_live_day1_server_transport(
                     let mut peer_send_err: Option<String> = None;
                     {
                         let Some(peer) = peers.get_mut(&peer_id) else {
+                            let _ = server.disconnect(peer_id);
                             continue;
                         };
                         peer.last_seen = Instant::now();
@@ -2067,7 +2127,12 @@ fn run_live_day1_server_transport(
                                         save_requested_by.push(peer_id);
                                     }
                                 } else {
-                                    if let Some(mapped) = map_day1_command(validated.kind, peer.player_slot) {
+                                    if let Some(mapped) = map_day1_command(
+                                        validated.kind,
+                                        peer.player_slot,
+                                        world.scenario,
+                                        cli.allow_scenario_commands,
+                                    ) {
                                         commands.push(mapped);
                                     }
                                 }
@@ -2385,6 +2450,7 @@ mod live_tests {
         Cli {
             serve: Some("127.0.0.1:0".into()),
             scenario: Some("day1_survival".into()),
+            allow_scenario_commands: false,
             save_dir: Some(save_dir),
             resume_day1: false,
             time_scale: 1.0,
@@ -2582,5 +2648,241 @@ mod live_tests {
         let result = server_thread.join().expect("join v06 live server thread");
         result.expect("v06 live server should exit cleanly at max tick");
         fs::remove_dir_all(save_dir).expect("remove v06 live test save directory");
+    }
+
+    #[test]
+    fn live_v07_world_udp_climate_and_cold_restart_schema_v5_parity() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-v07-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create v07 live test save directory");
+        let mut cli = test_cli(save_dir.clone());
+        cli.scenario = Some("v07_world".into());
+        cli.allow_scenario_commands = true;
+        cli.time_scale = 8.0;
+        cli.max_ticks = Some(3);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server_thread = thread::spawn(move || run_live_day1_server_inner(&cli, Some(ready_tx)));
+        let address = ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("v07 live server should publish its bound address");
+
+        let mut client = UdpClientTransport::connect(address).expect("connect v07 UDP client");
+        let hello = ClientHello { name: "v07-test".into() };
+        client
+            .send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientHello, 1, 0, &hello.encode()).unwrap(),
+            )
+            .unwrap();
+        for (seq, kind) in [
+            (2u32, NetCommandKind::ScenarioAdvanceClimate { season: 1, season_day: 7, rain_rate_u8: 0 }),
+            (3u32, NetCommandKind::FarmInteract { plot_id: 0, action: 1, item_slot: 0 }),
+            (4u32, NetCommandKind::RequestSave),
+        ] {
+            let pkt = ClientCommandPacket { client_seq: seq, client_tick: 0, kind };
+            client
+                .send(
+                    DeliveryMode::ReliableOrdered,
+                    &encode_packet(PacketKind::ClientCommand, seq as u16, 0, &pkt.encode()).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut welcome: Option<ServerWelcome> = None;
+        let mut last_hud: Option<PlayerHudSnapshot> = None;
+        let mut save_ack: Option<SaveAck> = None;
+        while Instant::now() < deadline && save_ack.is_none() {
+            for event in client.poll_events().expect("poll v07 UDP client") {
+                let TransportEvent::Message { payload, .. } = event else { continue };
+                let (header, body) = decode_packet(&payload).expect("decode v07 server packet");
+                match header.kind {
+                    PacketKind::ServerWelcome => {
+                        welcome = Some(ServerWelcome::decode(body).expect("decode v07 welcome"));
+                    }
+                    PacketKind::PlayerHudSnapshot => {
+                        last_hud = Some(PlayerHudSnapshot::decode(body).expect("decode v07 HUD"));
+                    }
+                    PacketKind::SaveAck => {
+                        save_ack = Some(SaveAck::decode(body).expect("decode v07 SaveAck"));
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let welcome = welcome.expect("v07 server must send ServerWelcome");
+        assert_eq!((welcome.world_w, welcome.world_h), (128, 128));
+        let ack = save_ack.expect("v07 server must acknowledge RequestSave");
+        let hud1 = last_hud.expect("v07 server must send PlayerHudSnapshot");
+        assert!(ack.saved_ok);
+        assert_eq!(hud1.season, 1);
+        assert_eq!(hud1.season_day, 7);
+        server_thread.join().expect("join v07 run1").expect("v07 run1 ok");
+
+        // Verify Schema v5 on disk and cold-restart with --resume-day1 on fresh port.
+        let save_path = save_dir.join("day1_save.odsv");
+        let raw = fs::read(&save_path).expect("read ODSV v5 file");
+        assert_eq!(&raw[..4], b"ODSV");
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 5);
+
+        let mut cli2 = test_cli(save_dir.clone());
+        cli2.scenario = Some("v07_world".into());
+        cli2.resume_day1 = true;
+        cli2.max_ticks = Some(u64::from(ack.server_tick) + 2);
+        let (ready_tx2, ready_rx2) = mpsc::channel();
+        let server_thread2 = thread::spawn(move || run_live_day1_server_inner(&cli2, Some(ready_tx2)));
+        let address2 = ready_rx2
+            .recv_timeout(Duration::from_secs(3))
+            .expect("v07 resume server should publish its bound address");
+
+        let mut client2 = UdpClientTransport::connect(address2).expect("connect v07 resume client");
+        client2
+            .send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientHello, 1, 0, &hello.encode()).unwrap(),
+            )
+            .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut hud2: Option<PlayerHudSnapshot> = None;
+        while Instant::now() < deadline2 && hud2.is_none() {
+            for event in client2.poll_events().expect("poll v07 resume client") {
+                let TransportEvent::Message { payload, .. } = event else { continue };
+                let (header, body) = decode_packet(&payload).expect("decode resumed v07 packet");
+                if header.kind == PacketKind::PlayerHudSnapshot {
+                    let decoded = PlayerHudSnapshot::decode(body).expect("decode resumed v07 HUD");
+                    if decoded.server_tick == ack.server_tick {
+                        hud2 = Some(decoded);
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let hud2 = hud2.expect("resumed v07 server must send initial PlayerHudSnapshot at exact resumed tick");
+        assert_eq!(hud2.world_digest, ack.world_digest, "cold restart must preserve bit-exact world_digest");
+        assert_eq!(hud2.season, 1);
+        assert_eq!(hud2.season_day, 7);
+        server_thread2.join().expect("join v07 run2").expect("v07 run2 ok");
+        fs::remove_dir_all(save_dir).expect("remove v07 live test save directory");
+    }
+
+    #[test]
+    fn scenario_advance_climate_is_gated_by_flag_and_scenario() {
+        let cli_default = Cli::try_parse_from(["opendst-server"]).expect("parse default CLI");
+        assert!(
+            !cli_default.allow_scenario_commands,
+            "--allow-scenario-commands must default to false"
+        );
+        let cli_enabled = Cli::try_parse_from(["opendst-server", "--allow-scenario-commands"])
+            .expect("parse CLI with --allow-scenario-commands");
+        assert!(cli_enabled.allow_scenario_commands);
+
+        let cmd = NetCommandKind::ScenarioAdvanceClimate {
+            season: 1,
+            season_day: 7,
+            rain_rate_u8: 0,
+        };
+        assert_eq!(
+            map_day1_command(cmd.clone(), 0, SurvivalScenario::V07World, false),
+            None,
+            "must reject ScenarioAdvanceClimate when allow_scenario_commands=false"
+        );
+        assert_eq!(
+            map_day1_command(cmd.clone(), 0, SurvivalScenario::Day1Survival, false),
+            None
+        );
+        assert_eq!(
+            map_day1_command(cmd.clone(), 0, SurvivalScenario::Day1Survival, true),
+            None,
+            "must reject ScenarioAdvanceClimate in Day1Survival even with flag enabled"
+        );
+        assert_eq!(
+            map_day1_command(cmd.clone(), 0, SurvivalScenario::V06Survival, false),
+            None
+        );
+        assert_eq!(
+            map_day1_command(cmd.clone(), 0, SurvivalScenario::V06Survival, true),
+            None,
+            "must reject ScenarioAdvanceClimate in V06Survival even with flag enabled"
+        );
+        assert_eq!(
+            map_day1_command(cmd, 0, SurvivalScenario::V07World, true),
+            Some(SurvivalCommand::ScenarioAdvanceClimate {
+                player_slot: 0,
+                season: 1,
+                season_day: 7,
+                rain_rate_u8: 0,
+            }),
+            "must accept ScenarioAdvanceClimate ONLY in V07World with allow_scenario_commands=true"
+        );
+    }
+
+    #[test]
+    fn live_v07_server_rejects_scenario_advance_climate_when_flag_disabled() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-v07-gated-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create gated v07 test dir");
+        let mut cli = test_cli(save_dir.clone());
+        cli.scenario = Some("v07_world".into());
+        cli.allow_scenario_commands = false;
+        cli.max_ticks = Some(3);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server_thread = thread::spawn(move || run_live_day1_server_inner(&cli, Some(ready_tx)));
+        let address = ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("publish bound addr");
+
+        let mut client = UdpClientTransport::connect(address).expect("connect UDP client");
+        let hello = ClientHello { name: "v07-gated".into() };
+        client
+            .send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientHello, 1, 0, &hello.encode()).unwrap(),
+            )
+            .unwrap();
+        for (seq, kind) in [
+            (2u32, NetCommandKind::ScenarioAdvanceClimate { season: 1, season_day: 7, rain_rate_u8: 0 }),
+            (3u32, NetCommandKind::RequestSave),
+        ] {
+            let pkt = ClientCommandPacket { client_seq: seq, client_tick: 0, kind };
+            client
+                .send(
+                    DeliveryMode::ReliableOrdered,
+                    &encode_packet(PacketKind::ClientCommand, seq as u16, 0, &pkt.encode()).unwrap(),
+                )
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut last_hud: Option<PlayerHudSnapshot> = None;
+        let mut save_ack: Option<SaveAck> = None;
+        while Instant::now() < deadline && save_ack.is_none() {
+            for event in client.poll_events().expect("poll UDP client") {
+                let TransportEvent::Message { payload, .. } = event else { continue };
+                let (header, body) = decode_packet(&payload).expect("decode packet");
+                match header.kind {
+                    PacketKind::PlayerHudSnapshot => {
+                        last_hud = Some(PlayerHudSnapshot::decode(body).expect("decode HUD"));
+                    }
+                    PacketKind::SaveAck => {
+                        save_ack = Some(SaveAck::decode(body).expect("decode SaveAck"));
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let hud = last_hud.expect("must receive HUD");
+        assert!(save_ack.is_some(), "must receive SaveAck");
+        assert_eq!(hud.season, 0, "ScenarioAdvanceClimate must be rejected when flag is false");
+        assert_eq!(hud.season_day, 1, "season_day must remain day 1 when ScenarioAdvanceClimate is gated");
+        server_thread.join().expect("join server").expect("server exit ok");
+        fs::remove_dir_all(save_dir).expect("remove gated test dir");
     }
 }

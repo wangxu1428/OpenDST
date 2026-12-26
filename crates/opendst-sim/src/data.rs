@@ -481,6 +481,41 @@ pub fn item_def(kind: ItemKind) -> ItemDef {
         I::WetGoop => {
             def.food = Some(prepared_food(0.0, 0.0, 0.0));
         }
+        I::Carrot | I::CarrotCooked => {
+            def.food = Some(FoodDef {
+                health: if kind == I::CarrotCooked {
+                    tuning::HEALING_SMALL
+                } else {
+                    tuning::HEALING_TINY
+                },
+                hunger: tuning::CALORIES_SMALL,
+                sanity: 0.0,
+                perish_time_s: Some(if kind == I::CarrotCooked {
+                    tuning::PERISH_FAST
+                } else {
+                    tuning::PERISH_MED
+                }),
+                tags: FoodTags {
+                    veggie: 1.0,
+                    ..FoodTags::NONE
+                },
+            });
+        }
+        I::Seeds => {
+            def.food = Some(FoodDef {
+                health: 0.0,
+                hunger: tuning::CALORIES_TINY * 0.5,
+                sanity: 0.0,
+                perish_time_s: Some(crate::climate::tuning::PERISH_SUPERSLOW as f32),
+                tags: FoodTags::NONE,
+            });
+        }
+        I::Umbrella => {
+            def.weapon = Some(WeaponDef {
+                damage: tuning::TORCH_DAMAGE,
+                uses: crate::climate::tuning::UMBRELLA_USES as u16,
+            });
+        }
         I::None
         | I::Twigs
         | I::CutGrass
@@ -495,7 +530,18 @@ pub fn item_def(kind: ItemKind) -> ItemDef {
         | I::Silk
         | I::SpiderGland
         | I::Charcoal
-        | I::SpoiledFood => {}
+        | I::SpoiledFood
+        | I::WinterHat
+        | I::BeefaloHat
+        | I::EarmuffsHat
+        | I::StrawHat
+        | I::RainHat
+        | I::RainCoat
+        | I::HeatRock
+        | I::Backpack
+        | I::Poop
+        | I::BeefaloWool
+        | I::PigSkin => {}
     }
     def
 }
@@ -589,6 +635,22 @@ pub fn v06_tuning_entries() -> Vec<(&'static str, f64)> {
     entries
 }
 
+/// Returns all verified Stage 3 oracle tuning entries: all 68 v0.6 entries (22 v0.5 baseline +
+/// 46 v0.6 combat/AI/tech keys) merged and deduplicated with all 99 new Stage 3 climate/farming
+/// keys from [`crate::climate::tuning::v07_oracle_tuning_entries`] (`>= 121` exact oracle keys;
+/// strictly excludes derived constants like `OVERHEAT_KILL_TIME`).
+pub fn v07_tuning_entries() -> Vec<(&'static str, f64)> {
+    let mut entries = v06_tuning_entries();
+    let mut seen: std::collections::HashSet<&'static str> =
+        entries.iter().map(|(k, _)| *k).collect();
+    for (key, value) in crate::climate::tuning::v07_oracle_tuning_entries() {
+        if seen.insert(key) {
+            entries.push((key, value));
+        }
+    }
+    entries
+}
+
 pub fn evaluate_crockpot(ingredients: [ItemKind; 4]) -> (ItemKind, f32) {
     use ItemKind as I;
 
@@ -601,6 +663,7 @@ pub fn evaluate_crockpot(ingredients: [ItemKind; 4]) -> (ItemKind, f32) {
                 tags.monster += 1.0;
             }
             I::Berries | I::BerriesCooked => tags.fruit += 0.5,
+            I::Carrot | I::CarrotCooked => tags.veggie += 1.0,
             I::Twigs => tags.inedible += 1.0,
             _ => {}
         }
@@ -640,6 +703,26 @@ mod tests {
         assert!(values.contains(&("BASE_COOK_TIME", f64::from(tuning::BASE_COOK_TIME))));
         assert!(values.contains(&("SANITY_MED", 15.0)));
         assert!(values.contains(&("FIREPIT_FUEL_MAX", 360.0)));
+    }
+
+    #[test]
+    fn v07_tuning_table_contains_all_v05_baseline_and_99_stage3_keys() {
+        let values = v07_tuning_entries();
+        assert!(values.len() >= 121, "expected >= 121 entries, got {}", values.len());
+        assert_eq!(values.len(), 167);
+        let unique_keys: std::collections::HashSet<_> =
+            values.iter().map(|(key, _)| *key).collect();
+        assert_eq!(unique_keys.len(), values.len(), "v07_tuning_entries must not contain duplicates");
+        assert!(
+            !unique_keys.contains("OVERHEAT_KILL_TIME"),
+            "derived OVERHEAT_KILL_TIME must not be in strict oracle list"
+        );
+        for (key, _) in survival::tuning::engine_tuning_entries() {
+            assert!(unique_keys.contains(key), "missing v0.5 baseline key {key}");
+        }
+        for (key, _) in crate::climate::tuning::v07_oracle_tuning_entries() {
+            assert!(unique_keys.contains(key), "missing Stage 3 key {key}");
+        }
     }
 
     #[test]

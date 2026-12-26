@@ -4,6 +4,7 @@
 pub mod digest;
 pub mod data;
 pub mod ai;
+pub mod climate;
 pub mod scheduler;
 pub mod shard;
 pub mod sim;
@@ -20,7 +21,8 @@ pub use sim::{
     SIM_CHUNK_SIZE, SIM_WORLD_BOUND,
 };
 pub use survival::{
-    pack_sg_facing, CraftRecipe, Day1World, DayPhase, EntityAnimState, InventorySlot, ItemKind,
-    PlayerSurvivalState, PromptKind, SurvivalCommand, SurvivalEntity, SurvivalEntityKind,
-    SurvivalNetEntity, WorldClock,
+    craft_recipe_from_code, pack_sg_facing, CraftRecipe, Day1World, DayPhase, EntityAnimState,
+    InventorySlot, ItemKind, PlayerSurvivalState, PromptKind, SurvivalCommand, SurvivalEntity,
+    SurvivalEntityKind, SurvivalNetEntity, SurvivalScenario, V07HudFields, V07WorldData,
+    WorldClock,
 };

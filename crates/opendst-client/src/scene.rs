@@ -227,6 +227,73 @@ impl WorldScene {
         }
     }
 
+    /// Generates the deterministic Stage 3 (`v07_world`) multi-biome continent scene using
+    /// pure-Rust procedural biome terrain tiles (ZERO Klei `.tex` ground assets) and returns
+    /// both the renderable [`WorldScene`] and the synchronized [`opendst_world::ServerMap`] for
+    /// corner minimap fog-of-war rendering.
+    pub fn build_v07_world_scene(
+        seed: u64,
+        width: u32,
+        height: u32,
+        dst_dir: Option<&Path>,
+    ) -> (Self, opendst_world::ServerMap, (f32, f32)) {
+        use opendst_world::worldgen::{generate_world, WorldGenConfig};
+        use opendst_world::worldsim::world_tiles as wt;
+
+        let w = width.max(16);
+        let h = height.max(16);
+        let config = WorldGenConfig::forest(seed, w, h);
+        let generated = generate_world(&config);
+        let (sx, sz) = generated.spawn;
+        let mut server_map = generated.map;
+        if let Some((tx, ty)) = server_map.world_to_tile(sx + 3.0, sz + 3.0) {
+            server_map.set_tile(tx as i32, ty as i32, wt::FARMING_SOIL);
+        }
+
+        let mut tile_id_to_name = HashMap::new();
+        for (name, id) in wt::world_tile_entries() {
+            tile_id_to_name.entry(id).or_insert_with(|| name.to_string());
+        }
+        let world_map = WorldMapData {
+            width: w,
+            height: h,
+            tile_scale: server_map.tile_scale(),
+            tiles: server_map.tiles().to_vec(),
+            tile_id_to_name,
+            entities: Vec::new(),
+            seed: Some(seed),
+            world_name: format!("V07_CONTINENT_{seed}"),
+        };
+
+        let installation = dst_dir
+            .and_then(|path| DstInstallation::from_root(path).ok())
+            .or_else(|| if dst_dir.is_none() { DstInstallation::discover().ok() } else { None });
+        let vfs = installation
+            .and_then(|install| VirtualFs::open(install).ok())
+            .map(Arc::new);
+        let sprites = vfs
+            .clone()
+            .map_or_else(SpriteLibrary::fallback, SpriteLibrary::new);
+        let ground_textures = fallback_ground_textures();
+        let terrain_vertices = build_terrain_mesh(&world_map);
+        let world_span = (w.max(h) as f32) * server_map.tile_scale();
+
+        let scene = Self {
+            world_label: format!("V07_WORLD_{seed}"),
+            world_span,
+            default_focus: (sx, sz),
+            terrain_vertices,
+            ground_textures,
+            entities: Vec::new(),
+            spatial: SpatialGrid2D::new(8.0),
+            sprites,
+            total_raw_entities: 0,
+            query_buf: Vec::with_capacity(2048),
+            procedural_sprites: vfs.is_none(),
+        };
+        (scene, server_map, (sx, sz))
+    }
+
     pub fn sync_from_net_entities(&mut self, entities: &BTreeMap<u32, QuantizedEntityNetState>) {
         self.entities.clear();
         self.spatial = SpatialGrid2D::new(8.0);
@@ -271,6 +338,7 @@ impl WorldScene {
                 "wilson" | "evergreen" | "campfire" | "firepit" | "rock1"
                     | "researchlab" | "cookpot" | "spiderden" | "pighouse"
                     | "spider" | "pigman" | "hound"
+                    | "treasurechest" | "icebox" | "farm_plot"
             );
             self.spatial.insert(index, x, z, if is_major { 1 } else { 2 });
             self.entities.push(SceneEntity {
@@ -283,6 +351,32 @@ impl WorldScene {
                 tint,
                 light,
             });
+            if key == "farm_plot" && (4..=6).contains(&anim_state) {
+                let sprout_scale = match anim_state {
+                    4 => 0.58,
+                    5 => 0.90,
+                    _ => 1.18,
+                };
+                let sprout_tint = match anim_state {
+                    4 => [0.56, 0.86, 0.34, 1.0],
+                    5 => [0.34, 0.94, 0.36, 1.0],
+                    _ => [0.98, 0.62, 0.16, 1.0],
+                };
+                if let Some(crop_spec) = prefab_spec("carrot") {
+                    let crop_index = self.entities.len() as u32;
+                    self.spatial.insert(crop_index, x, z + 0.04, 1);
+                    self.entities.push(SceneEntity {
+                        prefab_key: crop_spec.key,
+                        x,
+                        z: z + 0.04,
+                        phase_offset: phase_offset + 0.15,
+                        facing,
+                        scale_mul: sprout_scale,
+                        tint: sprout_tint,
+                        light: None,
+                    });
+                }
+            }
             if lit {
                 if let Some(fire_spec) = prefab_spec("campfire_fire") {
                     let fire_index = self.entities.len() as u32;
@@ -630,6 +724,24 @@ pub fn prefab_name(prefab_id: u16) -> Option<&'static str> {
         45 => Some("spider"),
         46 => Some("pigman"),
         47 => Some("hound"),
+        48 => Some("winterhat"),
+        49 => Some("beefalohat"),
+        50 => Some("earmuffshat"),
+        51 => Some("strawhat"),
+        52 => Some("umbrella"),
+        53 => Some("rainhat"),
+        54 => Some("raincoat"),
+        55 => Some("heatrock"),
+        56 => Some("backpack"),
+        57 => Some("seeds"),
+        58 => Some("poop"),
+        59 => Some("carrot"),
+        60 => Some("carrot_cooked"),
+        61 => Some("beefalowool"),
+        62 => Some("pigskin"),
+        63 => Some("treasurechest"),
+        64 => Some("icebox"),
+        65 => Some("farm_plot"),
         _ => None,
     }
 }
@@ -662,6 +774,21 @@ fn fallback_prefab_tint(key: &str) -> [f32; 4] {
         "meat" | "cookedmeat" | "meatballs" | "meaty_stew" => [0.80, 0.32, 0.22, 1.0],
         "silk" => [0.88, 0.88, 0.92, 1.0],
         "spidergland" => [0.42, 0.74, 0.46, 1.0],
+        "winterhat" => [0.34, 0.58, 0.86, 1.0],
+        "beefalohat" | "beefalowool" => [0.46, 0.34, 0.24, 1.0],
+        "earmuffshat" => [0.88, 0.82, 0.78, 1.0],
+        "strawhat" => [0.88, 0.78, 0.42, 1.0],
+        "umbrella" => [0.86, 0.32, 0.36, 1.0],
+        "rainhat" | "raincoat" => [0.92, 0.78, 0.24, 1.0],
+        "heatrock" => [0.84, 0.56, 0.36, 1.0],
+        "backpack" => [0.64, 0.48, 0.26, 1.0],
+        "seeds" => [0.76, 0.72, 0.46, 1.0],
+        "poop" => [0.42, 0.30, 0.16, 1.0],
+        "carrot" | "carrot_cooked" => [0.95, 0.52, 0.16, 1.0],
+        "pigskin" => [0.86, 0.58, 0.54, 1.0],
+        "treasurechest" => [0.62, 0.42, 0.20, 1.0],
+        "icebox" => [0.64, 0.78, 0.88, 1.0],
+        "farm_plot" | "slow_farmplot" => [0.46, 0.32, 0.18, 1.0],
         _ => [0.85, 0.85, 0.85, 1.0],
     }
 }

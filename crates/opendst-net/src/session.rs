@@ -79,6 +79,9 @@ pub enum NetCommandKind {
     RequestSave,
     AttackNearest,
     CookpotInsert { slot: u8 },
+    ContainerTransfer { container_id: u32, slot: u8, to_container: bool },
+    FarmInteract { plot_id: u32, action: u8, item_slot: u8 },
+    ScenarioAdvanceClimate { season: u8, season_day: u16, rain_rate_u8: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,6 +130,24 @@ impl ClientCommandPacket {
                 out.push(9);
                 out.push(slot);
             }
+            NetCommandKind::ContainerTransfer { container_id, slot, to_container } => {
+                out.push(10);
+                out.extend_from_slice(&container_id.to_le_bytes());
+                out.push(slot);
+                out.push(u8::from(to_container));
+            }
+            NetCommandKind::FarmInteract { plot_id, action, item_slot } => {
+                out.push(11);
+                out.extend_from_slice(&plot_id.to_le_bytes());
+                out.push(action);
+                out.push(item_slot);
+            }
+            NetCommandKind::ScenarioAdvanceClimate { season, season_day, rain_rate_u8 } => {
+                out.push(12);
+                out.push(season);
+                out.extend_from_slice(&season_day.to_le_bytes());
+                out.push(rain_rate_u8);
+            }
         }
         out
     }
@@ -158,7 +179,29 @@ impl ClientCommandPacket {
             7 if data.len() == 9 => NetCommandKind::RequestSave,
             8 if data.len() == 9 => NetCommandKind::AttackNearest,
             9 if data.len() == 10 => NetCommandKind::CookpotInsert { slot: data[9] },
-            0..=9 => {
+            10 if data.len() == 15 => {
+                if data[14] > 1 {
+                    return Err(NetError::BadPayload(
+                        "invalid ContainerTransfer direction flag".into(),
+                    ));
+                }
+                NetCommandKind::ContainerTransfer {
+                    container_id: u32::from_le_bytes(data[9..13].try_into().unwrap()),
+                    slot: data[13],
+                    to_container: data[14] == 1,
+                }
+            }
+            11 if data.len() == 15 => NetCommandKind::FarmInteract {
+                plot_id: u32::from_le_bytes(data[9..13].try_into().unwrap()),
+                action: data[13],
+                item_slot: data[14],
+            },
+            12 if data.len() == 13 => NetCommandKind::ScenarioAdvanceClimate {
+                season: data[9],
+                season_day: u16::from_le_bytes([data[10], data[11]]),
+                rain_rate_u8: data[12],
+            },
+            0..=12 => {
                 return Err(NetError::BadPayload(
                     "invalid ClientCommandPacket length".into(),
                 ))
@@ -356,12 +399,24 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
         }
         NetCommandKind::HarvestResource { target_raw, amount } => *target_raw != 0 && *amount != 0,
         NetCommandKind::AttackEntity { target_raw } => *target_raw != 0,
-        NetCommandKind::UseItem { slot } => *slot < 15,
+        NetCommandKind::UseItem { slot } => *slot < 23,
         NetCommandKind::ChatPing { .. } => true,
         NetCommandKind::SmartAction | NetCommandKind::RequestSave => true,
         NetCommandKind::AttackNearest => true,
         NetCommandKind::CookpotInsert { slot } => *slot < 15,
-        NetCommandKind::CraftRecipe { recipe_id } => (1..=13).contains(recipe_id),
+        NetCommandKind::CraftRecipe { recipe_id } => (1..=21).contains(recipe_id),
+        NetCommandKind::ContainerTransfer { slot, to_container, .. } => {
+            if *to_container { *slot < 23 } else { *slot < 9 }
+        }
+        NetCommandKind::FarmInteract { action, item_slot, .. } => *action <= 3 && *item_slot < 23,
+        NetCommandKind::ScenarioAdvanceClimate { season, season_day, .. } => {
+            let max_days = match *season {
+                0 | 2 => 20, // Autumn / Spring
+                1 | 3 => 15, // Winter / Summer
+                _ => return false,
+            };
+            (1..=max_days).contains(season_day)
+        }
     }
 }
 
@@ -467,7 +522,7 @@ mod tests {
             assert!(validator.validate(packet, 12).is_ok());
         }
 
-        for (index, recipe_id) in [0, 14, 99].into_iter().enumerate() {
+        for (index, recipe_id) in [0, 22, 99].into_iter().enumerate() {
             let invalid = ClientCommandPacket {
                 client_seq: index as u32 + 5,
                 client_tick: 12,
@@ -492,12 +547,62 @@ mod tests {
         let invalid_use_slot = ClientCommandPacket {
             client_seq: 21,
             client_tick: 12,
-            kind: NetCommandKind::UseItem { slot: 15 },
+            kind: NetCommandKind::UseItem { slot: 23 },
         };
         assert_eq!(
             validator.validate(invalid_use_slot, 12),
             Err(CommandRejectReason::InvalidBounds)
         );
+
+        // Stage 3 (v0.7) commands roundtrip & strict bounds.
+        let mut v07_validator = InputValidator::new(16);
+        let v07_valid = [
+            NetCommandKind::CraftRecipe { recipe_id: 14 },
+            NetCommandKind::CraftRecipe { recipe_id: 21 },
+            NetCommandKind::UseItem { slot: 22 },
+            NetCommandKind::ContainerTransfer { container_id: 7, slot: 2, to_container: true },
+            NetCommandKind::ContainerTransfer { container_id: 7, slot: 8, to_container: false },
+            NetCommandKind::FarmInteract { plot_id: 9, action: 0, item_slot: 1 },
+            NetCommandKind::FarmInteract { plot_id: 0, action: 3, item_slot: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 0, season_day: 20, rain_rate_u8: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 1, season_day: 5, rain_rate_u8: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 1, season_day: 15, rain_rate_u8: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 2, season_day: 3, rain_rate_u8: 200 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 2, season_day: 20, rain_rate_u8: 128 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 3, season_day: 15, rain_rate_u8: 0 },
+        ];
+        for (i, kind) in v07_valid.into_iter().enumerate() {
+            let packet = ClientCommandPacket {
+                client_seq: i as u32 + 1,
+                client_tick: 50,
+                kind,
+            };
+            assert_eq!(ClientCommandPacket::decode(&packet.encode()).unwrap(), packet);
+            assert!(v07_validator.validate(packet, 50).is_ok());
+        }
+        let v07_invalid = [
+            NetCommandKind::ContainerTransfer { container_id: 1, slot: 23, to_container: true },
+            NetCommandKind::ContainerTransfer { container_id: 1, slot: 9, to_container: false },
+            NetCommandKind::FarmInteract { plot_id: 1, action: 4, item_slot: 0 },
+            NetCommandKind::FarmInteract { plot_id: 1, action: 0, item_slot: 23 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 4, season_day: 1, rain_rate_u8: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 1, season_day: 0, rain_rate_u8: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 0, season_day: 21, rain_rate_u8: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 1, season_day: 16, rain_rate_u8: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 2, season_day: 21, rain_rate_u8: 0 },
+            NetCommandKind::ScenarioAdvanceClimate { season: 3, season_day: 16, rain_rate_u8: 0 },
+        ];
+        for (i, kind) in v07_invalid.into_iter().enumerate() {
+            let packet = ClientCommandPacket {
+                client_seq: i as u32 + 100,
+                client_tick: 50,
+                kind,
+            };
+            assert_eq!(
+                v07_validator.validate(packet, 50),
+                Err(CommandRejectReason::InvalidBounds)
+            );
+        }
     }
 
     #[test]

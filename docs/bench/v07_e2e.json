@@ -1,0 +1,1541 @@
+{
+  "schema": "opendst.v07_e2e.v1",
+  "round": 2,
+  "header": "Round 2 | 2026-12-26 01:42",
+  "passed": true,
+  "checks": {
+    "client_e2e_ok": true,
+    "client_reconnect_ok": true,
+    "save_schema_v5_ok": true,
+    "restart_parity_ok": true,
+    "milestones_ok": true,
+    "oracle_tuning_ok": true,
+    "world_tiles_ok": true,
+    "screenshots_valid_6": true,
+    "screenshots_distinct_sha256": true,
+    "preview_within_limit": true
+  },
+  "server_port_1": 54846,
+  "server_port_2": 54847,
+  "seed": 1337,
+  "time_scale": 8.0,
+  "save_dir": {
+    "ok": true,
+    "committed_count": 1,
+    "schema_versions": [
+      5
+    ],
+    "expected_schema_version": 5,
+    "schema_ok": true,
+    "files": [
+      {
+        "name": "day1_save.odsv",
+        "size_bytes": 60782,
+        "magic": "ODSV",
+        "schema_version": 5
+      }
+    ]
+  },
+  "parity": {
+    "ok": true,
+    "digest_present": true,
+    "digest_match": true,
+    "pre_digest": "f30a067f4dd3feab7447c0ac5bdf6524",
+    "post_digest": "f30a067f4dd3feab7447c0ac5bdf6524",
+    "checks": {
+      "hp": true,
+      "hunger": true,
+      "sanity": true,
+      "day": true,
+      "season": true,
+      "season_day": true,
+      "player_temp_c": true,
+      "wetness": true,
+      "rain_rate": true,
+      "current_tile_id": true,
+      "head_item": true,
+      "hands_item": true,
+      "body_item": true,
+      "backpack_item_count": true,
+      "chest_item_count": true,
+      "farm_stage": true,
+      "farm_growth_u8": true,
+      "biomes_visited_mask": true,
+      "charlie_hits": true,
+      "inventory": true
+    },
+    "mismatches": []
+  },
+  "milestones": {
+    "ok": true,
+    "checks": {
+      "save_ack_received": true,
+      "charlie_hits_zero": true,
+      "biomes_visited_at_least_4": true,
+      "road_tile_seen": true,
+      "coast_or_ocean_seen": true,
+      "winter_seen": true,
+      "winter_insulation_equipped": true,
+      "fire_warmed_in_winter": true,
+      "rain_seen": true,
+      "rain_gear_equipped": true,
+      "backpack_equipped": true,
+      "chest_stored_and_verified": true,
+      "farm_planted_and_grown": true
+    },
+    "failed": [],
+    "biomes_visited": 4,
+    "charlie_hits_pre": 0,
+    "charlie_hits_post": 0
+  },
+  "oracle": {
+    "oracle_present": true,
+    "oracle_path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\dst_oracle\\tuning_evaluated.json",
+    "engine_reported": true,
+    "min_keys_required": 121,
+    "ok": true,
+    "status": "matched",
+    "matched_count": 167,
+    "matched": [
+      {
+        "key": "ARMORGRASS",
+        "engine": 157.5,
+        "oracle": 157.5
+      },
+      {
+        "key": "ARMORGRASS_ABSORPTION",
+        "engine": 0.6000000238418579,
+        "oracle": 0.6
+      },
+      {
+        "key": "ARMORWOOD",
+        "engine": 315.0,
+        "oracle": 315.0
+      },
+      {
+        "key": "ARMORWOOD_ABSORPTION",
+        "engine": 0.800000011920929,
+        "oracle": 0.8
+      },
+      {
+        "key": "AUTUMN_LENGTH",
+        "engine": 20.0,
+        "oracle": 20.0
+      },
+      {
+        "key": "AXE_DAMAGE",
+        "engine": 27.200000762939453,
+        "oracle": 27.200000000000003
+      },
+      {
+        "key": "AXE_USES",
+        "engine": 100.0,
+        "oracle": 100.0
+      },
+      {
+        "key": "BASE_COOK_TIME",
+        "engine": 19.99799919128418,
+        "oracle": 19.997999999999998
+      },
+      {
+        "key": "BEEFALOHAT_PERISHTIME",
+        "engine": 4800.0,
+        "oracle": 4800.0
+      },
+      {
+        "key": "BERRY_REGROW_TIME",
+        "engine": 1440.0,
+        "oracle": 1440.0
+      },
+      {
+        "key": "CALORIES_MED",
+        "engine": 25.0,
+        "oracle": 25.0
+      },
+      {
+        "key": "CALORIES_SMALL",
+        "engine": 12.5,
+        "oracle": 12.5
+      },
+      {
+        "key": "CALORIES_TINY",
+        "engine": 9.375,
+        "oracle": 9.375
+      },
+      {
+        "key": "CAMPFIRE_FUEL_MAX",
+        "engine": 270.0,
+        "oracle": 270.0
+      },
+      {
+        "key": "CAMPFIRE_FUEL_START",
+        "engine": 135.0,
+        "oracle": 135.0
+      },
+      {
+        "key": "CAMPFIRE_RAIN_RATE",
+        "engine": 2.5,
+        "oracle": 2.5
+      },
+      {
+        "key": "COLD_FOOD_BONUS_TEMP",
+        "engine": -40.0,
+        "oracle": -40.0
+      },
+      {
+        "key": "COMPOST_SOILCYCLES",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "CROP_DARK_WITHER_TIME",
+        "engine": 720.0,
+        "oracle": 720.0
+      },
+      {
+        "key": "CROP_RAIN_BONUS",
+        "engine": 3.0,
+        "oracle": 3.0
+      },
+      {
+        "key": "DAY_HEAT",
+        "engine": 8.0,
+        "oracle": 8.0
+      },
+      {
+        "key": "DAY_SEGS_DEFAULT",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "DRY_TIME",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "DUSK_INSULATION_BONUS",
+        "engine": 60.0,
+        "oracle": 60.0
+      },
+      {
+        "key": "DUSK_SEGS_DEFAULT",
+        "engine": 4.0,
+        "oracle": 4.0
+      },
+      {
+        "key": "EARMUFF_PERISHTIME",
+        "engine": 2400.0,
+        "oracle": 2400.0
+      },
+      {
+        "key": "EVERGREEN_CHOPS_NORMAL",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "EVERGREEN_CHOPS_SMALL",
+        "engine": 5.0,
+        "oracle": 5.0
+      },
+      {
+        "key": "EVERGREEN_CHOPS_TALL",
+        "engine": 15.0,
+        "oracle": 15.0
+      },
+      {
+        "key": "EYEBRELLA_PERISHTIME",
+        "engine": 4320.0,
+        "oracle": 4320.0
+      },
+      {
+        "key": "FARM_PLANT_CONSUME_NUTRIENT_HIGH",
+        "engine": 8.0,
+        "oracle": 8.0
+      },
+      {
+        "key": "FARM_PLANT_CONSUME_NUTRIENT_LOW",
+        "engine": 2.0,
+        "oracle": 2.0
+      },
+      {
+        "key": "FARM_PLANT_CONSUME_NUTRIENT_MED",
+        "engine": 4.0,
+        "oracle": 4.0
+      },
+      {
+        "key": "FIREPIT_FUEL_MAX",
+        "engine": 360.0,
+        "oracle": 360.0
+      },
+      {
+        "key": "FIREPIT_FUEL_START",
+        "engine": 180.0,
+        "oracle": 180.0
+      },
+      {
+        "key": "FIREPIT_RAIN_RATE",
+        "engine": 2.0,
+        "oracle": 2.0
+      },
+      {
+        "key": "FREEZING_KILL_TIME",
+        "engine": 120.0,
+        "oracle": 120.0
+      },
+      {
+        "key": "GRASS_REGROW_TIME",
+        "engine": 1440.0,
+        "oracle": 1440.0
+      },
+      {
+        "key": "HEALING_MED",
+        "engine": 20.0,
+        "oracle": 20.0
+      },
+      {
+        "key": "HEALING_SMALL",
+        "engine": 3.0,
+        "oracle": 3.0
+      },
+      {
+        "key": "HEALING_TINY",
+        "engine": 1.0,
+        "oracle": 1.0
+      },
+      {
+        "key": "HEATROCK_NUMUSES",
+        "engine": 8.0,
+        "oracle": 8.0
+      },
+      {
+        "key": "HEAT_ROCK_CARRIED_BONUS_HEAT_FACTOR",
+        "engine": 2.1,
+        "oracle": 2.1
+      },
+      {
+        "key": "HOT_FOOD_BONUS_TEMP",
+        "engine": 40.0,
+        "oracle": 40.0
+      },
+      {
+        "key": "HOUND_ATTACK_PERIOD",
+        "engine": 2.0,
+        "oracle": 2.0
+      },
+      {
+        "key": "HOUND_DAMAGE",
+        "engine": 20.0,
+        "oracle": 20.0
+      },
+      {
+        "key": "HOUND_HEALTH",
+        "engine": 150.0,
+        "oracle": 150.0
+      },
+      {
+        "key": "HOUND_SPEED",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "HOUND_TARGET_DIST",
+        "engine": 20.0,
+        "oracle": 20.0
+      },
+      {
+        "key": "INSULATION_LARGE",
+        "engine": 240.0,
+        "oracle": 240.0
+      },
+      {
+        "key": "INSULATION_MED",
+        "engine": 120.0,
+        "oracle": 120.0
+      },
+      {
+        "key": "INSULATION_MED_LARGE",
+        "engine": 180.0,
+        "oracle": 180.0
+      },
+      {
+        "key": "INSULATION_PER_BEARD_BIT",
+        "engine": 15.0,
+        "oracle": 15.0
+      },
+      {
+        "key": "INSULATION_SMALL",
+        "engine": 60.0,
+        "oracle": 60.0
+      },
+      {
+        "key": "INSULATION_TINY",
+        "engine": 30.0,
+        "oracle": 30.0
+      },
+      {
+        "key": "LARGE_FUEL",
+        "engine": 180.0,
+        "oracle": 180.0
+      },
+      {
+        "key": "LIGHTNING_DAMAGE",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "LIGHTNING_STRIKE_RADIUS",
+        "engine": 3.0,
+        "oracle": 3.0
+      },
+      {
+        "key": "MAX_ENTITY_TEMP",
+        "engine": 90.0,
+        "oracle": 90.0
+      },
+      {
+        "key": "MAX_WETNESS",
+        "engine": 100.0,
+        "oracle": 100.0
+      },
+      {
+        "key": "MED_FUEL",
+        "engine": 45.0,
+        "oracle": 45.0
+      },
+      {
+        "key": "MIN_CROP_GROW_TEMP",
+        "engine": 5.0,
+        "oracle": 5.0
+      },
+      {
+        "key": "MIN_ENTITY_TEMP",
+        "engine": -20.0,
+        "oracle": -20.0
+      },
+      {
+        "key": "MOISTURE_DRY_THRESHOLD",
+        "engine": 15.0,
+        "oracle": 15.0
+      },
+      {
+        "key": "MOISTURE_SANITY_PENALTY_MAX",
+        "engine": -0.05555555555555555,
+        "oracle": -0.05555555555555555
+      },
+      {
+        "key": "MOISTURE_TEMP_PENALTY",
+        "engine": 30.0,
+        "oracle": 30.0
+      },
+      {
+        "key": "MOISTURE_WET_THRESHOLD",
+        "engine": 35.0,
+        "oracle": 35.0
+      },
+      {
+        "key": "NIGHT_INSULATION_BONUS",
+        "engine": 120.0,
+        "oracle": 120.0
+      },
+      {
+        "key": "NIGHT_SEGS_DEFAULT",
+        "engine": 2.0,
+        "oracle": 2.0
+      },
+      {
+        "key": "OVERHEAT_TEMP",
+        "engine": 70.0,
+        "oracle": 70.0
+      },
+      {
+        "key": "PERISH_FAST",
+        "engine": 2880.0,
+        "oracle": 2880.0
+      },
+      {
+        "key": "PERISH_FASTISH",
+        "engine": 3840.0,
+        "oracle": 3840.0
+      },
+      {
+        "key": "PERISH_FRESH",
+        "engine": 0.5,
+        "oracle": 0.5
+      },
+      {
+        "key": "PERISH_FRIDGE_MULT",
+        "engine": 0.5,
+        "oracle": 0.5
+      },
+      {
+        "key": "PERISH_GLOBAL_MULT",
+        "engine": 1.0,
+        "oracle": 1.0
+      },
+      {
+        "key": "PERISH_GROUND_MULT",
+        "engine": 1.5,
+        "oracle": 1.5
+      },
+      {
+        "key": "PERISH_MED",
+        "engine": 4800.0,
+        "oracle": 4800.0
+      },
+      {
+        "key": "PERISH_ONE_DAY",
+        "engine": 480.0,
+        "oracle": 480.0
+      },
+      {
+        "key": "PERISH_SALTBOX_MULT",
+        "engine": 0.25,
+        "oracle": 0.25
+      },
+      {
+        "key": "PERISH_SLOW",
+        "engine": 7200.0,
+        "oracle": 7200.0
+      },
+      {
+        "key": "PERISH_STALE",
+        "engine": 0.2,
+        "oracle": 0.2
+      },
+      {
+        "key": "PERISH_SUMMER_MULT",
+        "engine": 1.25,
+        "oracle": 1.25
+      },
+      {
+        "key": "PERISH_SUPERSLOW",
+        "engine": 19200.0,
+        "oracle": 19200.0
+      },
+      {
+        "key": "PERISH_TWO_DAY",
+        "engine": 960.0,
+        "oracle": 960.0
+      },
+      {
+        "key": "PERISH_WET_MULT",
+        "engine": 1.3,
+        "oracle": 1.3
+      },
+      {
+        "key": "PERISH_WINTER_MULT",
+        "engine": 0.75,
+        "oracle": 0.75
+      },
+      {
+        "key": "PICKAXE_USES",
+        "engine": 33.0,
+        "oracle": 33.0
+      },
+      {
+        "key": "PIG_ATTACK_PERIOD",
+        "engine": 3.0,
+        "oracle": 3.0
+      },
+      {
+        "key": "PIG_DAMAGE",
+        "engine": 33.0,
+        "oracle": 33.0
+      },
+      {
+        "key": "PIG_HEALTH",
+        "engine": 250.0,
+        "oracle": 250.0
+      },
+      {
+        "key": "PIG_RUN_SPEED",
+        "engine": 5.0,
+        "oracle": 5.0
+      },
+      {
+        "key": "PIG_TARGET_DIST",
+        "engine": 16.0,
+        "oracle": 16.0
+      },
+      {
+        "key": "PIG_WALK_SPEED",
+        "engine": 3.0,
+        "oracle": 3.0
+      },
+      {
+        "key": "POOP_SOILCYCLES",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "RAINCOAT_PERISHTIME",
+        "engine": 4800.0,
+        "oracle": 4800.0
+      },
+      {
+        "key": "RAINHAT_PERISHTIME",
+        "engine": 4800.0,
+        "oracle": 4800.0
+      },
+      {
+        "key": "REEDS_REGROW_TIME",
+        "engine": 1440.0,
+        "oracle": 1440.0
+      },
+      {
+        "key": "ROCKS_MINE",
+        "engine": 6.0,
+        "oracle": 6.0
+      },
+      {
+        "key": "ROCKS_MINE_LOW",
+        "engine": 2.0,
+        "oracle": 2.0
+      },
+      {
+        "key": "ROCKS_MINE_MED",
+        "engine": 4.0,
+        "oracle": 4.0
+      },
+      {
+        "key": "SANITY_MED",
+        "engine": 15.0,
+        "oracle": 15.0
+      },
+      {
+        "key": "SANITY_NIGHT_DARK",
+        "engine": -0.8333333134651184,
+        "oracle": -0.8333333333333334
+      },
+      {
+        "key": "SANITY_NIGHT_MID",
+        "engine": -0.0833333358168602,
+        "oracle": -0.08333333333333333
+      },
+      {
+        "key": "SAPLING_REGROW_TIME",
+        "engine": 1920.0,
+        "oracle": 1920.0
+      },
+      {
+        "key": "SEEDS_GROW_TIME",
+        "engine": 1800.0,
+        "oracle": 1800.0
+      },
+      {
+        "key": "SEG_TIME",
+        "engine": 30.0,
+        "oracle": 30.0
+      },
+      {
+        "key": "SMALL_FUEL",
+        "engine": 15.0,
+        "oracle": 15.0
+      },
+      {
+        "key": "SOIL_MAX_DRYING_TEMP",
+        "engine": 70.0,
+        "oracle": 70.0
+      },
+      {
+        "key": "SOIL_MAX_MOISTURE_VALUE",
+        "engine": 100.0,
+        "oracle": 100.0
+      },
+      {
+        "key": "SOIL_MAX_TEMP_DRY_RATE",
+        "engine": -0.05,
+        "oracle": -0.05
+      },
+      {
+        "key": "SOIL_MOISTURE_UPDATE_TIME",
+        "engine": 5.0,
+        "oracle": 5.0
+      },
+      {
+        "key": "SPEAR_DAMAGE",
+        "engine": 34.0,
+        "oracle": 34.0
+      },
+      {
+        "key": "SPEAR_USES",
+        "engine": 150.0,
+        "oracle": 150.0
+      },
+      {
+        "key": "SPIDERDEN_REGEN_TIME",
+        "engine": 90.0,
+        "oracle": 90.0
+      },
+      {
+        "key": "SPIDERDEN_RELEASE_TIME",
+        "engine": 5.0,
+        "oracle": 5.0
+      },
+      {
+        "key": "SPIDER_ATTACK_PERIOD",
+        "engine": 3.0,
+        "oracle": 3.0
+      },
+      {
+        "key": "SPIDER_DAMAGE",
+        "engine": 20.0,
+        "oracle": 20.0
+      },
+      {
+        "key": "SPIDER_HEALTH",
+        "engine": 100.0,
+        "oracle": 100.0
+      },
+      {
+        "key": "SPIDER_INVESTIGATETARGET_DIST",
+        "engine": 6.0,
+        "oracle": 6.0
+      },
+      {
+        "key": "SPIDER_RUN_SPEED",
+        "engine": 5.0,
+        "oracle": 5.0
+      },
+      {
+        "key": "SPIDER_TARGET_DIST",
+        "engine": 4.0,
+        "oracle": 4.0
+      },
+      {
+        "key": "SPIDER_WALK_SPEED",
+        "engine": 3.0,
+        "oracle": 3.0
+      },
+      {
+        "key": "SPOILED_HEALTH",
+        "engine": -1.0,
+        "oracle": -1.0
+      },
+      {
+        "key": "SPOILED_HUNGER",
+        "engine": -10.0,
+        "oracle": -10.0
+      },
+      {
+        "key": "SPRING_COMBAT_MOD",
+        "engine": 1.33,
+        "oracle": 1.33
+      },
+      {
+        "key": "SPRING_FIRE_RANGE_MOD",
+        "engine": 0.67,
+        "oracle": 0.67
+      },
+      {
+        "key": "SPRING_GROWTH_MODIFIER",
+        "engine": 0.75,
+        "oracle": 0.75
+      },
+      {
+        "key": "SPRING_LENGTH",
+        "engine": 20.0,
+        "oracle": 20.0
+      },
+      {
+        "key": "STACK_SIZE_TINYITEM",
+        "engine": 60.0,
+        "oracle": 60.0
+      },
+      {
+        "key": "STALE_FOOD_HEALTH",
+        "engine": 0.333,
+        "oracle": 0.333
+      },
+      {
+        "key": "STALE_FOOD_HUNGER",
+        "engine": 0.667,
+        "oracle": 0.667
+      },
+      {
+        "key": "STARTING_NUTRIENTS_MAX",
+        "engine": 40.0,
+        "oracle": 40.0
+      },
+      {
+        "key": "STARTING_NUTRIENTS_MIN",
+        "engine": 20.0,
+        "oracle": 20.0
+      },
+      {
+        "key": "STARTING_TEMP",
+        "engine": 35.0,
+        "oracle": 35.0
+      },
+      {
+        "key": "STARVE_KILL_TIME",
+        "engine": 120.0,
+        "oracle": 120.0
+      },
+      {
+        "key": "STRAWHAT_PERISHTIME",
+        "engine": 2400.0,
+        "oracle": 2400.0
+      },
+      {
+        "key": "SUMMER_LENGTH",
+        "engine": 15.0,
+        "oracle": 15.0
+      },
+      {
+        "key": "SUMMER_RAIN_TEMP",
+        "engine": -20.0,
+        "oracle": -20.0
+      },
+      {
+        "key": "TARGET_SLEEP_TEMP",
+        "engine": 35.0,
+        "oracle": 35.0
+      },
+      {
+        "key": "TORCH_DAMAGE",
+        "engine": 17.0,
+        "oracle": 17.0
+      },
+      {
+        "key": "TORCH_FUEL",
+        "engine": 75.0,
+        "oracle": 75.0
+      },
+      {
+        "key": "TORCH_RAIN_RATE",
+        "engine": 1.5,
+        "oracle": 1.5
+      },
+      {
+        "key": "TOTAL_DAY_TIME",
+        "engine": 480.0,
+        "oracle": 480.0
+      },
+      {
+        "key": "UMBRELLA_PERISHTIME",
+        "engine": 2880.0,
+        "oracle": 2880.0
+      },
+      {
+        "key": "UMBRELLA_USES",
+        "engine": 20.0,
+        "oracle": 20.0
+      },
+      {
+        "key": "UNARMED_DAMAGE",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "WATERPROOFNESS_ABSOLUTE",
+        "engine": 1.0,
+        "oracle": 1.0
+      },
+      {
+        "key": "WATERPROOFNESS_HUGE",
+        "engine": 0.9,
+        "oracle": 0.9
+      },
+      {
+        "key": "WATERPROOFNESS_LARGE",
+        "engine": 0.7,
+        "oracle": 0.7
+      },
+      {
+        "key": "WATERPROOFNESS_MED",
+        "engine": 0.5,
+        "oracle": 0.5
+      },
+      {
+        "key": "WATERPROOFNESS_SMALL",
+        "engine": 0.2,
+        "oracle": 0.2
+      },
+      {
+        "key": "WATERPROOFNESS_SMALLMED",
+        "engine": 0.35,
+        "oracle": 0.35
+      },
+      {
+        "key": "WET_EMPTY_SLOT_DAPPERNESS",
+        "engine": -0.2,
+        "oracle": -0.2
+      },
+      {
+        "key": "WET_FUEL_PENALTY",
+        "engine": 0.75,
+        "oracle": 0.75
+      },
+      {
+        "key": "WET_HEAT_FACTOR_PENALTY",
+        "engine": 0.75,
+        "oracle": 0.75
+      },
+      {
+        "key": "WET_ITEM_DAPPERNESS",
+        "engine": -0.1,
+        "oracle": -0.1
+      },
+      {
+        "key": "WET_TIME",
+        "engine": 10.0,
+        "oracle": 10.0
+      },
+      {
+        "key": "WILLOW_FREEZING_KILL_TIME",
+        "engine": 60.0,
+        "oracle": 60.0
+      },
+      {
+        "key": "WILLOW_OVERHEAT_KILL_TIME",
+        "engine": 180.0,
+        "oracle": 180.0
+      },
+      {
+        "key": "WILSON_ATTACK_PERIOD",
+        "engine": 0.4000000059604645,
+        "oracle": 0.4
+      },
+      {
+        "key": "WILSON_HEALTH",
+        "engine": 150.0,
+        "oracle": 150.0
+      },
+      {
+        "key": "WILSON_HUNGER",
+        "engine": 150.0,
+        "oracle": 150.0
+      },
+      {
+        "key": "WILSON_HUNGER_RATE",
+        "engine": 0.15625,
+        "oracle": 0.15625
+      },
+      {
+        "key": "WILSON_RUN_SPEED",
+        "engine": 6.0,
+        "oracle": 6.0
+      },
+      {
+        "key": "WILSON_SANITY",
+        "engine": 200.0,
+        "oracle": 200.0
+      },
+      {
+        "key": "WINTERHAT_PERISHTIME",
+        "engine": 4800.0,
+        "oracle": 4800.0
+      },
+      {
+        "key": "WINTER_LENGTH",
+        "engine": 15.0,
+        "oracle": 15.0
+      }
+    ],
+    "mismatched": [],
+    "missing_in_oracle": [],
+    "non_finite_keys": [],
+    "missing_v05_keys": [],
+    "missing_v07_keys": []
+  },
+  "world_tiles": {
+    "oracle_present": true,
+    "oracle_path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\dst_oracle\\world_tiles.json",
+    "required_count": 76,
+    "ok": true,
+    "status": "matched",
+    "matched_count": 76,
+    "mismatched": [],
+    "missing_in_oracle": [],
+    "missing_in_engine": [],
+    "missing_core": [],
+    "invalid_values": []
+  },
+  "screenshots": [
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\01_biomes_worldgen.png",
+      "name": "01_biomes_worldgen.png",
+      "ok": true,
+      "size_bytes": 887955,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "a826c5ea1fcafed5cb1a2be918c70f4613f99301a876fb57ff9cc48187ac5d16"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\02_road_and_coast.png",
+      "name": "02_road_and_coast.png",
+      "ok": true,
+      "size_bytes": 714455,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "17baf45986307afef4ab6365f497a5f04091e44b2346b72ab222101e0a3775bc"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\03_winter_freeze_warm.png",
+      "name": "03_winter_freeze_warm.png",
+      "ok": true,
+      "size_bytes": 848914,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "9b043973781ae77afee33255915cdd38e6a1e3625503115b58a4d4a4efdf777b"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\04_spring_rain_umbrella.png",
+      "name": "04_spring_rain_umbrella.png",
+      "ok": true,
+      "size_bytes": 843087,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "131bf1e0a871112abc61449f3aae353a622a0b1474d480ac82b03957c8bfbbbe"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\05_containers_and_farm.png",
+      "name": "05_containers_and_farm.png",
+      "ok": true,
+      "size_bytes": 756191,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "a27dbab6fe8eabf2fef89addef428b3992d2202313c828f3b7647cfb53bd846b"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\06_reconnected_v07.png",
+      "name": "06_reconnected_v07.png",
+      "ok": true,
+      "size_bytes": 768701,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "6c1513ef21804b59efcb8933eb504bb1e50dd507e06c0dfa86255ab04d4dc511"
+    }
+  ],
+  "duplicate_screenshot_pairs": [],
+  "preview": {
+    "ok": true,
+    "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v07_preview.png",
+    "backend": "pillow",
+    "width": 1960,
+    "height": 842,
+    "size_bytes": 1635747,
+    "max_bytes": 2097152,
+    "header": "OpenDST v0.7 E2E  |  Round 2 | 2026-12-26 01:42",
+    "sha256": "d009dbfd45f142b2b8c1f5972d6cfdccfccef6c20f3ca829abd920dc40805efb"
+  },
+  "e2e_raw": {
+    "charlie_hits": 0,
+    "engine_tuning": {
+      "ARMORGRASS": 157.5,
+      "ARMORGRASS_ABSORPTION": 0.6000000238418579,
+      "ARMORWOOD": 315.0,
+      "ARMORWOOD_ABSORPTION": 0.800000011920929,
+      "AUTUMN_LENGTH": 20.0,
+      "AXE_DAMAGE": 27.200000762939453,
+      "AXE_USES": 100.0,
+      "BASE_COOK_TIME": 19.99799919128418,
+      "BEEFALOHAT_PERISHTIME": 4800.0,
+      "BERRY_REGROW_TIME": 1440.0,
+      "CALORIES_MED": 25.0,
+      "CALORIES_SMALL": 12.5,
+      "CALORIES_TINY": 9.375,
+      "CAMPFIRE_FUEL_MAX": 270.0,
+      "CAMPFIRE_FUEL_START": 135.0,
+      "CAMPFIRE_RAIN_RATE": 2.5,
+      "COLD_FOOD_BONUS_TEMP": -40.0,
+      "COMPOST_SOILCYCLES": 10.0,
+      "CROP_DARK_WITHER_TIME": 720.0,
+      "CROP_RAIN_BONUS": 3.0,
+      "DAY_HEAT": 8.0,
+      "DAY_SEGS_DEFAULT": 10.0,
+      "DRY_TIME": 10.0,
+      "DUSK_INSULATION_BONUS": 60.0,
+      "DUSK_SEGS_DEFAULT": 4.0,
+      "EARMUFF_PERISHTIME": 2400.0,
+      "EVERGREEN_CHOPS_NORMAL": 10.0,
+      "EVERGREEN_CHOPS_SMALL": 5.0,
+      "EVERGREEN_CHOPS_TALL": 15.0,
+      "EYEBRELLA_PERISHTIME": 4320.0,
+      "FARM_PLANT_CONSUME_NUTRIENT_HIGH": 8.0,
+      "FARM_PLANT_CONSUME_NUTRIENT_LOW": 2.0,
+      "FARM_PLANT_CONSUME_NUTRIENT_MED": 4.0,
+      "FIREPIT_FUEL_MAX": 360.0,
+      "FIREPIT_FUEL_START": 180.0,
+      "FIREPIT_RAIN_RATE": 2.0,
+      "FREEZING_KILL_TIME": 120.0,
+      "GRASS_REGROW_TIME": 1440.0,
+      "HEALING_MED": 20.0,
+      "HEALING_SMALL": 3.0,
+      "HEALING_TINY": 1.0,
+      "HEATROCK_NUMUSES": 8.0,
+      "HEAT_ROCK_CARRIED_BONUS_HEAT_FACTOR": 2.1,
+      "HOT_FOOD_BONUS_TEMP": 40.0,
+      "HOUND_ATTACK_PERIOD": 2.0,
+      "HOUND_DAMAGE": 20.0,
+      "HOUND_HEALTH": 150.0,
+      "HOUND_SPEED": 10.0,
+      "HOUND_TARGET_DIST": 20.0,
+      "INSULATION_LARGE": 240.0,
+      "INSULATION_MED": 120.0,
+      "INSULATION_MED_LARGE": 180.0,
+      "INSULATION_PER_BEARD_BIT": 15.0,
+      "INSULATION_SMALL": 60.0,
+      "INSULATION_TINY": 30.0,
+      "LARGE_FUEL": 180.0,
+      "LIGHTNING_DAMAGE": 10.0,
+      "LIGHTNING_STRIKE_RADIUS": 3.0,
+      "MAX_ENTITY_TEMP": 90.0,
+      "MAX_WETNESS": 100.0,
+      "MED_FUEL": 45.0,
+      "MIN_CROP_GROW_TEMP": 5.0,
+      "MIN_ENTITY_TEMP": -20.0,
+      "MOISTURE_DRY_THRESHOLD": 15.0,
+      "MOISTURE_SANITY_PENALTY_MAX": -0.05555555555555555,
+      "MOISTURE_TEMP_PENALTY": 30.0,
+      "MOISTURE_WET_THRESHOLD": 35.0,
+      "NIGHT_INSULATION_BONUS": 120.0,
+      "NIGHT_SEGS_DEFAULT": 2.0,
+      "OVERHEAT_TEMP": 70.0,
+      "PERISH_FAST": 2880.0,
+      "PERISH_FASTISH": 3840.0,
+      "PERISH_FRESH": 0.5,
+      "PERISH_FRIDGE_MULT": 0.5,
+      "PERISH_GLOBAL_MULT": 1.0,
+      "PERISH_GROUND_MULT": 1.5,
+      "PERISH_MED": 4800.0,
+      "PERISH_ONE_DAY": 480.0,
+      "PERISH_SALTBOX_MULT": 0.25,
+      "PERISH_SLOW": 7200.0,
+      "PERISH_STALE": 0.2,
+      "PERISH_SUMMER_MULT": 1.25,
+      "PERISH_SUPERSLOW": 19200.0,
+      "PERISH_TWO_DAY": 960.0,
+      "PERISH_WET_MULT": 1.3,
+      "PERISH_WINTER_MULT": 0.75,
+      "PICKAXE_USES": 33.0,
+      "PIG_ATTACK_PERIOD": 3.0,
+      "PIG_DAMAGE": 33.0,
+      "PIG_HEALTH": 250.0,
+      "PIG_RUN_SPEED": 5.0,
+      "PIG_TARGET_DIST": 16.0,
+      "PIG_WALK_SPEED": 3.0,
+      "POOP_SOILCYCLES": 10.0,
+      "RAINCOAT_PERISHTIME": 4800.0,
+      "RAINHAT_PERISHTIME": 4800.0,
+      "REEDS_REGROW_TIME": 1440.0,
+      "ROCKS_MINE": 6.0,
+      "ROCKS_MINE_LOW": 2.0,
+      "ROCKS_MINE_MED": 4.0,
+      "SANITY_MED": 15.0,
+      "SANITY_NIGHT_DARK": -0.8333333134651184,
+      "SANITY_NIGHT_MID": -0.0833333358168602,
+      "SAPLING_REGROW_TIME": 1920.0,
+      "SEEDS_GROW_TIME": 1800.0,
+      "SEG_TIME": 30.0,
+      "SMALL_FUEL": 15.0,
+      "SOIL_MAX_DRYING_TEMP": 70.0,
+      "SOIL_MAX_MOISTURE_VALUE": 100.0,
+      "SOIL_MAX_TEMP_DRY_RATE": -0.05,
+      "SOIL_MOISTURE_UPDATE_TIME": 5.0,
+      "SPEAR_DAMAGE": 34.0,
+      "SPEAR_USES": 150.0,
+      "SPIDERDEN_REGEN_TIME": 90.0,
+      "SPIDERDEN_RELEASE_TIME": 5.0,
+      "SPIDER_ATTACK_PERIOD": 3.0,
+      "SPIDER_DAMAGE": 20.0,
+      "SPIDER_HEALTH": 100.0,
+      "SPIDER_INVESTIGATETARGET_DIST": 6.0,
+      "SPIDER_RUN_SPEED": 5.0,
+      "SPIDER_TARGET_DIST": 4.0,
+      "SPIDER_WALK_SPEED": 3.0,
+      "SPOILED_HEALTH": -1.0,
+      "SPOILED_HUNGER": -10.0,
+      "SPRING_COMBAT_MOD": 1.33,
+      "SPRING_FIRE_RANGE_MOD": 0.67,
+      "SPRING_GROWTH_MODIFIER": 0.75,
+      "SPRING_LENGTH": 20.0,
+      "STACK_SIZE_TINYITEM": 60.0,
+      "STALE_FOOD_HEALTH": 0.333,
+      "STALE_FOOD_HUNGER": 0.667,
+      "STARTING_NUTRIENTS_MAX": 40.0,
+      "STARTING_NUTRIENTS_MIN": 20.0,
+      "STARTING_TEMP": 35.0,
+      "STARVE_KILL_TIME": 120.0,
+      "STRAWHAT_PERISHTIME": 2400.0,
+      "SUMMER_LENGTH": 15.0,
+      "SUMMER_RAIN_TEMP": -20.0,
+      "TARGET_SLEEP_TEMP": 35.0,
+      "TORCH_DAMAGE": 17.0,
+      "TORCH_FUEL": 75.0,
+      "TORCH_RAIN_RATE": 1.5,
+      "TOTAL_DAY_TIME": 480.0,
+      "UMBRELLA_PERISHTIME": 2880.0,
+      "UMBRELLA_USES": 20.0,
+      "UNARMED_DAMAGE": 10.0,
+      "WATERPROOFNESS_ABSOLUTE": 1.0,
+      "WATERPROOFNESS_HUGE": 0.9,
+      "WATERPROOFNESS_LARGE": 0.7,
+      "WATERPROOFNESS_MED": 0.5,
+      "WATERPROOFNESS_SMALL": 0.2,
+      "WATERPROOFNESS_SMALLMED": 0.35,
+      "WET_EMPTY_SLOT_DAPPERNESS": -0.2,
+      "WET_FUEL_PENALTY": 0.75,
+      "WET_HEAT_FACTOR_PENALTY": 0.75,
+      "WET_ITEM_DAPPERNESS": -0.1,
+      "WET_TIME": 10.0,
+      "WILLOW_FREEZING_KILL_TIME": 60.0,
+      "WILLOW_OVERHEAT_KILL_TIME": 180.0,
+      "WILSON_ATTACK_PERIOD": 0.4000000059604645,
+      "WILSON_HEALTH": 150.0,
+      "WILSON_HUNGER": 150.0,
+      "WILSON_HUNGER_RATE": 0.15625,
+      "WILSON_RUN_SPEED": 6.0,
+      "WILSON_SANITY": 200.0,
+      "WINTERHAT_PERISHTIME": 4800.0,
+      "WINTER_LENGTH": 15.0
+    },
+    "final_state": {
+      "ambient_temp_c": 9.4,
+      "backpack_item_count": 1,
+      "biomes_visited_mask": 27,
+      "body_item": 41,
+      "charlie_hits": 0,
+      "chest_item_count": 4,
+      "current_tile_id": 6,
+      "day": 38,
+      "farm_growth_u8": 35,
+      "farm_stage": 2,
+      "hands_item": 37,
+      "head_item": 33,
+      "hp": 130.0,
+      "hunger": 34.62533187866211,
+      "inventory": [
+        {
+          "count": 1,
+          "item": 2,
+          "kind": "item_2"
+        },
+        {
+          "count": 4,
+          "item": 46,
+          "kind": "item_46"
+        },
+        {
+          "count": 4,
+          "item": 5,
+          "kind": "item_5"
+        },
+        {
+          "count": 2,
+          "item": 23,
+          "kind": "item_23"
+        },
+        {
+          "count": 1,
+          "item": 47,
+          "kind": "item_47"
+        },
+        {
+          "count": 6,
+          "item": 4,
+          "kind": "item_4"
+        },
+        {
+          "count": 3,
+          "item": 42,
+          "kind": "item_42"
+        },
+        {
+          "count": 3,
+          "item": 43,
+          "kind": "item_43"
+        },
+        {
+          "count": 1,
+          "item": 11,
+          "kind": "item_11"
+        },
+        {
+          "count": 4,
+          "item": 3,
+          "kind": "item_3"
+        },
+        {
+          "count": 4,
+          "item": 14,
+          "kind": "item_14"
+        },
+        {
+          "count": 12,
+          "item": 8,
+          "kind": "item_8"
+        },
+        {
+          "count": 2,
+          "item": 44,
+          "kind": "item_44"
+        },
+        {
+          "count": 4,
+          "item": 13,
+          "kind": "item_13"
+        }
+      ],
+      "player_temp_c": 16.4,
+      "rain_rate": 0.8627450980392157,
+      "sanity": 200.0,
+      "season": 2,
+      "season_day": 3,
+      "structures": [
+        "researchlab",
+        "firepit",
+        "treasurechest",
+        "farm_plot"
+      ],
+      "wetness": 35
+    },
+    "milestones": {
+      "backpack_equipped": true,
+      "biomes_visited": 4,
+      "chest_stored_and_verified": true,
+      "coast_or_ocean_seen": true,
+      "farm_planted_and_grown": true,
+      "fire_warmed_in_winter": true,
+      "rain_gear_equipped": true,
+      "rain_seen": true,
+      "road_tile_seen": true,
+      "winter_insulation_equipped": true,
+      "winter_seen": true
+    },
+    "ok": true,
+    "save_ack": true,
+    "save_ack_digest": "f30a067f4dd3feab7447c0ac5bdf6524",
+    "save_ack_received": true,
+    "screenshots": {
+      "01_biomes_worldgen": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\01_biomes_worldgen.png",
+      "02_road_and_coast": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\02_road_and_coast.png",
+      "03_winter_freeze_warm": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\03_winter_freeze_warm.png",
+      "04_spring_rain_umbrella": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\04_spring_rain_umbrella.png",
+      "05_containers_and_farm": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\05_containers_and_farm.png"
+    },
+    "world_digest": "f30a067f4dd3feab7447c0ac5bdf6524",
+    "world_tile_ids": {
+      "ABYSS_NOISE": 124,
+      "ARCHIVE": 45,
+      "BRICK": 18,
+      "BRICK_GLOW": 19,
+      "CARPET": 11,
+      "CAVE": 13,
+      "CAVE_NOISE": 126,
+      "CHECKER": 12,
+      "DECIDUOUS": 30,
+      "DESERT_DIRT": 31,
+      "DIRT": 4,
+      "DIRT_NOISE": 123,
+      "FAKE_GROUND": 200,
+      "FARMING_SOIL": 47,
+      "FOREST": 7,
+      "FUNGUS": 14,
+      "FUNGUSGREEN": 25,
+      "FUNGUSMOON": 46,
+      "FUNGUSMOON_NOISE": 120,
+      "FUNGUSRED": 24,
+      "FUNGUS_NOISE": 127,
+      "GRASS": 6,
+      "GROUND_NOISE": 125,
+      "IMPASSABLE": 1,
+      "INVALID": 65535,
+      "LAVAARENA_FLOOR": 33,
+      "LAVAARENA_TRIM": 34,
+      "MARSH": 8,
+      "METEOR": 43,
+      "METEORCOAST_NOISE": 122,
+      "METEORMINE_NOISE": 121,
+      "MUD": 17,
+      "OCEAN_BRINEPOOL": 205,
+      "OCEAN_BRINEPOOL_SHORE": 206,
+      "OCEAN_COASTAL": 201,
+      "OCEAN_COASTAL_SHORE": 202,
+      "OCEAN_END": 247,
+      "OCEAN_HAZARDOUS": 207,
+      "OCEAN_ROUGH": 204,
+      "OCEAN_START": 201,
+      "OCEAN_SWELL": 203,
+      "OCEAN_WATERLOG": 208,
+      "PEBBLEBEACH": 42,
+      "QUAGMIRE_CITYSTONE": 41,
+      "QUAGMIRE_GATEWAY": 38,
+      "QUAGMIRE_PARKFIELD": 36,
+      "QUAGMIRE_PARKSTONE": 37,
+      "QUAGMIRE_PEATFOREST": 35,
+      "QUAGMIRE_SOIL": 39,
+      "ROAD": 2,
+      "ROCKY": 3,
+      "SAVANNA": 5,
+      "SCALE": 32,
+      "SHELLBEACH": 44,
+      "SINKHOLE": 15,
+      "TILES": 20,
+      "TILES_GLOW": 21,
+      "TRIM": 22,
+      "TRIM_GLOW": 23,
+      "UNDERGROUND": 128,
+      "UNDERROCK": 16,
+      "WALL_CAVE": 154,
+      "WALL_DIRT": 152,
+      "WALL_FUNGUS": 155,
+      "WALL_HUNESTONE": 160,
+      "WALL_HUNESTONE_GLOW": 161,
+      "WALL_MARSH": 153,
+      "WALL_MUD": 157,
+      "WALL_ROCKY": 151,
+      "WALL_SINKHOLE": 156,
+      "WALL_STONEEYE": 162,
+      "WALL_STONEEYE_GLOW": 163,
+      "WALL_TOP": 158,
+      "WALL_WOOD": 159,
+      "WEB": 9,
+      "WOODFLOOR": 10
+    }
+  },
+  "reconnect_raw": {
+    "final_state": {
+      "ambient_temp_c": 9.4,
+      "backpack_item_count": 1,
+      "biomes_visited_mask": 27,
+      "body_item": 41,
+      "charlie_hits": 0,
+      "chest_item_count": 4,
+      "current_tile_id": 6,
+      "day": 38,
+      "farm_growth_u8": 35,
+      "farm_stage": 2,
+      "hands_item": 37,
+      "head_item": 33,
+      "hp": 130.0,
+      "hunger": 34.62533187866211,
+      "inventory": [
+        {
+          "count": 1,
+          "item": 2,
+          "kind": "item_2"
+        },
+        {
+          "count": 4,
+          "item": 46,
+          "kind": "item_46"
+        },
+        {
+          "count": 4,
+          "item": 5,
+          "kind": "item_5"
+        },
+        {
+          "count": 2,
+          "item": 23,
+          "kind": "item_23"
+        },
+        {
+          "count": 1,
+          "item": 47,
+          "kind": "item_47"
+        },
+        {
+          "count": 6,
+          "item": 4,
+          "kind": "item_4"
+        },
+        {
+          "count": 3,
+          "item": 42,
+          "kind": "item_42"
+        },
+        {
+          "count": 3,
+          "item": 43,
+          "kind": "item_43"
+        },
+        {
+          "count": 1,
+          "item": 11,
+          "kind": "item_11"
+        },
+        {
+          "count": 4,
+          "item": 3,
+          "kind": "item_3"
+        },
+        {
+          "count": 4,
+          "item": 14,
+          "kind": "item_14"
+        },
+        {
+          "count": 12,
+          "item": 8,
+          "kind": "item_8"
+        },
+        {
+          "count": 2,
+          "item": 44,
+          "kind": "item_44"
+        },
+        {
+          "count": 4,
+          "item": 13,
+          "kind": "item_13"
+        }
+      ],
+      "player_temp_c": 16.4,
+      "rain_rate": 0.8627450980392157,
+      "sanity": 200.0,
+      "season": 2,
+      "season_day": 3,
+      "structures": [
+        "researchlab",
+        "firepit",
+        "treasurechest",
+        "farm_plot"
+      ],
+      "wetness": 35
+    },
+    "ok": true,
+    "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v07\\06_reconnected_v07.png",
+    "world_digest": "f30a067f4dd3feab7447c0ac5bdf6524"
+  },
+  "unimplemented_subsystems": [
+    {
+      "subsystem": "bosses_and_raids",
+      "reason": "Deerclops, Bearger, periodic hound waves, boss phase StateGraphs"
+    },
+    {
+      "subsystem": "multiplayer_coop",
+      "reason": "2-4 concurrent UDP clients fighting bosses, shared container conflict arbitration, revival"
+    },
+    {
+      "subsystem": "caves_and_shards",
+      "reason": "Live Forest<->Caves dual-shard migration, sinkholes, lantern/bats/worms/earthquakes"
+    },
+    {
+      "subsystem": "ocean_and_sailing",
+      "reason": "Boats, waves, sea stacks, lunar island, water navigation"
+    },
+    {
+      "subsystem": "alchemy_magic_and_advanced_tech",
+      "reason": "Alchemy Engine, Shadow Manipulator, Ancient Pseudoscience, Blueprints"
+    },
+    {
+      "subsystem": "multi_character_and_skins",
+      "reason": "Willow/Wolfgang/Wendy/WX-78/Wickerbottom unique perks & cosmetics"
+    }
+  ]
+}

@@ -1,13 +1,5 @@
-use bytemuck::{Pod, Zeroable};
-
-use crate::types::{GameplayHudState, HudStats};
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct HudVertex {
-    pub pos: [f32; 2],
-    pub color: [f32; 4],
-}
+pub use crate::types::HudVertex;
+use crate::types::{GameplayHudState, HudStats, V07HudState};
 
 /// 精简内置 5x7 清晰像素字模（高位在左，0 外部字体依赖）
 fn glyph_rows(ch: char) -> [u8; 7] {
@@ -143,14 +135,57 @@ fn item_code(item: u8) -> &'static str {
         30 => "LSG",
         31 => "GOP",
         32 => "ROT",
+        33 => "WHT",
+        34 => "BHT",
+        35 => "EAR",
+        36 => "SHT",
+        37 => "UMB",
+        38 => "RHT",
+        39 => "RCT",
+        40 => "HRK",
+        41 => "BPK",
+        42 => "SED",
+        43 => "POP",
+        44 => "CRT",
+        45 => "CCR",
+        46 => "WOL",
+        47 => "PSK",
         _ => "---",
     }
+}
+
+fn season_name(season: u8) -> &'static str {
+    match season {
+        1 => "WINTER",
+        2 => "SPRING",
+        3 => "SUMMER",
+        _ => "AUTUMN",
+    }
+}
+
+fn farm_stage_name(stage: u8) -> &'static str {
+    match stage {
+        1 => "SEEDED",
+        2 => "GROWING",
+        3 => "READY",
+        4 => "WITHER",
+        _ => "EMPTY",
+    }
+}
+
+fn tile_name_ascii(tile_id: u16) -> &'static str {
+    opendst_world::worldsim::world_tiles::world_tile_entries()
+        .iter()
+        .find(|(_, id)| *id == tile_id)
+        .map_or("UNKNOWN", |(name, _)| *name)
 }
 
 fn armor_badge(body_item: u8, body_uses: u16) -> (String, [f32; 4]) {
     match body_item {
         16 => (format!("ARMOR: WOOD 80% ({body_uses})"), [0.46, 0.94, 0.62, 1.0]),
         17 => (format!("ARMOR: GRASS 60% ({body_uses})"), [0.84, 0.90, 0.44, 1.0]),
+        39 => (format!("BODY: RAINCOAT ({body_uses})"), [0.94, 0.84, 0.34, 1.0]),
+        41 => ("BODY: BACKPACK (+8)".to_string(), [0.92, 0.76, 0.44, 1.0]),
         _ => ("ARMOR: NONE".to_string(), [0.68, 0.72, 0.76, 0.9]),
     }
 }
@@ -172,59 +207,225 @@ fn push_bar(out: &mut Vec<HudVertex>, label: &str, value: f32, max: f32, x: f32,
     let _ = safe_max;
 }
 
-fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, vh: f32) {
-    let panel_w = 266.0;
+fn push_v07_overlays(out: &mut Vec<HudVertex>, gp: &GameplayHudState, v07: &V07HudState, vw: f32, vh: f32) {
+    // Subtle translucent spring rain streaks when raining so weather is unmistakable visually.
+    if v07.rain_rate_u8 > 0 {
+        let strength = (v07.rain_rate_u8 as f32 / 255.0).clamp(0.15, 1.0);
+        let rain_col = [0.58, 0.82, 0.98, 0.28 * strength];
+        let count = 38usize;
+        for i in 0..count {
+            let rx = ((i as f32 * 97.3 + (v07.season_day as f32 * 19.0)) % (vw - 40.0)) + 20.0;
+            let ry = ((i as f32 * 53.7 + (gp.phase_progress * 240.0)) % (vh - 140.0)) + 40.0;
+            push_rect(out, rx, ry, 2.0, 22.0, vw, vh, rain_col);
+        }
+    }
+
+    // Status panel (right side): Survival + Four-Season Climate + Containers + Farm + Tile/Biomes
+    let panel_w = 294.0;
     let panel_x = (vw - panel_w - 14.0).max(14.0);
-    push_panel(out, panel_x, 14.0, panel_w, 190.0, vw, vh);
-    push_text(out, "SURVIVAL V0.6", panel_x + 12.0, 24.0, 1.75, vw, vh, [0.98, 0.84, 0.48, 1.0]);
+    push_panel(out, panel_x, 14.0, panel_w, 332.0, vw, vh);
+    let season_col = match v07.season {
+        1 => [0.56, 0.86, 1.0, 1.0],
+        2 => [0.48, 0.96, 0.66, 1.0],
+        3 => [1.0, 0.58, 0.28, 1.0],
+        _ => [0.98, 0.84, 0.48, 1.0],
+    };
+    push_text(
+        out,
+        &format!("V0.7 {} D{}", season_name(v07.season), v07.season_day),
+        panel_x + 12.0,
+        24.0,
+        1.7,
+        vw,
+        vh,
+        season_col,
+    );
     let bx = panel_x + 12.0;
-    push_bar(out, "HP", gp.hp, gp.max_hp, bx, 46.0, 236.0, vw, vh, [0.85, 0.20, 0.18, 1.0]);
-    push_bar(out, "HUNGER", gp.hunger, gp.max_hunger, bx, 72.0, 236.0, vw, vh, [0.90, 0.60, 0.16, 1.0]);
-    push_bar(out, "SANITY", gp.sanity, gp.max_sanity, bx, 98.0, 236.0, vw, vh, [0.36, 0.55, 0.94, 1.0]);
-    push_text(out, &format!("DAY {} [{}]", gp.day_count, phase_name(gp.phase)), bx, 126.0, 1.4, vw, vh, [0.94, 0.88, 0.66, 1.0]);
-    push_rect(out, bx + 114.0, 128.0, 122.0, 6.0, vw, vh, [0.12, 0.13, 0.14, 1.0]);
-    push_rect(out, bx + 114.0, 128.0, 122.0 * gp.phase_progress.clamp(0.0, 1.0), 6.0, vw, vh, [0.98, 0.72, 0.30, 1.0]);
+    let bar_w = panel_w - 28.0;
+    push_bar(out, "HP", gp.hp, gp.max_hp, bx, 46.0, bar_w, vw, vh, [0.85, 0.20, 0.18, 1.0]);
+    push_bar(out, "HUNGER", gp.hunger, gp.max_hunger, bx, 72.0, bar_w, vw, vh, [0.90, 0.60, 0.16, 1.0]);
+    push_bar(out, "SANITY", gp.sanity, gp.max_sanity, bx, 98.0, bar_w, vw, vh, [0.36, 0.55, 0.94, 1.0]);
+    push_text(out, &format!("DAY {} [{}]", gp.day_count, phase_name(gp.phase)), bx, 125.0, 1.35, vw, vh, [0.94, 0.88, 0.66, 1.0]);
+    push_rect(out, bx + 114.0, 127.0, bar_w - 114.0, 6.0, vw, vh, [0.12, 0.13, 0.14, 1.0]);
+    push_rect(out, bx + 114.0, 127.0, (bar_w - 114.0) * gp.phase_progress.clamp(0.0, 1.0), 6.0, vw, vh, [0.98, 0.72, 0.30, 1.0]);
 
-    let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
-    push_text(out, &armor_text, bx, 148.0, 1.35, vw, vh, armor_color);
+    let amb_c = v07.ambient_temp_c_x10 as f32 * 0.1;
+    let body_c = v07.player_temp_c_x10 as f32 * 0.1;
+    let temp_col = if amb_c < 0.0 || body_c < 10.0 {
+        [0.48, 0.86, 1.0, 1.0]
+    } else if body_c > 55.0 {
+        [1.0, 0.44, 0.24, 1.0]
+    } else {
+        [0.64, 0.96, 0.68, 1.0]
+    };
+    push_text(out, &format!("AMB:{:+.1}C BODY:{:+.1}C", amb_c, body_c), bx, 146.0, 1.32, vw, vh, temp_col);
 
+    let rain_badge = if v07.rain_rate_u8 > 0 { " [RAIN]" } else { " [DRY]" };
+    let wet_col = if v07.rain_rate_u8 > 0 || v07.wetness_u8 >= 35 {
+        [0.44, 0.88, 1.0, 1.0]
+    } else {
+        [0.78, 0.86, 0.92, 0.95]
+    };
+    push_text(out, &format!("WET:{}%{}", v07.wetness_u8, rain_badge), bx, 167.0, 1.32, vw, vh, wet_col);
+
+    let tile_label = tile_name_ascii(v07.current_tile_id);
+    let biomes_visited = v07.biomes_visited_mask.count_ones();
+    push_text(
+        out,
+        &format!("TILE:{}", &tile_label[..tile_label.len().min(16)]),
+        bx,
+        188.0,
+        1.3,
+        vw,
+        vh,
+        [0.95, 0.88, 0.56, 1.0],
+    );
+    push_text(
+        out,
+        &format!("BIOMES VISITED: {} / 7", biomes_visited),
+        bx,
+        208.0,
+        1.3,
+        vw,
+        vh,
+        [0.54, 0.96, 0.72, 1.0],
+    );
+    push_text(
+        out,
+        &format!(
+            "HED:{} HND:{} BDY:{}",
+            item_code(v07.head_item),
+            item_code(gp.hands_item),
+            item_code(gp.body_item)
+        ),
+        bx,
+        229.0,
+        1.3,
+        vw,
+        vh,
+        [0.96, 0.86, 0.54, 1.0],
+    );
+    push_text(
+        out,
+        &format!("PACK:{} | CHEST:{}", v07.backpack_item_count, v07.chest_item_count),
+        bx,
+        250.0,
+        1.3,
+        vw,
+        vh,
+        [0.88, 0.84, 0.62, 1.0],
+    );
+    let farm_col = if v07.farm_stage >= 2 {
+        [0.42, 0.98, 0.52, 1.0]
+    } else {
+        [0.82, 0.86, 0.72, 1.0]
+    };
+    push_text(
+        out,
+        &format!("FARM:{} ({}%)", farm_stage_name(v07.farm_stage), v07.farm_growth_u8),
+        bx,
+        271.0,
+        1.3,
+        vw,
+        vh,
+        farm_col,
+    );
     let tech_str = if gp.tech_tier >= 1 { "SCI-1" } else { "NONE" };
-    let tech_color = if gp.tech_tier >= 1 { [0.45, 0.90, 1.0, 1.0] } else { [0.76, 0.80, 0.86, 0.95] };
     push_text(
         out,
         &format!("TECH:{} | KILLS:{} | CH:{}", tech_str, gp.kills, gp.charlie_hits),
         bx,
-        169.0,
-        1.3,
+        292.0,
+        1.28,
         vw,
         vh,
-        tech_color,
+        [0.64, 0.88, 1.0, 1.0],
     );
+    let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
+    push_text(out, &armor_text, bx, 313.0, 1.24, vw, vh, armor_color);
 
-    let has_cookpot_info = gp.cookpot_slots.iter().any(|&s| s != 0)
-        || gp.cookpot_progress_u8 > 0
-        || gp.cookpot_result != 0;
-    if has_cookpot_info {
-        let cy = 212.0;
-        push_panel(out, panel_x, cy, panel_w, 74.0, vw, vh);
-        let status = if gp.cookpot_result != 0 {
-            format!("COOKPOT READY: {}", item_code(gp.cookpot_result))
-        } else if gp.cookpot_progress_u8 > 0 {
-            let pct = (gp.cookpot_progress_u8 as u32 * 100) / 255;
-            format!("COOKPOT COOKING {}%", pct)
-        } else {
-            "COOKPOT SLOTS".to_string()
-        };
-        let hdr_col = if gp.cookpot_result != 0 { [0.40, 0.98, 0.56, 1.0] } else { [0.98, 0.82, 0.44, 1.0] };
-        push_text(out, &status, bx, cy + 9.0, 1.35, vw, vh, hdr_col);
-        for (i, &code) in gp.cookpot_slots.iter().enumerate() {
-            let sx = bx + i as f32 * 58.0;
-            push_rect(out, sx, cy + 28.0, 52.0, 22.0, vw, vh, [0.10, 0.12, 0.16, 0.95]);
-            push_text(out, item_code(code), sx + 10.0, cy + 34.0, 1.25, vw, vh, [0.95, 0.92, 0.76, 1.0]);
+    // Minimap widget vertices + crisp label
+    if !v07.minimap_vertices.is_empty() {
+        out.extend_from_slice(&v07.minimap_vertices);
+        push_panel(out, 14.0, 410.0, 200.0, 22.0, vw, vh);
+        push_text(
+            out,
+            &format!("MINIMAP | BIOMES:{}", biomes_visited),
+            22.0,
+            416.0,
+            1.25,
+            vw,
+            vh,
+            [0.98, 0.86, 0.50, 1.0],
+        );
+    }
+
+    if v07.reconnected_banner {
+        let banner = "RECONNECTED - SCHEMA V5 DIGEST VERIFIED";
+        let bw = banner.len() as f32 * 9.0 + 28.0;
+        let rx = ((vw - bw) * 0.5).max(14.0);
+        push_panel(out, rx, 98.0, bw, 30.0, vw, vh);
+        push_text(out, banner, rx + 14.0, 108.0, 1.5, vw, vh, [0.36, 0.98, 0.62, 1.0]);
+    }
+}
+
+fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, vh: f32) {
+    let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
+    if let Some(v07) = &gp.v07 {
+        push_v07_overlays(out, gp, v07, vw, vh);
+    } else {
+        let panel_w = 266.0;
+        let panel_x = (vw - panel_w - 14.0).max(14.0);
+        push_panel(out, panel_x, 14.0, panel_w, 190.0, vw, vh);
+        push_text(out, "SURVIVAL V0.6", panel_x + 12.0, 24.0, 1.75, vw, vh, [0.98, 0.84, 0.48, 1.0]);
+        let bx = panel_x + 12.0;
+        push_bar(out, "HP", gp.hp, gp.max_hp, bx, 46.0, 236.0, vw, vh, [0.85, 0.20, 0.18, 1.0]);
+        push_bar(out, "HUNGER", gp.hunger, gp.max_hunger, bx, 72.0, 236.0, vw, vh, [0.90, 0.60, 0.16, 1.0]);
+        push_bar(out, "SANITY", gp.sanity, gp.max_sanity, bx, 98.0, 236.0, vw, vh, [0.36, 0.55, 0.94, 1.0]);
+        push_text(out, &format!("DAY {} [{}]", gp.day_count, phase_name(gp.phase)), bx, 126.0, 1.4, vw, vh, [0.94, 0.88, 0.66, 1.0]);
+        push_rect(out, bx + 114.0, 128.0, 122.0, 6.0, vw, vh, [0.12, 0.13, 0.14, 1.0]);
+        push_rect(out, bx + 114.0, 128.0, 122.0 * gp.phase_progress.clamp(0.0, 1.0), 6.0, vw, vh, [0.98, 0.72, 0.30, 1.0]);
+
+        push_text(out, &armor_text, bx, 148.0, 1.35, vw, vh, armor_color);
+
+        let tech_str = if gp.tech_tier >= 1 { "SCI-1" } else { "NONE" };
+        let tech_color = if gp.tech_tier >= 1 { [0.45, 0.90, 1.0, 1.0] } else { [0.76, 0.80, 0.86, 0.95] };
+        push_text(
+            out,
+            &format!("TECH:{} | KILLS:{} | CH:{}", tech_str, gp.kills, gp.charlie_hits),
+            bx,
+            169.0,
+            1.3,
+            vw,
+            vh,
+            tech_color,
+        );
+
+        let has_cookpot_info = gp.cookpot_slots.iter().any(|&s| s != 0)
+            || gp.cookpot_progress_u8 > 0
+            || gp.cookpot_result != 0;
+        if has_cookpot_info {
+            let cy = 212.0;
+            push_panel(out, panel_x, cy, panel_w, 74.0, vw, vh);
+            let status = if gp.cookpot_result != 0 {
+                format!("COOKPOT READY: {}", item_code(gp.cookpot_result))
+            } else if gp.cookpot_progress_u8 > 0 {
+                let pct = (gp.cookpot_progress_u8 as u32 * 100) / 255;
+                format!("COOKPOT COOKING {}%", pct)
+            } else {
+                "COOKPOT SLOTS".to_string()
+            };
+            let hdr_col = if gp.cookpot_result != 0 { [0.40, 0.98, 0.56, 1.0] } else { [0.98, 0.82, 0.44, 1.0] };
+            push_text(out, &status, bx, cy + 9.0, 1.35, vw, vh, hdr_col);
+            for (i, &code) in gp.cookpot_slots.iter().enumerate() {
+                let sx = bx + i as f32 * 58.0;
+                push_rect(out, sx, cy + 28.0, 52.0, 22.0, vw, vh, [0.10, 0.12, 0.16, 0.95]);
+                push_text(out, item_code(code), sx + 10.0, cy + 34.0, 1.25, vw, vh, [0.95, 0.92, 0.76, 1.0]);
+            }
+            let frac = gp.cookpot_progress_u8 as f32 / 255.0;
+            push_rect(out, bx, cy + 56.0, 236.0, 7.0, vw, vh, [0.14, 0.16, 0.18, 1.0]);
+            push_rect(out, bx, cy + 56.0, 236.0 * frac, 7.0, vw, vh, [0.96, 0.62, 0.22, 1.0]);
         }
-        let frac = gp.cookpot_progress_u8 as f32 / 255.0;
-        push_rect(out, bx, cy + 56.0, 236.0, 7.0, vw, vh, [0.14, 0.16, 0.18, 1.0]);
-        push_rect(out, bx, cy + 56.0, 236.0 * frac, 7.0, vw, vh, [0.96, 0.62, 0.22, 1.0]);
     }
 
     push_panel(out, 14.0, 108.0, 286.0, 162.0, vw, vh);
@@ -253,8 +454,9 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
 
     let slot_w = 44.0;
     let gap = 3.0;
-    let equip_w = 96.0;
-    let total_w = 15.0 * slot_w + 14.0 * gap + 6.0 + equip_w + 4.0 + equip_w;
+    let equip_w = 90.0;
+    let head_extra = if gp.v07.is_some() { equip_w + 4.0 } else { 0.0 };
+    let total_w = 15.0 * slot_w + 14.0 * gap + 6.0 + head_extra + equip_w + 4.0 + equip_w;
     let start_x = ((vw - total_w) * 0.5).max(8.0);
     let y = vh - 72.0;
     for (index, (kind, count)) in gp.slots.iter().copied().enumerate() {
@@ -266,15 +468,22 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
             push_text(out, &format!("{}", count), x + 25.0, y + 39.0, 1.0, vw, vh, [0.90, 0.94, 0.98, 1.0]);
         }
     }
-    let hands_x = start_x + 15.0 * (slot_w + gap) + 3.0;
+    let mut eq_x = start_x + 15.0 * (slot_w + gap) + 3.0;
+    if let Some(v07) = &gp.v07 {
+        push_panel(out, eq_x, y, equip_w, 56.0, vw, vh);
+        push_text(out, &format!("HED:{}", item_code(v07.head_item)), eq_x + 6.0, y + 11.0, 1.25, vw, vh, [0.58, 0.88, 1.0, 1.0]);
+        push_text(out, &format!("USE {}", v07.head_uses), eq_x + 6.0, y + 34.0, 1.2, vw, vh, [0.91, 0.93, 0.97, 1.0]);
+        eq_x += equip_w + 4.0;
+    }
+    let hands_x = eq_x;
     push_panel(out, hands_x, y, equip_w, 56.0, vw, vh);
-    push_text(out, &format!("HND:{}", item_code(gp.hands_item)), hands_x + 7.0, y + 11.0, 1.3, vw, vh, [0.98, 0.84, 0.48, 1.0]);
-    push_text(out, &format!("USE {}", gp.hands_uses), hands_x + 7.0, y + 34.0, 1.3, vw, vh, [0.91, 0.93, 0.97, 1.0]);
+    push_text(out, &format!("HND:{}", item_code(gp.hands_item)), hands_x + 6.0, y + 11.0, 1.25, vw, vh, [0.98, 0.84, 0.48, 1.0]);
+    push_text(out, &format!("USE {}", gp.hands_uses), hands_x + 6.0, y + 34.0, 1.2, vw, vh, [0.91, 0.93, 0.97, 1.0]);
 
     let body_x = hands_x + equip_w + 4.0;
     push_panel(out, body_x, y, equip_w, 56.0, vw, vh);
-    push_text(out, &format!("BDY:{}", item_code(gp.body_item)), body_x + 7.0, y + 11.0, 1.3, vw, vh, armor_color);
-    push_text(out, &format!("DUR {}", gp.body_uses), body_x + 7.0, y + 34.0, 1.3, vw, vh, [0.91, 0.93, 0.97, 1.0]);
+    push_text(out, &format!("BDY:{}", item_code(gp.body_item)), body_x + 6.0, y + 11.0, 1.25, vw, vh, armor_color);
+    push_text(out, &format!("DUR {}", gp.body_uses), body_x + 6.0, y + 34.0, 1.2, vw, vh, [0.91, 0.93, 0.97, 1.0]);
 
     let prompt = match gp.prompt_kind {
         1 => "[SPACE] PICK SAPLING",
@@ -311,7 +520,13 @@ pub fn build_hud_vertices(stats: &HudStats, viewport_w: u32, viewport_h: u32) ->
     let mut out = Vec::with_capacity(6144);
 
     let safe_label: String = stats.world_label.chars().map(|c| if c.is_ascii() { c } else { '_' }).take(28).collect();
-    let engine_ver = if stats.gameplay.is_some() { "V0.6" } else { "V0.4" };
+    let engine_ver = if stats.gameplay.as_ref().is_some_and(|g| g.v07.is_some()) {
+        "V0.7"
+    } else if stats.gameplay.is_some() {
+        "V0.6"
+    } else {
+        "V0.4"
+    };
     let line1 = format!("OPENDST {} ENGINE | {}", engine_ver, safe_label);
     let line2 = format!(
         "FPS: {:5.1} (1%LOW: {:5.1}) | {:4.2}MS | DC: {} | TRIS: {:.1}K",

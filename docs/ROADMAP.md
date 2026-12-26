@@ -196,13 +196,14 @@
 > - 主线 `main` 升级为 **OpenDST v4.0 混合引擎**：85%+ 复用既有纯 Rust 240Hz 底座（`opendst-vfs` / `opendst-formats` 含 143/143 FSB5 Vorbis 真解码 / `opendst-world` `FlatSpatialGrid` O(1) 空间网格 / `opendst-client` Vulkan `wgpu v24` / `opendst-net` / `opendst-persistence`），引入隔离的 **`crates/opendst-lua`（LuaJIT 2.1 GC64 via `mlua 0.10`）**，在运行时只读挂载玩家本机正版 Steam `databundles/scripts.zip` 与 `workshop/content/322330/*` 社区工坊 Mod，实现 **100% 原版内容与社区 Mod 兼容 + 天生 240Hz/高刷解耦插值渲染 + Rust 原生热路径加速**。
 > - **v4 净室合规红线不变**：0 Klei 版权资产入库（`.tex`/`.ktex`/`.fsb`/`.fev`/`.scml`/`.ksh`/`.zip`/`.bin`/`.dyn`/提取的官方 `.lua` 严禁进 Git）、全仓 0 MIT（统一 `LicenseRef-Freeware-Non-Commercial`）、`opendst-server` 静态 Linux `musl` 保持 100% 零 GPU/GUI/音频依赖、Lua 运行时严格隔离在 `crates/opendst-lua` 与入口层（严禁渗透 `opendst-formats`/`opendst-world`/`opendst-net`/`opendst-persistence`）。
 
-- [ ] **Stage M4.0 (`v4.0-hybrid-foundation`) — 归档 `v3.4` + 复活 `opendst-lua`（LuaJIT 2.1 GC64）+ 正版 `worldgen_main.lua` + `.dyn`/`.fev` 格式 + 240Hz 亚帧插值与 2D 光照**
+- [x] **Stage M4.0 (`v4.0-hybrid-foundation`) — 归档 `v3.4` + 复活 `opendst-lua`（LuaJIT 2.1 GC64）+ 正版 `worldgen_main.lua` + `.dyn`/`.fev` 格式 + 240Hz 亚帧插值与 2D 光照**
+  - **状态**：已完成并验收结项 · Tag: `v4.0-hybrid-foundation`（代码定格 `1cee17b`，盲审 R4 `4a61bc01` `No findings. VERDICT: APPROVED`）
   - **目标交付**：
     - [x] 创建并推送 `archive/v3.4-pure-rust`（`72badd3`）永久保存纯 Rust 里程碑
-    - [ ] 复活并升级 `crates/opendst-lua`（对接现有 `opendst-world` + `opendst-vfs` `scripts.zip`/Mod VFS 挂载；扩展 `tools/cargo_run.ps1` 支持 Windows GNU 与 Linux `musl` 双端 LuaJIT 2.1 GC64 编译），实跑未修改正版 Steam `worldgen_main.lua` 生成完整 Forest 与 Caves 世界（零崩溃、确定性种子）
-    - [ ] 在 `opendst-formats` 新增纯 Rust `.fev`（FMOD Designer RIFF/FEV 事件-音频库映射解析，覆盖本地全部 59 个 `.fev`）与动态角色包加载（`anim_dynamic.zip` / `.dyn` 支持全部 18 角色与皮肤）
-    - [ ] 在 `opendst-client` 实装 **30Hz→240Hz+ 无锁双缓冲 `RenderSnapshot` 亚帧插值管线**（实体坐标/朝向/相机/骨骼平滑解耦插值，实测 240+ FPS 稳定帧时）+ **2D 动态光照贴图与黑夜查理暗影通道**
-    - [ ] 升级 `tools/n0_isolation_audit.py` 为 **v4 混合引擎净室审计**（0 Klei 资产、0 MIT、无头 `musl` 0 GUI/音频依赖、Lua 边界零泄漏进核心底层 crate）+ 全仓单测 0 警告 + 盲审 `APPROVED`
+    - [x] 复活并升级 `crates/opendst-lua`（对接现有 `opendst-world` + `opendst-vfs` `scripts.zip`/Mod/动态包挂载 + `debug` 只读沙箱与符号链接逃逸防线；扩展 `tools/cargo_run.ps1` 支持 Windows GNU 与 Linux `musl` 双端 LuaJIT 2.1 GC64 0 警告编译），实跑未修改正版 Steam `worldgen_main.lua` 生成完整 425×425 Forest（16k+ 实体）与 Caves（10k+ 实体）世界（连续 3/3 全绿）
+    - [x] 在 `opendst-formats` 新增纯 Rust `.fev`（FMOD Designer RIFF/FEV 事件-音频库映射解析，覆盖本地全部 59/59 `.fev` / 6,093 音效事件 / 93.4% 音频库直连 + `Arc<str>` 防 OOM 放大）与动态角色包加载（`anim_dynamic.zip` 18/18 全角色 276 符号 0 失败）
+    - [x] 在 `opendst-client` 实装 **30Hz→240Hz+ 无锁三缓冲 `RenderSnapshotChannel` 亚帧插值管线**（RTX 4060 实测 `392.81 FPS`，`p99=4.03ms / 1% Low 247.9 FPS`，GPU `p99=0.342ms`，761 独立亚帧插值点）+ **2D 动态光照与黑夜查理暗影通道**（主控亲眼核验实机截图）
+    - [x] 升级 `tools/n0_isolation_audit.py` 为 **v4 混合引擎净室审计**（42/42 自测全绿，主干带 `--run-cargo-tree` 5/5 PASS）+ 新增 `tools/v4_api_coverage.py`（17/17 自测全绿，全量扫描 4,119 官方脚本）+ 全仓 500/500 单测 0 警告 + 零上下文盲审 R4 `APPROVED`
 
 - [ ] **Stage M4.1 (`v4.1-headless-official-sim`) — 无头权威运行未修改正版 `sim_main.lua`（42 核心 C++ 组件 + `FlatSpatialGrid` O(1) 加速）**
   - **目标交付**：

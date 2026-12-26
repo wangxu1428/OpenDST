@@ -160,6 +160,41 @@ pub struct V07HudState {
 }
 
 #[derive(Debug, Clone)]
+pub struct V08RaidHudState {
+    pub player_slot: u8,
+    pub connected_players: u8,
+    pub life_state: u8,
+    pub health_penalty_pct: u8,
+    pub freeze_timer_ds: u8,
+    pub sleep_timer_ds: u8,
+    pub reviving_progress_u8: u8,
+    pub revival_count: u16,
+    pub last_revive_method: u8,
+    pub hound_wave_state: u8,
+    pub hound_wave_index: u16,
+    pub hounds_alive: u8,
+    pub hounds_killed: u16,
+    pub waves_cleared: u16,
+    pub boss_kind: u8,
+    pub boss_hp: f32,
+    pub boss_max_hp: f32,
+    pub boss_phase: u8,
+    pub boss_state: u8,
+    pub boss_killed: bool,
+    pub deerclops_eyeball_looted: bool,
+    pub bearger_verified: bool,
+    pub own_boss_damage_dealt: f32,
+    pub boss_sanity_aura_active: bool,
+    pub chest_version: u64,
+    pub chest_conflicts_arbitrated: u32,
+    pub chest_items_duplicated: u16,
+    pub chest_conservation_ok: bool,
+    pub last_cas_accepted: bool,
+    pub last_cas_conflict_reason: u8,
+    pub reconnected_banner: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct GameplayHudState {
     pub hp: f32,
     pub max_hp: f32,
@@ -187,6 +222,7 @@ pub struct GameplayHudState {
     pub cookpot_result: u8,
     pub kills: u16,
     pub v07: Option<V07HudState>,
+    pub v08: Option<V08RaidHudState>,
 }
 
 /// 每帧由 Scene 构建、交给 wgpu Renderer 绘制的完整只读数据包

@@ -1,5 +1,5 @@
 pub use crate::types::HudVertex;
-use crate::types::{GameplayHudState, HudStats, V07HudState};
+use crate::types::{GameplayHudState, HudStats, V07HudState, V08RaidHudState};
 
 /// 精简内置 5x7 清晰像素字模（高位在左，0 外部字体依赖）
 fn glyph_rows(ch: char) -> [u8; 7] {
@@ -150,6 +150,12 @@ fn item_code(item: u8) -> &'static str {
         45 => "CCR",
         46 => "WOL",
         47 => "PSK",
+        48 => "TTH",
+        49 => "EYE",
+        50 => "FUR",
+        51 => "REV",
+        52 => "RGM",
+        53 => "BGM",
         _ => "---",
     }
 }
@@ -369,9 +375,298 @@ fn push_v07_overlays(out: &mut Vec<HudVertex>, gp: &GameplayHudState, v07: &V07H
     }
 }
 
+fn hound_wave_state_name(state: u8) -> &'static str {
+    match state {
+        1 => "WARNING!",
+        2 => "SPAWNING",
+        3 => "ACTIVE",
+        4 => "CLEARED",
+        _ => "IDLE",
+    }
+}
+
+fn revive_method_label(code: u8) -> &'static str {
+    match code {
+        1 => "REVIVER",
+        2 => "TOUCHSTONE",
+        _ => "NONE",
+    }
+}
+
+fn push_v08_overlays(
+    out: &mut Vec<HudVertex>,
+    gp: &GameplayHudState,
+    v08: &V08RaidHudState,
+    vw: f32,
+    vh: f32,
+) {
+    // 1. Right-hand Co-op Raid & Shared Chest CAS Status Panel
+    let panel_w = 324.0;
+    let panel_x = (vw - panel_w - 14.0).max(14.0);
+    push_panel(out, panel_x, 14.0, panel_w, 344.0, vw, vh);
+    let bx = panel_x + 12.0;
+    let bar_w = panel_w - 28.0;
+
+    push_text(
+        out,
+        &format!(
+            "V0.8 RAID CO-OP | P{} | COOP: {} PLAYERS",
+            v08.player_slot.saturating_add(1),
+            v08.connected_players
+        ),
+        bx,
+        24.0,
+        1.32,
+        vw,
+        vh,
+        [0.98, 0.84, 0.48, 1.0],
+    );
+    push_bar(out, "HP", gp.hp, gp.max_hp, bx, 46.0, bar_w, vw, vh, [0.85, 0.20, 0.18, 1.0]);
+    push_bar(out, "HUNGER", gp.hunger, gp.max_hunger, bx, 72.0, bar_w, vw, vh, [0.90, 0.60, 0.16, 1.0]);
+    push_bar(out, "SANITY", gp.sanity, gp.max_sanity, bx, 98.0, bar_w, vw, vh, [0.36, 0.55, 0.94, 1.0]);
+    push_text(
+        out,
+        &format!("DAY {} [{}] WINTER", gp.day_count, phase_name(gp.phase)),
+        bx,
+        125.0,
+        1.30,
+        vw,
+        vh,
+        [0.64, 0.88, 1.0, 1.0],
+    );
+
+    let (life_txt, life_col) = if v08.life_state == 1 {
+        ("LIFE: GHOST (NEEDS REVIVE)".to_string(), [0.56, 0.92, 1.0, 1.0])
+    } else if v08.health_penalty_pct > 0 {
+        (
+            format!("LIFE: ALIVE (-{}% HP PENALTY)", v08.health_penalty_pct),
+            [0.98, 0.78, 0.42, 1.0],
+        )
+    } else {
+        ("LIFE: ALIVE (100% MAXHP)".to_string(), [0.46, 0.96, 0.62, 1.0])
+    };
+    push_text(out, &life_txt, bx, 146.0, 1.26, vw, vh, life_col);
+
+    let wave_label = if v08.waves_cleared >= 1 && v08.hounds_alive == 0 {
+        format!(
+            "WAVE {}: CLEARED (KILLS:{})",
+            v08.hound_wave_index.max(1),
+            v08.hounds_killed
+        )
+    } else {
+        format!(
+            "WAVE {}: {} (REM:{} K:{})",
+            v08.hound_wave_index.max(1),
+            hound_wave_state_name(v08.hound_wave_state),
+            v08.hounds_alive,
+            v08.hounds_killed
+        )
+    };
+    let wave_col = if v08.hounds_alive > 0 || v08.hound_wave_state == 1 {
+        [1.0, 0.48, 0.24, 1.0]
+    } else if v08.waves_cleared >= 1 {
+        [0.44, 0.96, 0.62, 1.0]
+    } else {
+        [0.86, 0.88, 0.92, 0.95]
+    };
+    push_text(out, &wave_label, bx, 168.0, 1.24, vw, vh, wave_col);
+
+    let cas_col = if v08.chest_conservation_ok && v08.chest_items_duplicated == 0 {
+        [0.48, 0.96, 0.66, 1.0]
+    } else {
+        [1.0, 0.24, 0.22, 1.0]
+    };
+    push_text(
+        out,
+        &format!(
+            "CHEST v{} | CONFLICTS:{} | DUP:{}",
+            v08.chest_version, v08.chest_conflicts_arbitrated, v08.chest_items_duplicated
+        ),
+        bx,
+        190.0,
+        1.22,
+        vw,
+        vh,
+        cas_col,
+    );
+    let cons_label = if v08.chest_conservation_ok {
+        "CAS CONSERVATION: VERIFIED OK"
+    } else {
+        "CAS CONSERVATION: VIOLATION"
+    };
+    push_text(out, cons_label, bx, 210.0, 1.20, vw, vh, cas_col);
+
+    let rev_col = if v08.revival_count >= 1 {
+        [0.46, 0.96, 0.72, 1.0]
+    } else {
+        [0.84, 0.86, 0.92, 0.95]
+    };
+    push_text(
+        out,
+        &format!(
+            "REVIVALS:{} ({})",
+            v08.revival_count,
+            revive_method_label(v08.last_revive_method)
+        ),
+        bx,
+        232.0,
+        1.24,
+        vw,
+        vh,
+        rev_col,
+    );
+
+    if v08.reviving_progress_u8 > 0 {
+        let pct = (u32::from(v08.reviving_progress_u8) * 100) / 255;
+        push_text(
+            out,
+            &format!("REVIVING ALLY... {}%", pct),
+            bx,
+            253.0,
+            1.24,
+            vw,
+            vh,
+            [0.98, 0.44, 0.62, 1.0],
+        );
+    } else if v08.freeze_timer_ds > 0 {
+        push_text(
+            out,
+            &format!("STATUS: FROZEN ({:.1}S)", f32::from(v08.freeze_timer_ds) * 0.1),
+            bx,
+            253.0,
+            1.24,
+            vw,
+            vh,
+            [0.46, 0.88, 1.0, 1.0],
+        );
+    } else {
+        let eye_txt = if v08.deerclops_eyeball_looted { "LOOTED" } else { "PENDING" };
+        let eye_col = if v08.deerclops_eyeball_looted {
+            [0.46, 0.98, 0.62, 1.0]
+        } else {
+            [0.86, 0.88, 0.92, 0.9]
+        };
+        push_text(
+            out,
+            &format!("EYEBALL: {} | BOSS DPS: {:.0}", eye_txt, v08.own_boss_damage_dealt),
+            bx,
+            253.0,
+            1.20,
+            vw,
+            vh,
+            eye_col,
+        );
+    }
+
+    push_text(
+        out,
+        &format!("KILLS:{} | CHARLIE HITS:{}", gp.kills, gp.charlie_hits),
+        bx,
+        275.0,
+        1.24,
+        vw,
+        vh,
+        if gp.charlie_hits == 0 {
+            [0.64, 0.88, 1.0, 1.0]
+        } else {
+            [1.0, 0.25, 0.20, 1.0]
+        },
+    );
+    let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
+    push_text(out, &armor_text, bx, 297.0, 1.24, vw, vh, armor_color);
+    push_text(
+        out,
+        &format!(
+            "HND:{}({}) | REVIVER:{}",
+            item_code(gp.hands_item),
+            gp.hands_uses,
+            gp.slots
+                .iter()
+                .filter(|(k, _)| *k == 51)
+                .map(|(_, c)| *c)
+                .sum::<u16>()
+        ),
+        bx,
+        319.0,
+        1.20,
+        vw,
+        vh,
+        [0.98, 0.86, 0.54, 1.0],
+    );
+
+    // 2. Prominent Top-Center Giant Boss HP Bar
+    if v08.boss_kind != 0 || v08.boss_killed {
+        let bar_panel_w = 500.0;
+        let bar_panel_x = ((vw - bar_panel_w) * 0.5).max(14.0);
+        let bar_panel_y = 94.0;
+        let boss_name = match v08.boss_kind {
+            2 => "BEARGER",
+            _ => "DEERCLOPS",
+        };
+        if v08.boss_killed && v08.boss_hp <= 0.0 {
+            push_panel(out, bar_panel_x, bar_panel_y, bar_panel_w, 52.0, vw, vh);
+            let title = format!(
+                "{boss_name} SLAIN! | EYEBALL: {} | OWN DPS: {:.0}",
+                if v08.deerclops_eyeball_looted { "LOOTED" } else { "DROPPED" },
+                v08.own_boss_damage_dealt
+            );
+            push_text(out, &title, bar_panel_x + 14.0, bar_panel_y + 11.0, 1.38, vw, vh, [0.42, 0.98, 0.62, 1.0]);
+            push_rect(out, bar_panel_x + 14.0, bar_panel_y + 32.0, bar_panel_w - 28.0, 10.0, vw, vh, [0.16, 0.44, 0.24, 1.0]);
+        } else {
+            let panel_h = if v08.boss_sanity_aura_active { 70.0 } else { 56.0 };
+            push_panel(out, bar_panel_x, bar_panel_y, bar_panel_w, panel_h, vw, vh);
+            let phase_tag = if v08.boss_phase >= 1 { "P2 ENRAGED" } else { "P1" };
+            let title = format!(
+                "{boss_name} {:.0}/{:.0} [{phase_tag}] | OWN DPS:{:.0}",
+                v08.boss_hp.max(0.0),
+                v08.boss_max_hp.max(1.0),
+                v08.own_boss_damage_dealt
+            );
+            let hdr_col = if v08.boss_phase >= 1 {
+                [1.0, 0.44, 0.34, 1.0]
+            } else {
+                [0.98, 0.88, 0.56, 1.0]
+            };
+            push_text(out, &title, bar_panel_x + 14.0, bar_panel_y + 10.0, 1.42, vw, vh, hdr_col);
+            let frac = (v08.boss_hp / v08.boss_max_hp.max(1.0)).clamp(0.0, 1.0);
+            let inner_w = bar_panel_w - 28.0;
+            push_rect(out, bar_panel_x + 14.0, bar_panel_y + 30.0, inner_w, 12.0, vw, vh, [0.14, 0.12, 0.16, 1.0]);
+            let fill_col = if v08.boss_phase >= 1 {
+                [0.96, 0.22, 0.24, 1.0]
+            } else {
+                [0.44, 0.78, 0.98, 1.0]
+            };
+            push_rect(out, bar_panel_x + 14.0, bar_panel_y + 30.0, inner_w * frac, 12.0, vw, vh, fill_col);
+            if v08.boss_sanity_aura_active {
+                push_text(
+                    out,
+                    "SANITY AURA ACTIVE (-400/MIN) | ICE SWIPE AOE DANGER!",
+                    bar_panel_x + 14.0,
+                    bar_panel_y + 49.0,
+                    1.22,
+                    vw,
+                    vh,
+                    [0.78, 0.62, 1.0, 1.0],
+                );
+            }
+        }
+    }
+
+    // 3. Reconnect parity verification banner
+    if v08.reconnected_banner {
+        let banner = "RECONNECTED - SCHEMA V6 DIGEST VERIFIED";
+        let bw = banner.len() as f32 * 9.0 + 28.0;
+        let rx = ((vw - bw) * 0.5).max(14.0);
+        push_panel(out, rx, 160.0, bw, 30.0, vw, vh);
+        push_text(out, banner, rx + 14.0, 170.0, 1.5, vw, vh, [0.36, 0.98, 0.62, 1.0]);
+    }
+}
+
 fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, vh: f32) {
     let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
-    if let Some(v07) = &gp.v07 {
+    if let Some(v08) = &gp.v08 {
+        push_v08_overlays(out, gp, v08, vw, vh);
+    } else if let Some(v07) = &gp.v07 {
         push_v07_overlays(out, gp, v07, vw, vh);
     } else {
         let panel_w = 266.0;
@@ -496,6 +791,7 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
         8 => "[SPACE] MINE BOULDER",
         9 => "[NEED PICKAXE TO MINE]",
         10 => "[SPACE] HARVEST COOKPOT",
+        13 => "[SPACE] HAUNT TOUCH STONE",
         _ => "",
     };
     if !prompt.is_empty() {
@@ -520,7 +816,9 @@ pub fn build_hud_vertices(stats: &HudStats, viewport_w: u32, viewport_h: u32) ->
     let mut out = Vec::with_capacity(6144);
 
     let safe_label: String = stats.world_label.chars().map(|c| if c.is_ascii() { c } else { '_' }).take(28).collect();
-    let engine_ver = if stats.gameplay.as_ref().is_some_and(|g| g.v07.is_some()) {
+    let engine_ver = if stats.gameplay.as_ref().is_some_and(|g| g.v08.is_some()) {
+        "V0.8"
+    } else if stats.gameplay.as_ref().is_some_and(|g| g.v07.is_some()) {
         "V0.7"
     } else if stats.gameplay.is_some() {
         "V0.6"

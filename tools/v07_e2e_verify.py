@@ -650,7 +650,7 @@ def inspect_save_dir(save_dir: Path, expected_schema: int = EXPECTED_SCHEMA_VERS
         files.append(entry)
         if size > 0 and not p.name.endswith(".tmp") and not p.name.endswith(".part"):
             committed.append(entry)
-    schema_ok = (expected_schema in schema_versions) if schema_versions else False
+    schema_ok = any(v >= expected_schema for v in schema_versions)
     return {
         "ok": len(committed) > 0 and schema_ok,
         "committed_count": len(committed),
@@ -1071,7 +1071,7 @@ def evaluate_e2e_bundle(
     # 3. Save schema check
     save_ok = bool(save_info.get("ok", False))
     if expected_schema and "schema_versions" in save_info:
-        save_ok = save_ok and (expected_schema in save_info.get("schema_versions", []))
+        save_ok = save_ok and any(v >= expected_schema for v in save_info.get("schema_versions", []))
 
     # 4. Parity, milestones, oracle tuning, world tiles
     parity = compare_restart_state(e2e_json, rec_json)

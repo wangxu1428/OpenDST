@@ -541,7 +541,13 @@ pub fn item_def(kind: ItemKind) -> ItemDef {
         | I::Backpack
         | I::Poop
         | I::BeefaloWool
-        | I::PigSkin => {}
+        | I::PigSkin
+        | I::Houndstooth
+        | I::DeerclopsEyeball
+        | I::BeargerFur
+        | I::Reviver
+        | I::RedGem
+        | I::BlueGem => {}
     }
     def
 }
@@ -651,6 +657,13 @@ pub fn v07_tuning_entries() -> Vec<(&'static str, f64)> {
     entries
 }
 
+/// Returns all 55 verified official Steam DST Stage 4 oracle tuning constants from
+/// [`crate::bosses::v08_oracle_tuning_entries`] matching `docs/V08_SPEC.md` §1 and
+/// `tools/v08_e2e_verify.py`.
+pub fn v08_tuning_entries() -> Vec<(&'static str, f64)> {
+    crate::bosses::v08_oracle_tuning_entries()
+}
+
 pub fn evaluate_crockpot(ingredients: [ItemKind; 4]) -> (ItemKind, f32) {
     use ItemKind as I;
 
@@ -723,6 +736,24 @@ mod tests {
         for (key, _) in crate::climate::tuning::v07_oracle_tuning_entries() {
             assert!(unique_keys.contains(key), "missing Stage 3 key {key}");
         }
+    }
+
+    #[test]
+    fn v08_tuning_table_exports_55_unique_finite_stage4_oracle_keys() {
+        let values = v08_tuning_entries();
+        assert_eq!(values.len(), 55, "expected exact 55 Stage 4 oracle constants");
+        let mut seen = std::collections::HashSet::new();
+        for &(key, val) in &values {
+            assert!(seen.insert(key), "duplicate Stage 4 oracle key {key}");
+            assert!(val.is_finite(), "non-finite value for Stage 4 key {key}: {val}");
+        }
+        assert_eq!(seen.len(), 55);
+        assert!(values.contains(&("DEERCLOPS_HEALTH", 4000.0)));
+        assert!(values.contains(&("BEARGER_HEALTH", 6000.0)));
+        assert!(values.contains(&("HOUND_HEALTH", 150.0)));
+        assert!(values.contains(&("REVIVE_CORPSE_ACTION_TIME", 6.0)));
+        assert!(values.contains(&("SANITY_AURA_SEACH_RANGE", 20.0)));
+        assert!(values.contains(&("FREEZING_KILL_TIME", 120.0)));
     }
 
     #[test]

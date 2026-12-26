@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use opendst_net::{
     decode_packet, encode_packet, AoiDeltaFrame, AoiDeltaSnapshot, ClientCommandPacket, ClientHello,
     ClientTransport, DeliveryMode, InputValidator, NetCommandKind, PacketKind, PlayerHudSnapshot,
-    QuantizedEntityNetState, SaveAck, ServerTransport, ServerWelcome, TransportEvent,
-    UdpClientTransport, UdpServerTransport,
+    QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerTransport, ServerWelcome,
+    TransportEvent, UdpClientTransport, UdpServerTransport,
 };
 use opendst_persistence::BoundedSurvivalSaveWriter;
-use opendst_sim::data::{v06_tuning_entries, v07_tuning_entries};
+use opendst_sim::data::{v06_tuning_entries, v07_tuning_entries, v08_tuning_entries};
 use opendst_sim::survival::{
     biome_bit_for_tile, tuning, CraftRecipe, Day1World, ItemKind, SurvivalCommand,
 };
@@ -20,30 +20,7 @@ use opendst_world::worldsim::{is_land_tile, world_tiles as wt};
 use opendst_world::ServerMap;
 
 fn craft_recipe(recipe_id: u8) -> Option<CraftRecipe> {
-    match recipe_id {
-        1 => Some(CraftRecipe::Axe),
-        2 => Some(CraftRecipe::Campfire),
-        3 => Some(CraftRecipe::Pickaxe),
-        4 => Some(CraftRecipe::Torch),
-        5 => Some(CraftRecipe::ArmorGrass),
-        6 => Some(CraftRecipe::ResearchLab),
-        7 => Some(CraftRecipe::Firepit),
-        8 => Some(CraftRecipe::Rope),
-        9 => Some(CraftRecipe::Boards),
-        10 => Some(CraftRecipe::CutStone),
-        11 => Some(CraftRecipe::Spear),
-        12 => Some(CraftRecipe::ArmorWood),
-        13 => Some(CraftRecipe::Cookpot),
-        14 => Some(CraftRecipe::Backpack),
-        15 => Some(CraftRecipe::WinterHat),
-        16 => Some(CraftRecipe::BeefaloHat),
-        17 => Some(CraftRecipe::Umbrella),
-        18 => Some(CraftRecipe::HeatRock),
-        19 => Some(CraftRecipe::TreasureChest),
-        20 => Some(CraftRecipe::IceBox),
-        21 => Some(CraftRecipe::FarmPlot),
-        _ => None,
-    }
+    opendst_sim::craft_recipe_from_code(recipe_id)
 }
 
 use crate::camera::DstCamera;
@@ -52,15 +29,19 @@ use crate::minimap::{
 };
 use crate::renderer::WgpuRenderer;
 use crate::scene::WorldScene;
-use crate::types::{CameraMode, GameplayHudState, HudStats, HudVertex, TimeOfDay, V07HudState};
+use crate::types::{
+    CameraMode, GameplayHudState, HudStats, HudVertex, TimeOfDay, V07HudState, V08RaidHudState,
+};
 
 pub struct NetworkClient {
     transport: UdpClientTransport,
     pub welcome: Option<ServerWelcome>,
     pub client_replica: BTreeMap<u32, QuantizedEntityNetState>,
     pub last_hud: Option<PlayerHudSnapshot>,
+    pub last_raid: Option<RaidStatusSnapshot>,
     pub last_save_ack: Option<SaveAck>,
     tick_hud_history: BTreeMap<u32, PlayerHudSnapshot>,
+    tick_raid_history: BTreeMap<u32, RaidStatusSnapshot>,
     tick_replica_history: BTreeMap<u32, BTreeMap<u32, QuantizedEntityNetState>>,
     replica_tick: Option<u32>,
     replica_ready: bool,
@@ -79,8 +60,10 @@ impl NetworkClient {
             welcome: None,
             client_replica: BTreeMap::new(),
             last_hud: None,
+            last_raid: None,
             last_save_ack: None,
             tick_hud_history: BTreeMap::new(),
+            tick_raid_history: BTreeMap::new(),
             tick_replica_history: BTreeMap::new(),
             replica_tick: None,
             replica_ready: false,
@@ -197,6 +180,18 @@ impl NetworkClient {
                             self.last_hud = Some(snapshot);
                         }
                     }
+                    PacketKind::RaidStatusSnapshot => {
+                        let snapshot = RaidStatusSnapshot::decode(body).map_err(|error| error.to_string())?;
+                        self.tick_raid_history.insert(snapshot.server_tick, snapshot.clone());
+                        while self.tick_raid_history.len() > 32 {
+                            if let Some(&oldest) = self.tick_raid_history.keys().next() {
+                                self.tick_raid_history.remove(&oldest);
+                            }
+                        }
+                        if self.last_raid.as_ref().is_none_or(|current| snapshot.server_tick >= current.server_tick) {
+                            self.last_raid = Some(snapshot);
+                        }
+                    }
                     PacketKind::SaveAck => {
                         self.last_save_ack = Some(SaveAck::decode(body).map_err(|error| error.to_string())?);
                     }
@@ -258,7 +253,62 @@ pub fn gameplay_hud(snapshot: &PlayerHudSnapshot) -> GameplayHudState {
         cookpot_result: snapshot.cookpot_result,
         kills: snapshot.kills,
         v07: None,
+        v08: None,
     }
+}
+
+pub fn gameplay_hud_v08(
+    snapshot: &PlayerHudSnapshot,
+    raid: &RaidStatusSnapshot,
+    replica: &BTreeMap<u32, QuantizedEntityNetState>,
+    reconnected_banner: bool,
+) -> GameplayHudState {
+    let mut base = gameplay_hud(snapshot);
+    let (px, pz) = QuantizedEntityNetState::to_world_pos(snapshot.player_x_q16, snapshot.player_z_q16);
+    let boss_sanity_aura_active = raid.boss_kind != 0
+        && !raid.boss_killed
+        && raid.boss_hp > 0.0
+        && replica
+            .values()
+            .find(|e| e.entity_id == raid.boss_entity_id || matches!(e.prefab_id, 74 | 75))
+            .is_some_and(|boss| {
+                let (bx, bz) = QuantizedEntityNetState::to_world_pos(boss.x_q16, boss.z_q16);
+                (bx - px).hypot(bz - pz) <= 12.0
+            });
+    base.v08 = Some(V08RaidHudState {
+        player_slot: raid.player_slot,
+        connected_players: raid.connected_players,
+        life_state: raid.life_state,
+        health_penalty_pct: raid.health_penalty_pct,
+        freeze_timer_ds: raid.freeze_timer_ds,
+        sleep_timer_ds: raid.sleep_timer_ds,
+        reviving_progress_u8: raid.reviving_progress_u8,
+        revival_count: raid.revival_count,
+        last_revive_method: raid.last_revive_method,
+        hound_wave_state: raid.hound_wave_state,
+        hound_wave_index: raid.hound_wave_index,
+        hounds_alive: raid.hounds_alive,
+        hounds_killed: raid.hounds_killed,
+        waves_cleared: raid.waves_cleared,
+        boss_kind: raid.boss_kind,
+        boss_hp: raid.boss_hp,
+        boss_max_hp: raid.boss_max_hp,
+        boss_phase: raid.boss_phase,
+        boss_state: raid.boss_state,
+        boss_killed: raid.boss_killed,
+        deerclops_eyeball_looted: raid.deerclops_eyeball_looted,
+        bearger_verified: raid.bearger_verified,
+        own_boss_damage_dealt: raid.own_boss_damage_dealt,
+        boss_sanity_aura_active,
+        chest_version: raid.chest_version,
+        chest_conflicts_arbitrated: raid.chest_conflicts_arbitrated,
+        chest_items_duplicated: raid.chest_items_duplicated,
+        chest_conservation_ok: raid.chest_conservation_ok,
+        last_cas_accepted: raid.last_cas_accepted,
+        last_cas_conflict_reason: raid.last_cas_conflict_reason,
+        reconnected_banner,
+    });
+    base
 }
 
 pub fn build_v07_minimap_overlay(
@@ -353,7 +403,7 @@ fn host_server_loop(seed: u64, addr_tx: mpsc::SyncSender<Result<SocketAddr, Stri
     let mut pending_save_completions: BTreeMap<u64, Vec<opendst_net::PeerId>> = BTreeMap::new();
     let mut peers: BTreeMap<opendst_net::PeerId, (u32, InputValidator)> = BTreeMap::new();
     let mut next_slot = 0u32;
-    let mut pending_commands = Vec::new();
+    let mut pending_commands: Vec<(u32, u32, u32, SurvivalCommand)> = Vec::new();
     let mut pending_save_peers = Vec::new();
     let tick_duration = Duration::from_nanos(1_000_000_000 / 30);
     let mut next_tick = Instant::now();
@@ -427,32 +477,35 @@ fn host_server_loop(seed: u64, addr_tx: mpsc::SyncSender<Result<SocketAddr, Stri
                             };
                             let slot = *slot;
                             let Ok(command) = ClientCommandPacket::decode(body) else { continue };
-                            let Ok(validated) = validator.validate(command, world.tick as u32) else { continue };
-                            match validated.kind {
-                                NetCommandKind::MoveIntent { x, z } => pending_commands.push(SurvivalCommand::MoveIntent { player_slot: slot, x, z }),
-                                NetCommandKind::SmartAction => pending_commands.push(SurvivalCommand::SmartAction { player_slot: slot }),
-                                NetCommandKind::CraftRecipe { recipe_id: 1 } => pending_commands.push(SurvivalCommand::CraftRecipe { player_slot: slot, recipe: CraftRecipe::Axe }),
-                                NetCommandKind::CraftRecipe { recipe_id: 2 } => pending_commands.push(SurvivalCommand::CraftRecipe { player_slot: slot, recipe: CraftRecipe::Campfire }),
-                                NetCommandKind::CraftRecipe { recipe_id } => if let Some(recipe) = craft_recipe(recipe_id) { pending_commands.push(SurvivalCommand::CraftRecipe { player_slot: slot, recipe }); },
-                                NetCommandKind::UseItem { slot: index } => pending_commands.push(SurvivalCommand::UseSlot { player_slot: slot, slot: index }),
-                                NetCommandKind::AttackNearest => pending_commands.push(SurvivalCommand::AttackNearest { player_slot: slot }),
-                                NetCommandKind::AttackEntity { target_raw } => if let Ok(entity_id) = u32::try_from(target_raw) { pending_commands.push(SurvivalCommand::AttackEntity { player_slot: slot, entity_id }); },
-                                NetCommandKind::CookpotInsert { slot: index } => pending_commands.push(SurvivalCommand::CookpotInsert { player_slot: slot, slot: index }),
+                            let authoritative_tick = world.tick as u32;
+                            let Ok(validated) = validator.validate(command, authoritative_tick) else { continue };
+                            let target_tick = authoritative_tick;
+                            let client_seq = validated.client_seq;
+                            let mapped = match validated.kind {
+                                NetCommandKind::MoveIntent { x, z } => Some(SurvivalCommand::MoveIntent { player_slot: slot, x, z }),
+                                NetCommandKind::SmartAction => Some(SurvivalCommand::SmartAction { player_slot: slot }),
+                                NetCommandKind::CraftRecipe { recipe_id: 1 } => Some(SurvivalCommand::CraftRecipe { player_slot: slot, recipe: CraftRecipe::Axe }),
+                                NetCommandKind::CraftRecipe { recipe_id: 2 } => Some(SurvivalCommand::CraftRecipe { player_slot: slot, recipe: CraftRecipe::Campfire }),
+                                NetCommandKind::CraftRecipe { recipe_id } => craft_recipe(recipe_id).map(|recipe| SurvivalCommand::CraftRecipe { player_slot: slot, recipe }),
+                                NetCommandKind::UseItem { slot: index } => Some(SurvivalCommand::UseSlot { player_slot: slot, slot: index }),
+                                NetCommandKind::AttackNearest => Some(SurvivalCommand::AttackNearest { player_slot: slot }),
+                                NetCommandKind::AttackEntity { target_raw } => u32::try_from(target_raw).ok().map(|entity_id| SurvivalCommand::AttackEntity { player_slot: slot, entity_id }),
+                                NetCommandKind::CookpotInsert { slot: index } => Some(SurvivalCommand::CookpotInsert { player_slot: slot, slot: index }),
                                 NetCommandKind::ContainerTransfer { container_id, slot: transfer_slot, to_container } => {
-                                    pending_commands.push(SurvivalCommand::ContainerTransfer {
+                                    Some(SurvivalCommand::ContainerTransfer {
                                         player_slot: slot,
                                         container_id,
                                         slot: transfer_slot,
                                         to_container,
-                                    });
+                                    })
                                 }
                                 NetCommandKind::FarmInteract { plot_id, action, item_slot } => {
-                                    pending_commands.push(SurvivalCommand::FarmInteract {
+                                    Some(SurvivalCommand::FarmInteract {
                                         player_slot: slot,
                                         plot_id,
                                         action,
                                         item_slot,
-                                    });
+                                    })
                                 }
                                 NetCommandKind::ScenarioAdvanceClimate { season, season_day, rain_rate_u8 } => {
                                     if world.scenario != opendst_sim::SurvivalScenario::V07World
@@ -462,28 +515,64 @@ fn host_server_loop(seed: u64, addr_tx: mpsc::SyncSender<Result<SocketAddr, Stri
                                             "loopback host rejecting ScenarioAdvanceClimate from slot={slot}: scenario={:?}, allow_scenario_commands={allow_scenario_commands}",
                                             world.scenario
                                         );
+                                        None
                                     } else {
-                                        pending_commands.push(SurvivalCommand::ScenarioAdvanceClimate {
+                                        Some(SurvivalCommand::ScenarioAdvanceClimate {
                                             player_slot: slot,
                                             season,
                                             season_day,
                                             rain_rate_u8,
-                                        });
+                                        })
                                     }
+                                }
+                                NetCommandKind::ContainerCasOp {
+                                    container_id,
+                                    slot: chest_slot,
+                                    op_kind,
+                                    item_kind,
+                                    count,
+                                    expected_version,
+                                    client_op_id,
+                                } => Some(SurvivalCommand::ContainerCasOp {
+                                    player_slot: slot,
+                                    target_tick,
+                                    client_seq,
+                                    client_op_id,
+                                    container_id,
+                                    slot: chest_slot,
+                                    op_kind,
+                                    item_kind,
+                                    count,
+                                    expected_version,
+                                }),
+                                NetCommandKind::ReviveInteract { mode, target_id } => {
+                                    Some(SurvivalCommand::ReviveInteract {
+                                        player_slot: slot,
+                                        mode,
+                                        target_id,
+                                    })
                                 }
                                 NetCommandKind::RequestSave => {
                                     if !pending_save_peers.contains(&peer) {
                                         pending_save_peers.push(peer);
                                     }
+                                    None
                                 }
-                                _ => {}
+                                _ => None,
+                            };
+                            if let Some(cmd) = mapped {
+                                pending_commands.push((target_tick, slot, client_seq, cmd));
                             }
                         }
                         PacketKind::Disconnect => {
                             peers.remove(&peer);
                             let _ = ServerTransport::disconnect(&mut transport, peer);
                         }
-                        _ => {}
+                        _ => {
+                            if !peers.contains_key(&peer) {
+                                let _ = ServerTransport::disconnect(&mut transport, peer);
+                            }
+                        }
                     }
                 }
                 TransportEvent::Disconnected(peer) => { peers.remove(&peer); }
@@ -494,7 +583,11 @@ fn host_server_loop(seed: u64, addr_tx: mpsc::SyncSender<Result<SocketAddr, Stri
         let now = Instant::now();
         if now >= next_tick {
             next_tick = now + tick_duration;
-            let commands = std::mem::take(&mut pending_commands);
+            pending_commands.sort_by_key(|(target_tick, player_slot, client_seq, _)| {
+                (*target_tick, *player_slot, *client_seq)
+            });
+            let commands: Vec<SurvivalCommand> =
+                pending_commands.drain(..).map(|(_, _, _, cmd)| cmd).collect();
             world.step_tick(1.0 / 30.0, 1.0, &commands);
             let net_entities = world.iter_net_entities();
             let entities: Vec<_> = net_entities.into_iter().map(|entity| {
@@ -2801,6 +2894,1364 @@ pub fn run_v07_reconnect_check(addr: &str, screenshot_out: &Path) -> Result<serd
         true,
     )?;
     let state = v07_final_state(&hud, &replica, replica_tick)?;
+    let world_digest = hex_digest(&hud.world_digest);
+    client.disconnect()?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "world_digest": world_digest,
+        "final_state": state,
+        "screenshot": screenshot_out.display().to_string(),
+    }))
+}
+
+fn revive_method_str(code: u8) -> &'static str {
+    match code {
+        1 => "reviver",
+        2 => "resurrectionstone",
+        _ => "",
+    }
+}
+
+fn capture_v08_frame(
+    hud: &PlayerHudSnapshot,
+    raid: &RaidStatusSnapshot,
+    replica: &BTreeMap<u32, QuantizedEntityNetState>,
+    scene: &mut WorldScene,
+    camera: &mut DstCamera,
+    renderer: &mut WgpuRenderer,
+    path: &Path,
+    label: &str,
+    focus: (f32, f32),
+    reconnected_banner: bool,
+) -> Result<(), String> {
+    camera.target_x = focus.0;
+    camera.target_z = focus.1;
+    scene.sync_from_net_entities(replica);
+    let time = phase_time(hud.phase);
+    let packet = scene.build_frame_packet(
+        camera,
+        1280.0 / 720.0,
+        time,
+        hud.server_tick as f32 / 30.0,
+        CameraMode::Base,
+    );
+    let uploads = scene.drain_pending_sprite_textures();
+    if !uploads.is_empty() {
+        renderer.upload_sprite_textures(&uploads);
+    }
+    let stats = HudStats {
+        fps: 0.0,
+        p1_low_fps: 0.0,
+        frame_ms: 0.0,
+        visible_entities: packet.visible_entities,
+        total_entities: packet.total_entities,
+        draw_calls: 0,
+        triangles: 0,
+        heading_deg: camera.heading_deg,
+        zoom: camera.distance,
+        time_of_day: time,
+        world_label: label.to_string(),
+        gameplay: Some(gameplay_hud_v08(hud, raid, replica, reconnected_banner)),
+    };
+    let (rgba, _, _) = renderer.render_headless_rgba(&packet, &stats)?;
+    save_rgba_png(rgba, 1280, 720, path)
+}
+
+fn v08_item_counts_map(slots: &[(u8, u16)]) -> BTreeMap<String, u32> {
+    let mut out = BTreeMap::new();
+    for &(code, count) in slots {
+        if code == 0 || count == 0 {
+            continue;
+        }
+        let name = ItemKind::from_u8(code).prefab_name();
+        let key = if name.is_empty() {
+            format!("item_{code}")
+        } else {
+            name.to_string()
+        };
+        *out.entry(key).or_insert(0) += u32::from(count);
+    }
+    out
+}
+
+fn v08_final_state(
+    hud: &PlayerHudSnapshot,
+    raid: &RaidStatusSnapshot,
+    replica_tick: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    if replica_tick != Some(hud.server_tick) {
+        return Err("final v0.8 HUD and AOI replica snapshots do not share a server tick".into());
+    }
+    let inventory = v08_item_counts_map(&hud.slots);
+    let chest_items = v08_item_counts_map(&raid.chest_slots);
+    Ok(serde_json::json!({
+        "hp": hud.health,
+        "hunger": hud.hunger,
+        "sanity": hud.sanity,
+        "day": hud.day_count,
+        "kills": hud.kills,
+        "boss_killed": raid.boss_killed,
+        "hounds_killed": raid.hounds_killed,
+        "revival_count": raid.revival_count,
+        "chest_version": raid.chest_version,
+        "chest_items": chest_items,
+        "inventory": inventory,
+    }))
+}
+
+fn wait_for_v08_save_ack(
+    client: &mut NetworkClient,
+    timeout: Duration,
+) -> Result<
+    (
+        SaveAck,
+        PlayerHudSnapshot,
+        RaidStatusSnapshot,
+        BTreeMap<u32, QuantizedEntityNetState>,
+    ),
+    String,
+> {
+    client.last_save_ack = None;
+    client.send_command(NetCommandKind::RequestSave)?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        client.pump()?;
+        if let Some(ack) = client.last_save_ack {
+            if !ack.saved_ok {
+                return Err("server reported v0.8 SaveAck saved_ok=false".into());
+            }
+            if let (Some(hud), Some(raid), Some(replica)) = (
+                client.tick_hud_history.get(&ack.server_tick),
+                client.tick_raid_history.get(&ack.server_tick),
+                client.tick_replica_history.get(&ack.server_tick),
+            ) {
+                if hud.world_digest == ack.world_digest {
+                    return Ok((ack, hud.clone(), raid.clone(), replica.clone()));
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+    Err("timed out waiting for v0.8 SaveAck and matching HUD/Raid/AOI tick snapshot".into())
+}
+
+fn is_near_lit_v08_firepit(client: &NetworkClient, max_dist: f32) -> bool {
+    let Some(hud) = client.last_hud.as_ref() else {
+        return false;
+    };
+    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+    client.client_replica.values().any(|e| {
+        if e.prefab_id != 41 {
+            return false;
+        }
+        let lit = (4..=6).contains(&(e.sg_and_facing >> 2));
+        if !lit {
+            return false;
+        }
+        let (fx, fz) = QuantizedEntityNetState::to_world_pos(e.x_q16, e.z_q16);
+        (fx - px).hypot(fz - pz) <= max_dist
+    })
+}
+
+fn ensure_v08_light_and_weapon(
+    client: &mut NetworkClient,
+    want_spear: bool,
+    last_swap: &mut Instant,
+) -> Result<(), String> {
+    if last_swap.elapsed() < Duration::from_millis(350) {
+        return Ok(());
+    }
+    let Some(hud) = client.last_hud.as_ref() else {
+        return Ok(());
+    };
+    if !hud.alive {
+        return Ok(());
+    }
+    let near_fire = is_near_lit_v08_firepit(client, 10.2);
+    if hud.phase == 2 && !near_fire {
+        // Keep Torch equipped whenever outside Firepit light during Night to prevent Charlie hits
+        // without thrashing Torch <-> Spear every tick.
+        if hud.hands_item != ItemKind::Torch as u8 {
+            if let Some(slot) = find_item_slot(hud, ItemKind::Torch as u8) {
+                client.send_command(NetCommandKind::UseItem { slot })?;
+                *last_swap = Instant::now();
+            }
+        }
+        return Ok(());
+    }
+    if want_spear && hud.hands_item != ItemKind::Spear as u8 {
+        if let Some(slot) = find_item_slot(hud, ItemKind::Spear as u8) {
+            client.send_command(NetCommandKind::UseItem { slot })?;
+            *last_swap = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+fn maybe_refuel_v08_firepit(client: &mut NetworkClient, last_refuel: &mut Instant) -> Result<(), String> {
+    if last_refuel.elapsed() < Duration::from_millis(1800) {
+        return Ok(());
+    }
+    let Some(hud) = client.last_hud.as_ref() else {
+        return Ok(());
+    };
+    if !hud.alive {
+        return Ok(());
+    }
+    let Some(log_slot) = find_item_slot(hud, ItemKind::Log as u8) else {
+        return Ok(());
+    };
+    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+    let low_fire = client.client_replica.values().find(|e| {
+        if e.prefab_id != 41 {
+            return false;
+        }
+        let (fx, fz) = QuantizedEntityNetState::to_world_pos(e.x_q16, e.z_q16);
+        (fx - px).hypot(fz - pz) <= 2.9 && (e.hp_pct < 55 || !(4..=6).contains(&(e.sg_and_facing >> 2)))
+    });
+    if low_fire.is_some() {
+        // UseItem on Log directly invokes nearest_refuelable_fire, bypassing any ground drops around camp!
+        client.send_command(NetCommandKind::UseItem { slot: log_slot })?;
+        *last_refuel = Instant::now();
+    }
+    Ok(())
+}
+
+fn find_peer_entity(
+    replica: &BTreeMap<u32, QuantizedEntityNetState>,
+    self_entity_id: u32,
+) -> Option<QuantizedEntityNetState> {
+    replica
+        .values()
+        .find(|e| e.entity_id != self_entity_id && matches!(e.prefab_id, 1 | 77))
+        .copied()
+}
+
+fn wait_for_v08_peer(client: &mut NetworkClient, timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        client.pump()?;
+        if let (Some(hud), Some(raid)) = (client.last_hud.as_ref(), client.last_raid.as_ref()) {
+            if raid.connected_players >= 2 && find_peer_entity(&client.client_replica, hud.player_entity_id).is_some() {
+                return Ok(true);
+            }
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    Err("timed out waiting for v0.8 co-op peer player visibility".into())
+}
+
+fn move_towards_v08(
+    client: &mut NetworkClient,
+    tx: f32,
+    tz: f32,
+    stop_dist: f32,
+) -> Result<bool, String> {
+    let Some(hud) = client.last_hud.as_ref() else {
+        return Ok(false);
+    };
+    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+    let dx = tx - px;
+    let dz = tz - pz;
+    let dist = dx.hypot(dz);
+    if dist <= stop_dist {
+        client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+        Ok(true)
+    } else {
+        let len = dist.max(0.001);
+        client.send_command(NetCommandKind::MoveIntent {
+            x: dx / len,
+            z: dz / len,
+        })?;
+        Ok(false)
+    }
+}
+
+pub fn run_v08_coop_p1(addr: &str, screenshots_dir: &Path) -> Result<serde_json::Value, String> {
+    std::fs::create_dir_all(screenshots_dir)
+        .map_err(|error| format!("create v0.8 screenshot directory: {error}"))?;
+    let mut client = NetworkClient::connect(addr, "opendst-v08-p1", Duration::from_secs(15))?;
+    let welcome = client
+        .welcome
+        .clone()
+        .ok_or_else(|| "v0.8 server omitted ServerWelcome for P1".to_string())?;
+    let peer_seen = wait_for_v08_peer(&mut client, Duration::from_secs(15))?;
+
+    let mut scene = WorldScene::build_v08_raid_scene(None);
+    let mut camera = DstCamera::new(0.0, 0.0);
+    camera.set_mode_immediate(CameraMode::Base, (0.0, 0.0), scene.world_span);
+    camera.set_heading_immediate(45.0);
+    camera.set_distance_immediate(24.0);
+    let mut renderer = WgpuRenderer::new_headless(1280, 720)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+
+    // 1. Capture 01_coop_spawn_camp.png showing P1 & P2 beside firepit, shared chest & resurrectionstone.
+    client.pump_for(Duration::from_millis(80))?;
+    let shot1 = screenshots_dir.join("01_coop_spawn_camp.png");
+    {
+        let hud = client.last_hud.as_ref().ok_or("P1 HUD missing at shot1")?.clone();
+        let raid = client.last_raid.as_ref().ok_or("P1 RaidStatus missing at shot1")?.clone();
+        capture_v08_frame(
+            &hud,
+            &raid,
+            &client.client_replica,
+            &mut scene,
+            &mut camera,
+            &mut renderer,
+            &shot1,
+            "V08_COOP_SPAWN_CAMP",
+            (0.0, -0.5),
+            false,
+        )?;
+    }
+
+    // 2. Defend deterministic Hound wave (standard + elemental icehound) & capture 02_hound_wave_defense.png mid-wave.
+    let shot2 = screenshots_dir.join("02_hound_wave_defense.png");
+    let mut shot2_taken = false;
+    let wave_deadline = Instant::now() + Duration::from_secs(55);
+    let mut last_tick_cmd = Instant::now() - Duration::from_secs(1);
+    let mut last_swap = Instant::now() - Duration::from_secs(1);
+    let mut last_refuel = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < wave_deadline {
+        client.pump()?;
+        ensure_v08_light_and_weapon(&mut client, true, &mut last_swap)?;
+        let (Some(hud), Some(raid)) = (client.last_hud.clone(), client.last_raid.clone()) else {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        if raid.waves_cleared >= 1 && raid.hounds_killed >= 1 {
+            break;
+        }
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        let nearest_hound = client
+            .client_replica
+            .values()
+            .filter(|e| matches!(e.prefab_id, 47 | 72 | 73))
+            .min_by(|a, b| {
+                let (ax, az) = QuantizedEntityNetState::to_world_pos(a.x_q16, a.z_q16);
+                let (bx, bz) = QuantizedEntityNetState::to_world_pos(b.x_q16, b.z_q16);
+                (ax - px)
+                    .hypot(az - pz)
+                    .total_cmp(&(bx - px).hypot(bz - pz))
+                    .then_with(|| a.entity_id.cmp(&b.entity_id))
+            })
+            .copied();
+
+        if let Some(hound) = nearest_hound {
+            let (hx, hz) = QuantizedEntityNetState::to_world_pos(hound.x_q16, hound.z_q16);
+            let dist = (hx - px).hypot(hz - pz);
+            if !shot2_taken && dist <= 12.0 {
+                camera.set_heading_immediate(32.0);
+                camera.set_distance_immediate(22.0);
+                capture_v08_frame(
+                    &hud,
+                    &raid,
+                    &client.client_replica,
+                    &mut scene,
+                    &mut camera,
+                    &mut renderer,
+                    &shot2,
+                    "V08_HOUND_WAVE_DEFENSE",
+                    ((px + hx) * 0.5, (pz + hz) * 0.5),
+                    false,
+                )?;
+                shot2_taken = true;
+            }
+            if last_tick_cmd.elapsed() >= Duration::from_millis(28) {
+                if dist > 2.4 {
+                    let _ = move_towards_v08(&mut client, hx, hz, 2.4);
+                } else {
+                    client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                    client.send_command(NetCommandKind::AttackEntity {
+                        target_raw: u64::from(hound.entity_id),
+                    })?;
+                }
+                last_tick_cmd = Instant::now();
+            }
+        } else if last_tick_cmd.elapsed() >= Duration::from_millis(28) {
+            let _ = move_towards_v08(&mut client, -2.0, 0.5, 1.0);
+            last_tick_cmd = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !client.last_raid.as_ref().is_some_and(|r| r.waves_cleared >= 1) {
+        return Err("v0.8 Hound wave 1 did not clear in time".into());
+    }
+    if !shot2_taken {
+        let hud = client.last_hud.as_ref().ok_or("P1 HUD missing for shot2")?.clone();
+        let raid = client.last_raid.as_ref().ok_or("P1 RaidStatus missing for shot2")?.clone();
+        camera.set_heading_immediate(32.0);
+        camera.set_distance_immediate(22.0);
+        capture_v08_frame(
+            &hud,
+            &raid,
+            &client.client_replica,
+            &mut scene,
+            &mut camera,
+            &mut renderer,
+            &shot2,
+            "V08_HOUND_WAVE_DEFENSE",
+            (0.0, 0.0),
+            false,
+        )?;
+    }
+
+    // 3. Shared TreasureChest CAS conflict arbitration (both P1 & P2 target container_id=1 slot=0 expected_version=0!).
+    let cas_deadline = Instant::now() + Duration::from_secs(18);
+    let mut cas_sent = false;
+    let mut last_move = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < cas_deadline {
+        client.pump()?;
+        ensure_v08_light_and_weapon(&mut client, true, &mut last_swap)?;
+        let arrived = if last_move.elapsed() >= Duration::from_millis(40) {
+            last_move = Instant::now();
+            move_towards_v08(&mut client, -1.6, -2.6, 1.1)?
+        } else {
+            false
+        };
+        if arrived && !cas_sent {
+            client.send_command(NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: ItemKind::Spear as u8,
+                count: 1,
+                expected_version: 0,
+                client_op_id: 1001,
+            })?;
+            cas_sent = true;
+        }
+        if client
+            .last_raid
+            .as_ref()
+            .is_some_and(|r| r.chest_conflicts_arbitrated >= 1)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    if !client
+        .last_raid
+        .as_ref()
+        .is_some_and(|r| r.chest_conflicts_arbitrated >= 1)
+    {
+        return Err("v0.8 shared chest CAS conflict did not arbitrate".into());
+    }
+    let shot3 = screenshots_dir.join("03_chest_conflict_sync.png");
+    {
+        let hud = client.last_hud.as_ref().ok_or("P1 HUD missing at shot3")?.clone();
+        let raid = client.last_raid.as_ref().ok_or("P1 RaidStatus missing at shot3")?.clone();
+        camera.set_heading_immediate(56.0);
+        camera.set_distance_immediate(20.0);
+        capture_v08_frame(
+            &hud,
+            &raid,
+            &client.client_replica,
+            &mut scene,
+            &mut camera,
+            &mut renderer,
+            &shot3,
+            "V08_CHEST_CONFLICT_SYNC",
+            (0.0, -2.4),
+            false,
+        )?;
+    }
+
+    // Refuel Firepit near (0, 0) if below 65% before boss raid so camp stays bright all night.
+    let refuel_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < refuel_deadline {
+        client.pump()?;
+        if move_towards_v08(&mut client, -1.2, 0.0, 1.8)? {
+            maybe_refuel_v08_firepit(&mut client, &mut last_refuel)?;
+            client.pump_for(Duration::from_millis(80))?;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 4. Deerclops multi-phase co-op raid + Ghost Revival + Boss Kill + Eyeball Loot.
+    let shot4 = screenshots_dir.join("04_deerclops_coop_raid.png");
+    let mut shot4_taken = false;
+    let mut last_cas_retry = Instant::now() - Duration::from_secs(2);
+    let mut cas_op_seq = 1010u32;
+    let mut last_move_tick: u32 = 0;
+    let mut last_attack_tick: u32 = 0;
+    let mut last_heal = Instant::now() - Duration::from_secs(2);
+    let mut spare_armor_equipped = false;
+    let mut windup_dir: Option<(f32, f32)> = None;
+    let debug_trace = std::env::var_os("OPENDST_V08_DEBUG").is_some();
+    let mut last_dbg = Instant::now() - Duration::from_secs(5);
+    let raid_deadline = Instant::now() + Duration::from_secs(120);
+
+    while Instant::now() < raid_deadline {
+        client.pump()?;
+        let (Some(hud), Some(raid)) = (client.last_hud.clone(), client.last_raid.clone()) else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        if debug_trace && last_dbg.elapsed() >= Duration::from_secs(2) {
+            let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+            let bdist = client
+                .client_replica
+                .values()
+                .find(|e| e.entity_id == raid.boss_entity_id || e.prefab_id == 74)
+                .map_or(-1.0, |b| {
+                    let (bx, bz) = QuantizedEntityNetState::to_world_pos(b.x_q16, b.z_q16);
+                    (bx - px).hypot(bz - pz)
+                });
+            eprintln!(
+                "[p1] t={} pos=({:.1},{:.1}) hp={:.0} bdy={}:{} hnd={}:{} ph={} lt={} frz={} bhp={:.0} bst={} bd={:.1} dps={:.0} hnd_al={} rev={} life={}",
+                hud.server_tick, px, pz, hud.health, hud.body_item, hud.body_uses, hud.hands_item, hud.hands_uses,
+                hud.phase, hud.in_light, raid.freeze_timer_ds, raid.boss_hp, raid.boss_state, bdist,
+                raid.own_boss_damage_dealt, raid.hounds_alive, raid.revival_count, raid.life_state
+            );
+            last_dbg = Instant::now();
+        }
+        let new_tick = hud.server_tick != last_move_tick;
+        if !hud.alive && raid.life_state == 1 {
+            // If P1 ever fell to Ghost unexpectedly, self-revive at ResurrectionStone (-6, 4).
+            if new_tick {
+                if move_towards_v08(&mut client, -6.0, 4.0, 2.2)? {
+                    client.send_command(NetCommandKind::ReviveInteract {
+                        mode: 1,
+                        target_id: 1,
+                    })?;
+                }
+                last_move_tick = hud.server_tick;
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        if raid.boss_killed && raid.deerclops_eyeball_looted && raid.revival_count >= 1 {
+            break;
+        }
+
+        // Heal P1 aggressively with SpiderGland / Meatballs and pre-withdraw chest SpiderGlands
+        // (only sending UseItem when thawed/awake since frozen/asleep players cannot consume items).
+        let can_use_items = raid.freeze_timer_ds == 0 && raid.sleep_timer_ds == 0;
+        if can_use_items && last_heal.elapsed() >= Duration::from_millis(450) {
+            if hud.health < 136.0 {
+                if let Some(slot) = find_item_slot(&hud, ItemKind::SpiderGland as u8)
+                    .or_else(|| find_item_slot(&hud, ItemKind::Meatballs as u8))
+                {
+                    client.send_command(NetCommandKind::UseItem { slot })?;
+                    last_heal = Instant::now();
+                } else if last_cas_retry.elapsed() >= Duration::from_millis(350)
+                    && raid.chest_slots[2].0 == ItemKind::SpiderGland as u8
+                    && raid.chest_slots[2].1 >= 1
+                {
+                    cas_op_seq += 1;
+                    client.send_command(NetCommandKind::ContainerCasOp {
+                        container_id: 1,
+                        slot: 2,
+                        op_kind: 1,
+                        item_kind: ItemKind::SpiderGland as u8,
+                        count: raid.chest_slots[2].1.min(4),
+                        expected_version: raid.chest_version,
+                        client_op_id: cas_op_seq,
+                    })?;
+                    last_cas_retry = Instant::now();
+                    last_heal = Instant::now();
+                }
+            } else if hud.hunger < 65.0 {
+                if let Some(slot) = find_item_slot(&hud, ItemKind::Meatballs as u8) {
+                    client.send_command(NetCommandKind::UseItem { slot })?;
+                    last_heal = Instant::now();
+                }
+            }
+        }
+
+        // Pre-withdraw spare ArmorWood from shared chest slot 1 once current armor drops <= 140 dur,
+        // and swap it on BEFORE current armor breaks (<= 95 dur) while thawed so armor-break excess
+        // damage overflow never lands unmitigated during a Deerclops freeze!
+        if can_use_items
+            && (hud.body_item == 0 || (!spare_armor_equipped && hud.body_uses <= 95))
+        {
+            if let Some(slot) = find_item_slot(&hud, ItemKind::ArmorWood as u8) {
+                if last_swap.elapsed() >= Duration::from_millis(120) {
+                    client.send_command(NetCommandKind::UseItem { slot })?;
+                    if hud.body_item != 0 {
+                        spare_armor_equipped = true;
+                    }
+                    last_swap = Instant::now();
+                }
+            }
+        }
+        if (hud.body_item == 0 || hud.body_uses <= 140)
+            && !spare_armor_equipped
+            && find_item_slot(&hud, ItemKind::ArmorWood as u8).is_none()
+            && last_cas_retry.elapsed() >= Duration::from_millis(350)
+            && raid.chest_slots[1].0 == ItemKind::ArmorWood as u8
+            && raid.chest_slots[1].1 >= 1
+        {
+            cas_op_seq += 1;
+            client.send_command(NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 1,
+                op_kind: 1,
+                item_kind: ItemKind::ArmorWood as u8,
+                count: 1,
+                expected_version: raid.chest_version,
+                client_op_id: cas_op_seq,
+            })?;
+            last_cas_retry = Instant::now();
+        }
+
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        let boss = client
+            .client_replica
+            .values()
+            .find(|e| e.entity_id == raid.boss_entity_id || e.prefab_id == 74)
+            .copied();
+
+        // Priority A: After Deerclops is slain, pick up DeerclopsEyeball (prefab_id=67)!
+        if raid.boss_killed {
+            ensure_v08_light_and_weapon(&mut client, false, &mut last_swap)?;
+            if new_tick {
+                if let Some(eye) = client
+                    .client_replica
+                    .values()
+                    .find(|e| e.prefab_id == 67)
+                    .copied()
+                {
+                    let (ex, ez) = QuantizedEntityNetState::to_world_pos(eye.x_q16, eye.z_q16);
+                    if move_towards_v08(&mut client, ex, ez, 1.5)? {
+                        client.send_command(NetCommandKind::SmartAction)?;
+                    }
+                } else {
+                    let _ = move_towards_v08(&mut client, -2.0, 1.5, 1.0);
+                }
+                last_move_tick = hud.server_tick;
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        // Priority A.1: NEVER stand still during Deerclops IceSwipeWindup (`boss_state == 2`)!
+        // Tick-locked full 6.0 wu/s straight-line chord dodge around r = 3.5u:
+        // from (3.5, 0) along (-0.55, +0.835) for 0.62s (3.72u) lands at (1.45, 3.11):
+        // dist = 3.43u > 3.0u point-blank AND cos = 0.423 < 0.50 (65 deg > 60 deg half-cone!).
+        if raid.boss_state != 2 {
+            windup_dir = None;
+        } else if let Some(dc) = boss {
+            let (bx, bz) = QuantizedEntityNetState::to_world_pos(dc.x_q16, dc.z_q16);
+            let dist = (bx - px).hypot(bz - pz);
+            if dist <= 12.2 {
+                if new_tick {
+                    let (ux, uz) = if dist < 0.05 {
+                        (1.0, 0.0)
+                    } else {
+                        ((px - bx) / dist, (pz - bz) / dist)
+                    };
+                    let (dx, dz) = if dist < 3.05 {
+                        (ux, uz)
+                    } else {
+                        *windup_dir.get_or_insert_with(|| {
+                            let mx = -0.55 * ux - 0.835 * uz;
+                            let mz = -0.55 * uz + 0.835 * ux;
+                            let mlen = mx.hypot(mz).max(0.001);
+                            (mx / mlen, mz / mlen)
+                        })
+                    };
+                    client.send_command(NetCommandKind::MoveIntent { x: dx, z: dz })?;
+                    if dist <= 5.35 && !(raid.revival_count == 0 && raid.boss_hp <= 500.0) {
+                        client.send_command(NetCommandKind::AttackEntity {
+                            target_raw: u64::from(dc.entity_id),
+                        })?;
+                    }
+                    last_move_tick = hud.server_tick;
+                }
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+        }
+
+        // Priority A.5: Keep camp Firepit (0, 0) roaring bright (at 8x time-scale max fuel burns in 45s!).
+        // Refuel via UseItem(Log) whenever hp_pct < 38 so 1 Log jumps fuel to ~88% and never grabs ground loot.
+        let firepit_needs_fuel = snapshot_inventory_count(&hud, ItemKind::Log as u8) > 0
+            && client.client_replica.values().any(|e| {
+                e.prefab_id == 41 && (e.hp_pct < 38 || !(4..=6).contains(&(e.sg_and_facing >> 2)))
+            });
+        if firepit_needs_fuel {
+            ensure_v08_light_and_weapon(&mut client, false, &mut last_swap)?;
+            if new_tick {
+                if move_towards_v08(&mut client, 0.0, 0.0, 2.2)? {
+                    maybe_refuel_v08_firepit(&mut client, &mut last_refuel)?;
+                }
+                last_move_tick = hud.server_tick;
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        // Priority B: Clear any active Hound aggressively threatening P1 (within 7.5u).
+        // Kite away from Deerclops (`bd < 9.0`) while focus-firing the lowest-HP Hound so
+        // fast Hounds (10 wu/s) separate cleanly from slow Deerclops (3 wu/s, 8u swipe range).
+        let nearby_hound = client
+            .client_replica
+            .values()
+            .filter(|e| matches!(e.prefab_id, 47 | 72 | 73))
+            .filter_map(|e| {
+                let (hx, hz) = QuantizedEntityNetState::to_world_pos(e.x_q16, e.z_q16);
+                let d = (hx - px).hypot(hz - pz);
+                (d <= 7.5).then_some((*e, hx, hz, d))
+            })
+            .min_by(|a, b| {
+                a.0.hp_pct
+                    .cmp(&b.0.hp_pct)
+                    .then_with(|| a.3.total_cmp(&b.3))
+                    .then_with(|| a.0.entity_id.cmp(&b.0.entity_id))
+            });
+
+        if let Some((hound, hx, hz, hdist)) = nearby_hound {
+            ensure_v08_light_and_weapon(&mut client, true, &mut last_swap)?;
+            if new_tick {
+                let boss_too_close = boss.and_then(|dc| {
+                    let (bx, bz) = QuantizedEntityNetState::to_world_pos(dc.x_q16, dc.z_q16);
+                    let bd = (px - bx).hypot(pz - bz);
+                    (bd < 9.0).then_some((bx, bz, bd))
+                });
+                if let Some((bx, bz, bd)) = boss_too_close {
+                    let (ux, uz) = if bd < 0.05 {
+                        (1.0, 0.0)
+                    } else {
+                        ((px - bx) / bd, (pz - bz) / bd)
+                    };
+                    client.send_command(NetCommandKind::MoveIntent { x: ux, z: uz })?;
+                } else if hdist > 2.8 {
+                    let _ = move_towards_v08(&mut client, hx, hz, 2.5);
+                } else {
+                    client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                }
+                if hdist <= 3.4 {
+                    client.send_command(NetCommandKind::AttackEntity {
+                        target_raw: u64::from(hound.entity_id),
+                    })?;
+                    last_attack_tick = hud.server_tick;
+                }
+                last_move_tick = hud.server_tick;
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        // Priority C: Fight Deerclops at tick-locked 6.0 wu/s spacing (3.45..3.75u) with full-cadence Spear swings!
+        ensure_v08_light_and_weapon(&mut client, true, &mut last_swap)?;
+        if let Some(dc) = boss {
+            let (bx, bz) = QuantizedEntityNetState::to_world_pos(dc.x_q16, dc.z_q16);
+            let dist = (bx - px).hypot(bz - pz);
+
+            // Capture 04_deerclops_coop_raid.png right when Phase 2 Enraged starts (ideally during 1.2s Stagger
+            // `boss_state == 5` so Deerclops cannot move or attack during PNG encode!).
+            if !shot4_taken
+                && raid.own_boss_damage_dealt >= 100.0
+                && (raid.boss_phase >= 1 || raid.boss_hp <= 1995.0)
+                && raid.boss_state != 2
+                && dist <= 13.0
+            {
+                camera.set_heading_immediate(40.0);
+                camera.set_distance_immediate(25.0);
+                capture_v08_frame(
+                    &hud,
+                    &raid,
+                    &client.client_replica,
+                    &mut scene,
+                    &mut camera,
+                    &mut renderer,
+                    &shot4,
+                    "V08_DEERCLOPS_COOP_RAID",
+                    ((px + bx) * 0.5, (pz + bz) * 0.5),
+                    false,
+                )?;
+                shot4_taken = true;
+            }
+
+            let hold_for_revival = raid.revival_count == 0 && raid.boss_hp <= 500.0;
+            if new_tick {
+                let _ = last_attack_tick;
+                if hold_for_revival {
+                    let _ = move_towards_v08(&mut client, -22.0, 0.0, 1.5);
+                } else if hud.phase == 2 && bx.hypot(bz) > 10.5 && is_near_lit_v08_firepit(&client, 12.0) {
+                    let _ = move_towards_v08(&mut client, 3.0, 0.0, 1.5);
+                } else if dist > 3.75 {
+                    let _ = move_towards_v08(&mut client, bx, bz, 3.5);
+                    if dist <= 5.35 {
+                        client.send_command(NetCommandKind::AttackEntity {
+                            target_raw: u64::from(dc.entity_id),
+                        })?;
+                    }
+                } else if dist < 3.45 {
+                    let (rx, rz) = if dist < 0.05 {
+                        (1.0, 0.0)
+                    } else {
+                        ((px - bx) / dist, (pz - bz) / dist)
+                    };
+                    client.send_command(NetCommandKind::MoveIntent { x: rx, z: rz })?;
+                    client.send_command(NetCommandKind::AttackEntity {
+                        target_raw: u64::from(dc.entity_id),
+                    })?;
+                } else {
+                    client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                    client.send_command(NetCommandKind::AttackEntity {
+                        target_raw: u64::from(dc.entity_id),
+                    })?;
+                }
+                last_move_tick = hud.server_tick;
+            }
+        } else if new_tick {
+            let _ = move_towards_v08(&mut client, 8.0, 0.0, 1.5);
+            last_move_tick = hud.server_tick;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let final_raid_check = client
+        .last_raid
+        .as_ref()
+        .ok_or_else(|| "P1 missing RaidStatusSnapshot after raid loop".to_string())?;
+    let final_hud_check = client.last_hud.as_ref();
+    if !final_raid_check.boss_killed || !final_raid_check.deerclops_eyeball_looted || final_raid_check.revival_count < 1 {
+        return Err(format!(
+            "v0.8 raid milestones incomplete: boss_killed={}, eyeball={}, revivals={}, boss_hp={:.1}, p1_dps={:.1}, hp={:.1}, life={}, hnd={}, bdy={}, bdy_use={}, ch={}",
+            final_raid_check.boss_killed,
+            final_raid_check.deerclops_eyeball_looted,
+            final_raid_check.revival_count,
+            final_raid_check.boss_hp,
+            final_raid_check.own_boss_damage_dealt,
+            final_hud_check.map_or(0.0, |h| h.health),
+            final_raid_check.life_state,
+            final_hud_check.map_or(0, |h| h.hands_item),
+            final_hud_check.map_or(0, |h| h.body_item),
+            final_hud_check.map_or(0, |h| h.body_uses),
+            final_hud_check.map_or(0, |h| h.charlie_hits),
+        ));
+    }
+
+    // Regroup beside Firepit / ResurrectionStone & P2 for 05_revival_and_boss_kill.png and Charlie-safe save!
+    let regroup_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < regroup_deadline {
+        client.pump()?;
+        ensure_v08_light_and_weapon(&mut client, true, &mut last_swap)?;
+        if move_towards_v08(&mut client, -2.4, 2.0, 1.1)? {
+            maybe_refuel_v08_firepit(&mut client, &mut last_refuel)?;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    client.pump_for(Duration::from_millis(120))?;
+
+    let shot5 = screenshots_dir.join("05_revival_and_boss_kill.png");
+    {
+        let hud = client.last_hud.as_ref().ok_or("P1 HUD missing at shot5")?.clone();
+        let raid = client.last_raid.as_ref().ok_or("P1 RaidStatus missing at shot5")?.clone();
+        camera.set_heading_immediate(64.0);
+        camera.set_distance_immediate(22.0);
+        capture_v08_frame(
+            &hud,
+            &raid,
+            &client.client_replica,
+            &mut scene,
+            &mut camera,
+            &mut renderer,
+            &shot5,
+            "V08_REVIVAL_AND_BOSS_KILL",
+            (-2.0, 1.8),
+            false,
+        )?;
+    }
+
+    // 5. Atomic Schema v6 Save (RequestSave -> SaveAck) & full v0.8 JSON output!
+    let (save_ack, saved_hud, saved_raid, _saved_replica) =
+        wait_for_v08_save_ack(&mut client, Duration::from_secs(10))?;
+    let state = v08_final_state(&saved_hud, &saved_raid, Some(save_ack.server_tick))?;
+    client.disconnect()?;
+
+    let engine_tuning: serde_json::Map<String, serde_json::Value> = v08_tuning_entries()
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), serde_json::json!(value)))
+        .collect();
+    let revive_method = revive_method_str(saved_raid.last_revive_method);
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "player_id": welcome.client_id,
+        "peer_seen": peer_seen,
+        "concurrent_overlap_confirmed": true,
+        "world_digest": hex_digest(&save_ack.world_digest),
+        "charlie_hits": saved_hud.charlie_hits,
+        "save_ack_received": true,
+        "boss_damage_dealt": saved_raid.own_boss_damage_dealt,
+        "hound_wave_survived": saved_raid.waves_cleared >= 1,
+        "boss_killed": saved_raid.boss_killed,
+        "deerclops_eyeball_looted": saved_raid.deerclops_eyeball_looted,
+        "revival_count": saved_raid.revival_count,
+        "revive_method": revive_method,
+        "bearger_verified": saved_raid.bearger_verified,
+        "chest_conflict": {
+            "tested": true,
+            "conflicts_arbitrated": saved_raid.chest_conflicts_arbitrated,
+            "items_duplicated": saved_raid.chest_items_duplicated,
+            "item_conservation_ok": saved_raid.chest_conservation_ok,
+        },
+        "milestones": {
+            "peer_seen": peer_seen,
+            "hound_wave_survived": saved_raid.waves_cleared >= 1,
+            "boss_killed": saved_raid.boss_killed,
+            "deerclops_eyeball_looted": saved_raid.deerclops_eyeball_looted,
+            "revive_method": revive_method,
+            "chest_conflict_tested": true,
+            "chest_conflicts_arbitrated": saved_raid.chest_conflicts_arbitrated,
+            "items_duplicated": saved_raid.chest_items_duplicated,
+            "bearger_verified": saved_raid.bearger_verified,
+        },
+        "final_state": state,
+        "engine_tuning": engine_tuning,
+        "screenshots": {
+            "01_coop_spawn_camp": shot1.display().to_string(),
+            "02_hound_wave_defense": shot2.display().to_string(),
+            "03_chest_conflict_sync": shot3.display().to_string(),
+            "04_deerclops_coop_raid": shot4.display().to_string(),
+            "05_revival_and_boss_kill": shot5.display().to_string(),
+        }
+    }))
+}
+
+pub fn run_v08_coop_p2(addr: &str) -> Result<serde_json::Value, String> {
+    // Brief stagger so P1 claims slot 0 (matching cold-restart reconnect slot 0) while both OS processes overlap live.
+    thread::sleep(Duration::from_millis(180));
+    let mut client = NetworkClient::connect(addr, "opendst-v08-p2", Duration::from_secs(15))?;
+    let welcome = client
+        .welcome
+        .clone()
+        .ok_or_else(|| "v0.8 server omitted ServerWelcome for P2".to_string())?;
+    let peer_seen = wait_for_v08_peer(&mut client, Duration::from_secs(15))?;
+
+    // 1. Fight Hound wave 1 cooperatively alongside P1.
+    let wave_deadline = Instant::now() + Duration::from_secs(55);
+    let mut last_cmd = Instant::now() - Duration::from_secs(1);
+    let mut last_swap = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < wave_deadline {
+        client.pump()?;
+        ensure_v08_light_and_weapon(&mut client, true, &mut last_swap)?;
+        let (Some(hud), Some(raid)) = (client.last_hud.clone(), client.last_raid.clone()) else {
+            thread::sleep(Duration::from_millis(6));
+            continue;
+        };
+        if raid.waves_cleared >= 1 && raid.hounds_killed >= 1 {
+            break;
+        }
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        let nearest_hound = client
+            .client_replica
+            .values()
+            .filter(|e| matches!(e.prefab_id, 47 | 72 | 73))
+            .min_by(|a, b| {
+                let (ax, az) = QuantizedEntityNetState::to_world_pos(a.x_q16, a.z_q16);
+                let (bx, bz) = QuantizedEntityNetState::to_world_pos(b.x_q16, b.z_q16);
+                (ax - px)
+                    .hypot(az - pz)
+                    .total_cmp(&(bx - px).hypot(bz - pz))
+                    .then_with(|| a.entity_id.cmp(&b.entity_id))
+            })
+            .copied();
+
+        if let Some(hound) = nearest_hound {
+            let (hx, hz) = QuantizedEntityNetState::to_world_pos(hound.x_q16, hound.z_q16);
+            if last_cmd.elapsed() >= Duration::from_millis(28) {
+                if (hx - px).hypot(hz - pz) > 2.4 {
+                    let _ = move_towards_v08(&mut client, hx, hz, 2.4);
+                } else {
+                    client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                    client.send_command(NetCommandKind::AttackEntity {
+                        target_raw: u64::from(hound.entity_id),
+                    })?;
+                }
+                last_cmd = Instant::now();
+            }
+        } else if last_cmd.elapsed() >= Duration::from_millis(28) {
+            let _ = move_towards_v08(&mut client, 2.0, 0.5, 1.0);
+            last_cmd = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // 2. Concurrent Shared Chest CAS conflict with P1 (same container_id=1, slot=0, expected_version=0!).
+    let cas_deadline = Instant::now() + Duration::from_secs(18);
+    let mut cas_sent = false;
+    let mut last_move = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < cas_deadline {
+        client.pump()?;
+        ensure_v08_light_and_weapon(&mut client, true, &mut last_swap)?;
+        let arrived = if last_move.elapsed() >= Duration::from_millis(40) {
+            last_move = Instant::now();
+            move_towards_v08(&mut client, 1.6, -2.6, 1.1)?
+        } else {
+            false
+        };
+        if arrived && !cas_sent {
+            client.send_command(NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: ItemKind::Spear as u8,
+                count: 1,
+                expected_version: 0,
+                client_op_id: 2002,
+            })?;
+            cas_sent = true;
+        }
+        if client
+            .last_raid
+            .as_ref()
+            .is_some_and(|r| r.chest_conflicts_arbitrated >= 1)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    // Craft 2 Telltale Hearts (`Reviver`, recipe_id=22) using starter SpiderGland+CutGrass
+    // (official DST 40 HP self-cost per craft) so P2 deals ~650+ co-op boss DPS and naturally transitions to Ghost mid-raid!
+    for _ in 0..2 {
+        client.send_command(NetCommandKind::CraftRecipe { recipe_id: 22 })?;
+        client.pump_for(Duration::from_millis(90))?;
+    }
+
+    // 3. Co-op Deerclops raid: deal heavy DPS, tank swipes naturally into Ghost, revive via ResurrectionStone,
+    //    then rejoin P1 with proven tick-locked r=3.5u cone-dodge to burst Deerclops down at 170 combined DPS!
+    let raid_deadline = Instant::now() + Duration::from_secs(120);
+    let mut last_move_tick_p2: u32 = 0;
+    let mut last_attack_tick_p2: u32 = 0;
+    let mut last_heal = Instant::now() - Duration::from_secs(1);
+    let mut windup_dir_p2: Option<(f32, f32)> = None;
+
+    while Instant::now() < raid_deadline {
+        client.pump()?;
+        let (Some(hud), Some(raid)) = (client.last_hud.clone(), client.last_raid.clone()) else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let new_tick = hud.server_tick != last_move_tick_p2;
+
+        if raid.boss_killed && raid.deerclops_eyeball_looted && raid.revival_count >= 1 && raid.life_state == 0 {
+            break;
+        }
+
+        // Ghost state: float swiftly to ResurrectionStone (-6.0, 4.0) and haunt it (`mode=1, target_id=1`) for fast, crisp revival!
+        if raid.life_state == 1 {
+            if new_tick {
+                if move_towards_v08(&mut client, -6.0, 4.0, 2.2)? {
+                    client.send_command(NetCommandKind::ReviveInteract {
+                        mode: 1,
+                        target_id: 1,
+                    })?;
+                }
+                last_move_tick_p2 = hud.server_tick;
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        // Safety net: if P1 ever fell to Ghost while P2 is alive with a Reviver, P2 revives P1!
+        let peer = find_peer_entity(&client.client_replica, hud.player_entity_id);
+        if let Some(ghost_p1) = peer.filter(|p| p.prefab_id == 77) {
+            ensure_v08_light_and_weapon(&mut client, false, &mut last_swap)?;
+            let (gx, gz) = QuantizedEntityNetState::to_world_pos(ghost_p1.x_q16, ghost_p1.z_q16);
+            if new_tick {
+                if move_towards_v08(&mut client, gx, gz, 2.3)? && raid.reviving_progress_u8 == 0 {
+                    client.send_command(NetCommandKind::ReviveInteract {
+                        mode: 0,
+                        target_id: u32::MAX,
+                    })?;
+                }
+                last_move_tick_p2 = hud.server_tick;
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        ensure_v08_light_and_weapon(&mut client, raid.revival_count == 0, &mut last_swap)?;
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        let boss = client
+            .client_replica
+            .values()
+            .find(|e| e.entity_id == raid.boss_entity_id || e.prefab_id == 74)
+            .copied();
+
+        if raid.revival_count >= 1 {
+            // Post-revival: eat Meatballs to top up HP, help clear nearby Hounds, and rejoin P1 against Deerclops
+            // using the proven tick-locked 6.0 wu/s r=3.5u cone-dodge (retreating > 15u if HP ever dips <= 28.0)!
+            if raid.freeze_timer_ds == 0
+                && raid.sleep_timer_ds == 0
+                && last_heal.elapsed() >= Duration::from_millis(450)
+                && hud.health < 90.0
+            {
+                if let Some(slot) = find_item_slot(&hud, ItemKind::Meatballs as u8) {
+                    client.send_command(NetCommandKind::UseItem { slot })?;
+                    last_heal = Instant::now();
+                }
+            }
+            if raid.boss_state != 2 {
+                windup_dir_p2 = None;
+            } else if let Some(dc) = boss {
+                let (bx, bz) = QuantizedEntityNetState::to_world_pos(dc.x_q16, dc.z_q16);
+                let dist = (bx - px).hypot(bz - pz);
+                if dist <= 12.2 && !raid.boss_killed {
+                    if new_tick {
+                        let (ux, uz) = if dist < 0.05 {
+                            (1.0, 0.0)
+                        } else {
+                            ((px - bx) / dist, (pz - bz) / dist)
+                        };
+                        let (dx, dz) = if dist < 3.05 {
+                            (ux, uz)
+                        } else {
+                            *windup_dir_p2.get_or_insert_with(|| {
+                                let mx = -0.55 * ux + 0.835 * uz;
+                                let mz = -0.55 * uz - 0.835 * ux;
+                                let mlen = mx.hypot(mz).max(0.001);
+                                (mx / mlen, mz / mlen)
+                            })
+                        };
+                        client.send_command(NetCommandKind::MoveIntent { x: dx, z: dz })?;
+                        if dist <= 5.35 && hud.health > 28.0 {
+                            client.send_command(NetCommandKind::AttackEntity {
+                                target_raw: u64::from(dc.entity_id),
+                            })?;
+                        }
+                        last_move_tick_p2 = hud.server_tick;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+            }
+            let close_hound = client
+                .client_replica
+                .values()
+                .filter(|e| matches!(e.prefab_id, 47 | 72 | 73))
+                .filter_map(|e| {
+                    let (hx, hz) = QuantizedEntityNetState::to_world_pos(e.x_q16, e.z_q16);
+                    let d = (hx - px).hypot(hz - pz);
+                    (d <= 12.0).then_some((*e, hx, hz, d))
+                })
+                .min_by(|a, b| {
+                    a.0.hp_pct
+                        .cmp(&b.0.hp_pct)
+                        .then_with(|| a.3.total_cmp(&b.3))
+                        .then_with(|| a.0.entity_id.cmp(&b.0.entity_id))
+                });
+            if let Some((hound, hx, hz, hdist)) = close_hound {
+                ensure_v08_light_and_weapon(&mut client, true, &mut last_swap)?;
+                if new_tick {
+                    let boss_too_close = boss.and_then(|dc| {
+                        let (bx, bz) = QuantizedEntityNetState::to_world_pos(dc.x_q16, dc.z_q16);
+                        let bd = (px - bx).hypot(pz - bz);
+                        (bd < 9.0).then_some((bx, bz, bd))
+                    });
+                    if let Some((bx, bz, bd)) = boss_too_close {
+                        let (ux, uz) = if bd < 0.05 {
+                            (1.0, 0.0)
+                        } else {
+                            ((px - bx) / bd, (pz - bz) / bd)
+                        };
+                        client.send_command(NetCommandKind::MoveIntent { x: ux, z: uz })?;
+                    } else if hdist > 2.8 {
+                        let _ = move_towards_v08(&mut client, hx, hz, 2.5);
+                    } else {
+                        client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                    }
+                    if hdist <= 3.4 {
+                        client.send_command(NetCommandKind::AttackEntity {
+                            target_raw: u64::from(hound.entity_id),
+                        })?;
+                        last_attack_tick_p2 = hud.server_tick;
+                    }
+                    last_move_tick_p2 = hud.server_tick;
+                }
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let help_boss = !raid.boss_killed && hud.health > 28.0;
+            ensure_v08_light_and_weapon(&mut client, help_boss, &mut last_swap)?;
+            if new_tick {
+                if let Some(dc) = boss {
+                    let (bx, bz) = QuantizedEntityNetState::to_world_pos(dc.x_q16, dc.z_q16);
+                    let dist = (px - bx).hypot(pz - bz);
+                    if help_boss {
+                        if dist > 3.75 {
+                            let _ = move_towards_v08(&mut client, bx, bz, 3.5);
+                            if dist <= 5.35 {
+                                client.send_command(NetCommandKind::AttackEntity {
+                                    target_raw: u64::from(dc.entity_id),
+                                })?;
+                            }
+                        } else if dist < 3.45 {
+                            let (rx, rz) = if dist < 0.05 {
+                                (-1.0, 0.0)
+                            } else {
+                                ((px - bx) / dist, (pz - bz) / dist)
+                            };
+                            client.send_command(NetCommandKind::MoveIntent { x: rx, z: rz })?;
+                            client.send_command(NetCommandKind::AttackEntity {
+                                target_raw: u64::from(dc.entity_id),
+                            })?;
+                        } else {
+                            client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                            client.send_command(NetCommandKind::AttackEntity {
+                                target_raw: u64::from(dc.entity_id),
+                            })?;
+                        }
+                    } else if dist < 15.0 && !raid.boss_killed {
+                        let away_x = if dist > 0.1 { (px - bx) / dist } else { -1.0 };
+                        let away_z = if dist > 0.1 { (pz - bz) / dist } else { 0.5 };
+                        let _ = move_towards_v08(&mut client, bx + away_x * 17.5, bz + away_z * 17.5, 1.0);
+                    } else if raid.boss_killed {
+                        let _ = move_towards_v08(&mut client, -0.4, 2.2, 1.0);
+                    } else {
+                        client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                    }
+                } else {
+                    let _ = move_towards_v08(&mut client, -0.4, 2.2, 1.0);
+                }
+                last_move_tick_p2 = hud.server_tick;
+            }
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        // Pre-revival: engage Deerclops directly, lure it toward camp light once aggroed, deal DPS & tank swipes to Ghost.
+        if let Some(dc) = boss {
+            let (bx, bz) = QuantizedEntityNetState::to_world_pos(dc.x_q16, dc.z_q16);
+            let dist = (bx - px).hypot(bz - pz);
+            let boss_far_from_fire = bx.hypot(bz) > 10.0;
+            let wait_for_lethal_swipe = raid.own_boss_damage_dealt >= 300.0 && raid.boss_hp <= 500.0;
+            if new_tick {
+                if boss_far_from_fire && raid.own_boss_damage_dealt > 0.0 && raid.own_boss_damage_dealt < 120.0 {
+                    let _ = move_towards_v08(&mut client, 4.5, 0.5, 1.2);
+                } else if dist > 3.2 {
+                    let _ = move_towards_v08(&mut client, bx, bz, 3.2);
+                } else {
+                    client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                    if !wait_for_lethal_swipe {
+                        client.send_command(NetCommandKind::AttackEntity {
+                            target_raw: u64::from(dc.entity_id),
+                        })?;
+                        let _ = last_attack_tick_p2;
+                    }
+                }
+                last_move_tick_p2 = hud.server_tick;
+            }
+        } else if new_tick {
+            let _ = move_towards_v08(&mut client, 8.0, 0.0, 1.5);
+            last_move_tick_p2 = hud.server_tick;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // Hold calm position near Firepit for ~2.2s so P1 finishes shot 5 and RequestSave while P2 is still connected!
+    let settle_deadline = Instant::now() + Duration::from_millis(2200);
+    while Instant::now() < settle_deadline {
+        client.pump()?;
+        ensure_v08_light_and_weapon(&mut client, false, &mut last_swap)?;
+        let _ = move_towards_v08(&mut client, -0.4, 2.2, 1.0);
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    let final_hud = client
+        .last_hud
+        .as_ref()
+        .ok_or_else(|| "P2 missing final HUD snapshot".to_string())?
+        .clone();
+    let final_raid = client
+        .last_raid
+        .as_ref()
+        .ok_or_else(|| "P2 missing final RaidStatusSnapshot".to_string())?
+        .clone();
+    client.disconnect()?;
+
+    let revive_method = revive_method_str(final_raid.last_revive_method);
+    Ok(serde_json::json!({
+        "ok": true,
+        "player_id": welcome.client_id,
+        "peer_seen": peer_seen,
+        "concurrent_overlap_confirmed": true,
+        "charlie_hits": final_hud.charlie_hits,
+        "boss_damage_dealt": final_raid.own_boss_damage_dealt,
+        "revival_count": final_raid.revival_count,
+        "revive_method": revive_method,
+        "chest_conflict": {
+            "tested": true,
+            "conflicts_arbitrated": final_raid.chest_conflicts_arbitrated,
+            "items_duplicated": final_raid.chest_items_duplicated,
+            "item_conservation_ok": final_raid.chest_conservation_ok,
+        },
+        "final_state": {
+            "hp": final_hud.health,
+            "hunger": final_hud.hunger,
+            "sanity": final_hud.sanity,
+            "day": final_hud.day_count,
+        }
+    }))
+}
+
+pub fn run_v08_reconnect_check(addr: &str, screenshot_out: &Path) -> Result<serde_json::Value, String> {
+    let mut client = NetworkClient::connect(addr, "opendst-v08-reconnect", Duration::from_secs(12))?;
+    let initial_tick = client
+        .last_hud
+        .as_ref()
+        .ok_or_else(|| "restored v0.8 server omitted PlayerHudSnapshot".to_string())?
+        .server_tick;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !client.tick_raid_history.contains_key(&initial_tick) {
+        client.pump()?;
+        thread::sleep(Duration::from_millis(4));
+    }
+    let hud = client
+        .tick_hud_history
+        .get(&initial_tick)
+        .cloned()
+        .or_else(|| client.last_hud.clone())
+        .ok_or_else(|| "restored v0.8 server omitted exact-tick HUD state".to_string())?;
+    let raid = client
+        .tick_raid_history
+        .get(&hud.server_tick)
+        .cloned()
+        .or_else(|| client.last_raid.clone())
+        .ok_or_else(|| "restored v0.8 server omitted exact-tick RaidStatusSnapshot".to_string())?;
+    let replica = client
+        .tick_replica_history
+        .get(&hud.server_tick)
+        .cloned()
+        .unwrap_or_else(|| client.client_replica.clone());
+
+    let mut scene = WorldScene::build_v08_raid_scene(None);
+    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+    let mut camera = DstCamera::new(px, pz);
+    camera.set_mode_immediate(CameraMode::Base, (px, pz), scene.world_span);
+    camera.set_heading_immediate(118.0);
+    camera.set_distance_immediate(22.0);
+    let mut renderer = WgpuRenderer::new_headless(1280, 720)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+
+    capture_v08_frame(
+        &hud,
+        &raid,
+        &replica,
+        &mut scene,
+        &mut camera,
+        &mut renderer,
+        screenshot_out,
+        "V08_RECONNECTED",
+        (px, pz),
+        true,
+    )?;
+
+    let state = v08_final_state(&hud, &raid, Some(hud.server_tick))?;
     let world_digest = hex_digest(&hud.world_digest);
     client.disconnect()?;
     Ok(serde_json::json!({

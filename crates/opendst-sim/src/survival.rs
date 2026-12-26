@@ -112,6 +112,7 @@ numeric_enum!(SurvivalScenario {
     Day1Survival = 0,
     V06Survival = 1,
     V07World = 2,
+    V08RaidCoop = 3,
 });
 
 impl Default for SurvivalScenario {
@@ -169,6 +170,12 @@ numeric_enum!(ItemKind {
     CarrotCooked = 45,
     BeefaloWool = 46,
     PigSkin = 47,
+    Houndstooth = 48,
+    DeerclopsEyeball = 49,
+    BeargerFur = 50,
+    Reviver = 51,
+    RedGem = 52,
+    BlueGem = 53,
 });
 
 impl Default for ItemKind {
@@ -227,6 +234,12 @@ impl ItemKind {
             45 => Self::CarrotCooked,
             46 => Self::BeefaloWool,
             47 => Self::PigSkin,
+            48 => Self::Houndstooth,
+            49 => Self::DeerclopsEyeball,
+            50 => Self::BeargerFur,
+            51 => Self::Reviver,
+            52 => Self::RedGem,
+            53 => Self::BlueGem,
             _ => Self::None,
         }
     }
@@ -238,12 +251,14 @@ impl ItemKind {
             | Self::CookedMeat | Self::MonsterMeat | Self::CookedMonsterMeat
             | Self::BerriesCooked | Self::Silk | Self::SpiderGland | Self::Charcoal
             | Self::SpoiledFood | Self::Seeds | Self::Carrot | Self::CarrotCooked
-            | Self::BeefaloWool | Self::PigSkin => 40,
+            | Self::BeefaloWool | Self::PigSkin | Self::Houndstooth | Self::RedGem
+            | Self::BlueGem => 40,
             Self::Log | Self::Boards | Self::Poop => 20,
+            Self::BeargerFur => 10,
             Self::Axe | Self::Pickaxe | Self::Torch | Self::Spear | Self::ArmorWood
             | Self::ArmorGrass | Self::WinterHat | Self::BeefaloHat | Self::EarmuffsHat
             | Self::StrawHat | Self::Umbrella | Self::RainHat | Self::RainCoat
-            | Self::HeatRock | Self::Backpack => 1,
+            | Self::HeatRock | Self::Backpack | Self::DeerclopsEyeball | Self::Reviver => 1,
             Self::Meatballs | Self::MeatyStew | Self::Ratatouille | Self::FistfulOfJam
             | Self::MonsterLasagna | Self::WetGoop => 20,
             Self::None => 0,
@@ -300,6 +315,12 @@ impl ItemKind {
             Self::CarrotCooked => 60,
             Self::BeefaloWool => 61,
             Self::PigSkin => 62,
+            Self::Houndstooth => 66,
+            Self::DeerclopsEyeball => 67,
+            Self::BeargerFur => 68,
+            Self::Reviver => 69,
+            Self::RedGem => 70,
+            Self::BlueGem => 71,
         }
     }
 
@@ -353,6 +374,53 @@ impl ItemKind {
             Self::CarrotCooked => "carrot_cooked",
             Self::BeefaloWool => "beefalowool",
             Self::PigSkin => "pigskin",
+            Self::Houndstooth => "houndstooth",
+            Self::DeerclopsEyeball => "deerclops_eyeball",
+            Self::BeargerFur => "bearger_fur",
+            Self::Reviver => "reviver",
+            Self::RedGem => "redgem",
+            Self::BlueGem => "bluegem",
+        }
+    }
+
+    pub const fn to_raid_item(self) -> Option<crate::bosses::RaidItemKind> {
+        use crate::bosses::RaidItemKind as R;
+        match self {
+            Self::Spear => Some(R::Spear),
+            Self::ArmorGrass => Some(R::ArmorGrass),
+            Self::ArmorWood => Some(R::ArmorWood),
+            Self::Meat => Some(R::Meat),
+            Self::MonsterMeat => Some(R::MonsterMeat),
+            Self::Houndstooth => Some(R::Houndstooth),
+            Self::DeerclopsEyeball => Some(R::DeerclopsEyeball),
+            Self::BeargerFur => Some(R::BeargerFur),
+            Self::Reviver => Some(R::Reviver),
+            Self::RedGem => Some(R::RedGem),
+            Self::BlueGem => Some(R::BlueGem),
+            Self::SpiderGland => Some(R::SpiderGland),
+            Self::CutGrass => Some(R::CutGrass),
+            Self::Log => Some(R::Log),
+            _ => None,
+        }
+    }
+
+    pub const fn from_raid_item(item: crate::bosses::RaidItemKind) -> Self {
+        use crate::bosses::RaidItemKind as R;
+        match item {
+            R::Spear => Self::Spear,
+            R::ArmorGrass => Self::ArmorGrass,
+            R::ArmorWood => Self::ArmorWood,
+            R::Meat => Self::Meat,
+            R::MonsterMeat => Self::MonsterMeat,
+            R::Houndstooth => Self::Houndstooth,
+            R::DeerclopsEyeball => Self::DeerclopsEyeball,
+            R::BeargerFur => Self::BeargerFur,
+            R::Reviver => Self::Reviver,
+            R::RedGem => Self::RedGem,
+            R::BlueGem => Self::BlueGem,
+            R::SpiderGland | R::HealingSalve => Self::SpiderGland,
+            R::CutGrass => Self::CutGrass,
+            R::Log => Self::Log,
         }
     }
 
@@ -392,13 +460,14 @@ numeric_enum!(CraftRecipe {
     TreasureChest = 19,
     IceBox = 20,
     FarmPlot = 21,
+    Reviver = 22,
 });
 
 impl CraftRecipe {
     pub const fn tech_tier(self) -> crate::data::TechTier {
         match self {
             Self::Axe | Self::Campfire | Self::Pickaxe | Self::Torch | Self::ArmorGrass
-            | Self::ResearchLab | Self::Firepit => crate::data::TechTier::None,
+            | Self::ResearchLab | Self::Firepit | Self::Reviver => crate::data::TechTier::None,
             Self::Rope | Self::Boards | Self::CutStone | Self::Spear | Self::ArmorWood
             | Self::Cookpot | Self::Backpack | Self::WinterHat | Self::BeefaloHat
             | Self::Umbrella | Self::HeatRock | Self::TreasureChest | Self::IceBox
@@ -421,6 +490,8 @@ numeric_enum!(PromptKind {
     HarvestCookpot = 10,
     OpenContainer = 11,
     InteractFarmPlot = 12,
+    HauntResurrectionStone = 13,
+    ReviveGhost = 14,
 });
 numeric_enum!(EntityAnimState {
     Idle = 0,
@@ -517,6 +588,10 @@ fn default_tile_grass() -> u16 {
     opendst_world::worldsim::world_tiles::GRASS
 }
 
+fn default_life_state() -> crate::bosses::PlayerLifeState {
+    crate::bosses::PlayerLifeState::Alive
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerSurvivalState {
     pub entity_id: u32,
@@ -574,6 +649,18 @@ pub struct PlayerSurvivalState {
     pub current_tile_id: u16,
     #[serde(default)]
     pub prototyped_mask_v07: u32,
+    #[serde(default = "default_life_state")]
+    pub life_state: crate::bosses::PlayerLifeState,
+    #[serde(default)]
+    pub health_penalty: f32,
+    #[serde(default)]
+    pub freeze_timer_s: f32,
+    #[serde(default)]
+    pub sleep_timer_s: f32,
+    #[serde(default)]
+    pub used_resurrection_stones: std::collections::BTreeSet<u32>,
+    #[serde(default)]
+    pub boss_damage_dealt: f64,
 }
 
 impl PlayerSurvivalState {
@@ -619,7 +706,38 @@ impl PlayerSurvivalState {
             biomes_visited_mask: 1,
             current_tile_id: default_tile_grass(),
             prototyped_mask_v07: 0,
+            life_state: crate::bosses::PlayerLifeState::Alive,
+            health_penalty: 0.0,
+            freeze_timer_s: 0.0,
+            sleep_timer_s: 0.0,
+            used_resurrection_stones: std::collections::BTreeSet::new(),
+            boss_damage_dealt: 0.0,
         }
+    }
+
+    pub fn effective_max_health(&self) -> f32 {
+        let clamped = self
+            .health_penalty
+            .clamp(0.0, crate::bosses::tuning::MAXIMUM_HEALTH_PENALTY as f32);
+        (tuning::WILSON_HEALTH * (1.0 - clamped)).max(1.0)
+    }
+
+    pub fn to_boss_armor(&self) -> crate::bosses::ArmorKind {
+        if self.body_uses == 0 {
+            return crate::bosses::ArmorKind::None;
+        }
+        match self.body_item {
+            ItemKind::ArmorWood => crate::bosses::ArmorKind::ArmorWood,
+            ItemKind::ArmorGrass => crate::bosses::ArmorKind::ArmorGrass,
+            _ => crate::bosses::ArmorKind::None,
+        }
+    }
+
+    pub fn can_act_living(&self) -> bool {
+        self.alive
+            && self.life_state == crate::bosses::PlayerLifeState::Alive
+            && self.freeze_timer_s <= 0.0
+            && self.sleep_timer_s <= 0.0
     }
 }
 
@@ -648,6 +766,7 @@ pub enum SurvivalEntityKind {
     TreasureChest { container_id: u32 },
     IceBox { container_id: u32 },
     FarmPlot { plot_id: u32 },
+    ResurrectionStone { stone_id: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -671,6 +790,28 @@ pub enum SurvivalCommand {
     ContainerTransfer { player_slot: u32, container_id: u32, slot: u8, to_container: bool },
     FarmInteract { player_slot: u32, plot_id: u32, action: u8, item_slot: u8 },
     ScenarioAdvanceClimate { player_slot: u32, season: u8, season_day: u16, rain_rate_u8: u8 },
+    ContainerCasOp {
+        player_slot: u32,
+        target_tick: u32,
+        client_seq: u32,
+        client_op_id: u32,
+        container_id: u32,
+        slot: u8,
+        op_kind: u8,
+        item_kind: u8,
+        count: u16,
+        expected_version: u64,
+    },
+    ReviveInteract {
+        player_slot: u32,
+        mode: u8,
+        target_id: u32,
+    },
+    ScenarioRaidTrigger {
+        player_slot: u32,
+        action: u8,
+        target_slot: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -902,6 +1043,221 @@ pub fn biome_bit_for_tile(tile_id: u16) -> u16 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct V08CasOutcome {
+    pub client_op_id: u32,
+    pub accepted: bool,
+    pub conflict_reason: u8,
+    pub server_version: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct V08RaidData {
+    pub season: crate::bosses::SeasonKind,
+    pub hound_scheduler: crate::bosses::HoundWaveScheduler,
+    pub deerclops: Option<crate::bosses::DeerclopsStateGraph>,
+    pub bearger: Option<crate::bosses::BeargerStateGraph>,
+    pub revival_manager: crate::bosses::RevivalManager,
+    pub shared_chest: crate::bosses::VersionedSharedChest,
+    pub structures: std::collections::BTreeMap<u32, crate::bosses::CampStructure>,
+    pub conflicts_arbitrated: u32,
+    pub cas_commits: u32,
+    pub items_duplicated: u32,
+    pub conservation_ok: bool,
+    pub revival_count: u32,
+    pub last_revive_method: u8,
+    pub deerclops_spawned: bool,
+    pub deerclops_slain: bool,
+    pub deerclops_eyeball_looted: bool,
+    pub bearger_verified: bool,
+    pub last_cas_by_player: std::collections::BTreeMap<u32, V08CasOutcome>,
+}
+
+impl V08RaidData {
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if !self.hound_scheduler.state_timer_s.is_finite()
+            || !self.hound_scheduler.bark_timer_s.is_finite()
+            || !self.hound_scheduler.spawn_timer_s.is_finite()
+            || !self.hound_scheduler.spawn_stagger_s.is_finite()
+        {
+            return Err("v08 hound_scheduler has non-finite timer(s)".into());
+        }
+        for hound in &self.hound_scheduler.active_hounds {
+            if !hound.x.is_finite()
+                || !hound.z.is_finite()
+                || !hound.hp.is_finite()
+                || !hound.max_hp.is_finite()
+                || hound.hp < 0.0
+                || hound.max_hp <= 0.0
+            {
+                return Err(format!("v08 hound {} has invalid numeric state", hound.hound_id));
+            }
+        }
+        if let Some(dc) = &self.deerclops {
+            if !dc.x.is_finite()
+                || !dc.z.is_finite()
+                || !dc.hp.is_finite()
+                || !dc.max_hp.is_finite()
+                || dc.hp < 0.0
+                || dc.max_hp <= 0.0
+                || dc.damage_by_player.values().any(|v| !v.is_finite() || *v < 0.0)
+            {
+                return Err("v08 deerclops has invalid numeric state".into());
+            }
+        }
+        if let Some(bg) = &self.bearger {
+            if !bg.x.is_finite()
+                || !bg.z.is_finite()
+                || !bg.hp.is_finite()
+                || !bg.max_hp.is_finite()
+                || bg.hp < 0.0
+                || bg.max_hp <= 0.0
+                || bg.damage_by_player.values().any(|v| !v.is_finite() || *v < 0.0)
+            {
+                return Err("v08 bearger has invalid numeric state".into());
+            }
+        }
+        if !self.shared_chest.x.is_finite()
+            || !self.shared_chest.z.is_finite()
+            || self.shared_chest.slots.is_empty()
+        {
+            return Err("v08 shared_chest has invalid coords or empty slot layout".into());
+        }
+        for (idx, slot) in self.shared_chest.slots.iter().enumerate() {
+            if let Some(item) = slot.item {
+                if slot.count == 0 || slot.count > item.max_stack() {
+                    return Err(format!(
+                        "v08 shared_chest slot {idx} has invalid count {} for {:?}",
+                        slot.count, item
+                    ));
+                }
+                if slot.freshness_permille > 1000 {
+                    return Err(format!(
+                        "v08 shared_chest slot {idx} has invalid freshness_permille {}",
+                        slot.freshness_permille
+                    ));
+                }
+            } else if slot.count != 0 || slot.uses != 0 || slot.freshness_permille != 0 {
+                return Err(format!(
+                    "v08 shared_chest empty slot {idx} has non-zero state (count={}, uses={}, freshness={})",
+                    slot.count, slot.uses, slot.freshness_permille
+                ));
+            }
+        }
+        for (&rev_id, ch) in &self.revival_manager.active_channels {
+            if !ch.elapsed_s.is_finite()
+                || !ch.duration_s.is_finite()
+                || ch.elapsed_s < 0.0
+                || ch.duration_s <= 0.0
+            {
+                return Err(format!("v08 revive channel for player {rev_id} invalid"));
+            }
+        }
+        for (&sid, st) in &self.structures {
+            if !st.x.is_finite()
+                || !st.z.is_finite()
+                || !st.hp.is_finite()
+                || !st.max_hp.is_finite()
+                || !st.radius.is_finite()
+                || st.max_hp <= 0.0
+            {
+                return Err(format!("v08 structure {sid} has invalid numeric state"));
+            }
+        }
+        if self.last_revive_method > 2 {
+            return Err(format!("v08 invalid last_revive_method {}", self.last_revive_method));
+        }
+        Ok(())
+    }
+
+    pub fn digest_into(&self, hasher: &mut crate::DigestHasher) {
+        hasher.write_u8(self.season as u8);
+        self.hound_scheduler.write_to_hasher(hasher);
+        match &self.deerclops {
+            Some(dc) => {
+                hasher.write_u8(1);
+                dc.write_to_hasher(hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        match &self.bearger {
+            Some(bg) => {
+                hasher.write_u8(1);
+                bg.write_to_hasher(hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        self.revival_manager.write_to_hasher(hasher);
+        self.shared_chest.write_to_hasher(hasher);
+        hasher.write_u32(self.structures.len() as u32);
+        for structure in self.structures.values() {
+            hasher.write_u32(structure.structure_id);
+            hasher.write_str(&structure.prefab);
+            hasher.write_f32(structure.x);
+            hasher.write_f32(structure.z);
+            hasher.write_f32(structure.hp);
+            hasher.write_f32(structure.max_hp);
+            hasher.write_u8(u8::from(structure.alive));
+            hasher.write_f32(structure.radius);
+        }
+        hasher.write_u32(self.conflicts_arbitrated);
+        hasher.write_u32(self.cas_commits);
+        hasher.write_u32(self.items_duplicated);
+        hasher.write_u8(u8::from(self.conservation_ok));
+        hasher.write_u32(self.revival_count);
+        hasher.write_u8(self.last_revive_method);
+        hasher.write_u8(u8::from(self.deerclops_spawned));
+        hasher.write_u8(u8::from(self.deerclops_slain));
+        hasher.write_u8(u8::from(self.deerclops_eyeball_looted));
+        hasher.write_u8(u8::from(self.bearger_verified));
+        hasher.write_u32(self.last_cas_by_player.len() as u32);
+        for (&slot, outcome) in &self.last_cas_by_player {
+            hasher.write_u32(slot);
+            hasher.write_u32(outcome.client_op_id);
+            hasher.write_u8(u8::from(outcome.accepted));
+            hasher.write_u8(outcome.conflict_reason);
+            hasher.write_u64(outcome.server_version);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct V08RaidHudFields {
+    pub player_slot: u8,
+    pub connected_players: u8,
+    pub life_state: u8,
+    pub health_penalty_pct: u8,
+    pub freeze_timer_ds: u8,
+    pub sleep_timer_ds: u8,
+    pub reviving_progress_u8: u8,
+    pub revival_count: u16,
+    pub last_revive_method: u8,
+    pub hound_wave_state: u8,
+    pub hound_wave_index: u16,
+    pub hounds_alive: u8,
+    pub hounds_killed: u16,
+    pub waves_cleared: u16,
+    pub boss_kind: u8,
+    pub boss_entity_id: u32,
+    pub boss_hp: f32,
+    pub boss_max_hp: f32,
+    pub boss_phase: u8,
+    pub boss_state: u8,
+    pub boss_killed: bool,
+    pub deerclops_eyeball_looted: bool,
+    pub bearger_verified: bool,
+    pub own_boss_damage_dealt: f32,
+    pub chest_container_id: u32,
+    pub chest_version: u64,
+    pub chest_slots: [(u8, u16); 9],
+    pub chest_conflicts_arbitrated: u32,
+    pub chest_items_duplicated: u16,
+    pub chest_conservation_ok: bool,
+    pub last_cas_op_id: u32,
+    pub last_cas_accepted: bool,
+    pub last_cas_conflict_reason: u8,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SurvivalNetEntity {
     pub entity_id: u32,
@@ -927,6 +1283,8 @@ pub struct Day1World {
     pub scenario: SurvivalScenario,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v07: Option<V07WorldData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v08: Option<V08RaidData>,
 }
 
 impl Day1World {
@@ -942,6 +1300,7 @@ impl Day1World {
             rng_state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
             scenario: SurvivalScenario::Day1Survival,
             v07: None,
+            v08: None,
         };
         let mut placed = Vec::new();
         for _ in 0..10 { world.spawn_near(&mut placed, 5.0, 32.0, |id, x, z| SurvivalEntity { id, x, z, kind: SurvivalEntityKind::Sapling { regrow_secs: 0.0 }, alive: true }); }
@@ -1164,6 +1523,7 @@ impl Day1World {
             rng_state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
             scenario: SurvivalScenario::V07World,
             v07: Some(v07_data),
+            v08: None,
         };
 
         // Starter safe Grasslands clearing structures.
@@ -1320,12 +1680,178 @@ impl Day1World {
         id
     }
 
+    /// Builds the deterministic Stage 4 (`v08_raid_coop`) fortified camp with shared
+    /// versioned `treasurechest`, `firepit`, `researchlab`, `cookpot`, `resurrectionstone`,
+    /// periodic Hound wave scheduler (standard + elemental `icehound`), and multi-phase
+    /// `Deerclops` / `Bearger` giant boss encounters for 2–4 concurrent co-op players.
+    pub fn new_v08_raid_coop(seed: u64) -> Self {
+        use crate::bosses::{CampStructure, HoundWaveScheduler, RaidItemKind, RevivalManager, SeasonKind, VersionedSharedChest};
+
+        let mut p0 = PlayerSurvivalState::new(0);
+        init_v08_player_loadout(&mut p0);
+
+        let mut shared_chest = VersionedSharedChest::new(1, 0.0, -3.0, 9);
+        shared_chest.seed_slot(0, RaidItemKind::Spear, 1);
+        shared_chest.seed_slot(1, RaidItemKind::ArmorWood, 1);
+        shared_chest.seed_slot(2, RaidItemKind::SpiderGland, 4);
+        shared_chest.seed_slot(3, RaidItemKind::Reviver, 1);
+        shared_chest.seed_slot(4, RaidItemKind::Meat, 4);
+
+        let mut world = Self {
+            seed,
+            tick: 0,
+            clock: WorldClock {
+                day: 21,
+                time_in_day: 20.0,
+            },
+            half_bound: 96.0,
+            players: vec![p0],
+            entities: Vec::with_capacity(96),
+            next_entity_id: 1,
+            rng_state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
+            scenario: SurvivalScenario::V08RaidCoop,
+            v07: None,
+            v08: Some(V08RaidData {
+                season: SeasonKind::Winter,
+                hound_scheduler: HoundWaveScheduler::new(seed, 2.0),
+                deerclops: None,
+                bearger: None,
+                revival_manager: RevivalManager::new(),
+                shared_chest,
+                structures: std::collections::BTreeMap::new(),
+                conflicts_arbitrated: 0,
+                cas_commits: 0,
+                items_duplicated: 0,
+                conservation_ok: true,
+                revival_count: 0,
+                last_revive_method: 0,
+                deerclops_spawned: false,
+                deerclops_slain: false,
+                deerclops_eyeball_looted: false,
+                bearger_verified: false,
+                last_cas_by_player: std::collections::BTreeMap::new(),
+            }),
+        };
+
+        // Fortified camp layout around (0.0, 0.0).
+        let firepit_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: firepit_id,
+            x: 0.0,
+            z: 0.0,
+            kind: SurvivalEntityKind::Firepit {
+                fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
+                max_fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
+            },
+            alive: true,
+        });
+        let lab_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: lab_id,
+            x: -5.0,
+            z: -4.0,
+            kind: SurvivalEntityKind::ResearchLab,
+            alive: true,
+        });
+        let cookpot_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: cookpot_id,
+            x: 5.0,
+            z: -4.0,
+            kind: SurvivalEntityKind::Cookpot {
+                slots: [ItemKind::None; 4],
+                cook_timer: 0.0,
+                cook_duration_s: 0.0,
+                cook_result: ItemKind::None,
+            },
+            alive: true,
+        });
+        let chest_ent_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: chest_ent_id,
+            x: 0.0,
+            z: -3.0,
+            kind: SurvivalEntityKind::TreasureChest { container_id: 1 },
+            alive: true,
+        });
+        let stone_ent_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: stone_ent_id,
+            x: -6.0,
+            z: 4.0,
+            kind: SurvivalEntityKind::ResurrectionStone { stone_id: 1 },
+            alive: true,
+        });
+
+        if let Some(v08) = world.v08.as_mut() {
+            v08.structures.insert(lab_id, CampStructure::new(lab_id, "researchlab", -5.0, -4.0, 600.0));
+            v08.structures.insert(cookpot_id, CampStructure::new(cookpot_id, "cookpot", 5.0, -4.0, 600.0));
+        }
+
+        // Deterministic outer clearing trees, saplings, grass, and boulders (r = 22..52)
+        // keeping the central combat arena uncluttered.
+        let mut placed = vec![
+            (0.0, 0.0),
+            (-5.0, -4.0),
+            (5.0, -4.0),
+            (0.0, -3.0),
+            (-6.0, 4.0),
+        ];
+        for i in 0..24 {
+            let chops = [5u8, 10, 15][i % 3];
+            world.spawn_near(&mut placed, 22.0, 52.0, |id, x, z| SurvivalEntity {
+                id,
+                x,
+                z,
+                kind: SurvivalEntityKind::Evergreen {
+                    chops_left: chops,
+                    max_chops: chops,
+                },
+                alive: true,
+            });
+        }
+        for _ in 0..10 {
+            world.spawn_near(&mut placed, 18.0, 44.0, |id, x, z| SurvivalEntity {
+                id,
+                x,
+                z,
+                kind: SurvivalEntityKind::Sapling { regrow_secs: 0.0 },
+                alive: true,
+            });
+        }
+        for _ in 0..10 {
+            world.spawn_near(&mut placed, 18.0, 44.0, |id, x, z| SurvivalEntity {
+                id,
+                x,
+                z,
+                kind: SurvivalEntityKind::Grass { regrow_secs: 0.0 },
+                alive: true,
+            });
+        }
+        for _ in 0..6 {
+            world.spawn_near(&mut placed, 22.0, 46.0, |id, x, z| SurvivalEntity {
+                id,
+                x,
+                z,
+                kind: SurvivalEntityKind::Rock {
+                    rocks_left: crate::data::tuning::ROCKS_MINE as u8,
+                    flint_left: 1,
+                    gold_left: 1,
+                },
+                alive: true,
+            });
+        }
+        world
+    }
+
     pub fn ensure_player(&mut self, player_slot: u32) -> &mut PlayerSurvivalState {
         if let Some(index) = self.players.iter().position(|player| player.player_slot == player_slot) {
             return &mut self.players[index];
         }
         let mut player = PlayerSurvivalState::new(player_slot);
-        if let Some(v07) = &self.v07 {
+        if self.scenario == SurvivalScenario::V08RaidCoop {
+            init_v08_player_loadout(&mut player);
+        } else if let Some(v07) = &self.v07 {
             let offset = if player_slot == 0 { 0.0 } else { (player_slot as f32) * 1.25 };
             let (px, pz) = if v07.is_walkable(v07.spawn_x + offset, v07.spawn_z) {
                 (v07.spawn_x + offset, v07.spawn_z)
@@ -1417,9 +1943,9 @@ impl Day1World {
             }
         } else {
             V07HudFields {
-                season: 0,
+                season: self.v08.as_ref().map_or(0, |v08| v08.season as u8),
                 season_day: self.clock.day.clamp(1, u32::from(u16::MAX)) as u16,
-                ambient_temp_c_x10: 200,
+                ambient_temp_c_x10: if self.v08.is_some() { 20 } else { 200 },
                 player_temp_c_x10: (player.temperature_c * 10.0)
                     .round()
                     .clamp(-500.0, 1500.0) as i16,
@@ -1429,12 +1955,110 @@ impl Day1World {
                 head_item: player.head_item as u8,
                 head_uses: player.head_uses,
                 backpack_item_count,
-                chest_item_count: 0,
+                chest_item_count: self.v08.as_ref().map_or(0, |v08| {
+                    v08.shared_chest
+                        .slots
+                        .iter()
+                        .map(|s| u32::from(s.count))
+                        .sum::<u32>()
+                        .min(u32::from(u8::MAX)) as u8
+                }),
                 farm_stage: 0,
                 farm_growth_u8: 0,
                 biomes_visited_mask: player.biomes_visited_mask,
             }
         }
+    }
+
+    pub fn v08_hud_fields(&self, player_slot: u32) -> Option<V08RaidHudFields> {
+        let v08 = self.v08.as_ref()?;
+        let player = self.players.iter().find(|p| p.player_slot == player_slot)?;
+        let reviving_progress_u8 = v08
+            .revival_manager
+            .active_channels
+            .get(&player_slot)
+            .map_or(0, |ch| {
+                if ch.duration_s > 0.0 {
+                    ((ch.elapsed_s / ch.duration_s).clamp(0.0, 1.0) * 255.0).round() as u8
+                } else {
+                    0
+                }
+            });
+        let hounds_alive = v08.hound_scheduler.alive_hound_count().min(u8::MAX as usize) as u8;
+        let (boss_kind, boss_entity_id, boss_hp, boss_max_hp, boss_phase, boss_state) =
+            if let Some(dc) = &v08.deerclops {
+                (
+                    1u8,
+                    dc.entity_id,
+                    dc.hp.max(0.0),
+                    dc.max_hp.max(0.0),
+                    dc.phase as u8,
+                    dc.state as u8,
+                )
+            } else if let Some(bg) = &v08.bearger {
+                (
+                    2u8,
+                    bg.entity_id,
+                    bg.hp.max(0.0),
+                    bg.max_hp.max(0.0),
+                    bg.state as u8,
+                    bg.state as u8,
+                )
+            } else {
+                (0, 0, 0.0, 0.0, 0, 0)
+            };
+        let mut chest_slots = [(0u8, 0u16); 9];
+        for (idx, slot) in v08.shared_chest.slots.iter().take(9).enumerate() {
+            if let Some(item) = slot.item {
+                chest_slots[idx] = (ItemKind::from_raid_item(item) as u8, slot.count);
+            }
+        }
+        let last_cas = v08.last_cas_by_player.get(&player_slot).copied();
+        Some(V08RaidHudFields {
+            player_slot: player_slot.min(u32::from(u8::MAX)) as u8,
+            connected_players: self.players.len().min(u8::MAX as usize) as u8,
+            life_state: player.life_state as u8,
+            health_penalty_pct: (player.health_penalty.clamp(0.0, 0.75) * 100.0).round() as u8,
+            freeze_timer_ds: (player.freeze_timer_s.max(0.0) * 10.0)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            sleep_timer_ds: (player.sleep_timer_s.max(0.0) * 10.0)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            reviving_progress_u8,
+            revival_count: v08.revival_count.min(u32::from(u16::MAX)) as u16,
+            last_revive_method: v08.last_revive_method,
+            hound_wave_state: v08.hound_scheduler.state as u8,
+            hound_wave_index: v08.hound_scheduler.wave_index.min(u32::from(u16::MAX)) as u16,
+            hounds_alive,
+            hounds_killed: v08
+                .hound_scheduler
+                .total_hounds_killed
+                .min(u32::from(u16::MAX)) as u16,
+            waves_cleared: v08
+                .hound_scheduler
+                .total_waves_cleared
+                .min(u32::from(u16::MAX)) as u16,
+            boss_kind,
+            boss_entity_id,
+            boss_hp,
+            boss_max_hp,
+            boss_phase,
+            boss_state,
+            boss_killed: v08.deerclops_slain,
+            deerclops_eyeball_looted: v08.deerclops_eyeball_looted,
+            bearger_verified: v08.bearger_verified,
+            own_boss_damage_dealt: player.boss_damage_dealt.max(0.0) as f32,
+            chest_container_id: v08.shared_chest.container_id,
+            chest_version: v08.shared_chest.version,
+            chest_slots,
+            chest_conflicts_arbitrated: v08.conflicts_arbitrated,
+            chest_items_duplicated: v08.items_duplicated.min(u32::from(u16::MAX)) as u16,
+            chest_conservation_ok: v08.conservation_ok,
+            last_cas_op_id: last_cas.map_or(0, |c| c.client_op_id),
+            last_cas_accepted: last_cas.is_some_and(|c| c.accepted),
+            last_cas_conflict_reason: last_cas.map_or(u8::MAX, |c| c.conflict_reason),
+        })
     }
 
     pub fn step_tick(&mut self, dt: f32, time_scale: f32, commands: &[SurvivalCommand]) {
@@ -1446,10 +2070,8 @@ impl Day1World {
             player.move_z = 0.0;
             player.attack_cooldown_s = (player.attack_cooldown_s - safe_dt).max(0.0);
         }
-        let mut order: Vec<usize> = (0..commands.len()).collect();
-        order.sort_by_key(|&index| (command_player_slot(&commands[index]), index));
-        for index in order {
-            let command = &commands[index];
+        let mut cas_batch: Vec<PendingCasOp> = Vec::new();
+        for command in commands {
             let slot = command_player_slot(command);
             self.ensure_player(slot);
             match command {
@@ -1483,12 +2105,69 @@ impl Day1World {
                 SurvivalCommand::ScenarioAdvanceClimate { season, season_day, rain_rate_u8, .. } => {
                     self.scenario_advance_climate(*season, *season_day, *rain_rate_u8)
                 }
+                SurvivalCommand::ContainerCasOp {
+                    target_tick: _,
+                    client_seq,
+                    client_op_id,
+                    container_id,
+                    slot: chest_slot,
+                    op_kind,
+                    item_kind,
+                    count,
+                    expected_version,
+                    ..
+                } => {
+                    // Always stamp the server-authoritative execution tick (`self.tick`) so a
+                    // client cannot forge `target_tick = 0` to preempt another peer in CAS ordering.
+                    let authoritative_tick = self.tick;
+                    if let Some(raid_item) = ItemKind::from_u8(*item_kind).to_raid_item() {
+                        let op = if *op_kind == 0 {
+                            crate::bosses::ContainerOpKind::Deposit { item: raid_item, count: *count }
+                        } else {
+                            crate::bosses::ContainerOpKind::Withdraw { item: raid_item, count: *count }
+                        };
+                        cas_batch.push(PendingCasOp::Valid(crate::bosses::ContainerOp {
+                            target_tick: authoritative_tick,
+                            player_id: slot,
+                            client_seq: u64::from(*client_seq),
+                            client_op_id: u64::from(*client_op_id),
+                            container_id: *container_id,
+                            slot: usize::from(*chest_slot),
+                            expected_version: *expected_version,
+                            op,
+                        }));
+                    } else {
+                        cas_batch.push(PendingCasOp::UnsupportedItem {
+                            target_tick: authoritative_tick,
+                            player_id: slot,
+                            client_seq: u64::from(*client_seq),
+                            client_op_id: u64::from(*client_op_id),
+                            container_id: *container_id,
+                            expected_version: *expected_version,
+                        });
+                    }
+                }
+                SurvivalCommand::ReviveInteract { mode, target_id, .. } => {
+                    self.revive_interact(slot, *mode, *target_id);
+                }
+                SurvivalCommand::ScenarioRaidTrigger { action, target_slot, .. } => {
+                    self.scenario_raid_trigger(*action, *target_slot, safe_scale);
+                }
             }
         }
+        if !cas_batch.is_empty() {
+            self.apply_v08_container_cas_batch(&cas_batch);
+        }
 
-        let bound = if self.v07.is_some() { self.half_bound } else { 118.0 };
+        let bound = if self.v07.is_some() || self.v08.is_some() { self.half_bound } else { 118.0 };
+        let is_v08 = self.scenario == SurvivalScenario::V08RaidCoop;
         for player in &mut self.players {
-            if !player.alive { continue; }
+            let ghost_mobile = is_v08 && player.life_state == crate::bosses::PlayerLifeState::Ghost;
+            if !player.alive && !ghost_mobile { continue; }
+            if is_v08 && (player.freeze_timer_s > 0.0 || player.sleep_timer_s > 0.0) {
+                player.anim_state = EntityAnimState::Idle;
+                continue;
+            }
             let speed_mult = if let Some(v07) = &self.v07 {
                 if v07.tile_at_world(player.x, player.z) == opendst_world::worldsim::world_tiles::ROAD {
                     1.3
@@ -1717,10 +2396,16 @@ impl Day1World {
                     apply_player_damage(player, tuning::CHARLIE_DAMAGE, true);
                     player.charlie_hits = player.charlie_hits.saturating_add(1);
                     player.dark_timer -= tuning::CHARLIE_ATTACK_SECONDS - tuning::CHARLIE_WARN_SECONDS;
-                    if player.health <= 0.0 { player.alive = false; }
+                    if player.health <= 0.0 {
+                        player.alive = false;
+                        if is_v08 { player.life_state = crate::bosses::PlayerLifeState::Ghost; }
+                    }
                 }
             }
-            if player.health <= 0.0 { player.alive = false; }
+            if player.health <= 0.0 {
+                player.alive = false;
+                if is_v08 { player.life_state = crate::bosses::PlayerLifeState::Ghost; }
+            }
         }
         if let (Some(v07), Some(p0)) = (self.v07.as_mut(), self.players.first()) {
             v07.climate.player_temp = p0.temp_state.clone();
@@ -1729,6 +2414,9 @@ impl Day1World {
         }
         self.tick_perishables(effective_dt, base_perish_mult);
         self.step_mob_ai(safe_dt);
+        if self.v08.is_some() {
+            self.step_v08_raid(safe_dt, safe_scale);
+        }
     }
 
     fn player_mut(&mut self, slot: u32) -> &mut PlayerSurvivalState {
@@ -1749,7 +2437,7 @@ impl Day1World {
     fn cookpot_insert(&mut self, player_slot: u32, inventory_slot: u8) {
         let inventory_slot = usize::from(inventory_slot);
         if inventory_slot >= tuning::INVENTORY_SLOTS { return; }
-        let Some(player_index) = self.players.iter().position(|p| p.player_slot == player_slot && p.alive) else { return; };
+        let Some(player_index) = self.players.iter().position(|p| p.player_slot == player_slot && p.can_act_living()) else { return; };
         let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
         let Some(index) = self.nearest_cookpot(px, pz) else { return; };
         let item = self.players[player_index].slots[inventory_slot].item;
@@ -1777,8 +2465,16 @@ impl Day1World {
     }
 
     fn smart_action(&mut self, player_slot: u32) {
+        if self.scenario == SurvivalScenario::V08RaidCoop {
+            if let Some(player) = self.players.iter().find(|p| p.player_slot == player_slot) {
+                if player.life_state == crate::bosses::PlayerLifeState::Ghost {
+                    self.revive_interact(player_slot, 1, 0);
+                    return;
+                }
+            }
+        }
         let (px, pz, hands_item, hands_uses, can_refuel) = match self.players.iter().find(|player| player.player_slot == player_slot) {
-            Some(player) if player.alive => (
+            Some(player) if player.alive && player.can_act_living() => (
                 player.x,
                 player.z,
                 player.hands.item,
@@ -1812,7 +2508,8 @@ impl Day1World {
                 | SurvivalEntityKind::Pigman { .. }
                 | SurvivalEntityKind::Hound { .. }
                 | SurvivalEntityKind::TreasureChest { .. }
-                | SurvivalEntityKind::IceBox { .. } => false,
+                | SurvivalEntityKind::IceBox { .. }
+                | SurvivalEntityKind::ResurrectionStone { .. } => false,
             };
             active.then_some((distance_sq(px, pz, entity.x, entity.z), entity.id, index))
         }).min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1826,6 +2523,11 @@ impl Day1World {
                 let remaining = add_item(self.player_mut(player_slot), item, count, uses);
                 let picked = count - remaining;
                 if picked > 0 {
+                    if item == ItemKind::DeerclopsEyeball {
+                        if let Some(v08) = self.v08.as_mut() {
+                            v08.deerclops_eyeball_looted = true;
+                        }
+                    }
                     let player = self.player_mut(player_slot);
                     player.items_picked = player.items_picked.saturating_add(picked as u32);
                     if remaining == 0 { self.entities[index].alive = false; }
@@ -1919,7 +2621,12 @@ impl Day1World {
     }
 
     fn craft(&mut self, player_slot: u32, recipe: CraftRecipe) {
-        let Some(player_index) = self.players.iter().position(|player| player.player_slot == player_slot && player.alive) else { return; };
+        let Some(player_index) = self.players.iter().position(|player| player.player_slot == player_slot && player.can_act_living()) else { return; };
+        if recipe == CraftRecipe::Reviver
+            && self.players[player_index].health <= crate::bosses::engine_defaults::TELLTALE_HEART_SELF_HP_COST
+        {
+            return;
+        }
         let ingredients = recipe_ingredients(recipe);
         let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
         let near_lab = self.entities.iter().any(|entity| entity.alive
@@ -1942,6 +2649,11 @@ impl Day1World {
         }
 
         remove_items(&mut self.players[player_index], ingredients);
+        if recipe == CraftRecipe::Reviver {
+            self.players[player_index].health = (self.players[player_index].health
+                - crate::bosses::engine_defaults::TELLTALE_HEART_SELF_HP_COST)
+                .max(1.0);
+        }
         if recipe.tech_tier() == crate::data::TechTier::ScienceOne
             && near_lab && !already_prototyped
         {
@@ -2029,7 +2741,7 @@ impl Day1World {
 
     fn use_slot(&mut self, player_slot: u32, slot: u8) {
         let slot_index = usize::from(slot);
-        let Some(player_index) = self.players.iter().position(|player| player.player_slot == player_slot && player.alive) else { return; };
+        let Some(player_index) = self.players.iter().position(|player| player.player_slot == player_slot && player.can_act_living()) else { return; };
         let in_backpack = slot_index >= tuning::INVENTORY_SLOTS;
         let bp_index = slot_index.saturating_sub(tuning::INVENTORY_SLOTS);
         let item = if in_backpack {
@@ -2177,16 +2889,22 @@ impl Day1World {
                 return;
             }
         }
+        if item.item == ItemKind::Reviver {
+            self.revive_interact(player_slot, 0, u32::MAX);
+            return;
+        }
         if item.item == ItemKind::SpiderGland {
             self.consume_any_slot(player_index, slot_index);
-            self.players[player_index].health = (self.players[player_index].health + crate::data::tuning::HEALING_MEDSMALL).min(tuning::WILSON_HEALTH);
+            let max_hp = self.players[player_index].effective_max_health();
+            self.players[player_index].health = (self.players[player_index].health + crate::data::tuning::HEALING_MEDSMALL).min(max_hp);
             return;
         }
         if let Some((hunger, health, sanity)) = food_values(item.item) {
             self.consume_any_slot(player_index, slot_index);
             let player = &mut self.players[player_index];
+            let max_hp = player.effective_max_health();
             player.hunger = (player.hunger + hunger).min(tuning::WILSON_HUNGER);
-            player.health = (player.health + health).clamp(0.0, tuning::WILSON_HEALTH);
+            player.health = (player.health + health).clamp(0.0, max_hp);
             player.sanity = (player.sanity + sanity).clamp(0.0, tuning::WILSON_SANITY);
         }
     }
@@ -2206,7 +2924,7 @@ impl Day1World {
     }
 
     fn container_transfer(&mut self, player_slot: u32, container_id: u32, slot: u8, to_container: bool) {
-        let Some(player_index) = self.players.iter().position(|p| p.player_slot == player_slot && p.alive) else { return; };
+        let Some(player_index) = self.players.iter().position(|p| p.player_slot == player_slot && p.can_act_living()) else { return; };
         let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
         let Some(v07) = self.v07.as_mut() else { return; };
         let reach_sq = 4.5 * 4.5;
@@ -2333,7 +3051,7 @@ impl Day1World {
     }
 
     fn farm_interact(&mut self, player_slot: u32, plot_id: u32, action: u8, item_slot: u8) {
-        let Some(player_index) = self.players.iter().position(|p| p.player_slot == player_slot && p.alive) else { return; };
+        let Some(player_index) = self.players.iter().position(|p| p.player_slot == player_slot && p.can_act_living()) else { return; };
         let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
         let reach_sq = 4.5 * 4.5;
         let plot_idx = {
@@ -2426,6 +3144,937 @@ impl Day1World {
         self.clock.time_in_day = v07.climate.clock.time_in_day;
     }
 
+    /// Computes exact item conservation counts across all players, shared chests, and ground pickups.
+    pub fn v08_conservation_totals(&self) -> std::collections::BTreeMap<u8, u32> {
+        let mut totals = std::collections::BTreeMap::new();
+        for player in &self.players {
+            for slot in player
+                .slots
+                .iter()
+                .chain(player.backpack_slots.iter())
+                .chain(std::iter::once(&player.hands))
+            {
+                if slot.item != ItemKind::None && slot.count > 0 {
+                    *totals.entry(slot.item as u8).or_insert(0) += u32::from(slot.count);
+                }
+            }
+            if player.body_item != ItemKind::None {
+                *totals.entry(player.body_item as u8).or_insert(0) += 1;
+            }
+            if player.head_item != ItemKind::None {
+                *totals.entry(player.head_item as u8).or_insert(0) += 1;
+            }
+        }
+        if let Some(v08) = &self.v08 {
+            for slot in &v08.shared_chest.slots {
+                if let Some(item) = slot.item {
+                    if slot.count > 0 {
+                        let code = ItemKind::from_raid_item(item) as u8;
+                        *totals.entry(code).or_insert(0) += u32::from(slot.count);
+                    }
+                }
+            }
+        }
+        for entity in &self.entities {
+            if !entity.alive {
+                continue;
+            }
+            if let SurvivalEntityKind::GroundItem { item, count, .. } = entity.kind {
+                if item != ItemKind::None && count > 0 {
+                    *totals.entry(item as u8).or_insert(0) += u32::from(count);
+                }
+            }
+        }
+        totals
+    }
+
+    fn apply_v08_container_cas_batch(&mut self, ops: &[PendingCasOp]) {
+        use crate::bosses::{
+            ContainerConflict, ContainerConflictReason, ContainerOpKind, ContainerOpResult,
+        };
+        if self.v08.is_none() {
+            return;
+        }
+        let mut sorted = ops.to_vec();
+        sorted.sort_by_key(|o| o.sort_key());
+
+        for pending in sorted {
+            let op = match pending {
+                PendingCasOp::Valid(op) => op,
+                PendingCasOp::UnsupportedItem {
+                    player_id,
+                    client_op_id,
+                    container_id,
+                    expected_version,
+                    ..
+                } => {
+                    let v08 = self.v08.as_mut().unwrap();
+                    let conflict = ContainerConflict {
+                        container_id,
+                        client_op_id,
+                        player_id,
+                        expected_version,
+                        server_version: v08.shared_chest.version,
+                        reason: ContainerConflictReason::SlotItemMismatch,
+                        authoritative_slots: v08.shared_chest.slots.clone(),
+                    };
+                    v08.conflicts_arbitrated = v08.conflicts_arbitrated.saturating_add(1);
+                    v08.last_cas_by_player.insert(
+                        conflict.player_id,
+                        V08CasOutcome {
+                            client_op_id: conflict.client_op_id as u32,
+                            accepted: false,
+                            conflict_reason: conflict.reason as u8,
+                            server_version: conflict.server_version,
+                        },
+                    );
+                    continue;
+                }
+            };
+
+            let before = self.v08_conservation_totals();
+            let Some(player_idx) = self.players.iter().position(|p| p.player_slot == op.player_id) else {
+                continue;
+            };
+            let alive = self.players[player_idx].can_act_living();
+
+            // Pre-check inventory capacity for Withdraw so a committed withdraw can never overflow or drop items.
+            if let ContainerOpKind::Withdraw { item, count } = op.op {
+                let kind = ItemKind::from_raid_item(item);
+                let chest_version = self.v08.as_ref().unwrap().shared_chest.version;
+                let container_matches =
+                    self.v08.as_ref().unwrap().shared_chest.container_id == op.container_id;
+                if alive
+                    && container_matches
+                    && op.expected_version == chest_version
+                    && count > 0
+                    && !can_add_item(&self.players[player_idx], kind, count)
+                {
+                    let v08 = self.v08.as_mut().unwrap();
+                    v08.conflicts_arbitrated = v08.conflicts_arbitrated.saturating_add(1);
+                    v08.last_cas_by_player.insert(
+                        op.player_id,
+                        V08CasOutcome {
+                            client_op_id: op.client_op_id as u32,
+                            accepted: false,
+                            conflict_reason: ContainerConflictReason::SlotCapacityExceeded as u8,
+                            server_version: v08.shared_chest.version,
+                        },
+                    );
+                    continue;
+                }
+            }
+
+            // Capture slot metadata before mutation so Deposit can merge conservatively and
+            // Withdraw can restore exact uses & freshness_permille even if the slot empties.
+            let prev_slot = self
+                .v08
+                .as_ref()
+                .unwrap()
+                .shared_chest
+                .slots
+                .get(op.slot)
+                .copied();
+
+            // Mirror removable player inventory counts into temporary BTreeMap for VersionedSharedChest::apply_op.
+            let mut temp_inv = std::collections::BTreeMap::new();
+            for slot in self.players[player_idx]
+                .slots
+                .iter()
+                .chain(self.players[player_idx].backpack_slots.iter())
+            {
+                if slot.count > 0 {
+                    if let Some(raid_item) = slot.item.to_raid_item() {
+                        *temp_inv.entry(raid_item).or_insert(0) += u32::from(slot.count);
+                    }
+                }
+            }
+
+            let result = self
+                .v08
+                .as_mut()
+                .unwrap()
+                .shared_chest
+                .apply_op(&op, &mut temp_inv, alive);
+
+            match result {
+                ContainerOpResult::Committed { new_version, .. } => {
+                    match op.op {
+                        ContainerOpKind::Deposit { item, count } => {
+                            let kind = ItemKind::from_raid_item(item);
+                            let (dep_uses, dep_fresh) =
+                                remove_items_with_metadata(&mut self.players[player_idx], kind, count);
+                            let chest_slot =
+                                &mut self.v08.as_mut().unwrap().shared_chest.slots[op.slot];
+                            let had_existing =
+                                prev_slot.is_some_and(|s| s.item == Some(item) && s.count > 0);
+                            if had_existing {
+                                let prev = prev_slot.unwrap();
+                                if item_keeps_uses(kind) {
+                                    let old_uses = if prev.uses > 0 {
+                                        prev.uses
+                                    } else {
+                                        item_uses(kind)
+                                    };
+                                    chest_slot.uses = old_uses.min(dep_uses);
+                                } else {
+                                    chest_slot.uses = 0;
+                                }
+                                if perish_time(kind).is_some() {
+                                    let old_c = u64::from(prev.count);
+                                    let new_c = u64::from(count);
+                                    let old_f = u64::from(if prev.freshness_permille > 0 {
+                                        prev.freshness_permille.min(1000)
+                                    } else {
+                                        1000
+                                    });
+                                    let merged_f =
+                                        ((old_c * old_f + new_c * u64::from(dep_fresh))
+                                            / (old_c + new_c)) as u16;
+                                    chest_slot.freshness_permille = merged_f.clamp(1, 1000);
+                                } else {
+                                    chest_slot.freshness_permille = 0;
+                                }
+                            } else {
+                                chest_slot.uses = if item_keeps_uses(kind) { dep_uses } else { 0 };
+                                chest_slot.freshness_permille = if perish_time(kind).is_some() {
+                                    dep_fresh.clamp(1, 1000)
+                                } else {
+                                    0
+                                };
+                            }
+                        }
+                        ContainerOpKind::Withdraw { item, count } => {
+                            let kind = ItemKind::from_raid_item(item);
+                            let prev = prev_slot.unwrap_or_default();
+                            let restored_uses = if item_keeps_uses(kind) {
+                                if prev.uses > 0 {
+                                    prev.uses
+                                } else {
+                                    item_uses(kind)
+                                }
+                            } else {
+                                0
+                            };
+                            let restored_fresh = if perish_time(kind).is_some() {
+                                if prev.freshness_permille > 0 {
+                                    prev.freshness_permille.min(1000)
+                                } else {
+                                    1000
+                                }
+                            } else {
+                                0
+                            };
+                            let leftover = add_item_with_freshness(
+                                &mut self.players[player_idx],
+                                kind,
+                                count,
+                                restored_uses,
+                                restored_fresh,
+                            );
+                            debug_assert_eq!(leftover, 0);
+                        }
+                    }
+                    let v08 = self.v08.as_mut().unwrap();
+                    v08.cas_commits = v08.cas_commits.saturating_add(1);
+                    v08.last_cas_by_player.insert(
+                        op.player_id,
+                        V08CasOutcome {
+                            client_op_id: op.client_op_id as u32,
+                            accepted: true,
+                            conflict_reason: u8::MAX,
+                            server_version: new_version,
+                        },
+                    );
+                }
+                ContainerOpResult::Conflict(conflict) => {
+                    let v08 = self.v08.as_mut().unwrap();
+                    v08.conflicts_arbitrated = v08.conflicts_arbitrated.saturating_add(1);
+                    v08.last_cas_by_player.insert(
+                        op.player_id,
+                        V08CasOutcome {
+                            client_op_id: op.client_op_id as u32,
+                            accepted: false,
+                            conflict_reason: conflict.reason as u8,
+                            server_version: conflict.server_version,
+                        },
+                    );
+                }
+            }
+
+            let after = self.v08_conservation_totals();
+            if after != before {
+                let v08 = self.v08.as_mut().unwrap();
+                v08.conservation_ok = false;
+                v08.items_duplicated = v08.items_duplicated.saturating_add(1);
+            }
+        }
+    }
+
+    fn build_raid_players_map(&self) -> std::collections::BTreeMap<u32, crate::bosses::RaidPlayerState> {
+        let mut map = std::collections::BTreeMap::new();
+        for p in &self.players {
+            let mut rp = crate::bosses::RaidPlayerState::new(p.player_slot, p.x, p.z);
+            rp.health = p.health;
+            rp.base_max_health = tuning::WILSON_HEALTH;
+            rp.health_penalty = p.health_penalty;
+            rp.sanity = p.sanity;
+            rp.base_max_sanity = tuning::WILSON_SANITY;
+            rp.life_state = p.life_state;
+            rp.armor = p.to_boss_armor();
+            rp.freeze_remaining_s = p.freeze_timer_s;
+            rp.sleep_remaining_s = p.sleep_timer_s;
+            rp.used_resurrection_stones = p.used_resurrection_stones.clone();
+            for slot in p.slots.iter().chain(p.backpack_slots.iter()) {
+                if slot.count > 0 {
+                    if let Some(ri) = slot.item.to_raid_item() {
+                        rp.add_item(ri, u32::from(slot.count));
+                    }
+                }
+            }
+            map.insert(p.player_slot, rp);
+        }
+        map
+    }
+
+    fn revive_interact(&mut self, player_slot: u32, mode: u8, target_id: u32) {
+        if self.scenario != SurvivalScenario::V08RaidCoop || self.v08.is_none() {
+            return;
+        }
+        match mode {
+            // 0 = Telltale Heart (`reviver`) co-op channel
+            0 => {
+                let Some(reviver) = self
+                    .players
+                    .iter()
+                    .find(|p| p.player_slot == player_slot && p.can_act_living())
+                else {
+                    return;
+                };
+                if !has_item(reviver, ItemKind::Reviver, 1) {
+                    return;
+                }
+                let (rx, rz) = (reviver.x, reviver.z);
+                let range_sq = crate::bosses::engine_defaults::REVIVE_INTERACT_RANGE
+                    * crate::bosses::engine_defaults::REVIVE_INTERACT_RANGE;
+                let ghost_slot = if target_id == u32::MAX {
+                    self.players
+                        .iter()
+                        .filter(|p| {
+                            p.player_slot != player_slot
+                                && p.life_state == crate::bosses::PlayerLifeState::Ghost
+                                && distance_sq(rx, rz, p.x, p.z) <= range_sq
+                        })
+                        .min_by(|a, b| {
+                            distance_sq(rx, rz, a.x, a.z)
+                                .total_cmp(&distance_sq(rx, rz, b.x, b.z))
+                                .then_with(|| a.player_slot.cmp(&b.player_slot))
+                        })
+                        .map(|p| p.player_slot)
+                } else {
+                    self.players
+                        .iter()
+                        .find(|p| {
+                            p.player_slot == target_id
+                                && p.life_state == crate::bosses::PlayerLifeState::Ghost
+                                && distance_sq(rx, rz, p.x, p.z) <= range_sq
+                        })
+                        .map(|p| p.player_slot)
+                };
+                let Some(ghost_slot) = ghost_slot else {
+                    return;
+                };
+                let raid_players = self.build_raid_players_map();
+                let _ = self
+                    .v08
+                    .as_mut()
+                    .unwrap()
+                    .revival_manager
+                    .begin_telltale_revive(player_slot, ghost_slot, &raid_players);
+            }
+            // 1 = ResurrectionStone (`resurrectionstone`) haunt by Ghost
+            1 => {
+                let Some(player_idx) = self.players.iter().position(|p| {
+                    p.player_slot == player_slot
+                        && p.life_state == crate::bosses::PlayerLifeState::Ghost
+                }) else {
+                    return;
+                };
+                let (px, pz) = (self.players[player_idx].x, self.players[player_idx].z);
+                let stone_id = self
+                    .entities
+                    .iter()
+                    .filter_map(|e| {
+                        if !e.alive || distance_sq(px, pz, e.x, e.z) > 3.5 * 3.5 {
+                            return None;
+                        }
+                        if let SurvivalEntityKind::ResurrectionStone { stone_id } = e.kind {
+                            if (target_id == 0 || target_id == stone_id)
+                                && !self.players[player_idx]
+                                    .used_resurrection_stones
+                                    .contains(&stone_id)
+                            {
+                                return Some((distance_sq(px, pz, e.x, e.z), stone_id));
+                            }
+                        }
+                        None
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                    .map(|(_, sid)| sid);
+                let Some(stone_id) = stone_id else {
+                    return;
+                };
+                let mut raid_players = self.build_raid_players_map();
+                let outcome = self
+                    .v08
+                    .as_mut()
+                    .unwrap()
+                    .revival_manager
+                    .revive_at_resurrection_stone(player_slot, stone_id, true, &mut raid_players);
+                if let Ok(outcome) = outcome {
+                    let p = &mut self.players[player_idx];
+                    p.life_state = crate::bosses::PlayerLifeState::Alive;
+                    p.alive = true;
+                    p.health = outcome.restored_health;
+                    p.sanity = (p.sanity + outcome.target_sanity_delta).clamp(0.0, tuning::WILSON_SANITY);
+                    p.used_resurrection_stones.insert(stone_id);
+                    let v08 = self.v08.as_mut().unwrap();
+                    v08.revival_count = v08.revival_count.saturating_add(1);
+                    v08.last_revive_method = 2;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scenario_raid_trigger(&mut self, action: u8, target_slot: u8, time_scale: f32) {
+        if self.scenario != SurvivalScenario::V08RaidCoop || self.v08.is_none() {
+            return;
+        }
+        match action {
+            // 0 = Immediately trigger / advance hound wave to spawning
+            0 => {
+                let living = self.players.iter().filter(|p| p.alive).count().max(1);
+                let day = self.clock.day;
+                let v08 = self.v08.as_mut().unwrap();
+                match v08.hound_scheduler.state {
+                    crate::bosses::HoundWaveState::Idle
+                    | crate::bosses::HoundWaveState::Cooldown => {
+                        v08.hound_scheduler
+                            .trigger_warning_now(day, v08.season, living, time_scale);
+                        v08.hound_scheduler.state_timer_s = 0.0;
+                    }
+                    crate::bosses::HoundWaveState::Warning => {
+                        v08.hound_scheduler.state_timer_s = 0.0;
+                    }
+                    _ => {}
+                }
+            }
+            // 1 = Spawn Deerclops immediately
+            1 => {
+                let v08 = self.v08.as_mut().unwrap();
+                if v08.deerclops.is_none() {
+                    v08.deerclops = Some(crate::bosses::DeerclopsStateGraph::new(20_001, 12.0, 0.0));
+                    v08.deerclops_spawned = true;
+                }
+            }
+            // 2 = Spawn Bearger immediately
+            2 => {
+                let seed = self.seed;
+                let v08 = self.v08.as_mut().unwrap();
+                if v08.bearger.is_none() {
+                    v08.bearger = Some(crate::bosses::BeargerStateGraph::new(20_002, -12.0, 0.0, seed));
+                }
+            }
+            // 3 = Deterministic Bearger StateGraph verification hook
+            3 => {
+                let mut bg = crate::bosses::BeargerStateGraph::new(20_002, 0.0, 0.0, self.seed);
+                let mut structures = std::collections::BTreeMap::new();
+                let hibernated = bg.enter_hibernation().is_some();
+                let mut entered_disgruntled = false;
+                for _ in 0..3 {
+                    if matches!(bg.record_stolen_target(), Some(crate::bosses::BeargerEvent::BecameDisgruntled)) {
+                        entered_disgruntled = true;
+                    }
+                }
+                let views = [crate::bosses::TargetPlayerView {
+                    player_id: 0,
+                    x: 4.0,
+                    z: 0.0,
+                    alive: true,
+                    armor: crate::bosses::ArmorKind::ArmorWood,
+                }];
+                let _ = bg.step(0.5, crate::bosses::SeasonKind::Autumn, &views, &mut structures);
+                if hibernated && entered_disgruntled && (bg.max_hp - 6000.0).abs() < 1e-3 {
+                    self.v08.as_mut().unwrap().bearger_verified = true;
+                }
+            }
+            // 4 = Controlled test downing of target_slot to Ghost state
+            4 => {
+                let slot = u32::from(target_slot);
+                if let Some(player) = self.players.iter_mut().find(|p| p.player_slot == slot && p.alive) {
+                    player.health = 0.0;
+                    player.alive = false;
+                    player.life_state = crate::bosses::PlayerLifeState::Ghost;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn try_attack_v08_target(
+        &mut self,
+        player_index: usize,
+        player_slot: u32,
+        entity_id: u32,
+        player_pos: (f32, f32),
+        damage: f32,
+    ) -> bool {
+        let mut drops_to_spawn: Vec<crate::bosses::LootDrop> = Vec::new();
+        let mut chill_burst: Option<(f32, f32, f32)> = None;
+        let mut killed_enemy = false;
+        let mut boss_damage_done: f64 = 0.0;
+
+        let hit_kind = {
+            let Some(v08) = self.v08.as_ref() else {
+                return false;
+            };
+            if let Some(hound) = v08
+                .hound_scheduler
+                .active_hounds
+                .iter()
+                .find(|h| h.alive && h.hound_id == entity_id)
+            {
+                if distance_sq(player_pos.0, player_pos.1, hound.x, hound.z) <= 3.5 * 3.5 {
+                    Some(0u8)
+                } else {
+                    return true;
+                }
+            } else if let Some(dc) = &v08.deerclops {
+                if dc.entity_id == entity_id && dc.state != crate::bosses::DeerclopsState::Dead {
+                    if distance_sq(player_pos.0, player_pos.1, dc.x, dc.z) <= 5.5 * 5.5 {
+                        Some(1u8)
+                    } else {
+                        return true;
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                v08.bearger.as_ref().and_then(|bg| {
+                    if bg.entity_id == entity_id && bg.state != crate::bosses::BeargerState::Dead {
+                        if distance_sq(player_pos.0, player_pos.1, bg.x, bg.z) <= 5.5 * 5.5 {
+                            Some(2u8)
+                        } else {
+                            Some(255u8)
+                        }
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
+
+        let Some(kind) = hit_kind else {
+            return false;
+        };
+        if kind == 255 {
+            return true;
+        }
+
+        if self.players[player_index].hands.item != ItemKind::None {
+            self.players[player_index].hands.uses = self.players[player_index].hands.uses.saturating_sub(1);
+            if self.players[player_index].hands.uses == 0 {
+                self.players[player_index].hands = InventorySlot::default();
+            }
+        }
+        self.players[player_index].attack_cooldown_s = crate::data::tuning::WILSON_ATTACK_PERIOD;
+        self.players[player_index].chop_anim_ticks = 4;
+
+        let tick = self.tick;
+        {
+            let v08 = self.v08.as_mut().unwrap();
+            match kind {
+                0 => {
+                    if let Some(outcome) = v08
+                        .hound_scheduler
+                        .apply_damage_to_hound(entity_id, player_slot, damage)
+                    {
+                        killed_enemy = true;
+                        drops_to_spawn.extend(outcome.drops);
+                        if let crate::bosses::HoundDeathEffect::ChillBurst { x, z, radius, .. } =
+                            outcome.death_effect
+                        {
+                            chill_burst = Some((x, z, radius));
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(dc) = v08.deerclops.as_mut() {
+                        let before_total = dc.damage_by_player.get(&player_slot).copied().unwrap_or(0.0);
+                        let events = dc.apply_damage(player_slot, damage, tick);
+                        let after_total = dc.damage_by_player.get(&player_slot).copied().unwrap_or(0.0);
+                        boss_damage_done = (after_total - before_total).max(0.0);
+                        for ev in events {
+                            if let crate::bosses::DeerclopsEvent::Slain { drops, .. } = ev {
+                                killed_enemy = true;
+                                v08.deerclops_slain = true;
+                                drops_to_spawn.extend(drops);
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(bg) = v08.bearger.as_mut() {
+                        let before_total = bg.damage_by_player.get(&player_slot).copied().unwrap_or(0.0);
+                        let events = bg.apply_damage(player_slot, damage, tick);
+                        let after_total = bg.damage_by_player.get(&player_slot).copied().unwrap_or(0.0);
+                        boss_damage_done = (after_total - before_total).max(0.0);
+                        v08.bearger_verified = true;
+                        for ev in events {
+                            if let crate::bosses::BeargerEvent::Slain { drops, .. } = ev {
+                                killed_enemy = true;
+                                drops_to_spawn.extend(drops);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if boss_damage_done > 0.0 {
+            self.players[player_index].boss_damage_dealt += boss_damage_done;
+        }
+        if killed_enemy {
+            self.players[player_index].kills = self.players[player_index].kills.saturating_add(1);
+        }
+        if let Some((cx, cz, radius)) = chill_burst {
+            let r2 = radius * radius;
+            for p in &mut self.players {
+                if p.alive && distance_sq(p.x, p.z, cx, cz) <= r2 {
+                    p.freeze_timer_s = crate::bosses::tuning::PLAYER_FREEZE_WEAR_OFF_TIME as f32;
+                }
+            }
+        }
+        for (idx, drop) in drops_to_spawn.into_iter().enumerate() {
+            let item = ItemKind::from_raid_item(drop.item);
+            let angle = (idx as f32) * 1.1;
+            let ox = if idx == 0 { 0.0 } else { angle.cos() * 0.7 };
+            let oz = if idx == 0 { 0.0 } else { angle.sin() * 0.7 };
+            self.spawn_ground(
+                (drop.x + ox).clamp(-self.half_bound, self.half_bound),
+                (drop.z + oz).clamp(-self.half_bound, self.half_bound),
+                item,
+                drop.count,
+                item_uses(item),
+            );
+        }
+        true
+    }
+
+    fn step_v08_raid(&mut self, dt: f32, time_scale: f32) {
+        if !dt.is_finite() || dt <= 0.0 || self.v08.is_none() {
+            return;
+        }
+
+        // 1. Status timers + Ghost / Boss sanity auras.
+        let raid_players_snapshot = self.build_raid_players_map();
+        let mut sanity_deltas: Vec<(usize, f32)> = Vec::with_capacity(self.players.len());
+        {
+            let v08 = self.v08.as_ref().unwrap();
+            for (idx, p) in self.players.iter().enumerate() {
+                if !p.alive || p.life_state != crate::bosses::PlayerLifeState::Alive {
+                    continue;
+                }
+                let mut rate = crate::bosses::ghost_sanity_drain_rate(
+                    p.player_slot,
+                    &raid_players_snapshot,
+                );
+                if let Some(dc) = &v08.deerclops {
+                    rate += dc.sanity_aura_at(p.x, p.z);
+                }
+                if let Some(bg) = &v08.bearger {
+                    rate += bg.sanity_aura_at(p.x, p.z);
+                }
+                sanity_deltas.push((idx, (rate as f32) * dt));
+            }
+        }
+        for p in &mut self.players {
+            p.freeze_timer_s = (p.freeze_timer_s - dt).max(0.0);
+            p.sleep_timer_s = (p.sleep_timer_s - dt).max(0.0);
+        }
+        for (idx, delta) in sanity_deltas {
+            if delta.is_finite() && delta != 0.0 {
+                let p = &mut self.players[idx];
+                p.sanity = (p.sanity + delta).clamp(0.0, tuning::WILSON_SANITY);
+            }
+        }
+
+        // 2. Step HoundWaveScheduler.
+        let views: Vec<crate::bosses::TargetPlayerView> = self
+            .players
+            .iter()
+            .map(|p| crate::bosses::TargetPlayerView {
+                player_id: p.player_slot,
+                x: p.x,
+                z: p.z,
+                alive: p.alive && p.life_state == crate::bosses::PlayerLifeState::Alive,
+                armor: p.to_boss_armor(),
+            })
+            .collect();
+        let blocked: Vec<(f32, f32, f32)> = self
+            .entities
+            .iter()
+            .filter(|e| {
+                e.alive
+                    && matches!(
+                        e.kind,
+                        SurvivalEntityKind::Firepit { .. }
+                            | SurvivalEntityKind::ResearchLab
+                            | SurvivalEntityKind::Cookpot { .. }
+                            | SurvivalEntityKind::TreasureChest { .. }
+                            | SurvivalEntityKind::ResurrectionStone { .. }
+                    )
+            })
+            .map(|e| (e.x, e.z, 1.5))
+            .collect();
+        let day = self.clock.day;
+        let hound_events = {
+            let v08 = self.v08.as_mut().unwrap();
+            let season = v08.season;
+            v08.hound_scheduler
+                .step(dt, day, season, time_scale, &views, &blocked)
+        };
+        for ev in hound_events {
+            if let crate::bosses::HoundWaveEvent::HoundAttack {
+                target_player_id,
+                raw_damage,
+                ..
+            } = ev
+            {
+                if let Some(p) = self
+                    .players
+                    .iter_mut()
+                    .find(|p| p.player_slot == target_player_id && p.alive)
+                {
+                    p.sleep_timer_s = 0.0;
+                    apply_player_damage(p, raw_damage, false);
+                    if p.health <= 0.0 {
+                        p.health = 0.0;
+                        p.alive = false;
+                        p.life_state = crate::bosses::PlayerLifeState::Ghost;
+                    }
+                }
+            }
+        }
+
+        // Auto-spawn Deerclops once the first Hound wave is cleared.
+        {
+            let v08 = self.v08.as_mut().unwrap();
+            if v08.hound_scheduler.total_waves_cleared >= 1 && !v08.deerclops_spawned {
+                v08.deerclops = Some(crate::bosses::DeerclopsStateGraph::new(20_001, 16.0, 0.0));
+                v08.deerclops_spawned = true;
+            }
+        }
+
+        // 3. Step Deerclops StateGraph.
+        let views_dc: Vec<crate::bosses::TargetPlayerView> = self
+            .players
+            .iter()
+            .map(|p| crate::bosses::TargetPlayerView {
+                player_id: p.player_slot,
+                x: p.x,
+                z: p.z,
+                alive: p.alive && p.life_state == crate::bosses::PlayerLifeState::Alive,
+                armor: p.to_boss_armor(),
+            })
+            .collect();
+        let mut destroyed_structures: Vec<u32> = Vec::new();
+        let dc_events = {
+            let v08 = self.v08.as_mut().unwrap();
+            let structures = &mut v08.structures;
+            v08.deerclops
+                .as_mut()
+                .map(|dc| dc.step(dt, &views_dc, structures))
+                .unwrap_or_default()
+        };
+        for ev in dc_events {
+            match ev {
+                crate::bosses::DeerclopsEvent::IceSwipeHitPlayer {
+                    player_id,
+                    raw_damage,
+                    frozen,
+                    ..
+                } => {
+                    if let Some(p) = self
+                        .players
+                        .iter_mut()
+                        .find(|p| p.player_slot == player_id && p.alive)
+                    {
+                        p.sleep_timer_s = 0.0;
+                        if raw_damage.is_finite() {
+                            apply_player_damage(p, raw_damage, false);
+                        }
+                        if frozen {
+                            p.freeze_timer_s =
+                                crate::bosses::tuning::PLAYER_FREEZE_WEAR_OFF_TIME as f32;
+                        }
+                        if p.health <= 0.0 {
+                            p.health = 0.0;
+                            p.alive = false;
+                            p.life_state = crate::bosses::PlayerLifeState::Ghost;
+                        }
+                    }
+                }
+                crate::bosses::DeerclopsEvent::StructureHit {
+                    structure_id,
+                    destroyed: true,
+                    ..
+                } => destroyed_structures.push(structure_id),
+                _ => {}
+            }
+        }
+
+        // 4. Step Bearger StateGraph.
+        let views_bg: Vec<crate::bosses::TargetPlayerView> = self
+            .players
+            .iter()
+            .map(|p| crate::bosses::TargetPlayerView {
+                player_id: p.player_slot,
+                x: p.x,
+                z: p.z,
+                alive: p.alive && p.life_state == crate::bosses::PlayerLifeState::Alive,
+                armor: p.to_boss_armor(),
+            })
+            .collect();
+        let bg_events = {
+            let v08 = self.v08.as_mut().unwrap();
+            let season = v08.season;
+            let structures = &mut v08.structures;
+            v08.bearger
+                .as_mut()
+                .map(|bg| bg.step(dt, season, &views_bg, structures))
+                .unwrap_or_default()
+        };
+        let mut fur_drops: Vec<crate::bosses::LootDrop> = Vec::new();
+        for ev in bg_events {
+            match ev {
+                crate::bosses::BeargerEvent::FurShed { drop } => fur_drops.push(drop),
+                crate::bosses::BeargerEvent::SwipeHitPlayer {
+                    player_id,
+                    raw_damage,
+                    ..
+                }
+                | crate::bosses::BeargerEvent::GroundPoundHitPlayer {
+                    player_id,
+                    raw_damage,
+                    ..
+                } => {
+                    if let Some(p) = self
+                        .players
+                        .iter_mut()
+                        .find(|p| p.player_slot == player_id && p.alive)
+                    {
+                        p.sleep_timer_s = 0.0;
+                        if raw_damage.is_finite() {
+                            apply_player_damage(p, raw_damage, false);
+                        }
+                        if p.health <= 0.0 {
+                            p.health = 0.0;
+                            p.alive = false;
+                            p.life_state = crate::bosses::PlayerLifeState::Ghost;
+                        }
+                    }
+                }
+                crate::bosses::BeargerEvent::YawnSleepApplied {
+                    player_id,
+                    sleep_time_s,
+                } => {
+                    if let Some(p) = self
+                        .players
+                        .iter_mut()
+                        .find(|p| p.player_slot == player_id && p.alive)
+                    {
+                        p.sleep_timer_s = p.sleep_timer_s.max(sleep_time_s);
+                    }
+                }
+                crate::bosses::BeargerEvent::StructureHit {
+                    structure_id,
+                    destroyed: true,
+                    ..
+                } => destroyed_structures.push(structure_id),
+                _ => {}
+            }
+        }
+        for sid in destroyed_structures {
+            if let Some(ent) = self.entities.iter_mut().find(|e| e.id == sid) {
+                ent.alive = false;
+            }
+        }
+        for drop in fur_drops {
+            self.spawn_ground(drop.x, drop.z, ItemKind::from_raid_item(drop.item), drop.count, 0);
+        }
+
+        // 5. Step active co-op Telltale Heart (`reviver`) channels.
+        let mut raid_players = self.build_raid_players_map();
+        let outcomes = self
+            .v08
+            .as_mut()
+            .unwrap()
+            .revival_manager
+            .step_channels(dt, &mut raid_players);
+        // Mark actively channeling revivers so peers see reviving animation state.
+        let active_revivers: Vec<u32> = self
+            .v08
+            .as_ref()
+            .unwrap()
+            .revival_manager
+            .active_channels
+            .keys()
+            .copied()
+            .collect();
+        for rev_slot in active_revivers {
+            if let Some(p) = self.players.iter_mut().find(|p| p.player_slot == rev_slot) {
+                p.anim_state = EntityAnimState::LitSmall;
+            }
+        }
+        for outcome in outcomes {
+            if let crate::bosses::ReviveSource::TelltaleHeart { reviver_player_id } = outcome.source {
+                if let Some(rev) = self
+                    .players
+                    .iter_mut()
+                    .find(|p| p.player_slot == reviver_player_id)
+                {
+                    remove_items(rev, &[(ItemKind::Reviver, 1)]);
+                    rev.sanity = (rev.sanity + outcome.reviver_sanity_bonus).min(tuning::WILSON_SANITY);
+                }
+                if let Some(target) = self
+                    .players
+                    .iter_mut()
+                    .find(|p| p.player_slot == outcome.revived_player_id)
+                {
+                    target.life_state = crate::bosses::PlayerLifeState::Alive;
+                    target.alive = true;
+                    target.health_penalty = outcome.new_health_penalty;
+                    target.health = outcome.restored_health;
+                }
+                let v08 = self.v08.as_mut().unwrap();
+                v08.revival_count = v08.revival_count.saturating_add(1);
+                v08.last_revive_method = 1;
+            }
+        }
+
+        // 6. Track whether any player currently holds DeerclopsEyeball.
+        let has_eyeball = self.players.iter().any(|p| has_item(p, ItemKind::DeerclopsEyeball, 1));
+        if has_eyeball {
+            self.v08.as_mut().unwrap().deerclops_eyeball_looted = true;
+        }
+    }
+
     fn nearest_refuelable_fire(&self, x: f32, z: f32) -> Option<usize> {
         self.entities
             .iter()
@@ -2472,24 +4121,67 @@ impl Day1World {
     }
 
     fn attack_nearest(&mut self, player_slot: u32) {
-        let Some(player) = self.players.iter().find(|player| player.player_slot == player_slot && player.alive) else { return; };
-        let candidate = self.entities.iter().filter_map(|entity| {
+        let Some(player) = self.players.iter().find(|player| player.player_slot == player_slot && player.can_act_living()) else { return; };
+        let (px, pz) = (player.x, player.z);
+        let mut best: Option<(f32, u32)> = self.entities.iter().filter_map(|entity| {
             if !entity.alive || !matches!(entity.kind, SurvivalEntityKind::Spider { .. } | SurvivalEntityKind::Pigman { .. } | SurvivalEntityKind::Hound { .. }) { return None; }
-            let dist = distance_sq(player.x, player.z, entity.x, entity.z);
+            let dist = distance_sq(px, pz, entity.x, entity.z);
             (dist <= 3.0 * 3.0).then_some((dist, entity.id))
         }).min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        if let Some((_, entity_id)) = candidate { self.attack_entity(player_slot, entity_id); }
+
+        if let Some(v08) = &self.v08 {
+            for hound in &v08.hound_scheduler.active_hounds {
+                if !hound.alive { continue; }
+                let dist = distance_sq(px, pz, hound.x, hound.z);
+                if dist <= 3.5 * 3.5 {
+                    let candidate = (dist, hound.hound_id);
+                    if best.is_none_or(|b| candidate.0 < b.0 || (candidate.0 == b.0 && candidate.1 < b.1)) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+            if let Some(dc) = &v08.deerclops {
+                if dc.state != crate::bosses::DeerclopsState::Dead {
+                    let dist = distance_sq(px, pz, dc.x, dc.z);
+                    if dist <= 5.5 * 5.5 {
+                        let candidate = (dist, dc.entity_id);
+                        if best.is_none_or(|b| candidate.0 < b.0 || (candidate.0 == b.0 && candidate.1 < b.1)) {
+                            best = Some(candidate);
+                        }
+                    }
+                }
+            }
+            if let Some(bg) = &v08.bearger {
+                if bg.state != crate::bosses::BeargerState::Dead {
+                    let dist = distance_sq(px, pz, bg.x, bg.z);
+                    if dist <= 5.5 * 5.5 {
+                        let candidate = (dist, bg.entity_id);
+                        if best.is_none_or(|b| candidate.0 < b.0 || (candidate.0 == b.0 && candidate.1 < b.1)) {
+                            best = Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, entity_id)) = best { self.attack_entity(player_slot, entity_id); }
     }
 
     fn attack_entity(&mut self, player_slot: u32, entity_id: u32) {
-        let Some(player_index) = self.players.iter().position(|player| player.player_slot == player_slot && player.alive) else { return; };
+        let Some(player_index) = self.players.iter().position(|player| player.player_slot == player_slot && player.can_act_living()) else { return; };
         if self.players[player_index].attack_cooldown_s > 0.0 { return; }
-        let Some(entity_index) = self.entities.iter().position(|entity| entity.id == entity_id && entity.alive
-            && matches!(entity.kind, SurvivalEntityKind::Spider { .. } | SurvivalEntityKind::Pigman { .. } | SurvivalEntityKind::Hound { .. })) else { return; };
         let player_pos = (self.players[player_index].x, self.players[player_index].z);
-        if distance_sq(player_pos.0, player_pos.1, self.entities[entity_index].x, self.entities[entity_index].z) > 3.0 * 3.0 { return; }
         let damage = item_damage(self.players[player_index].hands.item);
         if damage <= 0.0 { return; }
+
+        if self.v08.is_some() {
+            if self.try_attack_v08_target(player_index, player_slot, entity_id, player_pos, damage) {
+                return;
+            }
+        }
+
+        let Some(entity_index) = self.entities.iter().position(|entity| entity.id == entity_id && entity.alive
+            && matches!(entity.kind, SurvivalEntityKind::Spider { .. } | SurvivalEntityKind::Pigman { .. } | SurvivalEntityKind::Hound { .. })) else { return; };
+        if distance_sq(player_pos.0, player_pos.1, self.entities[entity_index].x, self.entities[entity_index].z) > 3.0 * 3.0 { return; }
         let attacker = self.players[player_index].hands.item;
         if self.players[player_index].hands.item != ItemKind::None {
             self.players[player_index].hands.uses = self.players[player_index].hands.uses.saturating_sub(1);
@@ -2733,6 +4425,7 @@ impl Day1World {
                 SurvivalEntityKind::Firepit { fuel, max_fuel } if *fuel < *max_fuel => PromptKind::RefuelCampfire,
                 SurvivalEntityKind::TreasureChest { .. } | SurvivalEntityKind::IceBox { .. } => PromptKind::OpenContainer,
                 SurvivalEntityKind::FarmPlot { .. } => PromptKind::InteractFarmPlot,
+                SurvivalEntityKind::ResurrectionStone { .. } => PromptKind::HauntResurrectionStone,
                 _ => return None,
             };
             Some((distance, entity.id, prompt))
@@ -2782,16 +4475,24 @@ impl Day1World {
     }
 
     pub fn iter_net_entities(&self) -> Vec<SurvivalNetEntity> {
-        let mut result = Vec::with_capacity(self.players.len() + self.entities.len());
+        let mut result = Vec::with_capacity(self.players.len() + self.entities.len() + 16);
+        let is_v08 = self.scenario == SurvivalScenario::V08RaidCoop;
         for player in &self.players {
-            if !player.alive { continue; }
+            let is_ghost = is_v08 && player.life_state == crate::bosses::PlayerLifeState::Ghost;
+            if !player.alive && !is_ghost { continue; }
+            let prefab_id = if is_ghost { 77 } else { 1 };
+            let hp_pct = if is_ghost {
+                0
+            } else {
+                percentage(player.health, player.effective_max_health())
+            };
             result.push(SurvivalNetEntity {
                 entity_id: player.entity_id,
                 x: player.x,
                 z: player.z,
-                prefab_id: 1,
+                prefab_id,
                 sg_and_facing: pack_sg_facing(player.anim_state, player.facing),
-                hp_pct: percentage(player.health, tuning::WILSON_HEALTH),
+                hp_pct,
                 light_intensity_u8: 0,
             });
         }
@@ -2824,9 +4525,17 @@ impl Day1World {
                 SurvivalEntityKind::Pigman { brain } => (46, mob_anim(brain.state), percentage(brain.health, crate::data::tuning::PIG_HEALTH), 0),
                 SurvivalEntityKind::Hound { brain } => (47, mob_anim(brain.state), percentage(brain.health, crate::data::tuning::HOUND_HEALTH), 0),
                 SurvivalEntityKind::TreasureChest { container_id } => {
-                    let items = self.v07.as_ref().and_then(|v07| {
-                        v07.climate.containers.iter().find(|c| c.id == *container_id)
-                    }).map_or(0, |c| c.occupied_slots());
+                    let items = if let Some(v08) = &self.v08 {
+                        if v08.shared_chest.container_id == *container_id {
+                            v08.shared_chest.slots.iter().filter(|s| s.item.is_some() && s.count > 0).count()
+                        } else {
+                            0
+                        }
+                    } else {
+                        self.v07.as_ref().and_then(|v07| {
+                            v07.climate.containers.iter().find(|c| c.id == *container_id)
+                        }).map_or(0, |c| c.occupied_slots())
+                    };
                     (63, EntityAnimState::Idle, percentage(items as f32, 9.0), 0)
                 }
                 SurvivalEntityKind::IceBox { container_id } => {
@@ -2850,8 +4559,79 @@ impl Day1World {
                     });
                     (65, anim, pct, 0)
                 }
+                SurvivalEntityKind::ResurrectionStone { .. } => (76, EntityAnimState::Idle, 100, 0),
             };
             result.push(SurvivalNetEntity { entity_id: entity.id, x: entity.x, z: entity.z, prefab_id, sg_and_facing: pack_sg_facing(anim, 0), hp_pct, light_intensity_u8: light });
+        }
+        if let Some(v08) = &self.v08 {
+            for hound in &v08.hound_scheduler.active_hounds {
+                if !hound.alive { continue; }
+                let prefab_id = match hound.kind {
+                    crate::bosses::HoundKind::Hound => 47,
+                    crate::bosses::HoundKind::FireHound => 72,
+                    crate::bosses::HoundKind::IceHound => 73,
+                };
+                let anim = if hound.attack_cooldown_s > hound.kind.attack_period() * 0.7 {
+                    EntityAnimState::Chop
+                } else {
+                    EntityAnimState::Run
+                };
+                result.push(SurvivalNetEntity {
+                    entity_id: hound.hound_id,
+                    x: hound.x,
+                    z: hound.z,
+                    prefab_id,
+                    sg_and_facing: pack_sg_facing(anim, 0),
+                    hp_pct: percentage(hound.hp, hound.max_hp),
+                    light_intensity_u8: if hound.kind == crate::bosses::HoundKind::FireHound { 128 } else { 0 },
+                });
+            }
+            if let Some(dc) = &v08.deerclops {
+                if dc.state != crate::bosses::DeerclopsState::Dead {
+                    let anim = match dc.state {
+                        crate::bosses::DeerclopsState::IceSwipeWindup
+                        | crate::bosses::DeerclopsState::IceSwipeHit
+                        | crate::bosses::DeerclopsState::StructureSmash => EntityAnimState::Chop,
+                        crate::bosses::DeerclopsState::AggroChase
+                        | crate::bosses::DeerclopsState::Patrol => EntityAnimState::Run,
+                        crate::bosses::DeerclopsState::Stagger => EntityAnimState::Depleted,
+                        crate::bosses::DeerclopsState::Dead => EntityAnimState::Idle,
+                    };
+                    let facing = rad_to_facing4(dc.facing_rad);
+                    result.push(SurvivalNetEntity {
+                        entity_id: dc.entity_id,
+                        x: dc.x,
+                        z: dc.z,
+                        prefab_id: 74,
+                        sg_and_facing: pack_sg_facing(anim, facing),
+                        hp_pct: percentage(dc.hp, dc.max_hp),
+                        light_intensity_u8: 0,
+                    });
+                }
+            }
+            if let Some(bg) = &v08.bearger {
+                if bg.state != crate::bosses::BeargerState::Dead {
+                    let anim = match bg.state {
+                        crate::bosses::BeargerState::SwipeAttack
+                        | crate::bosses::BeargerState::GroundPoundWindup
+                        | crate::bosses::BeargerState::GroundPoundHit
+                        | crate::bosses::BeargerState::Yawn => EntityAnimState::Chop,
+                        crate::bosses::BeargerState::Forage
+                        | crate::bosses::BeargerState::Disgruntled => EntityAnimState::Run,
+                        crate::bosses::BeargerState::Hibernate => EntityAnimState::Depleted,
+                        crate::bosses::BeargerState::Dead => EntityAnimState::Idle,
+                    };
+                    result.push(SurvivalNetEntity {
+                        entity_id: bg.entity_id,
+                        x: bg.x,
+                        z: bg.z,
+                        prefab_id: 75,
+                        sg_and_facing: pack_sg_facing(anim, 0),
+                        hp_pct: percentage(bg.hp, bg.max_hp),
+                        light_intensity_u8: 0,
+                    });
+                }
+            }
         }
         result.sort_by_key(|entity| entity.entity_id);
         result
@@ -2867,8 +4647,19 @@ impl Day1World {
                 self.v07.is_some()
             ));
         }
+        let expects_v08 = self.scenario == SurvivalScenario::V08RaidCoop;
+        if expects_v08 != self.v08.is_some() {
+            return Err(format!(
+                "scenario {:?} incompatible with v08.is_some() == {}",
+                self.scenario,
+                self.v08.is_some()
+            ));
+        }
         if let Some(v07) = &self.v07 {
             v07.validate_invariants()?;
+        }
+        if let Some(v08) = &self.v08 {
+            v08.validate_invariants()?;
         }
         for player in &self.players {
             if !player.temperature_c.is_finite()
@@ -2876,9 +4667,17 @@ impl Day1World {
                 || !player.temp_state.current_c.is_finite()
                 || !player.temp_state.target_c.is_finite()
                 || !player.wetness_state.moisture.is_finite()
+                || !player.health_penalty.is_finite()
+                || !(0.0..=0.7501).contains(&player.health_penalty)
+                || !player.freeze_timer_s.is_finite()
+                || player.freeze_timer_s < 0.0
+                || !player.sleep_timer_s.is_finite()
+                || player.sleep_timer_s < 0.0
+                || !player.boss_damage_dealt.is_finite()
+                || player.boss_damage_dealt < 0.0
             {
                 return Err(format!(
-                    "player_slot {} has non-finite climate float(s)",
+                    "player_slot {} has invalid numeric state",
                     player.player_slot
                 ));
             }
@@ -2886,10 +4685,114 @@ impl Day1World {
         Ok(())
     }
 
-    /// Computes the Schema v5 authoritative world digest including all Stage 3 state
-    /// (`scenario`, `worldgen_seed`, map tile RLE, season/rain, player temp/wetness/head/backpack/biomes,
-    /// containers, farm plots, and `provoked_by_player`).
+    /// Computes the Schema v6 authoritative world digest including ALL v0.5–v0.8 state
+    /// (multi-player records, `life_state`, `health_penalty`, freeze/sleep, boss damage,
+    /// hound wave scheduler, Deerclops/Bearger StateGraphs, revival manager & counts,
+    /// versioned shared chest slots/version/conflicts, and item conservation state).
     pub fn survival_digest(&self) -> [u8; 16] {
+        use crate::DigestHasher;
+        let mut hasher = DigestHasher::new();
+        hasher.write_u64(self.seed);
+        hasher.write_u64(self.tick);
+        hasher.write_u32(self.clock.day);
+        hasher.write_f32(self.clock.time_in_day);
+        hasher.write_f32(self.half_bound);
+        hasher.write_u8(self.scenario as u8);
+        hasher.write_u32(self.players.len() as u32);
+        for player in &self.players {
+            hasher.write_u32(player.entity_id);
+            hasher.write_u32(player.player_slot);
+            hasher.write_f32(player.x); hasher.write_f32(player.z);
+            hasher.write_f32(player.move_x); hasher.write_f32(player.move_z);
+            hasher.write_u8(player.facing); hasher.write_u8(player.anim_state as u8); hasher.write_u8(player.chop_anim_ticks);
+            hasher.write_f32(player.health); hasher.write_f32(player.hunger); hasher.write_f32(player.sanity);
+            hasher.write_f32(player.dark_timer); hasher.write_u8(u8::from(player.charlie_warning)); hasher.write_u8(u8::from(player.in_light)); hasher.write_u8(u8::from(player.alive));
+            hasher.write_u32(player.items_picked); hasher.write_u32(player.trees_chopped); hasher.write_u32(player.axes_crafted); hasher.write_u32(player.campfires_crafted); hasher.write_u16(player.charlie_hits);
+            hasher.write_u8(player.body_item as u8); hasher.write_u16(player.body_uses); hasher.write_f32(player.attack_cooldown_s);
+            hasher.write_u16(player.kills); hasher.write_u16(player.prototyped_mask);
+            hasher.write_f32(player.temperature_c);
+            hasher.write_f32(player.wetness);
+            player.temp_state.digest_into(&mut hasher);
+            player.wetness_state.digest_into(&mut hasher);
+            match &player.heat_rock {
+                Some(rock) => {
+                    hasher.write_u8(1);
+                    rock.digest_into(&mut hasher);
+                }
+                None => hasher.write_u8(0),
+            }
+            hasher.write_u8(player.head_item as u8);
+            hasher.write_u16(player.head_uses);
+            hasher.write_u16(player.biomes_visited_mask);
+            hasher.write_u16(player.current_tile_id);
+            hasher.write_u32(player.prototyped_mask_v07);
+            hasher.write_u8(player.life_state as u8);
+            hasher.write_f32(player.health_penalty);
+            hasher.write_f32(player.freeze_timer_s);
+            hasher.write_f32(player.sleep_timer_s);
+            hasher.write_u32(player.used_resurrection_stones.len() as u32);
+            for &stone_id in &player.used_resurrection_stones {
+                hasher.write_u32(stone_id);
+            }
+            hasher.write_u64(if player.boss_damage_dealt == 0.0 { 0 } else { player.boss_damage_dealt.to_bits() });
+            write_inventory(&mut hasher, player.hands);
+            for slot in player.slots { write_inventory(&mut hasher, slot); }
+            hasher.write_u32(player.backpack_slots.len() as u32);
+            for slot in &player.backpack_slots { write_inventory(&mut hasher, *slot); }
+        }
+        hasher.write_u32(self.entities.len() as u32);
+        for entity in &self.entities {
+            hasher.write_u32(entity.id); hasher.write_f32(entity.x); hasher.write_f32(entity.z); hasher.write_u8(u8::from(entity.alive));
+            match &entity.kind {
+                SurvivalEntityKind::Evergreen { chops_left, max_chops } => { hasher.write_u8(0); hasher.write_u8(*chops_left); hasher.write_u8(*max_chops); }
+                SurvivalEntityKind::Sapling { regrow_secs } => { hasher.write_u8(1); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::Grass { regrow_secs } => { hasher.write_u8(2); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::BerryBush { regrow_secs } => { hasher.write_u8(3); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::GroundItem { item, count, uses } => { hasher.write_u8(4); hasher.write_u8(*item as u8); hasher.write_u16(*count); hasher.write_u16(*uses); }
+                SurvivalEntityKind::Campfire { fuel, max_fuel } => { hasher.write_u8(5); hasher.write_f32(*fuel); hasher.write_f32(*max_fuel); }
+                SurvivalEntityKind::Rock { rocks_left, flint_left, gold_left } => { hasher.write_u8(6); hasher.write_u8(*rocks_left); hasher.write_u8(*flint_left); hasher.write_u8(*gold_left); }
+                SurvivalEntityKind::ResearchLab => { hasher.write_u8(7); }
+                SurvivalEntityKind::Firepit { fuel, max_fuel } => { hasher.write_u8(8); hasher.write_f32(*fuel); hasher.write_f32(*max_fuel); }
+                SurvivalEntityKind::Cookpot { slots, cook_timer, cook_duration_s, cook_result } => {
+                    hasher.write_u8(9); for item in slots { hasher.write_u8(*item as u8); }
+                    hasher.write_f32(*cook_timer); hasher.write_f32(*cook_duration_s); hasher.write_u8(*cook_result as u8);
+                }
+                SurvivalEntityKind::SpiderDen => { hasher.write_u8(10); }
+                SurvivalEntityKind::PigHouse => { hasher.write_u8(11); }
+                SurvivalEntityKind::Spider { brain } => { hasher.write_u8(12); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::Pigman { brain } => { hasher.write_u8(13); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::Hound { brain } => { hasher.write_u8(14); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::TreasureChest { container_id } => { hasher.write_u8(15); hasher.write_u32(*container_id); }
+                SurvivalEntityKind::IceBox { container_id } => { hasher.write_u8(16); hasher.write_u32(*container_id); }
+                SurvivalEntityKind::FarmPlot { plot_id } => { hasher.write_u8(17); hasher.write_u32(*plot_id); }
+                SurvivalEntityKind::ResurrectionStone { stone_id } => { hasher.write_u8(18); hasher.write_u32(*stone_id); }
+            }
+        }
+        match &self.v07 {
+            Some(v07) => {
+                hasher.write_u8(1);
+                v07.digest_into(&mut hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        match &self.v08 {
+            Some(v08) => {
+                hasher.write_u8(1);
+                v08.digest_into(&mut hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        hasher.write_u32(self.next_entity_id);
+        hasher.write_u64(self.rng_state);
+        let digest = hasher.finish();
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&digest.lo.to_le_bytes());
+        bytes[8..].copy_from_slice(&digest.hi.to_le_bytes());
+        bytes
+    }
+
+    /// Computes the exact v0.7 Schema v5 digest for legacy ODSV v5 save verification.
+    pub fn survival_digest_v5(&self) -> [u8; 16] {
         use crate::DigestHasher;
         let mut hasher = DigestHasher::new();
         hasher.write_u64(self.seed);
@@ -2956,6 +4859,7 @@ impl Day1World {
                 SurvivalEntityKind::TreasureChest { container_id } => { hasher.write_u8(15); hasher.write_u32(*container_id); }
                 SurvivalEntityKind::IceBox { container_id } => { hasher.write_u8(16); hasher.write_u32(*container_id); }
                 SurvivalEntityKind::FarmPlot { plot_id } => { hasher.write_u8(17); hasher.write_u32(*plot_id); }
+                SurvivalEntityKind::ResurrectionStone { .. } => {}
             }
         }
         match &self.v07 {
@@ -3092,7 +4996,10 @@ fn command_player_slot(command: &SurvivalCommand) -> u32 {
         | SurvivalCommand::CookpotInsert { player_slot, .. }
         | SurvivalCommand::ContainerTransfer { player_slot, .. }
         | SurvivalCommand::FarmInteract { player_slot, .. }
-        | SurvivalCommand::ScenarioAdvanceClimate { player_slot, .. } => *player_slot,
+        | SurvivalCommand::ScenarioAdvanceClimate { player_slot, .. }
+        | SurvivalCommand::ContainerCasOp { player_slot, .. }
+        | SurvivalCommand::ReviveInteract { player_slot, .. }
+        | SurvivalCommand::ScenarioRaidTrigger { player_slot, .. } => *player_slot,
     }
 }
 
@@ -3119,6 +5026,7 @@ fn recipe_ingredients(recipe: CraftRecipe) -> &'static [(ItemKind, u16)] {
         CraftRecipe::TreasureChest => &[(ItemKind::Boards, 3)],
         CraftRecipe::IceBox => &[(ItemKind::GoldNugget, 2), (ItemKind::CutStone, 2), (ItemKind::Boards, 1)],
         CraftRecipe::FarmPlot => &[(ItemKind::CutGrass, 8), (ItemKind::Poop, 4), (ItemKind::Log, 4)],
+        CraftRecipe::Reviver => &[(ItemKind::SpiderGland, 1), (ItemKind::CutGrass, 3)],
     }
 }
 
@@ -3138,6 +5046,7 @@ fn recipe_item(recipe: CraftRecipe) -> ItemKind {
         CraftRecipe::BeefaloHat => ItemKind::BeefaloHat,
         CraftRecipe::Umbrella => ItemKind::Umbrella,
         CraftRecipe::HeatRock => ItemKind::HeatRock,
+        CraftRecipe::Reviver => ItemKind::Reviver,
         CraftRecipe::Campfire
         | CraftRecipe::ResearchLab
         | CraftRecipe::Firepit
@@ -3157,6 +5066,7 @@ pub fn craft_recipe_from_code(code: u8) -> Option<CraftRecipe> {
         13 => Some(CraftRecipe::Cookpot), 14 => Some(CraftRecipe::Backpack), 15 => Some(CraftRecipe::WinterHat),
         16 => Some(CraftRecipe::BeefaloHat), 17 => Some(CraftRecipe::Umbrella), 18 => Some(CraftRecipe::HeatRock),
         19 => Some(CraftRecipe::TreasureChest), 20 => Some(CraftRecipe::IceBox), 21 => Some(CraftRecipe::FarmPlot),
+        22 => Some(CraftRecipe::Reviver),
         _ => None,
     }
 }
@@ -3293,6 +5203,34 @@ fn has_all_items(player: &PlayerSurvivalState, ingredients: &[(ItemKind, u16)]) 
     ingredients.iter().all(|&(item, count)| has_item(player, item, count))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PendingCasOp {
+    Valid(crate::bosses::ContainerOp),
+    UnsupportedItem {
+        target_tick: u64,
+        player_id: u32,
+        client_seq: u64,
+        client_op_id: u64,
+        container_id: u32,
+        expected_version: u64,
+    },
+}
+
+impl PendingCasOp {
+    const fn sort_key(&self) -> (u64, u32, u64, u64) {
+        match *self {
+            Self::Valid(op) => (op.target_tick, op.player_id, op.client_seq, op.client_op_id),
+            Self::UnsupportedItem {
+                target_tick,
+                player_id,
+                client_seq,
+                client_op_id,
+                ..
+            } => (target_tick, player_id, client_seq, client_op_id),
+        }
+    }
+}
+
 fn remove_items(player: &mut PlayerSurvivalState, ingredients: &[(ItemKind, u16)]) {
     for &(item, mut count) in ingredients {
         for slot in player.slots.iter_mut().chain(player.backpack_slots.iter_mut()) {
@@ -3303,6 +5241,57 @@ fn remove_items(player: &mut PlayerSurvivalState, ingredients: &[(ItemKind, u16)
             if slot.count == 0 { *slot = InventorySlot::default(); }
         }
     }
+}
+
+/// Removes `count` units of `item` from player inventory (main slots then backpack) and
+/// returns conservative `(uses, freshness_permille)` metadata without repairing or unspoiling.
+fn remove_items_with_metadata(
+    player: &mut PlayerSurvivalState,
+    item: ItemKind,
+    mut count: u16,
+) -> (u16, u16) {
+    let tracks_uses = item_keeps_uses(item);
+    let tracks_fresh = perish_time(item).is_some();
+    let mut min_uses: Option<u16> = None;
+    let mut fresh_weighted_sum: u64 = 0;
+    let mut fresh_removed: u64 = 0;
+
+    for slot in player.slots.iter_mut().chain(player.backpack_slots.iter_mut()) {
+        if slot.item != item || count == 0 {
+            continue;
+        }
+        let removed = slot.count.min(count);
+        if tracks_uses {
+            let slot_uses = if slot.uses > 0 { slot.uses } else { item_uses(item) };
+            min_uses = Some(min_uses.map_or(slot_uses, |m| m.min(slot_uses)));
+        }
+        if tracks_fresh {
+            let slot_fresh = if slot.freshness_permille > 0 {
+                slot.freshness_permille.min(1000)
+            } else {
+                1000
+            };
+            fresh_weighted_sum += u64::from(removed) * u64::from(slot_fresh);
+            fresh_removed += u64::from(removed);
+        }
+        slot.count -= removed;
+        count -= removed;
+        if slot.count == 0 {
+            *slot = InventorySlot::default();
+        }
+    }
+
+    let captured_uses = if tracks_uses {
+        min_uses.unwrap_or_else(|| item_uses(item))
+    } else {
+        0
+    };
+    let captured_fresh = if tracks_fresh && fresh_removed > 0 {
+        ((fresh_weighted_sum / fresh_removed) as u16).clamp(1, 1000)
+    } else {
+        0
+    };
+    (captured_uses, captured_fresh)
 }
 
 fn item_keeps_uses(item: ItemKind) -> bool {
@@ -3456,6 +5445,80 @@ fn write_brain(hasher: &mut crate::DigestHasher, brain: &crate::ai::MobBrain) {
     hasher.write_f32(brain.target_x);
     hasher.write_f32(brain.target_z);
     hasher.write_u8(brain.wander_heading);
+}
+
+fn init_v08_player_loadout(player: &mut PlayerSurvivalState) {
+    let (px, pz) = match player.player_slot {
+        0 => (-2.5, 0.5),
+        1 => (2.5, 0.5),
+        2 => (-2.5, 3.0),
+        3 => (2.5, 3.0),
+        other => ((other as f32) * 1.5, 3.0),
+    };
+    player.x = px;
+    player.z = pz;
+    player.hands = InventorySlot {
+        item: ItemKind::Spear,
+        count: 1,
+        uses: item_uses(ItemKind::Spear),
+        freshness_permille: 0,
+        freshness_remainder: 0.0,
+    };
+    player.body_item = ItemKind::ArmorWood;
+    player.body_uses = item_uses(ItemKind::ArmorWood);
+    player.slots[0] = InventorySlot {
+        item: ItemKind::Log,
+        count: 6,
+        uses: 0,
+        freshness_permille: 0,
+        freshness_remainder: 0.0,
+    };
+    player.slots[1] = InventorySlot {
+        item: ItemKind::Meatballs,
+        count: 4,
+        uses: 0,
+        freshness_permille: 1000,
+        freshness_remainder: 0.0,
+    };
+    player.slots[2] = InventorySlot {
+        item: ItemKind::SpiderGland,
+        count: 2,
+        uses: 0,
+        freshness_permille: 0,
+        freshness_remainder: 0.0,
+    };
+    player.slots[3] = InventorySlot {
+        item: ItemKind::CutGrass,
+        count: 6,
+        uses: 0,
+        freshness_permille: 0,
+        freshness_remainder: 0.0,
+    };
+    player.slots[4] = InventorySlot {
+        item: ItemKind::Reviver,
+        count: 1,
+        uses: 0,
+        freshness_permille: 0,
+        freshness_remainder: 0.0,
+    };
+    player.slots[5] = InventorySlot {
+        item: ItemKind::Torch,
+        count: 1,
+        uses: item_uses(ItemKind::Torch),
+        freshness_permille: 0,
+        freshness_remainder: 0.0,
+    };
+}
+
+fn rad_to_facing4(rad: f32) -> u8 {
+    let (c, s) = (rad.cos(), rad.sin());
+    if c.abs() >= s.abs() {
+        if c >= 0.0 { 0 } else { 1 }
+    } else if s < 0.0 {
+        2
+    } else {
+        3
+    }
 }
 
 fn write_brain_v5(hasher: &mut crate::DigestHasher, brain: &crate::ai::MobBrain) {
@@ -4193,5 +6256,631 @@ mod tests {
         assert_eq!(chest.slots[0].count, 3);
         assert_eq!(chest.slots[1].item_id, 250, "unknown ItemKind code must not be removed");
         assert_eq!(chest.slots[1].count, 2);
+    }
+
+    #[test]
+    fn v08_raid_coop_multiplayer_cas_chest_hound_boss_revival_and_digest() {
+        let mut world = Day1World::new_v08_raid_coop(1337);
+        world.ensure_player(1);
+        assert_eq!(world.players.len(), 2);
+        assert!(world.validate_invariants().is_ok());
+
+        // 1. Craft Reviver (1 SpiderGland + 3 CutGrass + 40.0 HP self-cost).
+        let hp_before_craft = world.players[0].health;
+        let revivers_before = world.players[0]
+            .slots
+            .iter()
+            .filter(|s| s.item == ItemKind::Reviver)
+            .map(|s| s.count)
+            .sum::<u16>();
+        world.step_tick(
+            0.0,
+            1.0,
+            &[SurvivalCommand::CraftRecipe {
+                player_slot: 0,
+                recipe: CraftRecipe::Reviver,
+            }],
+        );
+        assert!((world.players[0].health - (hp_before_craft - 40.0)).abs() < 1e-3);
+        let revivers_after = world.players[0]
+            .slots
+            .iter()
+            .filter(|s| s.item == ItemKind::Reviver)
+            .map(|s| s.count)
+            .sum::<u16>();
+        assert_eq!(revivers_after, revivers_before + 1);
+
+        // 2. Simultaneous CAS conflict on VersionedSharedChest slot 0 (1 Spear).
+        let before_totals = world.v08_conservation_totals();
+        let chest_ver = world.v08.as_ref().unwrap().shared_chest.version;
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[
+                // Reverse order in slice to verify canonical (target_tick, player_slot, client_seq) sorting!
+                SurvivalCommand::ContainerCasOp {
+                    player_slot: 1,
+                    target_tick: 1,
+                    client_seq: 1,
+                    client_op_id: 202,
+                    container_id: 1,
+                    slot: 0,
+                    op_kind: 1, // Withdraw
+                    item_kind: ItemKind::Spear as u8,
+                    count: 1,
+                    expected_version: chest_ver,
+                },
+                SurvivalCommand::ContainerCasOp {
+                    player_slot: 0,
+                    target_tick: 1,
+                    client_seq: 1,
+                    client_op_id: 101,
+                    container_id: 1,
+                    slot: 0,
+                    op_kind: 1, // Withdraw
+                    item_kind: ItemKind::Spear as u8,
+                    count: 1,
+                    expected_version: chest_ver,
+                },
+            ],
+        );
+        let v08 = world.v08.as_ref().unwrap();
+        assert_eq!(v08.shared_chest.version, chest_ver + 1);
+        assert_eq!(v08.cas_commits, 1);
+        assert_eq!(v08.conflicts_arbitrated, 1);
+        assert_eq!(v08.items_duplicated, 0);
+        assert!(v08.conservation_ok);
+        assert_eq!(world.v08_conservation_totals(), before_totals);
+        assert!(v08.last_cas_by_player.get(&0).unwrap().accepted);
+        assert!(!v08.last_cas_by_player.get(&1).unwrap().accepted);
+
+        // 3. Trigger Hound wave immediately, kill all hounds, verify Deerclops auto-spawns.
+        world.step_tick(
+            1.0 / 30.0,
+            8.0,
+            &[SurvivalCommand::ScenarioRaidTrigger {
+                player_slot: 0,
+                action: 0,
+                target_slot: 0,
+            }],
+        );
+        for _ in 0..160 {
+            world.step_tick(1.0 / 30.0, 8.0, &[]);
+            if !world.v08.as_ref().unwrap().hound_scheduler.active_hounds.is_empty()
+                && world.v08.as_ref().unwrap().hound_scheduler.pending_spawns.is_empty()
+            {
+                break;
+            }
+        }
+        assert!(
+            !world.v08.as_ref().unwrap().hound_scheduler.active_hounds.is_empty(),
+            "hound wave must spawn active hounds"
+        );
+        // Move P1 to each hound and slay them.
+        loop {
+            let next_hound = world
+                .v08
+                .as_ref()
+                .unwrap()
+                .hound_scheduler
+                .active_hounds
+                .iter()
+                .find(|h| h.alive)
+                .map(|h| (h.hound_id, h.x, h.z));
+            let Some((hid, hx, hz)) = next_hound else { break; };
+            world.players[0].x = hx + 1.0;
+            world.players[0].z = hz;
+            world.players[0].health = tuning::WILSON_HEALTH;
+            world.players[0].attack_cooldown_s = 0.0;
+            world.players[0].hands = InventorySlot {
+                item: ItemKind::Spear,
+                count: 1,
+                uses: 150,
+                freshness_permille: 0,
+                freshness_remainder: 0.0,
+            };
+            world.step_tick(
+                1.0 / 30.0,
+                8.0,
+                &[SurvivalCommand::AttackEntity {
+                    player_slot: 0,
+                    entity_id: hid,
+                }],
+            );
+        }
+        world.step_tick(1.0 / 30.0, 8.0, &[]);
+        assert!(world.v08.as_ref().unwrap().hound_scheduler.total_waves_cleared >= 1);
+        assert!(world.v08.as_ref().unwrap().deerclops_spawned);
+        assert!(world.v08.as_ref().unwrap().deerclops.is_some());
+
+        // 4. Ghost state + Telltale Heart (Reviver) 6.0s co-op revival.
+        world.players[0].x = 0.0;
+        world.players[0].z = 0.0;
+        world.players[0].sanity = 80.0;
+        world.players[0].freeze_timer_s = 0.0;
+        world.players[0].sleep_timer_s = 0.0;
+        world.players[1].x = 1.5;
+        world.players[1].z = 0.0;
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ScenarioRaidTrigger {
+                player_slot: 0,
+                action: 4,
+                target_slot: 1,
+            }],
+        );
+        assert_eq!(world.players[1].life_state, crate::bosses::PlayerLifeState::Ghost);
+        assert!(!world.players[1].alive);
+        // Ghost player must appear in AOI net entities with prefab_id 77!
+        assert!(world
+            .iter_net_entities()
+            .iter()
+            .any(|e| e.entity_id == world.players[1].entity_id && e.prefab_id == 77));
+
+        // Keep Deerclops far away while stepping 6.2s of revival channel.
+        if let Some(dc) = world.v08.as_mut().unwrap().deerclops.as_mut() {
+            dc.x = 50.0;
+            dc.z = 50.0;
+        }
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ReviveInteract {
+                player_slot: 0,
+                mode: 0,
+                target_id: 1,
+            }],
+        );
+        assert!(
+            world.v08.as_ref().unwrap().revival_manager.active_channels.contains_key(&0),
+            "Telltale Heart channel must start for thawed living reviver"
+        );
+        for _ in 0..190 {
+            world.step_tick(1.0 / 30.0, 1.0, &[]);
+        }
+        assert!(world.players[1].alive);
+        assert_eq!(world.players[1].life_state, crate::bosses::PlayerLifeState::Alive);
+        assert!((world.players[1].health - 50.0).abs() < 1e-3);
+        assert!((world.players[1].health_penalty - 0.125).abs() < 1e-4);
+        assert!(world.players[0].sanity > 140.0, "reviver must receive +80 sanity bonus");
+        assert_eq!(world.v08.as_ref().unwrap().revival_count, 1);
+        assert_eq!(world.v08.as_ref().unwrap().last_revive_method, 1);
+
+        // 5. Co-op Deerclops kill by BOTH P1 and P2 + DeerclopsEyeball loot.
+        let dc_id = world.v08.as_ref().unwrap().deerclops.as_ref().unwrap().entity_id;
+        world.v08.as_mut().unwrap().deerclops.as_mut().unwrap().x = 2.0;
+        world.v08.as_mut().unwrap().deerclops.as_mut().unwrap().z = 0.0;
+        world.players[0].x = 0.0;
+        world.players[0].z = 0.0;
+        world.players[1].x = 4.0;
+        world.players[1].z = 0.0;
+        while !world.v08.as_ref().unwrap().deerclops_slain {
+            for p in &mut world.players {
+                p.health = p.effective_max_health();
+                p.attack_cooldown_s = 0.0;
+                p.freeze_timer_s = 0.0;
+                p.hands = InventorySlot {
+                    item: ItemKind::Spear,
+                    count: 1,
+                    uses: 150,
+                    freshness_permille: 0,
+                    freshness_remainder: 0.0,
+                };
+            }
+            world.step_tick(
+                1.0 / 30.0,
+                1.0,
+                &[
+                    SurvivalCommand::AttackEntity { player_slot: 0, entity_id: dc_id },
+                    SurvivalCommand::AttackEntity { player_slot: 1, entity_id: dc_id },
+                ],
+            );
+        }
+        assert!(world.players[0].boss_damage_dealt > 0.0);
+        assert!(world.players[1].boss_damage_dealt > 0.0);
+        let eyeball_pos = world
+            .entities
+            .iter()
+            .find_map(|e| {
+                if e.alive {
+                    if let SurvivalEntityKind::GroundItem {
+                        item: ItemKind::DeerclopsEyeball,
+                        ..
+                    } = e.kind
+                    {
+                        return Some((e.x, e.z));
+                    }
+                }
+                None
+            })
+            .expect("slain Deerclops must drop DeerclopsEyeball");
+        world.players[0].x = eyeball_pos.0;
+        world.players[0].z = eyeball_pos.1;
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::SmartAction { player_slot: 0 }],
+        );
+        assert!(world.v08.as_ref().unwrap().deerclops_eyeball_looted);
+
+        // 6. Digest sensitivity across v0.8 fields.
+        let d1 = world.survival_digest();
+        world.v08.as_mut().unwrap().revival_count += 1;
+        let d2 = world.survival_digest();
+        assert_ne!(d1, d2, "v0.8 state changes must change Schema v6 survival_digest");
+    }
+
+    #[test]
+    fn v08_boss_armor_break_overflows_excess_damage_into_health() {
+        let mut world = Day1World::new_v08_raid_coop(2081);
+        world.players[0].x = 0.0;
+        world.players[0].z = 0.0;
+        world.players[0].health = 150.0;
+        world.players[0].body_item = ItemKind::ArmorWood;
+        world.players[0].body_uses = 1;
+
+        // Place Deerclops directly in melee range in IceSwipeHit state facing player 0 (75.0 raw dmg).
+        let mut dc = crate::bosses::DeerclopsStateGraph::new(20_001, 2.0, 0.0);
+        dc.facing_rad = std::f32::consts::PI; // facing -X towards (0, 0)
+        dc.state = crate::bosses::DeerclopsState::IceSwipeHit;
+        dc.state_timer_s = 0.0;
+        world.v08.as_mut().unwrap().deerclops = Some(dc);
+        world.v08.as_mut().unwrap().deerclops_spawned = true;
+
+        world.step_tick(1.0 / 30.0, 1.0, &[]);
+
+        assert_eq!(world.players[0].body_uses, 0, "1-durability ArmorWood must break");
+        assert_eq!(world.players[0].body_item, ItemKind::None, "broken armor must unequip");
+        assert!(
+            (world.players[0].health - 76.0).abs() < 1e-3,
+            "1-durability ArmorWood must absorb only 1 dmg and overflow 74.0 dmg into health (got {})",
+            world.players[0].health
+        );
+
+        // Now verify Bearger 175.0 swipe against 1-durability ArmorWood overflows 174.0 into health!
+        world.v08.as_mut().unwrap().deerclops = None;
+        world.players[0].health = 150.0;
+        world.players[0].body_item = ItemKind::ArmorWood;
+        world.players[0].body_uses = 1;
+        let mut bg = crate::bosses::BeargerStateGraph::new(20_002, 2.0, 0.0, 2081);
+        bg.state = crate::bosses::BeargerState::SwipeAttack;
+        world.v08.as_mut().unwrap().bearger = Some(bg);
+
+        world.step_tick(1.0 / 30.0, 1.0, &[]);
+
+        assert_eq!(world.players[0].body_uses, 0);
+        assert_eq!(world.players[0].body_item, ItemKind::None);
+        assert_eq!(world.players[0].health, 0.0);
+        assert!(!world.players[0].alive);
+        assert_eq!(world.players[0].life_state, crate::bosses::PlayerLifeState::Ghost);
+    }
+
+    #[test]
+    fn v08_step_tick_preserves_caller_command_order_and_server_target_tick() {
+        // Part A: Verify step_tick respects caller's canonical command order instead of re-sorting by player_slot.
+        let mut world = Day1World::new_v08_raid_coop(2082);
+        world.ensure_player(1);
+        world.players[0].x = 0.0;
+        world.players[0].z = 0.0;
+        world.players[1].x = 0.0;
+        world.players[1].z = 0.0;
+        for p in &mut world.players {
+            for s in &mut p.slots {
+                *s = InventorySlot::default();
+            }
+        }
+        let ground_id = world.allocate_entity_id();
+        world.entities.push(world_ground(ground_id, 0.2, 0.0, ItemKind::RedGem, 1, 0));
+
+        // Caller passes player_slot 1 BEFORE player_slot 0; player 1 must execute first and pick up the RedGem.
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[
+                SurvivalCommand::SmartAction { player_slot: 1 },
+                SurvivalCommand::SmartAction { player_slot: 0 },
+            ],
+        );
+        assert!(
+            has_item(&world.players[1], ItemKind::RedGem, 1),
+            "player_slot 1 passed first by caller must execute before player_slot 0"
+        );
+        assert!(
+            !has_item(&world.players[0], ItemKind::RedGem, 1),
+            "player_slot 0 must not preempt player_slot 1 when caller ordered slot 1 first"
+        );
+
+        // Part B: Verify forged target_tick = 0 on ContainerCasOp CANNOT preempt peer slot 0 in CAS resolution.
+        world.tick = 100;
+        let chest_ver = world.v08.as_ref().unwrap().shared_chest.version;
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[
+                SurvivalCommand::ContainerCasOp {
+                    player_slot: 1,
+                    target_tick: 0, // forged client tick trying to jump ahead of slot 0!
+                    client_seq: 1,
+                    client_op_id: 9001,
+                    container_id: 1,
+                    slot: 0,
+                    op_kind: 1, // Withdraw Spear
+                    item_kind: ItemKind::Spear as u8,
+                    count: 1,
+                    expected_version: chest_ver,
+                },
+                SurvivalCommand::ContainerCasOp {
+                    player_slot: 0,
+                    target_tick: 100,
+                    client_seq: 1,
+                    client_op_id: 9000,
+                    container_id: 1,
+                    slot: 0,
+                    op_kind: 1, // Withdraw Spear
+                    item_kind: ItemKind::Spear as u8,
+                    count: 1,
+                    expected_version: chest_ver,
+                },
+            ],
+        );
+        let v08 = world.v08.as_ref().unwrap();
+        assert!(
+            v08.last_cas_by_player.get(&0).is_some_and(|c| c.accepted),
+            "slot 0 must win canonical CAS order at authoritative tick"
+        );
+        assert!(
+            v08.last_cas_by_player.get(&1).is_some_and(|c| !c.accepted
+                && c.conflict_reason == crate::bosses::ContainerConflictReason::VersionMismatch as u8),
+            "slot 1 with forged target_tick=0 must lose with VersionMismatch"
+        );
+    }
+
+    #[test]
+    fn v08_cas_chest_preserves_uses_and_freshness_without_free_repair_or_unspoil() {
+        let mut world = Day1World::new_v08_raid_coop(2083);
+        for s in &mut world.players[0].slots {
+            *s = InventorySlot::default();
+        }
+        world.players[0].slots[0] = InventorySlot {
+            item: ItemKind::Spear,
+            count: 1,
+            uses: 42,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        world.players[0].slots[1] = InventorySlot {
+            item: ItemKind::Meat,
+            count: 1,
+            uses: 0,
+            freshness_permille: 350,
+            freshness_remainder: 0.0,
+        };
+
+        let ver0 = world.v08.as_ref().unwrap().shared_chest.version;
+        let digest_before = world.survival_digest();
+
+        // Deposit damaged Spear (uses=42) into empty chest slot 5.
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ContainerCasOp {
+                player_slot: 0,
+                target_tick: 1,
+                client_seq: 1,
+                client_op_id: 501,
+                container_id: 1,
+                slot: 5,
+                op_kind: 0, // Deposit
+                item_kind: ItemKind::Spear as u8,
+                count: 1,
+                expected_version: ver0,
+            }],
+        );
+        let ver1 = world.v08.as_ref().unwrap().shared_chest.version;
+        assert_eq!(ver1, ver0 + 1);
+        assert_eq!(world.v08.as_ref().unwrap().shared_chest.slots[5].uses, 42);
+
+        // Deposit stale Meat (freshness_permille=350) into empty chest slot 6.
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ContainerCasOp {
+                player_slot: 0,
+                target_tick: 2,
+                client_seq: 2,
+                client_op_id: 502,
+                container_id: 1,
+                slot: 6,
+                op_kind: 0, // Deposit
+                item_kind: ItemKind::Meat as u8,
+                count: 1,
+                expected_version: ver1,
+            }],
+        );
+        let ver2 = world.v08.as_ref().unwrap().shared_chest.version;
+        assert_eq!(ver2, ver1 + 1);
+        assert_eq!(world.v08.as_ref().unwrap().shared_chest.slots[6].freshness_permille, 350);
+
+        // Digest must change when chest slot uses/freshness change.
+        let digest_stored = world.survival_digest();
+        assert_ne!(digest_before, digest_stored);
+        let mut mutated = world.clone();
+        mutated.v08.as_mut().unwrap().shared_chest.slots[5].uses = 41;
+        assert_ne!(digest_stored, mutated.survival_digest());
+        mutated.v08.as_mut().unwrap().shared_chest.slots[5].uses = 42;
+        mutated.v08.as_mut().unwrap().shared_chest.slots[6].freshness_permille = 349;
+        assert_ne!(digest_stored, mutated.survival_digest());
+
+        // Withdraw Spear (slot 5) and Meat (slot 6) back into player 0 inventory.
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ContainerCasOp {
+                player_slot: 0,
+                target_tick: 3,
+                client_seq: 3,
+                client_op_id: 503,
+                container_id: 1,
+                slot: 5,
+                op_kind: 1, // Withdraw
+                item_kind: ItemKind::Spear as u8,
+                count: 1,
+                expected_version: ver2,
+            }],
+        );
+        let ver3 = world.v08.as_ref().unwrap().shared_chest.version;
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ContainerCasOp {
+                player_slot: 0,
+                target_tick: 4,
+                client_seq: 4,
+                client_op_id: 504,
+                container_id: 1,
+                slot: 6,
+                op_kind: 1, // Withdraw
+                item_kind: ItemKind::Meat as u8,
+                count: 1,
+                expected_version: ver3,
+            }],
+        );
+
+        let spear_slot = world.players[0]
+            .slots
+            .iter()
+            .find(|s| s.item == ItemKind::Spear && s.count == 1)
+            .expect("withdrawn Spear must be in player inventory");
+        let meat_slot = world.players[0]
+            .slots
+            .iter()
+            .find(|s| s.item == ItemKind::Meat && s.count == 1)
+            .expect("withdrawn Meat must be in player inventory");
+        assert_eq!(spear_slot.uses, 42, "Spear uses must be preserved (zero free repair)");
+        assert_eq!(
+            meat_slot.freshness_permille, 350,
+            "Meat freshness_permille must be preserved (zero free unspoil)"
+        );
+    }
+
+    #[test]
+    fn v08_freeze_and_sleep_block_cookpot_use_transfer_and_farm_handlers() {
+        // Test all 4 gated handlers under freeze_timer_s > 0 and sleep_timer_s > 0.
+        let mut world = Day1World::new_v07_world(2084);
+        world.players[0].x = 0.0;
+        world.players[0].z = 0.0;
+        world.players[0].hunger = 50.0;
+        world.players[0].slots[0] = InventorySlot {
+            item: ItemKind::Berries,
+            count: 3,
+            uses: 0,
+            freshness_permille: 1000,
+            freshness_remainder: 0.0,
+        };
+        world.players[0].slots[1] = InventorySlot {
+            item: ItemKind::Log,
+            count: 2,
+            uses: 0,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        world.players[0].slots[2] = InventorySlot {
+            item: ItemKind::Seeds,
+            count: 2,
+            uses: 0,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        let cp_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: cp_id,
+            x: 1.0,
+            z: 0.0,
+            kind: SurvivalEntityKind::Cookpot {
+                slots: [ItemKind::None; 4],
+                cook_timer: 0.0,
+                cook_duration_s: 0.0,
+                cook_result: ItemKind::None,
+            },
+            alive: true,
+        });
+        let container_id = world.allocate_container(crate::climate::ContainerKind::TreasureChest, 1.5, 0.0);
+        let plot_id = world.allocate_farm_plot(-1.5, 0.0);
+
+        for (freeze, sleep) in [(5.0_f32, 0.0_f32), (0.0_f32, 5.0_f32)] {
+            world.players[0].freeze_timer_s = freeze;
+            world.players[0].sleep_timer_s = sleep;
+            world.players[0].hunger = 50.0;
+            world.step_tick(
+                1.0 / 30.0,
+                1.0,
+                &[
+                    SurvivalCommand::CookpotInsert { player_slot: 0, slot: 0 },
+                    SurvivalCommand::UseSlot { player_slot: 0, slot: 0 },
+                    SurvivalCommand::ContainerTransfer {
+                        player_slot: 0,
+                        container_id,
+                        slot: 1,
+                        to_container: true,
+                    },
+                    SurvivalCommand::FarmInteract {
+                        player_slot: 0,
+                        plot_id,
+                        action: 0, // Till/plant
+                        item_slot: 2,
+                    },
+                ],
+            );
+            assert_eq!(world.players[0].slots[0].count, 3, "frozen/asleep player cannot cookpot_insert or eat");
+            assert_eq!(world.players[0].slots[1].count, 2, "frozen/asleep player cannot container_transfer");
+            assert_eq!(world.players[0].slots[2].count, 2, "frozen/asleep player cannot farm_interact");
+            let v07 = world.v07.as_ref().unwrap();
+            let chest = v07.climate.containers.iter().find(|c| c.id == container_id).unwrap();
+            assert!(chest.slots.iter().all(|s| s.item_id == 0), "container must remain untouched");
+            let plot = v07.climate.farm_plots.iter().find(|p| p.id == plot_id).unwrap();
+            assert_eq!(plot.stage as u8, 0, "farm plot must remain untouched");
+        }
+    }
+
+    #[test]
+    fn v08_non_raid_container_cas_item_emits_explicit_conflict() {
+        let mut world = Day1World::new_v08_raid_coop(2085);
+        let ver = world.v08.as_ref().unwrap().shared_chest.version;
+        let before_conflicts = world.v08.as_ref().unwrap().conflicts_arbitrated;
+
+        // ItemKind::Twigs is valid in wire range 1..=53 but is NOT a raid chest item (to_raid_item() == None).
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ContainerCasOp {
+                player_slot: 0,
+                target_tick: 1,
+                client_seq: 1,
+                client_op_id: 7777,
+                container_id: 1,
+                slot: 5,
+                op_kind: 0, // Deposit
+                item_kind: ItemKind::Twigs as u8,
+                count: 1,
+                expected_version: ver,
+            }],
+        );
+
+        let v08 = world.v08.as_ref().unwrap();
+        assert_eq!(v08.shared_chest.version, ver, "chest version must not advance on invalid item");
+        assert_eq!(v08.conflicts_arbitrated, before_conflicts + 1);
+        let outcome = v08
+            .last_cas_by_player
+            .get(&0)
+            .expect("non-raid ContainerCasOp must emit explicit conflict outcome");
+        assert_eq!(outcome.client_op_id, 7777);
+        assert!(!outcome.accepted);
+        assert_ne!(outcome.conflict_reason, 0, "conflict reason must be non-zero");
+        assert_eq!(
+            outcome.conflict_reason,
+            crate::bosses::ContainerConflictReason::SlotItemMismatch as u8
+        );
+        assert_eq!(outcome.server_version, ver);
     }
 }

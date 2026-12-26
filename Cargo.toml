@@ -35,3 +35,4 @@ pollster = "0.4"
 rayon = "1.10"
 rustc-hash = "2"
 crc32fast = "1.4"
+lewton = { version = "0.10", default-features = false }

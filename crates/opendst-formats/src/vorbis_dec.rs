@@ -1,0 +1,152 @@
+//! Pure-Rust Vorbis I packet decoder for FMOD FSB5 Mode-15 audio samples.
+//!
+//! Reconstructs standard Vorbis I identification, comment, and setup packets
+//! from FSB5 metadata and feeds raw length-prefixed audio packets directly
+//! into `lewton` without requiring Ogg framing or any C library.
+//!
+//! License: LicenseRef-Freeware-Non-Commercial
+
+use crate::FormatError;
+
+/// Maximum decoded float samples permitted for a single FSB5 Vorbis sample (256 MiB).
+#[cfg(feature = "vorbis")]
+const MAX_DECODED_SAMPLES: usize = 64 * 1024 * 1024;
+
+/// Decoded interleaved floating-point PCM buffer produced from an FSB5 sample.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedPcm {
+    /// Interleaved normalized samples clamped to `[-1.0, 1.0]`.
+    pub samples_f32: Vec<f32>,
+    /// Output sample rate in Hz.
+    pub sample_rate: u32,
+    /// Interleaved channel count.
+    pub channels: u16,
+    /// Number of complete multi-channel frames (`samples_f32.len() / channels`).
+    pub frames: usize,
+}
+
+impl DecodedPcm {
+    /// Convert normalized `f32` PCM samples into clamped `i16` PCM samples.
+    pub fn to_i16(&self) -> Vec<i16> {
+        self.samples_f32
+            .iter()
+            .map(|&s| {
+                let v = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                (v * 32_767.0).round() as i16
+            })
+            .collect()
+    }
+}
+
+/// Reconstruct Vorbis I headers and decode length-prefixed FSB5 Mode-15 packets.
+#[cfg(feature = "vorbis")]
+pub fn decode_vorbis_packets_f32(
+    crc32: u32,
+    channels: u16,
+    sample_rate: u32,
+    expected_frames: u32,
+    raw_payload: &[u8],
+) -> Result<DecodedPcm, FormatError> {
+    use lewton::audio::{read_audio_packet_generic, PreviousWindowRight};
+    use lewton::header::{read_header_comment, read_header_ident, read_header_setup};
+    use lewton::samples::InterleavedSamples;
+
+    use crate::vorbis_headers::{
+        build_comment_packet, build_id_packet, lookup_setup_header, unpack_fsb5_vorbis_packets,
+    };
+
+    let setup_bytes = lookup_setup_header(crc32).ok_or_else(|| {
+        FormatError::Unsupported(format!(
+            "unknown FSB5 Vorbis setup header CRC32 0x{crc32:08X}"
+        ))
+    })?;
+    let id_pkt = build_id_packet(channels, sample_rate)?;
+    let comment_pkt = build_comment_packet();
+
+    let ident = read_header_ident(&id_pkt)
+        .map_err(|e| FormatError::Invalid(format!("invalid Vorbis ident header: {e:?}")))?;
+    let _comment = read_header_comment(&comment_pkt)
+        .map_err(|e| FormatError::Invalid(format!("invalid Vorbis comment header: {e:?}")))?;
+    let setup = read_header_setup(
+        setup_bytes,
+        ident.audio_channels,
+        (ident.blocksize_0, ident.blocksize_1),
+    )
+    .map_err(|e| {
+        FormatError::Invalid(format!(
+            "invalid Vorbis setup header (CRC32 0x{crc32:08X}): {e:?}"
+        ))
+    })?;
+
+    let packets = unpack_fsb5_vorbis_packets(raw_payload)?;
+    if packets.is_empty() {
+        return Err(FormatError::Invalid(
+            "FSB5 Vorbis sample contains no audio packets".into(),
+        ));
+    }
+
+    let out_channels = usize::from(ident.audio_channels.max(1));
+    let expected_values = (expected_frames as usize).checked_mul(out_channels);
+    let initial_cap = expected_values.map(|v| v.min(MAX_DECODED_SAMPLES)).unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut pwr = PreviousWindowRight::new();
+
+    for pkt in packets {
+        let decoded = read_audio_packet_generic::<InterleavedSamples<f32>>(
+            &ident, &setup, pkt, &mut pwr,
+        )
+        .map_err(|e| FormatError::Invalid(format!("Vorbis packet decode error: {e:?}")))?;
+
+        let remaining = MAX_DECODED_SAMPLES.saturating_sub(out.len());
+        if decoded.samples.len() > remaining {
+            return Err(FormatError::Invalid(
+                "decoded Vorbis PCM exceeds maximum allowed buffer size".into(),
+            ));
+        }
+
+        for s in decoded.samples {
+            out.push(if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            });
+        }
+
+        if let Some(target) = expected_values {
+            if target > 0 && out.len() >= target {
+                out.truncate(target);
+                break;
+            }
+        }
+    }
+
+    if let Some(target) = expected_values {
+        if target > 0 && out.len() > target {
+            out.truncate(target);
+        }
+    }
+
+    let frames = out.len() / out_channels;
+    out.truncate(frames * out_channels);
+
+    Ok(DecodedPcm {
+        samples_f32: out,
+        sample_rate: ident.audio_sample_rate,
+        channels: u16::from(ident.audio_channels),
+        frames,
+    })
+}
+
+/// Fallback stub when `opendst-formats` is compiled without the `vorbis` feature.
+#[cfg(not(feature = "vorbis"))]
+pub fn decode_vorbis_packets_f32(
+    crc32: u32,
+    _channels: u16,
+    _sample_rate: u32,
+    _expected_frames: u32,
+    _raw_payload: &[u8],
+) -> Result<DecodedPcm, FormatError> {
+    Err(FormatError::Unsupported(format!(
+        "FSB5 Vorbis decoding (CRC32 0x{crc32:08X}) requires feature 'vorbis'"
+    )))
+}

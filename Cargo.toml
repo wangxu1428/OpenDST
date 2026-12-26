@@ -4,6 +4,7 @@ members = [
     "crates/opendst-vfs",
     "crates/opendst-formats",
     "crates/opendst-world",
+    "crates/opendst-lua",
     "crates/opendst-sim",
     "crates/opendst-persistence",
     "crates/opendst-net",
@@ -36,3 +37,4 @@ rayon = "1.10"
 rustc-hash = "2"
 crc32fast = "1.4"
 lewton = { version = "0.10", default-features = false }
+mlua = { version = "0.10", default-features = false }

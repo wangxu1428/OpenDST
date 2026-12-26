@@ -911,6 +911,43 @@ fn real_steam_workshop_five_popular_mods_e2e() {
         "orphaned player/entity/NumEnts/netvar left after mid-constructor failure!"
     );
 
+    // R8 P2-4: force `ent:Remove()` to run `OnRemoveEntity(guid)` (decrementing `NumEnts` and
+    // clearing `Ents[guid]`) and THEN throw before native retire — assert zero double-decrement!
+    let pre_num2: i64 = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            RegisterPrefabs(Prefab("m44_fail_throw_remove", function()
+                local inst = CreateEntity()
+                inst.entity:AddTransform()
+                rawset(_G, "_M44_THROW_RM_GUID", inst.GUID)
+                inst.Remove = function(self)
+                    OnRemoveEntity(self.GUID)
+                    Ents[self.GUID] = nil
+                    error("m44_remove_threw")
+                end
+                error("m44_ctor_then_throw_remove")
+            end))
+            return rawget(_G, "NumEnts") or 0
+            "#,
+        )
+        .eval()
+        .expect("register m44_fail_throw_remove");
+    let fail_res2 = host.spawn_player("m44_fail_throw_remove", "KU_M44_RM", "FailRm");
+    assert!(fail_res2.is_err(), "expected spawn failure when ctor throws");
+    let (post_num2, rm_guid): (i64, i64) = host
+        .runtime()
+        .lua()
+        .load("return rawget(_G, 'NumEnts') or 0, rawget(_G, '_M44_THROW_RM_GUID') or 0")
+        .eval()
+        .expect("read NumEnts after throwing Remove");
+    assert_eq!(post_num2, pre_num2, "NumEnts double-decremented when ent:Remove() threw!");
+    assert!(
+        rm_guid > 0 && !host.bridge().entities.lock().unwrap().is_valid(rm_guid as u32),
+        "entity {rm_guid} stayed live after throwing Remove"
+    );
+
     // P2-09: verify compatible `RunInSandboxSafeCatchInfiniteLoops` stays installed after `util.lua`.
     let (sb_ok, sb_val): (bool, i64) = host
         .runtime()
@@ -1976,4 +2013,321 @@ end)
     let _ = fs::remove_dir_all(root2);
     let _ = fs::remove_dir_all(root3);
     let _ = fs::remove_dir_all(root4);
+}
+
+#[test]
+fn r8_regression_shared_budget_worldgen_require_and_cb_budget_provenance_and_rpc_ledger() {
+    // 1. P2-2 (package.loaded provenance across modmain + prefab staging) + P2-3 (ownership-chained
+    //    RPC rollback by normalized `(family, namespace, name)`).
+    let root = unique_temp_dir("r8_prov_rpc");
+    let install = make_minimal_install(&root);
+    write_stored_zip(
+        &root.join("data/databundles/scripts.zip"),
+        &[
+            ("scripts/empty.lua", b""),
+            ("scripts/main.lua", b""),
+            ("scripts/shared_base.lua", b"return { base = true }\n"),
+        ],
+    );
+    let ws = root.join("workshop");
+
+    let mod_a = ws.join("940001");
+    fs::create_dir_all(mod_a.join("scripts/prefabs")).unwrap();
+    fs::write(mod_a.join("modinfo.lua"), "name='R8A'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
+    fs::write(
+        mod_a.join("modmain.lua"),
+        r#"
+GLOBAL.require("shared_base")
+GLOBAL.require("a_shared_priv")
+AddModRPCHandler("SharedNs", "SameOp", function() return "A" end)
+PrefabFiles = { "a_pf" }
+"#,
+    )
+    .unwrap();
+    fs::write(mod_a.join("scripts/a_shared_priv.lua"), "return { from = 'A_shared' }\n").unwrap();
+    fs::write(mod_a.join("scripts/a_prefab_helper.lua"), "return { from = 'A_prefab' }\n").unwrap();
+    fs::write(
+        mod_a.join("scripts/prefabs/a_pf.lua"),
+        r#"
+require("a_prefab_helper")
+return Prefab("bad_a_pf", {})
+"#,
+    )
+    .unwrap();
+
+    let mod_b = ws.join("940002");
+    fs::create_dir_all(mod_b.join("scripts/prefabs")).unwrap();
+    fs::write(mod_b.join("modinfo.lua"), "name='R8B'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=1\n").unwrap();
+    fs::write(
+        mod_b.join("modmain.lua"),
+        r#"
+GLOBAL.require("a_shared_priv")
+AddModRPCHandler("sharedns", "sameop", function() return "B" end)
+PrefabFiles = { "b_pf" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_b.join("scripts/prefabs/b_pf.lua"),
+        "return Prefab('good_b_r8', function() return {} end)\n",
+    )
+    .unwrap();
+
+    let mut vfs = VirtualFs::open(install.clone()).unwrap();
+    let mut rt = WorkshopModRuntime::from_workshop_dir(&ws, None).unwrap();
+    rt.mount_into_vfs(&mut vfs).unwrap();
+    let vfs_arc = Arc::new(vfs);
+    let lua_rt = LuaRuntime::new(Arc::clone(&vfs_arc) as Arc<dyn ScriptProvider>).unwrap();
+    lua_rt.lua().load(
+        r#"
+        ACTIONS = {}; STRINGS = { ACTIONS = {} }; ACTION_MOD_IDS = {}; MOD_ACTIONS_BY_ACTION_CODE = {}
+        local function __index_lower(t, k) return rawget(t, string.lower(k)) end
+        local function __newindex_lower(t, k, v) rawset(t, string.lower(k), v) end
+        local function setmetadata(tab) setmetatable(tab, { __index = __index_lower, __newindex = __newindex_lower }) end
+        MOD_RPC = {}; MOD_RPC_HANDLERS = {}; setmetadata(MOD_RPC); setmetadata(MOD_RPC_HANDLERS)
+        function AddModRPCHandler(ns, name, fn)
+            if MOD_RPC[ns] == nil then MOD_RPC[ns] = {}; MOD_RPC_HANDLERS[ns] = {}; setmetadata(MOD_RPC[ns]); setmetadata(MOD_RPC_HANDLERS[ns]) end
+            table.insert(MOD_RPC_HANDLERS[ns], fn); MOD_RPC[ns][name] = { namespace = ns, id = #MOD_RPC_HANDLERS[ns], owner_tag = tostring(fn) }; setmetadata(MOD_RPC[ns][name])
+        end
+        TheNet = { GetServerModNames = function() return {} end }
+        TheSim = { LoadPrefabs = function() end, GetModDirectoryNames = function() return {} end }
+        local mt = {}
+        Prefab = setmetatable({
+            is_instance = function(obj) return type(obj) == "table" and getmetatable(obj) == mt end,
+        }, { __call = function(_cls, name, fn, assets, deps)
+            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {} }, mt)
+        end })
+        Prefabs = {}
+        function LoadPrefabFile(path) local fn, err = loadfile(path); assert(fn, err); return { fn() } end
+        function RegisterSinglePrefab(p) Prefabs[p.name] = p end
+        package.loaded.modutil = {
+            InsertPostInitFunctions = function(env)
+                env.postinitfns = env.postinitfns or {}
+                env.AddModRPCHandler = _G.AddModRPCHandler
+            end,
+        }
+        "#,
+    ).exec().unwrap();
+    rt.load_into_lua(lua_rt.lua(), vfs_arc).unwrap();
+    lua_rt.lua().load("ModManager.loadedprefabs = {}; ModManager:RegisterPrefabs()").exec().unwrap();
+    let ok1: bool = lua_rt.lua().load(
+        r#"
+        assert(package.loaded.shared_base ~= nil, "BaseVfs shared_base must survive Mod A rollback!")
+        assert(package.loaded.a_shared_priv ~= nil, "a_shared_priv with surviving consumer B must survive!")
+        assert(package.loaded.a_prefab_helper == nil, "mod-private module loaded during prefab staging must be evicted!")
+        assert(MOD_RPC.sharedns ~= nil and MOD_RPC.sharedns.sameop ~= nil, "Mod B normalized RPC clobbered!")
+        local id_b = MOD_RPC.sharedns.sameop.id
+        assert(MOD_RPC_HANDLERS.sharedns[id_b]() == "B", "Mod B RPC handler must remain active!")
+        return true
+        "#,
+    ).eval().unwrap();
+    assert!(ok1);
+
+    // 2. P2-3(b): sequential A+B RPC failure -> zero resurrection & empty namespace removed.
+    let root2 = unique_temp_dir("r8_rpc_seq_fail");
+    let install2 = make_minimal_install(&root2);
+    let ws2 = root2.join("workshop");
+    let seq_a = ws2.join("940101");
+    fs::create_dir_all(seq_a.join("scripts/prefabs")).unwrap();
+    fs::write(seq_a.join("modinfo.lua"), "name='SeqRpcA'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
+    fs::write(seq_a.join("modmain.lua"), "AddModRPCHandler('SeqNs', 'Op', function() return 'A' end)\nPrefabFiles = { 'bad' }\n").unwrap();
+    fs::write(seq_a.join("scripts/prefabs/bad.lua"), "return Prefab('bad_seq_a', {})\n").unwrap();
+    let seq_b = ws2.join("940102");
+    fs::create_dir_all(seq_b.join("scripts/prefabs")).unwrap();
+    fs::write(seq_b.join("modinfo.lua"), "name='SeqRpcB'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=1\n").unwrap();
+    fs::write(seq_b.join("modmain.lua"), "AddModRPCHandler('seqns', 'op', function() return 'B' end)\nPrefabFiles = { 'bad' }\n").unwrap();
+    fs::write(seq_b.join("scripts/prefabs/bad.lua"), "return Prefab('bad_seq_b', {})\n").unwrap();
+    let mut vfs2 = VirtualFs::open(install2).unwrap();
+    let mut rt2 = WorkshopModRuntime::from_workshop_dir(&ws2, None).unwrap();
+    rt2.mount_into_vfs(&mut vfs2).unwrap();
+    let vfs2_arc = Arc::new(vfs2);
+    let lua2 = LuaRuntime::new(Arc::clone(&vfs2_arc) as Arc<dyn ScriptProvider>).unwrap();
+    lua2.lua().load(
+        r#"
+        ACTIONS = {}; STRINGS = { ACTIONS = {} }; ACTION_MOD_IDS = {}; MOD_ACTIONS_BY_ACTION_CODE = {}
+        local function __index_lower(t, k) return rawget(t, string.lower(k)) end
+        local function __newindex_lower(t, k, v) rawset(t, string.lower(k), v) end
+        local function setmetadata(tab) setmetatable(tab, { __index = __index_lower, __newindex = __newindex_lower }) end
+        MOD_RPC = {}; MOD_RPC_HANDLERS = {}; setmetadata(MOD_RPC); setmetadata(MOD_RPC_HANDLERS)
+        function AddModRPCHandler(ns, name, fn)
+            if MOD_RPC[ns] == nil then MOD_RPC[ns] = {}; MOD_RPC_HANDLERS[ns] = {}; setmetadata(MOD_RPC[ns]); setmetadata(MOD_RPC_HANDLERS[ns]) end
+            table.insert(MOD_RPC_HANDLERS[ns], fn); MOD_RPC[ns][name] = { namespace = ns, id = #MOD_RPC_HANDLERS[ns] }; setmetadata(MOD_RPC[ns][name])
+        end
+        TheNet = { GetServerModNames = function() return {} end }
+        TheSim = { LoadPrefabs = function() end, GetModDirectoryNames = function() return {} end }
+        local mt = {}
+        Prefab = setmetatable({
+            is_instance = function(obj) return type(obj) == "table" and getmetatable(obj) == mt end,
+        }, { __call = function(_cls, name, fn, assets, deps)
+            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {} }, mt)
+        end })
+        Prefabs = {}
+        function LoadPrefabFile(path) local fn, err = loadfile(path); assert(fn, err); return { fn() } end
+        function RegisterSinglePrefab(p) Prefabs[p.name] = p end
+        package.loaded.modutil = {
+            InsertPostInitFunctions = function(env)
+                env.postinitfns = env.postinitfns or {}
+                env.AddModRPCHandler = _G.AddModRPCHandler
+            end,
+        }
+        "#,
+    ).exec().unwrap();
+    rt2.load_into_lua(lua2.lua(), vfs2_arc).unwrap();
+    lua2.lua().load("ModManager.loadedprefabs = {}; ModManager:RegisterPrefabs()").exec().unwrap();
+    let seq_rpc_clean: bool = lua2
+        .lua()
+        .load("return MOD_RPC.seqns == nil and MOD_RPC_HANDLERS.seqns == nil")
+        .eval()
+        .unwrap();
+    assert!(seq_rpc_clean, "sequential A+B RPC failures must leave zero resurrected mapping/namespace");
+
+    // 3. P1-1 (single VM-wide VmBudget prevents nested callback from clearing sticky cancel).
+    let root_b = unique_temp_dir("r8_shared_budget");
+    let install_b = make_minimal_install(&root_b);
+    let ws_b = root_b.join("workshop");
+    let mod_sb = ws_b.join("940301");
+    fs::create_dir_all(mod_sb.join("scripts/prefabs")).unwrap();
+    fs::write(mod_sb.join("modinfo.lua"), "name='SharedBudget'\nversion='1'\napi_version_dst=10\ndst_compatible=true\n").unwrap();
+    fs::write(
+        mod_sb.join("modmain.lua"),
+        r#"
+AddSimPostInit(function() end)
+PrefabFiles = { "spin_pf" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_sb.join("scripts/prefabs/spin_pf.lua"),
+        r#"
+-- Outer prefab eval spawns a nested SimPostInit callback and then exceeds budget;
+-- inner callback must share the same VmBudget and never reset outer sticky cancellation.
+local fns = ModManager:GetPostInitFns("SimPostInit")
+if fns[1] then pcall(fns[1]) end
+while true do end
+"#,
+    )
+    .unwrap();
+    let mut vfs_b = VirtualFs::open(install_b).unwrap();
+    let mut rt_b = WorkshopModRuntime::from_workshop_dir(&ws_b, None)
+        .unwrap()
+        .with_modmain_max_ops(4000)
+        .with_callback_max_ops(2000);
+    rt_b.mount_into_vfs(&mut vfs_b).unwrap();
+    let vfs_b_arc = Arc::new(vfs_b);
+    let lua_b = LuaRuntime::new(Arc::clone(&vfs_b_arc) as Arc<dyn ScriptProvider>).unwrap();
+    lua_b.lua().load(
+        r#"
+        ACTIONS = {}; STRINGS = { ACTIONS = {} }; ACTION_MOD_IDS = {}; MOD_ACTIONS_BY_ACTION_CODE = {}
+        TheNet = { GetServerModNames = function() return {} end }
+        TheSim = { LoadPrefabs = function() end, GetModDirectoryNames = function() return {} end }
+        local mt = {}
+        Prefab = setmetatable({
+            is_instance = function(obj) return type(obj) == "table" and getmetatable(obj) == mt end,
+        }, { __call = function(_cls, name, fn, assets, deps)
+            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {} }, mt)
+        end })
+        Prefabs = {}
+        function LoadPrefabFile(path) local fn, err = loadfile(path); assert(fn, err); return { fn() } end
+        function RegisterSinglePrefab(p) Prefabs[p.name] = p end
+        "#,
+    ).exec().unwrap();
+    rt_b.load_into_lua(lua_b.lua(), vfs_b_arc).unwrap();
+    lua_b.lua().load("ModManager.loadedprefabs = {}; ModManager:RegisterPrefabs()").exec().unwrap();
+    let b_err = rt_b.sync_report().find("940301").unwrap().error.clone().unwrap_or_default();
+    assert!(b_err.contains("budget exceeded"), "expected budget abort in RegisterPrefabs, got: {b_err}");
+
+    // 4. P1-2 (worldgen callback VmBudget + attribution) + P2-1 (mod-aware require loader in worldgen VM).
+    let root3 = unique_temp_dir("r8_wg_budget_req");
+    let wg_zip = root3.join("data/databundles/scripts.zip");
+    fs::create_dir_all(wg_zip.parent().unwrap()).unwrap();
+    write_stored_zip(
+        &wg_zip,
+        &[
+            (
+                "scripts/mods.lua",
+                b"ModManager = { mods = {}, modnames = {}, enabledmods = {}, LoadMods = function(self) end }\nreturn ModManager\n",
+            ),
+            (
+                "scripts/worldgen_main.lua",
+                br#"
+require("mods")
+ModManager:LoadMods(true)
+local level = { overrides = {} }
+for _, fn in ipairs(ModManager:GetPostInitFns("LevelPreInitAny")) do
+    fn(level)
+end
+WorldSim:SetWorldSize(16, 16)
+WorldSim:SetTile(0, 0, 6)
+local tiles, tiledata, nav, _adj, nodeid = WorldSim:GetEncodedMap(false)
+return {
+    mods = level.overrides.tag or "none",
+    map = { width = 16, height = 16, tiles = tiles, tiledata = tiledata, nav = nav, nodeidtilemap = nodeid, prefab = "forest" },
+    meta = { seed = SEED, session_identifier = level.overrides.tag or "none" },
+}
+"#,
+            ),
+        ],
+    );
+    let wg_inst = DstInstallation::from_root(root3.clone()).unwrap();
+    let ws3 = root3.join("workshop");
+
+    let bad_info_wg = ws3.join("940200");
+    fs::create_dir_all(bad_info_wg.join("scripts")).unwrap();
+    fs::write(bad_info_wg.join("modinfo.lua"), "error('bad_info')\n").unwrap();
+    fs::write(bad_info_wg.join("scripts/poison_badinfo.lua"), "return 'poison'\n").unwrap();
+
+    let spin_wg = ws3.join("940201");
+    fs::create_dir_all(&spin_wg).unwrap();
+    fs::write(spin_wg.join("modinfo.lua"), "name='SpinWg'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
+    fs::write(
+        spin_wg.join("modworldgenmain.lua"),
+        "AddLevelPreInitAny(function() while true do end end)\n",
+    )
+    .unwrap();
+
+    let good_wg = ws3.join("940202");
+    fs::create_dir_all(good_wg.join("scripts")).unwrap();
+    fs::write(good_wg.join("modinfo.lua"), "name='GoodWg'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=1\n").unwrap();
+    fs::write(good_wg.join("scripts/wg_req_helper.lua"), "return 'req_ok'\n").unwrap();
+    fs::write(
+        good_wg.join("modworldgenmain.lua"),
+        r#"
+local helper = GLOBAL.require("wg_req_helper")
+assert(helper == "req_ok", "worldgen mod-aware require failed!")
+local ok_poison = pcall(GLOBAL.require, "poison_badinfo")
+assert(not ok_poison, "failed-modinfo module must not be require-able in worldgen VM!")
+AddLevelPreInitAny(function(level)
+    level.overrides.tag = "wg_" .. helper
+end)
+"#,
+    )
+    .unwrap();
+
+    let mut wg_vfs3 = VirtualFs::open(wg_inst.clone()).unwrap();
+    let mut wg_rt3 = WorkshopModRuntime::from_workshop_dir(&ws3, None)
+        .unwrap()
+        .with_callback_max_ops(2000);
+    wg_rt3.evaluate_and_sort_modinfos();
+    wg_rt3.mount_into_vfs(&mut wg_vfs3).unwrap();
+    let wg_vfs3_arc = Arc::new(wg_vfs3);
+    let base_vfs3 = Arc::new(VirtualFs::open(wg_inst).unwrap());
+    let lua3 = LuaRuntime::new(Arc::clone(&base_vfs3) as Arc<dyn ScriptProvider>).unwrap();
+    let out3 = lua3
+        .generate_world_with_hook(&WorldGenConfig::forest(42), |lua| {
+            wg_rt3.run_worldgen_mods(lua, &wg_vfs3_arc)
+        })
+        .unwrap();
+    assert_eq!(out3.session_identifier, "wg_req_ok");
+    let wg_errs = wg_rt3.worldgen_callback_errors();
+    assert!(
+        wg_errs
+            .iter()
+            .any(|e| e.contains("workshop-940201") && e.contains("budget exceeded")),
+        "expected attributed worldgen budget error for workshop-940201, got: {wg_errs:?}"
+    );
+
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(root2);
+    let _ = fs::remove_dir_all(root_b);
+    let _ = fs::remove_dir_all(root3);
 }

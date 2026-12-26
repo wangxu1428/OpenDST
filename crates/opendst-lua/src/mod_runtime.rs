@@ -554,24 +554,208 @@ impl ActionKeyDeltaLedger {
     }
 }
 
-struct BrainPatchRecord {
-    brain_tbl: Table,
-    added_fn: Function,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModuleSource {
+    BaseVfs,
+    ModPrivate,
 }
 
-struct RpcHandlerRecord {
+#[derive(Default)]
+struct ModuleProvenanceLedger {
+    loaded_sources: HashMap<String, (Option<String>, ModuleSource)>,
+    consumers: HashMap<String, HashSet<String>>,
+}
+
+impl ModuleProvenanceLedger {
+    fn record_load(&mut self, module: &str, owner: Option<String>, source: ModuleSource) {
+        self.loaded_sources
+            .insert(module.to_string(), (owner, source));
+    }
+
+    fn mark_consumer(&mut self, module: &str, consumer: &str) {
+        self.consumers
+            .entry(module.to_string())
+            .or_default()
+            .insert(consumer.to_string());
+    }
+
+    fn should_evict(
+        &self,
+        module: &str,
+        failing_owner: &str,
+        actives: &HashMap<String, Arc<AtomicBool>>,
+    ) -> bool {
+        if let Some((_, ModuleSource::BaseVfs)) = self.loaded_sources.get(module) {
+            return false;
+        }
+        if let Some(users) = self.consumers.get(module) {
+            for u in users {
+                if u != failing_owner {
+                    let is_alive = actives
+                        .get(u)
+                        .map(|f| f.load(Ordering::SeqCst))
+                        .unwrap_or(true);
+                    if is_alive {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct RpcLedgerKey {
+    family: String,
+    ns_key: String,
+    rpc_key: String,
+}
+
+struct RpcDeltaEntry {
+    key: RpcLedgerKey,
+    owner: String,
     rpc_root_tbl: Table,
     handlers_root_tbl: Table,
-    ns_key: String,
     prev_ns_existed: bool,
     rpc_ns_tbl: Table,
-    rpc_key: String,
     prev_rpc_entry: Value,
+    written_rpc_entry: Value,
     handlers_ns_tbl: Table,
     added_index: i64,
     added_fn: Function,
     global_rate_limit_delta: Option<f64>,
     upval_rate_limit_delta: Option<(Function, i64, f64)>,
+}
+
+#[derive(Default)]
+struct RpcDeltaLedger {
+    by_key: HashMap<RpcLedgerKey, Vec<RpcDeltaEntry>>,
+    noop_placeholder: Option<Function>,
+}
+
+impl RpcDeltaLedger {
+    fn push(&mut self, entry: RpcDeltaEntry) {
+        self.by_key.entry(entry.key.clone()).or_default().push(entry);
+    }
+
+    fn rollback_owner(&mut self, lua: &Lua, owner: &str) {
+        let noop = match self.noop_placeholder.clone() {
+            Some(f) => Some(f),
+            None => {
+                let f = lua.create_function(|_, _args: MultiValue| Ok(())).ok();
+                self.noop_placeholder = f.clone();
+                f
+            }
+        };
+        let raw_dbg = lua.app_data_ref::<crate::RawDebugUpvalues>().map(|r| r.clone());
+        let keys: Vec<RpcLedgerKey> = self
+            .by_key
+            .iter()
+            .filter_map(|(k, stack)| stack.iter().any(|e| e.owner == owner).then(|| k.clone()))
+            .collect();
+        for key in keys {
+            let Some(stack) = self.by_key.get_mut(&key) else {
+                continue;
+            };
+            let mut idx = stack.len();
+            while idx > 0 {
+                idx -= 1;
+                if stack[idx].owner != owner {
+                    continue;
+                }
+                let is_top = idx + 1 == stack.len();
+                let rec = stack.remove(idx);
+                if let Ok(Value::Function(cur)) =
+                    rec.handlers_ns_tbl.raw_get::<Value>(rec.added_index)
+                {
+                    if cur == rec.added_fn {
+                        let tail = rec.handlers_ns_tbl.raw_len() as i64;
+                        if rec.added_index == tail {
+                            let _ = rec.handlers_ns_tbl.raw_set(rec.added_index, Value::Nil);
+                        } else if let Some(ref nf) = noop {
+                            let _ = rec.handlers_ns_tbl.raw_set(rec.added_index, nf.clone());
+                        } else {
+                            let _ = rec.handlers_ns_tbl.raw_set(rec.added_index, Value::Nil);
+                        }
+                    }
+                }
+                // Trim any trailing dead noop placeholders left behind by earlier rolled-back mods
+                // so IDs stay stable while later mods are alive, yet namespaces clean up completely
+                // when all mods in that namespace roll back!
+                if let Some(ref nf) = noop {
+                    let mut tail = rec.handlers_ns_tbl.raw_len() as i64;
+                    while tail > 0 {
+                        match rec.handlers_ns_tbl.raw_get::<Value>(tail) {
+                            Ok(Value::Function(f)) if f == *nf => {
+                                let _ = rec.handlers_ns_tbl.raw_set(tail, Value::Nil);
+                                tail -= 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                if is_top {
+                    if let Ok(cur_rpc) = rec.rpc_ns_tbl.get::<Value>(rec.key.rpc_key.as_str()) {
+                        if cur_rpc == rec.written_rpc_entry {
+                            let _ = rec
+                                .rpc_ns_tbl
+                                .set(rec.key.rpc_key.as_str(), rec.prev_rpc_entry);
+                        }
+                    }
+                    if !rec.prev_ns_existed && rec.handlers_ns_tbl.raw_len() == 0 {
+                        let mut has_rpc_keys = false;
+                        for pair in rec.rpc_ns_tbl.pairs::<Value, Value>() {
+                            if pair.is_ok() {
+                                has_rpc_keys = true;
+                                break;
+                            }
+                        }
+                        if !has_rpc_keys {
+                            let _ = rec.rpc_root_tbl.set(rec.key.ns_key.as_str(), Value::Nil);
+                            let _ = rec
+                                .handlers_root_tbl
+                                .set(rec.key.ns_key.as_str(), Value::Nil);
+                        }
+                    }
+                } else {
+                    // Splice removed owner's baseline underneath the surviving later entry so
+                    // sequential A+B failures never resurrect A or leak an empty namespace.
+                    stack[idx].prev_rpc_entry = rec.prev_rpc_entry;
+                    stack[idx].prev_ns_existed = rec.prev_ns_existed;
+                }
+                if let (Some(ref rd), Some((orig_fn, uidx, delta))) =
+                    (&raw_dbg, rec.upval_rate_limit_delta)
+                {
+                    if delta != 0.0 {
+                        if let Ok((_, cur_v)) =
+                            rd.getup.call::<(Value, Value)>((orig_fn.clone(), uidx))
+                        {
+                            if let Some(updated) = subtract_lua_numeric(cur_v, delta) {
+                                let _ = rd.setup.call::<()>((orig_fn, uidx, updated));
+                            }
+                        }
+                    }
+                } else if let Some(delta) = rec.global_rate_limit_delta {
+                    if delta != 0.0 {
+                        if let Ok(cur_v) = lua.globals().get::<Value>("RPC_QUEUE_RATE_LIMIT") {
+                            if let Some(updated) = subtract_lua_numeric(cur_v, delta) {
+                                let _ = lua.globals().set("RPC_QUEUE_RATE_LIMIT", updated);
+                            }
+                        }
+                    }
+                }
+            }
+            if stack.is_empty() {
+                self.by_key.remove(&key);
+            }
+        }
+    }
+}
+
+struct BrainPatchRecord {
+    brain_tbl: Table,
+    added_fn: Function,
 }
 
 #[derive(Clone)]
@@ -604,7 +788,6 @@ struct ModRollbackBundle {
     action_mod_ids_before: Value,
     mod_actions_by_code_before: Value,
     brain_patches: Vec<BrainPatchRecord>,
-    rpc_handlers: Vec<RpcHandlerRecord>,
     ctor_patches: Vec<CtorPatchRecord>,
     input_handles: Arc<Mutex<Vec<Table>>>,
     comp_action_snaps: Vec<(Table, Value)>,
@@ -624,6 +807,7 @@ pub struct WorkshopModRuntime {
     mods: Vec<WorkshopModInfo>,
     evaluated_infos: HashMap<String, Result<EvaluatedModInfo, String>>,
     worldgen_reports: HashMap<String, Result<bool, String>>,
+    worldgen_callback_errors: Arc<Mutex<Vec<String>>>,
     live_reports: Vec<Arc<Mutex<ModLoadReport>>>,
     config_overrides: HashMap<String, ModConfigOverride>,
     locale: String,
@@ -653,6 +837,7 @@ impl WorkshopModRuntime {
             mods: deduped,
             evaluated_infos: HashMap::new(),
             worldgen_reports: HashMap::new(),
+            worldgen_callback_errors: Arc::new(Mutex::new(Vec::new())),
             live_reports: Vec::new(),
             config_overrides: HashMap::new(),
             locale: "en".to_string(),
@@ -727,6 +912,13 @@ impl WorkshopModRuntime {
 
     pub fn mods(&self) -> &[WorkshopModInfo] {
         &self.mods
+    }
+
+    pub fn worldgen_callback_errors(&self) -> Vec<String> {
+        self.worldgen_callback_errors
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn report(&self) -> &ModRuntimeReport {
@@ -833,14 +1025,53 @@ impl WorkshopModRuntime {
             .map_err(|e| LuaError::Provider(e.to_string()))
     }
 
-    /// P1-04 & P2-05: executes evaluated Workshop mods' `modworldgenmain.lua` inside the prepared
-    /// worldgen VM (with `WorldSim` live, `modimport`, `GetModConfigData`, and worldgen preinit
-    /// hooks wired into `ModManager`), skipping mods whose `modinfo.lua` failed evaluation.
+    /// P1-02 / P1-04 / P2-01 / P2-05: executes evaluated Workshop mods' `modworldgenmain.lua`
+    /// inside the prepared worldgen VM (mod-aware `require` loader excluding failed-`modinfo`
+    /// mods, `WorldSim` live, `modimport`, `GetModConfigData`, and budgeted/attributed worldgen
+    /// preinit callbacks wired into `ModManager`).
     pub fn run_worldgen_mods(&mut self, lua: &Lua, vfs: &Arc<VirtualFs>) -> Result<(), LuaError> {
         self.worldgen_reports.clear();
-        let mod_file_index = build_mod_file_index(&self.mods)?;
+        if let Ok(mut errs) = self.worldgen_callback_errors.lock() {
+            errs.clear();
+        }
+        let eligible_mods: Vec<WorkshopModInfo> = self
+            .mods
+            .iter()
+            .filter(|m| {
+                !self
+                    .evaluated_infos
+                    .get(&m.workshop_id)
+                    .is_some_and(Result::is_err)
+            })
+            .cloned()
+            .collect();
+        let eligible_index = Arc::new(build_mod_file_index(&eligible_mods)?);
+        let eligible_names: Vec<String> = eligible_mods
+            .iter()
+            .map(|m| canonical_mod_name(&m.workshop_id))
+            .collect();
+        let committed_wg: Arc<Mutex<HashSet<String>>> =
+            Arc::new(Mutex::new(eligible_names.iter().cloned().collect()));
         let active_mod_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let budget = VmBudget::new();
+
+        // P2-01: install mod-aware VFS `require` loader BEFORE executing `modworldgenmain.lua`
+        // (excluding failed-`modinfo` mods & preserving base-script isolation).
+        let base_vfs_wg = Arc::new(
+            VirtualFs::open(vfs.install().clone())
+                .map_err(|e| LuaError::Provider(e.to_string()))?,
+        );
+        install_mod_vfs_package_loader(
+            lua,
+            Arc::clone(vfs),
+            base_vfs_wg,
+            Arc::clone(&eligible_index),
+            committed_wg,
+            eligible_names,
+            Arc::clone(&active_mod_slot),
+            None,
+        )?;
+
         let mut wg_envs: Vec<(String, Table)> = Vec::new();
         for m in &self.mods {
             if self
@@ -853,7 +1084,8 @@ impl WorkshopModRuntime {
                 continue;
             }
             let mod_name = canonical_mod_name(&m.workshop_id);
-            if lookup_indexed_mod_file(&mod_file_index, &mod_name, "modworldgenmain.lua").is_none() {
+            if lookup_indexed_mod_file(&eligible_index, &mod_name, "modworldgenmain.lua").is_none()
+            {
                 self.worldgen_reports.insert(m.workshop_id.clone(), Ok(false));
                 continue;
             }
@@ -981,9 +1213,44 @@ impl WorkshopModRuntime {
                 entry.raw_set("env", env)?;
                 envs_tbl.raw_set((i + 1) as i64, entry)?;
             }
+            // P1-02: wrap every worldgen preinit callback with `VmBudget::enter`, originating-mod
+            // attribution, and controlled pcall handling so faulty callbacks cannot hang worldgen.
+            let cb_budget = Arc::clone(&budget);
+            let cb_max_ops = self.callback_max_ops;
+            let cb_active = Arc::clone(&active_mod_slot);
+            let cb_errs = Arc::clone(&self.worldgen_callback_errors);
+            let wrap_wg_cb = lua.create_function(
+                move |lua, (mn, ftype, orig_fn): (String, String, Function)| -> mlua::Result<Function> {
+                    let b = Arc::clone(&cb_budget);
+                    let act = Arc::clone(&cb_active);
+                    let errs = Arc::clone(&cb_errs);
+                    let wrapped = lua.create_function(move |lua, args: MultiValue| -> mlua::Result<MultiValue> {
+                        let _mod_guard = ModNameGuard::enter(&act, mn.clone());
+                        let _budget_guard = match b.enter(lua, cb_max_ops) {
+                            Ok(g) => g,
+                            Err(e) => {
+                                if let Ok(mut g) = errs.lock() {
+                                    g.push(format!("{mn}:worldgen:{ftype}: {e}"));
+                                }
+                                return Ok(MultiValue::new());
+                            }
+                        };
+                        match orig_fn.call::<MultiValue>(args) {
+                            Ok(vals) => Ok(vals),
+                            Err(e) => {
+                                if let Ok(mut g) = errs.lock() {
+                                    g.push(format!("{mn}:worldgen:{ftype}: {e}"));
+                                }
+                                Ok(MultiValue::new())
+                            }
+                        }
+                    })?;
+                    Ok(wrapped)
+                },
+            )?;
             lua.load(
                 r#"
-                local wg_envs = ...
+                local wg_envs, wrap_wg_cb = ...
                 local function attach_worldgen_mods(mm)
                     if type(mm) ~= "table" then return end
                     mm.mods = mm.mods or {}
@@ -1013,6 +1280,7 @@ impl WorkshopModRuntime {
                     mm.GetPostInitFns = function(self_mm, ftype, id)
                         local ret = {}
                         for _, modenv in ipairs(self_mm.mods or {}) do
+                            local mn = type(modenv) == "table" and tostring(modenv.modname or "unknown") or "unknown"
                             local pif = type(modenv) == "table" and modenv.postinitfns or nil
                             local bucket = type(pif) == "table" and pif[ftype] or nil
                             if type(bucket) == "table" then
@@ -1021,14 +1289,14 @@ impl WorkshopModRuntime {
                                     if type(list) == "table" then
                                         for _, fn in ipairs(list) do
                                             if type(fn) == "function" then
-                                                table.insert(ret, fn)
+                                                table.insert(ret, wrap_wg_cb(mn, tostring(ftype), fn))
                                             end
                                         end
                                     end
                                 else
                                     for _, fn in ipairs(bucket) do
                                         if type(fn) == "function" then
-                                            table.insert(ret, fn)
+                                            table.insert(ret, wrap_wg_cb(mn, tostring(ftype), fn))
                                         end
                                     end
                                 end
@@ -1058,7 +1326,7 @@ impl WorkshopModRuntime {
                 end
                 "#,
             )
-            .call::<()>(envs_tbl)?;
+            .call::<()>((envs_tbl, wrap_wg_cb))?;
         }
         Ok(())
     }
@@ -1107,11 +1375,13 @@ impl WorkshopModRuntime {
         let active_input_handles: Arc<Mutex<Vec<Table>>> = Arc::new(Mutex::new(Vec::new()));
         let action_delta_ledger: Arc<Mutex<ActionKeyDeltaLedger>> =
             Arc::new(Mutex::new(ActionKeyDeltaLedger::default()));
+        let rpc_delta_ledger: Arc<Mutex<RpcDeltaLedger>> =
+            Arc::new(Mutex::new(RpcDeltaLedger::default()));
+        let provenance_ledger: Arc<Mutex<ModuleProvenanceLedger>> =
+            Arc::new(Mutex::new(ModuleProvenanceLedger::default()));
         let active_ctor_patches: Arc<Mutex<Vec<CtorPatchRecord>>> =
             Arc::new(Mutex::new(Vec::new()));
         let active_brain_patches: Arc<Mutex<Vec<BrainPatchRecord>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let active_rpc_handlers: Arc<Mutex<Vec<RpcHandlerRecord>>> =
             Arc::new(Mutex::new(Vec::new()));
         let active_comp_actions: Arc<Mutex<Vec<StagedComponentAction>>> =
             Arc::new(Mutex::new(Vec::new()));
@@ -1132,7 +1402,29 @@ impl WorkshopModRuntime {
             Arc::clone(&committed_mods),
             ordered_mod_names.clone(),
             Arc::clone(&active_mod_slot),
+            Arc::clone(&provenance_ledger),
         )?;
+        // P2-02: track surviving mod consumers of `require(...)`d modules.
+        if let Value::Function(orig_req) = lua.globals().raw_get::<Value>("require")? {
+            let prov_req = Arc::clone(&provenance_ledger);
+            let act_req = Arc::clone(&active_mod_slot);
+            lua.globals().raw_set(
+                "require",
+                lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
+                    if let (Some(Value::String(s)), Some(mn)) = (
+                        args.front(),
+                        act_req.lock().ok().and_then(|g| g.clone()),
+                    ) {
+                        if let Ok(mname) = s.to_str() {
+                            if let Ok(mut pl) = prov_req.lock() {
+                                pl.mark_consumer(&mname, &mn);
+                            }
+                        }
+                    }
+                    orig_req.call::<MultiValue>(args)
+                })?,
+            )?;
+        }
         install_safe_mod_globals(
             lua,
             Arc::clone(&vfs),
@@ -1238,7 +1530,7 @@ impl WorkshopModRuntime {
                 Arc::clone(&action_delta_ledger),
                 Arc::clone(&active_ctor_patches),
                 Arc::clone(&active_brain_patches),
-                Arc::clone(&active_rpc_handlers),
+                Arc::clone(&rpc_delta_ledger),
                 Arc::clone(&active_comp_actions),
                 Arc::clone(&budget),
                 self.modmain_max_ops,
@@ -1260,9 +1552,6 @@ impl WorkshopModRuntime {
             }
             if let Ok(mut bp) = active_brain_patches.lock() {
                 bp.clear();
-            }
-            if let Ok(mut rh) = active_rpc_handlers.lock() {
-                rh.clear();
             }
             if let Ok(mut ca) = active_comp_actions.lock() {
                 ca.clear();
@@ -1452,7 +1741,9 @@ impl WorkshopModRuntime {
                     }
                     invalidate_new_package_loaded_keys(lua, &loaded_keys_before);
                     rollback_brain_patches(&active_brain_patches);
-                    rollback_rpc_handlers(lua, &active_rpc_handlers);
+                    if let Ok(mut rledger) = rpc_delta_ledger.lock() {
+                        rledger.rollback_owner(lua, &mod_name);
+                    }
                     rollback_ctor_patches(&active_ctor_patches);
                     if let Ok(mut ledger) = action_delta_ledger.lock() {
                         ledger.remove_owner_without_restore(&mod_name);
@@ -1475,8 +1766,8 @@ impl WorkshopModRuntime {
                         r.actions_added = 0;
                     }
                 } else {
-                    // P1-01 / P1-03: capture ONLY package.loaded entries created while this mod
-                    // ran, and retain ownership-aware rollback bundle until `RegisterPrefabs()`.
+                    // P1-01 / P2-02: capture package.loaded entries created while this mod ran,
+                    // and retain ownership-aware rollback bundle until `RegisterPrefabs()`.
                     let owned_loaded_keys =
                         collect_owned_package_loaded_entries(lua, &loaded_keys_before);
                     let bundle = ModRollbackBundle {
@@ -1488,10 +1779,6 @@ impl WorkshopModRuntime {
                         action_mod_ids_before,
                         mod_actions_by_code_before,
                         brain_patches: active_brain_patches
-                            .lock()
-                            .map(|mut g| g.drain(..).collect())
-                            .unwrap_or_default(),
-                        rpc_handlers: active_rpc_handlers
                             .lock()
                             .map(|mut g| g.drain(..).collect())
                             .unwrap_or_default(),
@@ -1527,9 +1814,6 @@ impl WorkshopModRuntime {
             }
             if let Ok(mut bp) = active_brain_patches.lock() {
                 bp.clear();
-            }
-            if let Ok(mut rh) = active_rpc_handlers.lock() {
-                rh.clear();
             }
             if let Ok(mut ca) = active_comp_actions.lock() {
                 ca.clear();
@@ -1574,7 +1858,10 @@ impl WorkshopModRuntime {
             mod_active_map,
             Arc::clone(&rollback_bundles),
             Arc::clone(&action_delta_ledger),
+            Arc::clone(&rpc_delta_ledger),
+            Arc::clone(&provenance_ledger),
             Arc::clone(&committed_mods),
+            Arc::clone(&budget),
             self.modmain_max_ops,
             self.callback_max_ops,
         )?;
@@ -1798,10 +2085,22 @@ fn collect_owned_package_loaded_entries(
     owned
 }
 
-fn invalidate_owned_package_loaded_keys(lua: &Lua, owned: &[(String, Value)]) {
+fn invalidate_owned_package_loaded_keys(
+    lua: &Lua,
+    owner: &str,
+    owned: &[(String, Value)],
+    provenance: &Arc<Mutex<ModuleProvenanceLedger>>,
+    actives: &HashMap<String, Arc<AtomicBool>>,
+) {
     if let Ok(Value::Table(pkg)) = lua.globals().raw_get::<Value>("package") {
         if let Ok(Value::Table(loaded)) = pkg.raw_get::<Value>("loaded") {
+            let pl_guard = provenance.lock().ok();
             for (k, written) in owned {
+                if let Some(ref pl) = pl_guard {
+                    if !pl.should_evict(k, owner, actives) {
+                        continue;
+                    }
+                }
                 if let Ok(cur) = loaded.raw_get::<Value>(k.as_str()) {
                     if cur == *written {
                         let _ = loaded.raw_set(k.as_str(), Value::Nil);
@@ -2084,71 +2383,6 @@ fn rollback_brain_patches(patches: &Arc<Mutex<Vec<BrainPatchRecord>>>) {
     rollback_brain_patch_records(list);
 }
 
-fn rollback_rpc_handler_records(lua: &Lua, mut list: Vec<RpcHandlerRecord>) {
-    let noop = lua.create_function(|_, _args: MultiValue| Ok(())).ok();
-    let raw_dbg = lua.app_data_ref::<crate::RawDebugUpvalues>().map(|r| r.clone());
-    for rec in list.drain(..).rev() {
-        // P1-02: use metatable-aware `.set(...)` with canonical lowercase keys to honor
-        // `networkclientrpc.lua`'s case-normalizing `__index_lower` / `__newindex_lower`.
-        let _ = rec.rpc_ns_tbl.set(rec.rpc_key.as_str(), rec.prev_rpc_entry);
-        if let Ok(Value::Function(cur)) = rec.handlers_ns_tbl.raw_get::<Value>(rec.added_index) {
-            if cur == rec.added_fn {
-                let tail = rec.handlers_ns_tbl.raw_len() as i64;
-                if rec.added_index == tail {
-                    let _ = rec.handlers_ns_tbl.raw_set(rec.added_index, Value::Nil);
-                } else if let Some(ref nf) = noop {
-                    // Keep slot occupied so later mods' numeric RPC IDs never shift.
-                    let _ = rec.handlers_ns_tbl.raw_set(rec.added_index, nf.clone());
-                } else {
-                    let _ = rec.handlers_ns_tbl.raw_set(rec.added_index, Value::Nil);
-                }
-            }
-        }
-        if !rec.prev_ns_existed && rec.handlers_ns_tbl.raw_len() == 0 {
-            let mut has_rpc_keys = false;
-            for pair in rec.rpc_ns_tbl.pairs::<Value, Value>() {
-                if pair.is_ok() {
-                    has_rpc_keys = true;
-                    break;
-                }
-            }
-            if !has_rpc_keys {
-                let _ = rec.rpc_root_tbl.set(rec.ns_key.as_str(), Value::Nil);
-                let _ = rec.handlers_root_tbl.set(rec.ns_key.as_str(), Value::Nil);
-            }
-        }
-        // P1-01: subtract ONLY this RPC registration's numeric delta from the CURRENT
-        // `RPC_QUEUE_RATE_LIMIT` (via trusted host-side `RawDebugUpvalues` or global fallback),
-        // never clobbering healthy later mods' rate-limit bumps.
-        if let (Some(ref rd), Some((orig_fn, idx, delta))) = (&raw_dbg, rec.upval_rate_limit_delta)
-        {
-            if delta != 0.0 {
-                if let Ok((_, cur_v)) = rd.getup.call::<(Value, Value)>((orig_fn.clone(), idx)) {
-                    if let Some(updated) = subtract_lua_numeric(cur_v, delta) {
-                        let _ = rd.setup.call::<()>((orig_fn, idx, updated));
-                    }
-                }
-            }
-        } else if let Some(delta) = rec.global_rate_limit_delta {
-            if delta != 0.0 {
-                if let Ok(cur_v) = lua.globals().get::<Value>("RPC_QUEUE_RATE_LIMIT") {
-                    if let Some(updated) = subtract_lua_numeric(cur_v, delta) {
-                        let _ = lua.globals().set("RPC_QUEUE_RATE_LIMIT", updated);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn rollback_rpc_handlers(lua: &Lua, handlers: &Arc<Mutex<Vec<RpcHandlerRecord>>>) {
-    let list: Vec<RpcHandlerRecord> = match handlers.lock() {
-        Ok(mut g) => g.drain(..).collect(),
-        Err(_) => return,
-    };
-    rollback_rpc_handler_records(lua, list);
-}
-
 fn rollback_ctor_patches(patches: &Arc<Mutex<Vec<CtorPatchRecord>>>) {
     let Ok(mut list) = patches.lock() else {
         return;
@@ -2280,14 +2514,19 @@ fn flush_staged_component_actions(
     Ok(reg_snaps)
 }
 
-/// P1-01 / P1-03: executes ownership-aware transactional rollback for a mod that failed
-/// during `RegisterPrefabs()`, never clobbering healthy later mods' actions, `package.loaded`
-/// modules, or RPC rate-limit deltas!
+/// P1-01 / P1-03 / P2-02 / P2-03: executes ownership-aware transactional rollback for a mod that
+/// failed during `RegisterPrefabs()`, never clobbering healthy later mods' actions, shared
+/// `package.loaded` modules, RPC mappings, or RPC rate-limit deltas!
+#[allow(clippy::too_many_arguments)]
 fn execute_mod_rollback_bundle(
     lua: &Lua,
     mm: &Table,
     committed_mods: &Arc<Mutex<HashSet<String>>>,
     action_delta_ledger: &Arc<Mutex<ActionKeyDeltaLedger>>,
+    rpc_delta_ledger: &Arc<Mutex<RpcDeltaLedger>>,
+    provenance_ledger: &Arc<Mutex<ModuleProvenanceLedger>>,
+    actives: &HashMap<String, Arc<AtomicBool>>,
+    extra_loaded_keys: Vec<(String, Value)>,
     bundle: ModRollbackBundle,
 ) {
     bundle.mod_active.store(false, Ordering::SeqCst);
@@ -2361,9 +2600,19 @@ fn execute_mod_rollback_bundle(
             }
         }
     }
-    invalidate_owned_package_loaded_keys(lua, &bundle.owned_loaded_keys);
+    let mut all_owned_loaded = bundle.owned_loaded_keys;
+    all_owned_loaded.extend(extra_loaded_keys);
+    invalidate_owned_package_loaded_keys(
+        lua,
+        &bundle.mod_name,
+        &all_owned_loaded,
+        provenance_ledger,
+        actives,
+    );
     rollback_brain_patch_records(bundle.brain_patches);
-    rollback_rpc_handler_records(lua, bundle.rpc_handlers);
+    if let Ok(mut rledger) = rpc_delta_ledger.lock() {
+        rledger.rollback_owner(lua, &bundle.mod_name);
+    }
     for patch in bundle.ctor_patches.into_iter().rev() {
         if let Ok(Value::Function(cur)) = patch.classdef.raw_get::<Value>("_ctor") {
             if cur == patch.wrapped_ctor {
@@ -2413,6 +2662,7 @@ fn rollback_input_handlers(handles: &Arc<Mutex<Vec<Table>>>) {
 /// `SimPostInit`, `SetPostEnv`) so mod hooks forward exact `MultiValue` arguments (no Lua 5.0
 /// implicit `arg` / `unpack(arg)` crash!), enforce `mod_active`, attribute errors live, and
 /// count `prefab_files_registered` only after validated prefab registration.
+#[allow(clippy::too_many_arguments)]
 fn install_load_prefab_file_mod_guard(
     lua: &Lua,
     active_mod_slot: Arc<Mutex<Option<String>>>,
@@ -2421,7 +2671,10 @@ fn install_load_prefab_file_mod_guard(
     mod_actives: HashMap<String, Arc<AtomicBool>>,
     rollback_bundles: Arc<Mutex<HashMap<String, ModRollbackBundle>>>,
     action_delta_ledger: Arc<Mutex<ActionKeyDeltaLedger>>,
+    rpc_delta_ledger: Arc<Mutex<RpcDeltaLedger>>,
+    provenance_ledger: Arc<Mutex<ModuleProvenanceLedger>>,
     committed_mods: Arc<Mutex<HashSet<String>>>,
+    budget: Arc<VmBudget>,
     prefab_max_ops: u32,
     callback_max_ops: u32,
 ) -> Result<(), LuaError> {
@@ -2674,7 +2927,10 @@ fn install_load_prefab_file_mod_guard(
             let acts_rp = actives_arc;
             let bundles_rp = rollback_bundles;
             let ledger_rp = action_delta_ledger;
+            let rledger_rp = rpc_delta_ledger;
+            let prov_rp = provenance_ledger;
             let committed_rp = committed_mods;
+            let budget_rp = budget;
             let published_rp: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
             let orig_rp = mm.get::<Value>("RegisterPrefabs")?;
             if matches!(orig_rp, Value::Function(_)) {
@@ -2787,6 +3043,10 @@ fn install_load_prefab_file_mod_guard(
                                         &self_mm,
                                         &committed_rp,
                                         &ledger_rp,
+                                        &rledger_rp,
+                                        &prov_rp,
+                                        &acts_rp,
+                                        Vec::new(),
                                         bundle,
                                     );
                                 } else if let Some(f) = active_flag {
@@ -2804,7 +3064,11 @@ fn install_load_prefab_file_mod_guard(
                             continue;
                         };
                         let mod_root = format!("mods/{mn}/");
-                        let mod_budget = VmBudget::new();
+                        // P1-01: reuse the single VM-wide `budget_rp` across prefab staging,
+                        // publication, AND nested callbacks so inner guards never reset the
+                        // outer instruction counter, hook, or sticky cancellation flag!
+                        let mod_budget = Arc::clone(&budget_rp);
+                        let prefab_loaded_before = snapshot_package_loaded_keys(lua);
                         let mod_loading_phase = Arc::new(AtomicBool::new(true));
                         let mod_ih = bundles_rp
                             .lock()
@@ -3055,6 +3319,8 @@ fn install_load_prefab_file_mod_guard(
                                 if touched_mod_prefabs {
                                     let _ = mod_tbl.raw_set("Prefabs", lua.create_table()?);
                                 }
+                                let extra_loaded_keys =
+                                    collect_owned_package_loaded_entries(lua, &prefab_loaded_before);
                                 if let Some(bundle) =
                                     bundles_rp.lock().ok().and_then(|mut m| m.remove(&mn))
                                 {
@@ -3063,9 +3329,20 @@ fn install_load_prefab_file_mod_guard(
                                         &self_mm,
                                         &committed_rp,
                                         &ledger_rp,
+                                        &rledger_rp,
+                                        &prov_rp,
+                                        &acts_rp,
+                                        extra_loaded_keys,
                                         bundle,
                                     );
                                 } else {
+                                    invalidate_owned_package_loaded_keys(
+                                        lua,
+                                        &mn,
+                                        &extra_loaded_keys,
+                                        &prov_rp,
+                                        &acts_rp,
+                                    );
                                     if let Some(f) = active_flag {
                                         f.store(false, Ordering::SeqCst);
                                     }
@@ -3351,6 +3628,68 @@ impl ModdedSimHost {
             .map(|rec| rec.guid)
             .collect();
 
+        // P2-04: record every GUID for which Lua `OnRemoveEntity` ran (while `Ents[guid]` was
+        // present) so even if `ent:Remove()` throws after decrementing `NumEnts` and clearing
+        // `Ents[guid]`, native retirement never decrements `NumEnts` a second time.
+        let lua_removed_guids: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
+        struct ScopedOnRemoveSpy<'a> {
+            lua: &'a Lua,
+            orig: Value,
+        }
+        impl Drop for ScopedOnRemoveSpy<'_> {
+            fn drop(&mut self) {
+                let _ = self.lua.globals().raw_set("OnRemoveEntity", self.orig.clone());
+            }
+        }
+        let orig_on_remove = self
+            .runtime
+            .lua()
+            .globals()
+            .raw_get::<Value>("OnRemoveEntity")
+            .unwrap_or(Value::Nil);
+        let _on_remove_spy = if let Value::Function(ref orig_fn) = orig_on_remove {
+            let orig_c = orig_fn.clone();
+            let rec_c = Arc::clone(&lua_removed_guids);
+            if let Ok(spy) = self.runtime.lua().create_function(
+                move |lua, args: MultiValue| -> mlua::Result<MultiValue> {
+                    if let Some(g_val) = args.front() {
+                        let guid_opt = match g_val {
+                            Value::Integer(i) if *i > 0 => Some(*i as u32),
+                            Value::Number(f) if *f > 0.0 && f.is_finite() => Some(*f as u32),
+                            _ => None,
+                        };
+                        if let Some(g) = guid_opt {
+                            let had_entry = lua
+                                .globals()
+                                .raw_get::<Value>("Ents")
+                                .ok()
+                                .and_then(|v| match v {
+                                    Value::Table(t) => t.raw_get::<Value>(g as i64).ok(),
+                                    _ => None,
+                                })
+                                .is_some_and(|v| !matches!(v, Value::Nil));
+                            if had_entry {
+                                if let Ok(mut set) = rec_c.lock() {
+                                    set.insert(g);
+                                }
+                            }
+                        }
+                    }
+                    orig_c.call::<MultiValue>(args)
+                },
+            ) {
+                let _ = self.runtime.lua().globals().raw_set("OnRemoveEntity", spy);
+                Some(ScopedOnRemoveSpy {
+                    lua: self.runtime.lua(),
+                    orig: orig_on_remove,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // P1-05 & P2-03: snapshot `AllPlayers` + `Ents` GUIDs before `SpawnPrefab`,
         // detect whether `player_common` already fired `ms_playerspawn` (avoid double emit),
         // and tear down ALL newly created entities / `AllPlayers` entries on any failure.
@@ -3486,12 +3825,18 @@ impl ModdedSimHost {
                 })
                 .unwrap_or_default();
             for guid in new_native_guids {
-                crate::entity_bridge::force_retire_entity_and_netvars(
+                let already_dec = lua_removed_guids
+                    .lock()
+                    .map(|set| set.contains(&guid))
+                    .unwrap_or(false);
+                crate::entity_bridge::force_retire_entity_and_netvars_with_flag(
                     self.runtime.lua(),
                     &self.bridge,
                     guid,
+                    already_dec,
                 );
             }
+            drop(_on_remove_spy);
             if let Ok(mut st) = self.bridge.state.lock() {
                 st.client_in_world = rollback_state.1;
                 match rollback_state.0 {
@@ -4257,15 +4602,19 @@ fn install_mod_vfs_hooks(
     committed_mods: Arc<Mutex<HashSet<String>>>,
     mod_names: Vec<String>,
     active_mod_slot: Arc<Mutex<Option<String>>>,
+    provenance_ledger: Arc<Mutex<ModuleProvenanceLedger>>,
 ) -> Result<(), LuaError> {
     let globals = lua.globals();
 
-    let is_committed = move |mn: &str| -> bool {
-        let cname = canonical_mod_name(mn);
-        committed_mods
-            .lock()
-            .map(|set| set.contains(&cname))
-            .unwrap_or(false)
+    let is_committed = {
+        let cm_arc = Arc::clone(&committed_mods);
+        move |mn: &str| -> bool {
+            let cname = canonical_mod_name(mn);
+            cm_arc
+                .lock()
+                .map(|set| set.contains(&cname))
+                .unwrap_or(false)
+        }
     };
 
     {
@@ -4443,13 +4792,45 @@ fn install_mod_vfs_hooks(
         )?;
     }
 
+    install_mod_vfs_package_loader(
+        lua,
+        vfs,
+        base_vfs,
+        mod_index,
+        committed_mods,
+        mod_names,
+        active_mod_slot,
+        Some(provenance_ledger),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_mod_vfs_package_loader(
+    lua: &Lua,
+    vfs: Arc<VirtualFs>,
+    base_vfs: Arc<VirtualFs>,
+    mod_index: Arc<HashMap<String, HashMap<String, String>>>,
+    committed_mods: Arc<Mutex<HashSet<String>>>,
+    mod_names: Vec<String>,
+    active_mod_slot: Arc<Mutex<Option<String>>>,
+    provenance_ledger: Option<Arc<Mutex<ModuleProvenanceLedger>>>,
+) -> Result<(), LuaError> {
+    let globals = lua.globals();
+    let is_committed = move |mn: &str| -> bool {
+        let cname = canonical_mod_name(mn);
+        committed_mods
+            .lock()
+            .map(|set| set.contains(&cname))
+            .unwrap_or(false)
+    };
     {
-        let v = Arc::clone(&vfs);
-        let idx = mod_index;
+        let v = vfs;
         let bv = base_vfs;
+        let idx = mod_index;
         let mods_order = mod_names;
         let active = active_mod_slot;
         let cm = is_committed;
+        let prov = provenance_ledger;
         let package: Table = globals.get("package")?;
         let loaders = lua.create_table()?;
         let loader = lua.create_function(move |lua, module: String| -> mlua::Result<Value> {
@@ -4471,6 +4852,15 @@ fn install_mod_vfs_hooks(
                                     let clean = strip_utf8_bom_bytes(&bytes);
                                     let chunk = format!("@mods/{cur}/{exact}");
                                     let func = load_mod_lua_with_compat(lua, clean, &chunk)?;
+                                    if let Some(ref p) = prov {
+                                        if let Ok(mut pl) = p.lock() {
+                                            pl.record_load(
+                                                &module,
+                                                Some(cur.clone()),
+                                                ModuleSource::ModPrivate,
+                                            );
+                                        }
+                                    }
                                     return Ok(Value::Function(func));
                                 }
                                 Err(LuaError::NotFound(_)) => continue,
@@ -4491,6 +4881,11 @@ fn install_mod_vfs_hooks(
                     let clean = strip_utf8_bom_bytes(&bytes);
                     let chunk = format!("@{canonical}");
                     let func = load_lua_bytes_with_upval_compat(lua, clean, &chunk)?;
+                    if let Some(ref p) = prov {
+                        if let Ok(mut pl) = p.lock() {
+                            pl.record_load(&module, None, ModuleSource::BaseVfs);
+                        }
+                    }
                     return Ok(Value::Function(func));
                 }
                 Err(opendst_vfs::VfsError::NotFound(_)) => {}
@@ -4512,6 +4907,15 @@ fn install_mod_vfs_hooks(
                                 let clean = strip_utf8_bom_bytes(&bytes);
                                 let chunk = format!("@mods/{mn}/{exact}");
                                 let func = load_mod_lua_with_compat(lua, clean, &chunk)?;
+                                if let Some(ref p) = prov {
+                                    if let Ok(mut pl) = p.lock() {
+                                        pl.record_load(
+                                            &module,
+                                            Some(mn.clone()),
+                                            ModuleSource::ModPrivate,
+                                        );
+                                    }
+                                }
                                 return Ok(Value::Function(func));
                             }
                             Err(LuaError::NotFound(_)) => continue,
@@ -5457,7 +5861,7 @@ fn create_mod_environment(
     action_delta_ledger: Arc<Mutex<ActionKeyDeltaLedger>>,
     active_ctor_patches: Arc<Mutex<Vec<CtorPatchRecord>>>,
     active_brain_patches: Arc<Mutex<Vec<BrainPatchRecord>>>,
-    active_rpc_handlers: Arc<Mutex<Vec<RpcHandlerRecord>>>,
+    rpc_delta_ledger: Arc<Mutex<RpcDeltaLedger>>,
     active_comp_actions: Arc<Mutex<Vec<StagedComponentAction>>>,
     budget: Arc<VmBudget>,
     max_ops: u32,
@@ -5872,7 +6276,7 @@ fn create_mod_environment(
         if !matches!(orig_rpc, Value::Function(_)) {
             continue;
         }
-        let rh_list = Arc::clone(&active_rpc_handlers);
+        let rh_list = Arc::clone(&rpc_delta_ledger);
         let active_flag = Arc::clone(&mod_active);
         let rep_c = Arc::clone(&rep);
         let b_c = Arc::clone(&budget);
@@ -6148,14 +6552,19 @@ fn create_mod_environment(
                                         None
                                     };
                                     if let Ok(mut list) = rh_list.lock() {
-                                        list.push(RpcHandlerRecord {
+                                        list.push(RpcDeltaEntry {
+                                            key: RpcLedgerKey {
+                                                family: rpc_tbl_name.clone(),
+                                                ns_key: ns_k,
+                                                rpc_key: rpc_k,
+                                            },
+                                            owner: mn.clone(),
                                             rpc_root_tbl,
                                             handlers_root_tbl,
-                                            ns_key: ns_k,
                                             prev_ns_existed,
                                             rpc_ns_tbl,
-                                            rpc_key: rpc_k,
                                             prev_rpc_entry,
+                                            written_rpc_entry: Value::Table(entry),
                                             handlers_ns_tbl,
                                             added_index,
                                             added_fn,

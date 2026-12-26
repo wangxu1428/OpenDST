@@ -245,8 +245,19 @@ struct EvaluatedModInfo {
 }
 
 #[derive(Debug, Clone)]
+struct EvaluatedConfigChoice {
+    description: PlainVal,
+    data: PlainVal,
+    hover: Option<PlainVal>,
+}
+
+#[derive(Debug, Clone)]
 struct EvaluatedConfigOption {
     name: String,
+    label: Option<String>,
+    hover: Option<String>,
+    client: Option<bool>,
+    options: Vec<EvaluatedConfigChoice>,
     default: PlainVal,
     saved: Option<PlainVal>,
     saved_server: Option<PlainVal>,
@@ -1636,6 +1647,50 @@ fn extract_evaluated_modinfo(g: &Table) -> EvaluatedModInfo {
                 continue;
             };
             let name = String::from_utf8_lossy(&name_s.as_bytes()).into_owned();
+            let label = match opt_tbl.raw_get::<Value>("label").ok() {
+                Some(Value::String(s)) => {
+                    Some(String::from_utf8_lossy(&s.as_bytes()).into_owned())
+                }
+                _ => None,
+            };
+            let hover = match opt_tbl.raw_get::<Value>("hover").ok() {
+                Some(Value::String(s)) => {
+                    Some(String::from_utf8_lossy(&s.as_bytes()).into_owned())
+                }
+                _ => None,
+            };
+            let client = match opt_tbl.raw_get::<Value>("client").ok() {
+                Some(Value::Boolean(b)) => Some(b),
+                _ => None,
+            };
+            let mut options = Vec::new();
+            if let Ok(Value::Table(choices_tbl)) = opt_tbl.raw_get::<Value>("options") {
+                for (cidx, cval) in choices_tbl.sequence_values::<Value>().flatten().enumerate() {
+                    if cidx >= 256 {
+                        break;
+                    }
+                    if let Value::Table(ct) = cval {
+                        let description = ct
+                            .raw_get::<Value>("description")
+                            .map(|v| PlainVal::from_lua(&v))
+                            .unwrap_or(PlainVal::Nil);
+                        let data = ct
+                            .raw_get::<Value>("data")
+                            .map(|v| PlainVal::from_lua(&v))
+                            .unwrap_or(PlainVal::Nil);
+                        let c_hover = ct
+                            .raw_get::<Value>("hover")
+                            .ok()
+                            .filter(|v| !matches!(v, Value::Nil))
+                            .map(|v| PlainVal::from_lua(&v));
+                        options.push(EvaluatedConfigChoice {
+                            description,
+                            data,
+                            hover: c_hover,
+                        });
+                    }
+                }
+            }
             let default = opt_tbl
                 .raw_get::<Value>("default")
                 .map(|v| PlainVal::from_lua(&v))
@@ -1657,6 +1712,10 @@ fn extract_evaluated_modinfo(g: &Table) -> EvaluatedModInfo {
                 .map(|v| PlainVal::from_lua(&v));
             configuration_options.push(EvaluatedConfigOption {
                 name,
+                label,
+                hover,
+                client,
+                options,
                 default,
                 saved,
                 saved_server,
@@ -1737,6 +1796,26 @@ fn materialize_modinfo_table(
         for (i, opt) in eval.configuration_options.iter().enumerate() {
             let entry = lua.create_table()?;
             entry.raw_set("name", opt.name.as_str())?;
+            if let Some(ref lbl) = opt.label {
+                entry.raw_set("label", lbl.as_str())?;
+            }
+            if let Some(ref hv) = opt.hover {
+                entry.raw_set("hover", hv.as_str())?;
+            }
+            if let Some(c) = opt.client {
+                entry.raw_set("client", c)?;
+            }
+            let choices_tbl = lua.create_table()?;
+            for (ci, ch) in opt.options.iter().enumerate() {
+                let ct = lua.create_table()?;
+                ct.raw_set("description", ch.description.to_lua(lua)?)?;
+                ct.raw_set("data", ch.data.to_lua(lua)?)?;
+                if let Some(ref hv) = ch.hover {
+                    ct.raw_set("hover", hv.to_lua(lua)?)?;
+                }
+                choices_tbl.raw_set((ci + 1) as i64, ct)?;
+            }
+            entry.raw_set("options", choices_tbl)?;
             entry.raw_set("default", opt.default.to_lua(lua)?)?;
             if let Some(ref v) = opt.saved {
                 entry.raw_set("saved", v.to_lua(lua)?)?;

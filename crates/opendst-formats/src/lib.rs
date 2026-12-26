@@ -23,3 +23,5 @@ pub mod atlas;
 pub mod fsb5;
 pub mod ktex;
 pub mod save;
+pub mod vorbis_dec;
+pub mod vorbis_headers;

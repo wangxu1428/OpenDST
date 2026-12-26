@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -10,6 +10,11 @@ use opendst_client::audio::{AmbientBed, AudioEngine, FoleyKind};
 use opendst_client::camera::{fixed_camera_path, DstCamera};
 use opendst_client::colour_cube::ColourCubeManager;
 use opendst_client::input::{screen_to_world_ground, MouseInputController, MoveWaypoint};
+use opendst_client::interp::{RenderSnapshot, RenderSnapshotChannel, SnapshotEntity};
+use opendst_client::lighting::{
+    is_safe_from_charlie, pack_dynamic_lights, sample_light_level, DayNightLightingCurve,
+    DynamicLightSpec,
+};
 use opendst_client::minimap::MinimapFogOfWar;
 use opendst_client::network::{
     build_v07_minimap_overlay, build_v10_minimap_overlay, gameplay_hud, gameplay_hud_v07,
@@ -19,7 +24,7 @@ use opendst_client::network::{
 };
 use opendst_client::renderer::WgpuRenderer;
 use opendst_client::scene::WorldScene;
-use opendst_client::timing::{percentile_summary, PresentationClock, WORLD_SIM_HZ};
+use opendst_client::timing::{percentile_summary, FrameTimeTracker, PresentationClock, WORLD_SIM_HZ};
 use opendst_client::types::{CameraMode, HudStats, TimeOfDay};
 use opendst_client::ui_layout::{build_ui_layout, UiLayout};
 use opendst_client::ui_state::{
@@ -209,6 +214,15 @@ struct Args {
     /// Output PNG path for the reconnect check
     #[arg(long)]
     screenshot_out: Option<PathBuf>,
+    /// Run decoupled 30Hz -> 240Hz+ interpolation & dynamic night lighting verification benchmark
+    #[arg(long)]
+    verify_240hz: bool,
+    /// Output JSON report path for `--verify-240hz`
+    #[arg(long)]
+    verify_240hz_out_json: Option<PathBuf>,
+    /// Output 1280x720 night-lighting PNG screenshot path for `--verify-240hz`
+    #[arg(long)]
+    verify_240hz_out_png: Option<PathBuf>,
 }
 
 fn cluster_label(cluster: &SaveClusterInfo) -> String {
@@ -405,6 +419,391 @@ fn run_screenshot(
         "gpu_frame_ms": (frame_ms * 100.0).round() / 100.0,
     });
     println!("{report}");
+    Ok(())
+}
+
+fn run_verify_240hz(args: &Args) -> Result<(), String> {
+    const TOTAL_TICKS: u64 = 60;
+    const MIN_FRAMES: usize = 480;
+    const SIM_STEP: Duration = Duration::from_nanos(33_333_333);
+
+    let width = args.width.max(320);
+    let height = args.height.max(240);
+    let aspect = width as f32 / height as f32;
+
+    let mut scene = WorldScene::build_day1_ground_scene(args.dst_dir.as_deref());
+    scene.enable_skeleton_rendering();
+
+    let mut renderer = WgpuRenderer::new_headless(width, height)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+
+    let mut camera = DstCamera::new(0.0, 0.0);
+    camera.set_mode_immediate(CameraMode::Base, (0.0, 0.0), scene.world_span);
+    camera.distance = 24.0;
+    camera.pitch_deg = 38.0;
+
+    let (mut producer, mut consumer) = RenderSnapshotChannel::split();
+
+    let build_tick_snapshot = |tick: u64| -> RenderSnapshot {
+        let t = tick as f32 / WORLD_SIM_HZ as f32;
+        let orbit_angle = t * 1.45;
+        let wilson_x = orbit_angle.cos() * 4.4;
+        let wilson_z = orbit_angle.sin() * 4.4;
+        let pig_x = (t * 0.72 + 2.1).cos() * 8.6;
+        let pig_z = (t * 0.72 + 2.1).sin() * 8.6;
+        let beefalo_x = -6.2 + (t * 0.55).sin() * 3.0;
+        let beefalo_z = -4.6 + (t * 0.55).cos() * 1.6;
+        let hound_x = 9.4 + (t * 1.2).sin() * 2.2;
+        let hound_z = -3.8 + (t * 1.2).cos() * 2.4;
+
+        let mut entities = vec![
+            SnapshotEntity {
+                entity_id: 1,
+                prefab_id: 1, // wilson carrying torch
+                pos: [wilson_x, 0.0, wilson_z],
+                facing_rad: orbit_angle + std::f32::consts::FRAC_PI_2,
+                scale: 1.05,
+                anim_speed: 1.0,
+                tint: [1.0; 4],
+            },
+            SnapshotEntity {
+                entity_id: 2,
+                prefab_id: 41, // firepit center
+                pos: [0.0, 0.0, 0.0],
+                facing_rad: 0.0,
+                scale: 1.15,
+                anim_speed: 0.0,
+                tint: [1.0; 4],
+            },
+            SnapshotEntity {
+                entity_id: 3,
+                prefab_id: 94, // ground_lantern
+                pos: [5.8, 0.0, 2.8],
+                facing_rad: 0.0,
+                scale: 1.1,
+                anim_speed: 0.0,
+                tint: [1.0; 4],
+            },
+            SnapshotEntity {
+                entity_id: 4,
+                prefab_id: 46, // pigman patrolling
+                pos: [pig_x, 0.0, pig_z],
+                facing_rad: t * 0.72 + std::f32::consts::FRAC_PI_2,
+                scale: 1.0,
+                anim_speed: 0.9,
+                tint: [1.0; 4],
+            },
+            SnapshotEntity {
+                entity_id: 5,
+                prefab_id: 125, // beefalo
+                pos: [beefalo_x, 0.0, beefalo_z],
+                facing_rad: (t * 0.55).cos().atan2(-(t * 0.55).sin()),
+                scale: 1.0,
+                anim_speed: 0.5,
+                tint: [1.0; 4],
+            },
+            SnapshotEntity {
+                entity_id: 6,
+                prefab_id: 47, // hound near darkness rim
+                pos: [hound_x, 0.0, hound_z],
+                facing_rad: t * 1.2,
+                scale: 0.95,
+                anim_speed: 1.1,
+                tint: [0.95, 0.95, 1.0, 1.0],
+            },
+        ];
+
+        // Framing evergreens, bushes, rocks and structures around the campfire clearing
+        let props: &[(u64, u16, f32, f32, f32)] = &[
+            (10, 42, -3.4, -2.6, 1.0),  // cookpot
+            (11, 40, 3.6, -4.0, 1.0),   // researchlab
+            (12, 63, -2.6, 3.0, 1.0),   // treasurechest
+            (13, 64, 2.2, -3.4, 1.0),   // icebox
+            (14, 2, -9.2, -6.4, 1.1),   // evergreen
+            (15, 2, -10.8, 1.2, 1.05),  // evergreen
+            (16, 2, -7.8, 6.8, 1.0),    // evergreen
+            (17, 2, 10.2, -5.8, 1.15),  // evergreen
+            (18, 2, 11.4, 3.2, 1.05),   // evergreen
+            (19, 2, 7.2, 8.6, 1.0),     // evergreen
+            (20, 6, -5.6, 4.4, 1.0),    // berrybush
+            (21, 6, 4.8, 5.4, 1.0),     // berrybush
+            (22, 3, -6.2, -1.0, 1.0),   // sapling
+            (23, 4, 6.8, -0.8, 1.0),    // grass
+            (24, 4, -3.8, 6.2, 1.0),    // grass
+            (25, 39, -9.6, -2.6, 1.0),  // rock1
+            (26, 39, 8.8, 6.2, 1.0),    // rock1
+            (27, 44, -10.2, -8.8, 1.0), // pighouse
+        ];
+        for &(id, prefab_id, x, z, scale) in props {
+            entities.push(SnapshotEntity {
+                entity_id: id,
+                prefab_id,
+                pos: [x, 0.0, z],
+                facing_rad: 0.0,
+                scale,
+                anim_speed: 0.0,
+                tint: [1.0; 4],
+            });
+        }
+
+        let lights = vec![
+            DynamicLightSpec::campfire(1, [0.0, 1.5, 0.0]),
+            DynamicLightSpec::torch(2, [wilson_x, 1.6, wilson_z]),
+            DynamicLightSpec::lantern(3, [5.8, 1.3, 2.8]),
+        ];
+
+        RenderSnapshot {
+            sim_tick: tick,
+            sim_time_sec: tick as f64 / WORLD_SIM_HZ,
+            day_phase_01: 0.96, // Deep DST night with warm golden firelight pools
+            camera_target: [0.0, 0.0, 0.0],
+            camera_yaw: 0.0,
+            camera_zoom: 24.0,
+            entities,
+            lights,
+        }
+    };
+
+    // Seed tick 0 and warm up GPU pipelines & sprite texture caches before timing.
+    producer.publish(build_tick_snapshot(0));
+    consumer.poll_latest();
+    let warm_frame = consumer.sample(1.0, 1.0 / 240.0);
+    let warm_light_state = DayNightLightingCurve::evaluate(warm_frame.day_phase_01, false);
+    let warm_packed = pack_dynamic_lights(&warm_frame.lights, [0.0, 0.0], 0.0);
+    scene.apply_interpolated_frame(&warm_frame, warm_light_state, warm_packed);
+    let warm_pkt = scene.build_frame_packet(&camera, aspect, TimeOfDay::Night, 0.1, CameraMode::Base);
+    let uploads = scene.drain_pending_sprite_textures();
+    if !uploads.is_empty() {
+        renderer.upload_sprite_textures(&uploads);
+    }
+    let base_hud = HudStats {
+        fps: 240.0,
+        p1_low_fps: 240.0,
+        frame_ms: 4.16,
+        visible_entities: warm_pkt.visible_entities,
+        total_entities: warm_pkt.total_entities,
+        draw_calls: 0,
+        triangles: 0,
+        heading_deg: camera.heading_deg,
+        zoom: camera.distance,
+        time_of_day: TimeOfDay::Night,
+        world_label: "M40_NIGHT_240HZ".to_string(),
+        gameplay: None,
+    };
+    for _ in 0..8 {
+        let _ = renderer.render_headless_no_readback(&warm_pkt, &base_hud)?;
+    }
+
+    // Spawn real 30Hz authoritative producer thread emitting 60 ticks.
+    let producer_handle = std::thread::spawn(move || {
+        let start = Instant::now();
+        for tick in 1..=TOTAL_TICKS {
+            let target_time = start + SIM_STEP.mul_f64(tick as f64);
+            let now = Instant::now();
+            if target_time > now {
+                std::thread::sleep(target_time - now);
+            }
+            producer.publish(build_tick_snapshot(tick));
+        }
+    });
+
+    let ts_batch = 512usize;
+    renderer.configure_benchmark_timestamps(ts_batch);
+    let ts_capacity = renderer.benchmark_timestamp_capacity().max(1);
+    let mut gpu_times_ms: Vec<f64> = Vec::with_capacity(1024);
+    let mut tracker = FrameTimeTracker::new(4096);
+    let mut distinct_positions: BTreeSet<(i64, i64)> = BTreeSet::new();
+    let mut last_tick_seen_at = Instant::now();
+    let mut frames_rendered = 0usize;
+    let mut gpu_batch_count = 0usize;
+    let mut last_active_lights = 0usize;
+    let mut last_lit_radiance = 0.0f32;
+    let mut last_unlit_radiance = 0.0f32;
+    let mut last_safe_fire = false;
+    let mut last_safe_far = true;
+    let mut last_frame_pkt = warm_pkt;
+    let mut last_hud = base_hud;
+    let mut prev_frame_start = Instant::now();
+    let loop_start = Instant::now();
+
+    while (frames_rendered < MIN_FRAMES || consumer.current_tick() < TOTAL_TICKS)
+        && loop_start.elapsed() < Duration::from_secs(15)
+    {
+        if consumer.poll_latest() {
+            last_tick_seen_at = Instant::now();
+        }
+        let frame_start = Instant::now();
+        let wall_dt = frame_start.duration_since(prev_frame_start).as_secs_f32();
+        let wall_ms = wall_dt as f64 * 1000.0;
+        prev_frame_start = frame_start;
+
+        let alpha = (last_tick_seen_at.elapsed().as_secs_f32() * WORLD_SIM_HZ as f32).clamp(0.0, 1.0);
+        let interp = consumer.sample(alpha, wall_dt.max(1.0 / 2400.0));
+        if let Some(wilson) = interp.entities.iter().find(|e| e.entity_id == 1) {
+            distinct_positions.insert((
+                (wilson.pos[0] * 1000.0).round() as i64,
+                (wilson.pos[2] * 1000.0).round() as i64,
+            ));
+        }
+
+        let light_state = DayNightLightingCurve::evaluate(interp.day_phase_01, false);
+        let packed = pack_dynamic_lights(
+            &interp.lights,
+            [interp.camera_target[0], interp.camera_target[2]],
+            interp.anim_phase_sec as f32,
+        );
+        last_active_lights = packed.active_count;
+        last_lit_radiance = sample_light_level([0.8, 0.4], light_state.ambient_rgb, &packed.gpu_lights);
+        last_unlit_radiance = sample_light_level([45.0, 45.0], light_state.ambient_rgb, &packed.gpu_lights);
+        last_safe_fire = is_safe_from_charlie([0.8, 0.4], light_state.ambient_rgb, &packed.gpu_lights);
+        last_safe_far = is_safe_from_charlie([45.0, 45.0], light_state.ambient_rgb, &packed.gpu_lights);
+
+        scene.apply_interpolated_frame(&interp, light_state, packed);
+        camera.target_x = interp.camera_target[0];
+        camera.target_z = interp.camera_target[2];
+        camera.distance = interp.camera_zoom;
+
+        let pkt = scene.build_frame_packet(
+            &camera,
+            aspect,
+            TimeOfDay::Night,
+            interp.anim_phase_sec as f32,
+            CameraMode::Base,
+        );
+        let uploads = scene.drain_pending_sprite_textures();
+        if !uploads.is_empty() {
+            renderer.upload_sprite_textures(&uploads);
+        }
+
+        let hud_i = HudStats {
+            fps: if wall_ms > 0.0 { (1000.0 / wall_ms) as f32 } else { 0.0 },
+            p1_low_fps: tracker.effective_fps() as f32,
+            frame_ms: wall_ms as f32,
+            visible_entities: pkt.visible_entities,
+            total_entities: pkt.total_entities,
+            draw_calls: 0,
+            triangles: 0,
+            heading_deg: camera.heading_deg,
+            zoom: camera.distance,
+            time_of_day: TimeOfDay::Night,
+            world_label: format!("M40_NIGHT_T{}", interp.curr_tick),
+            gameplay: None,
+        };
+
+        if gpu_batch_count >= ts_capacity {
+            gpu_times_ms.extend(renderer.read_benchmark_gpu_times_ms(gpu_batch_count)?);
+            renderer.configure_benchmark_timestamps(ts_batch);
+            gpu_batch_count = 0;
+        }
+        let (_rgba, _dc, _tris, _cpu_ms, _fence_ms, latency_ms) =
+            renderer.render_headless_bench(&pkt, &hud_i, gpu_batch_count, false, frame_start)?;
+        gpu_batch_count += 1;
+
+        tracker.record_ms(latency_ms);
+        frames_rendered += 1;
+        last_frame_pkt = pkt;
+        last_hud = hud_i;
+    }
+
+    producer_handle
+        .join()
+        .map_err(|_| "30Hz producer thread panicked".to_string())?;
+    if gpu_batch_count > 0 {
+        gpu_times_ms.extend(renderer.read_benchmark_gpu_times_ms(gpu_batch_count)?);
+    }
+
+    // Capture a real 1280x720 night-lighting frame right after the timed loop so readback never skews pacing.
+    let (png_rgba, _dc, _tris) = renderer.render_headless_rgba(&last_frame_pkt, &last_hud)?;
+    let pixel_count = (width * height) as usize;
+    let mut luma_sum = 0.0f64;
+    let mut max_luma = 0.0f32;
+    let mut bright_pixels = 0usize;
+    for px in png_rgba.chunks_exact(4) {
+        let luma = 0.299 * (px[0] as f32 / 255.0)
+            + 0.587 * (px[1] as f32 / 255.0)
+            + 0.114 * (px[2] as f32 / 255.0);
+        luma_sum += luma as f64;
+        if luma > max_luma {
+            max_luma = luma;
+        }
+        if luma > 0.20 {
+            bright_pixels += 1;
+        }
+    }
+    let mean_luma = if pixel_count > 0 { luma_sum / pixel_count as f64 } else { 0.0 };
+    if bright_pixels < 64 || max_luma < 0.25 {
+        return Err(format!(
+            "verify-240hz night screenshot appears blank/black (mean_luma={mean_luma:.4}, max_luma={max_luma:.4}, bright_pixels={bright_pixels})"
+        ));
+    }
+
+    if let Some(ref out_png) = args.verify_240hz_out_png {
+        save_rgba_png(png_rgba, width, height, out_png)?;
+    }
+
+    let frame_pct = tracker.percentiles();
+    let gpu_pct = percentile_summary(&gpu_times_ms);
+    let ticks_produced = consumer.current_tick();
+    let subframe_ok = distinct_positions.len() as u64 > ticks_produced * 3;
+    let effective_fps = tracker.effective_fps();
+
+    let report = serde_json::json!({
+        "adapter": renderer.adapter_name(),
+        "resolution": format!("{width}x{height}"),
+        "frames_rendered": frames_rendered,
+        "sim_ticks_produced": ticks_produced,
+        "effective_fps": effective_fps,
+        "frame_ms_p50": frame_pct.p50,
+        "frame_ms_p95": frame_pct.p95,
+        "frame_ms_p99": frame_pct.p99,
+        "frame_ms_max": frame_pct.max,
+        "frame_misses_240hz": tracker.miss_count_for_hz(240.0),
+        "gpu_timing_method": renderer.gpu_timing_method(),
+        "gpu_ms_p50": gpu_pct.p50,
+        "gpu_ms_p95": gpu_pct.p95,
+        "gpu_ms_p99": gpu_pct.p99,
+        "gpu_ms_max": gpu_pct.max,
+        "distinct_interpolated_positions": distinct_positions.len(),
+        "subframe_interpolation_verified": subframe_ok,
+        "active_lights": last_active_lights,
+        "lit_radiance_at_fire": last_lit_radiance,
+        "unlit_radiance_far": last_unlit_radiance,
+        "charlie_safe_at_fire": last_safe_fire,
+        "charlie_safe_far": last_safe_far,
+        "png_path": args.verify_240hz_out_png.as_ref().map(|p| p.to_string_lossy().replace('\\', "/")),
+        "png_mean_luma": mean_luma,
+        "png_max_luma": max_luma,
+        "png_bright_pixels": bright_pixels,
+    });
+
+    let serialized = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("serialize verify-240hz JSON failed: {e}"))?;
+    if let Some(ref out_json) = args.verify_240hz_out_json {
+        if let Some(parent) = out_json.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create JSON dir failed: {e}"))?;
+            }
+        }
+        std::fs::write(out_json, &serialized)
+            .map_err(|e| format!("write verify-240hz JSON failed: {e}"))?;
+    }
+    println!("{serialized}");
+
+    if !subframe_ok {
+        return Err(format!(
+            "sub-frame interpolation failed: distinct_positions={} <= ticks*3={}",
+            distinct_positions.len(),
+            ticks_produced * 3
+        ));
+    }
+    if !last_safe_fire || last_safe_far {
+        return Err(format!(
+            "night lighting safety check failed: safe_fire={last_safe_fire}, safe_far={last_safe_far}"
+        ));
+    }
     Ok(())
 }
 
@@ -1861,6 +2260,14 @@ fn main() {
                 eprintln!("[OpenDST] v3.0 reconnect check failed: {error}");
                 std::process::exit(6);
             }
+        }
+        return;
+    }
+
+    if args.verify_240hz {
+        if let Err(e) = run_verify_240hz(&args) {
+            eprintln!("[OpenDST] verify-240hz failed: {e}");
+            std::process::exit(7);
         }
         return;
     }

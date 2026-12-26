@@ -10,6 +10,8 @@ use opendst_vfs::{DstInstallation, VirtualFs};
 
 use crate::camera::DstCamera;
 use crate::catalog::{fallback_ground_textures, load_ground_textures, prefab_spec, tile_visual, SpriteLibrary};
+use crate::interp::InterpolatedFrame;
+use crate::lighting::{LightingState, PackedLights};
 use crate::minimap::{AnimFrameClock, AnimPlaybackMode};
 use crate::skeleton::{
     character_id_by_key, emit_sprite_vertices, entity_skeleton_spec, EquipmentPaperdollSpec,
@@ -81,6 +83,7 @@ pub struct WorldScene {
     skeleton_layers_rendered: u32,
     paperdoll_swaps_active: u32,
     last_build_stats: SceneBuildStats,
+    lighting_override: Option<(LightingState, Vec<PointLightGpu>)>,
 }
 
 impl WorldScene {
@@ -233,6 +236,7 @@ impl WorldScene {
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
+            lighting_override: None,
         }
     }
 
@@ -303,6 +307,7 @@ impl WorldScene {
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
+            lighting_override: None,
         }
     }
 
@@ -382,6 +387,7 @@ impl WorldScene {
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
+            lighting_override: None,
         }
     }
 
@@ -465,6 +471,7 @@ impl WorldScene {
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
+            lighting_override: None,
         };
         (scene, server_map, (sx, sz))
     }
@@ -545,6 +552,7 @@ impl WorldScene {
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
+            lighting_override: None,
         }
     }
 
@@ -614,6 +622,7 @@ impl WorldScene {
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
             last_build_stats: SceneBuildStats::default(),
+            lighting_override: None,
         }
     }
 
@@ -623,6 +632,100 @@ impl WorldScene {
 
     pub fn set_cave_mood(&mut self, cave_mood: bool) {
         self.cave_mood = cave_mood;
+    }
+
+    /// Applies an explicit dynamic lighting override (ambient, darkness veil, firelight halo, packed lights).
+    /// Passing `None` restores legacy `TimeOfDay` behavior with zero darkness veil.
+    pub fn set_lighting_override(
+        &mut self,
+        override_state: Option<(LightingState, Vec<PointLightGpu>)>,
+    ) {
+        self.lighting_override = override_state;
+    }
+
+    /// Updates visible entities and dynamic lighting from a 240Hz interpolated render frame.
+    pub fn apply_interpolated_frame(
+        &mut self,
+        frame: &InterpolatedFrame,
+        light_state: LightingState,
+        packed_lights: PackedLights,
+    ) {
+        self.entities.clear();
+        self.spatial = SpatialGrid2D::new(8.0);
+        for ent in &frame.entities {
+            let Some(raw_key) = prefab_name(ent.prefab_id) else { continue };
+            let key = if ent.prefab_id == 1 {
+                character_prefab_key(self.active_character_id)
+            } else {
+                raw_key
+            };
+            let spec = prefab_spec(key)
+                .or_else(|| (ent.prefab_id == 1).then(|| prefab_spec("wilson")).flatten())
+                .or_else(|| {
+                    entity_skeleton_spec(key).map(|sk| crate::catalog::PrefabSpec {
+                        key: sk.key,
+                        build_zip: sk.build_zip,
+                        extra_build_zip: None,
+                        anim_zip: sk.bank_zips.first().copied().unwrap_or(sk.build_zip),
+                        clip: "idle_loop",
+                        symbol_override: None,
+                        preferred_facing: 0x04,
+                        scale: if sk.category == SkeletonCategory::Boss { 1.15 } else { 1.0 },
+                        light: None,
+                    })
+                });
+            let Some(spec) = spec else { continue };
+            let idx = self.entities.len() as u32;
+            let x = ent.pos[0];
+            let z = ent.pos[2];
+            let facing = if ent.facing_rad.cos() < 0.0 { 1u8 } else { 0u8 };
+            let anim_clip_state = if ent.anim_speed > 0.25 && matches!(ent.prefab_id, 1 | 46 | 47 | 125) {
+                "run"
+            } else {
+                "idle"
+            };
+            self.spatial.insert(idx, x, z, 1u64);
+            self.entities.push(SceneEntity {
+                entity_id: ent.entity_id as u32,
+                prefab_key: spec.key,
+                anim_clip_state,
+                x,
+                z,
+                phase_offset: (ent.entity_id.wrapping_mul(2654435761) % 1000) as f32 * 0.005,
+                facing,
+                scale_mul: ent.scale,
+                tint: ent.tint,
+                light: None,
+            });
+            // Emit animated Klei campfire flame sprite inside any lit firepit ring.
+            if spec.key == "firepit" {
+                let is_lit = packed_lights.gpu_lights.iter().any(|l| {
+                    let dx = l.pos_radius[0] - x;
+                    let dz = l.pos_radius[2] - z;
+                    dx * dx + dz * dz < 1.0
+                });
+                if is_lit {
+                    if let Some(flame) = prefab_spec("campfire_fire") {
+                        let fid = self.entities.len() as u32;
+                        self.spatial.insert(fid, x, z + 0.03, 1u64);
+                        self.entities.push(SceneEntity {
+                            entity_id: (ent.entity_id as u32).wrapping_add(0x1000_0000),
+                            prefab_key: flame.key,
+                            anim_clip_state: "idle",
+                            x,
+                            z: z + 0.03,
+                            phase_offset: 0.2,
+                            facing: 0,
+                            scale_mul: ent.scale * 0.96,
+                            tint: [1.0; 4],
+                            light: None,
+                        });
+                    }
+                }
+            }
+        }
+        self.total_raw_entities = self.entities.len();
+        self.lighting_override = Some((light_state, packed_lights.gpu_lights));
     }
 
     pub fn set_active_character(&mut self, character_id: u8, wolfgang_form: u8) {
@@ -1028,9 +1131,18 @@ impl WorldScene {
         anim_time_sec: f32,
         mode: CameraMode,
     ) -> FrameRenderPacket {
-        let (mut ambient_rgb, _sun_rgb, sun_dir, mut shadow_alpha, mut clear_color) =
+        let (mut ambient_rgb, _sun_rgb, mut sun_dir, mut shadow_alpha, mut clear_color) =
             time_of_day.lighting_params();
-        if self.cave_mood {
+        let mut darkness_veil = 0.0f32;
+        let mut fire_halo_strength = 0.0f32;
+        if let Some((ref ls, _)) = self.lighting_override {
+            ambient_rgb = ls.ambient_rgb;
+            sun_dir = ls.sun_dir;
+            shadow_alpha = ls.shadow_alpha;
+            clear_color = ls.clear_rgb;
+            darkness_veil = ls.darkness_veil;
+            fire_halo_strength = ls.fire_halo_strength;
+        } else if self.cave_mood {
             ambient_rgb = [0.16, 0.19, 0.27];
             shadow_alpha = 0.26;
             clear_color = [0.015, 0.02, 0.035];
@@ -1073,24 +1185,28 @@ impl WorldScene {
         // Painter's order: largest depth (farthest) first -> smallest depth (closest) last
         visible.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        // Gather up to 16 nearest point lights
-        let mut light_candidates: Vec<(f32, PointLightGpu)> = Vec::new();
-        for &(_, idx) in &visible {
-            let ent = &self.entities[idx];
-            if let Some((rad, col, base_intensity)) = ent.light {
-                let d2 = (ent.x - camera.target_x).powi(2) + (ent.z - camera.target_z).powi(2);
-                let flicker = 1.0 + 0.08 * (anim_time_sec * 7.5 + ent.phase_offset).sin();
-                light_candidates.push((
-                    d2,
-                    PointLightGpu {
-                        pos_radius: [ent.x, 1.5, ent.z, rad],
-                        color_intensity: [col[0], col[1], col[2], base_intensity * flicker],
-                    },
-                ));
+        // Use pre-packed dynamic lights when an interpolated lighting override is active.
+        let point_lights: Vec<PointLightGpu> = if let Some((_, ref override_lights)) = self.lighting_override {
+            override_lights.iter().copied().take(16).collect()
+        } else {
+            let mut light_candidates: Vec<(f32, PointLightGpu)> = Vec::new();
+            for &(_, idx) in &visible {
+                let ent = &self.entities[idx];
+                if let Some((rad, col, base_intensity)) = ent.light {
+                    let d2 = (ent.x - camera.target_x).powi(2) + (ent.z - camera.target_z).powi(2);
+                    let flicker = 1.0 + 0.08 * (anim_time_sec * 7.5 + ent.phase_offset).sin();
+                    light_candidates.push((
+                        d2,
+                        PointLightGpu {
+                            pos_radius: [ent.x, 1.5, ent.z, rad],
+                            color_intensity: [col[0], col[1], col[2], base_intensity * flicker],
+                        },
+                    ));
+                }
             }
-        }
-        light_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let point_lights: Vec<PointLightGpu> = light_candidates.into_iter().take(16).map(|(_, l)| l).collect();
+            light_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            light_candidates.into_iter().take(16).map(|(_, l)| l).collect()
+        };
 
         // Sun shadow shear vector onto ground plane (y = 0.025)
         let sy = sun_dir[1].abs().max(0.35);
@@ -1360,6 +1476,8 @@ impl WorldScene {
         }
 
         let vp = camera.view_proj(aspect);
+        let veil_u32 = (darkness_veil.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        let halo_u32 = (fire_halo_strength.clamp(0.0, 1.0) * 1000.0).round() as u32;
         FrameRenderPacket {
             camera: CameraUniform {
                 view_proj: vp.to_cols_array_2d(),
@@ -1367,7 +1485,7 @@ impl WorldScene {
                 camera_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
                 ambient_color: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], anim_time_sec],
                 sun_dir_shadow: [sun_dir[0], sun_dir[1], sun_dir[2], shadow_alpha],
-                light_count_pad: [point_lights.len() as u32, 0, 0, 0],
+                light_count_pad: [point_lights.len() as u32, 0, veil_u32, halo_u32],
             },
             clear_color,
             point_lights,

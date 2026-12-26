@@ -1,13 +1,13 @@
 {
   "schema": "opendst_v09_e2e_v1",
-  "round_header": "Round 2 | 2026-12-26 05:10",
+  "round_header": "Round 4 | 2026-12-26 06:20",
   "ports": {
-    "master_1": 58093,
-    "caves_1": 58094,
-    "ipc_1": 58095,
-    "master_2": 53791,
-    "caves_2": 53792,
-    "ipc_2": 53793
+    "master_1": 59118,
+    "caves_1": 59119,
+    "ipc_1": 59120,
+    "master_2": 53544,
+    "caves_2": 53545,
+    "ipc_2": 53546
   },
   "time_scale": 8.0,
   "seed": 1337,
@@ -61,7 +61,7 @@
       "WALL_ROCKY": 151,
       "WALL_SINKHOLE": 156
     },
-    "caves_world_digest": "149d6bbc6c40d83b5ca9718b3d746a6f",
+    "caves_world_digest": "ebce3401b9d6c2eed4b56c59a102c787",
     "engine_tuning": {
       "BATCAVE_MAX_CHILDREN": 4.0,
       "BATCAVE_REGEN_PERIOD": 120.0,
@@ -143,7 +143,7 @@
       "hands_item": 55,
       "head_item": 0,
       "hp": 134.0,
-      "hunger": 141.0405731201172,
+      "hunger": 140.9989013671875,
       "inventory_counts": {
         "armorwood": 1,
         "berries": 4,
@@ -156,7 +156,7 @@
       },
       "migration_epoch": 2,
       "prototyped_mask": 0,
-      "sanity": 198.17822265625,
+      "sanity": 198.1337890625,
       "tech_tier": 0
     },
     "item_ledger": {
@@ -164,7 +164,7 @@
         "lantern": 1,
         "lightbulb": 2
       },
-      "conservation_hash": "ebfdbcbd0bd35fa8346e39cc94a9421c",
+      "conservation_hash": "5c17babd0b6b5ca82c6e41cc94d95d1c",
       "consumed": {
         "lightbulb": 2,
         "rope": 2,
@@ -193,7 +193,7 @@
         "twigs": 4
       }
     },
-    "master_world_digest": "8369176fbdb66e93c45cfec5f32ed470",
+    "master_world_digest": "41431f06cb4218f4246e612f2c534ccd",
     "migration": {
       "active_shard_after": "master",
       "entered_cave": true,
@@ -217,13 +217,13 @@
       "05_forest_return_save": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\05_forest_return_save.png"
     },
     "shard_digests": {
-      "caves": "149d6bbc6c40d83b5ca9718b3d746a6f",
-      "master": "8369176fbdb66e93c45cfec5f32ed470"
+      "caves": "ebce3401b9d6c2eed4b56c59a102c787",
+      "master": "41431f06cb4218f4246e612f2c534ccd"
     },
     "exit_code": 0
   },
   "reconnect": {
-    "caves_world_digest": "149d6bbc6c40d83b5ca9718b3d746a6f",
+    "caves_world_digest": "ebce3401b9d6c2eed4b56c59a102c787",
     "final_state": {
       "body_item": 16,
       "charlie_hits": 0,
@@ -231,7 +231,7 @@
       "hands_item": 55,
       "head_item": 0,
       "hp": 134.0,
-      "hunger": 141.0405731201172,
+      "hunger": 140.9989013671875,
       "inventory_counts": {
         "armorwood": 1,
         "berries": 4,
@@ -244,11 +244,11 @@
       },
       "migration_epoch": 2,
       "prototyped_mask": 0,
-      "sanity": 198.17822265625,
+      "sanity": 198.1337890625,
       "tech_tier": 0
     },
     "item_ledger": {
-      "conservation_hash": "ebfdbcbd0bd35fa8346e39cc94a9421c",
+      "conservation_hash": "5c17babd0b6b5ca82c6e41cc94d95d1c",
       "duplicate_item_uids": [],
       "max_simultaneous_shards_for_player": 1,
       "post_reconnect": {
@@ -262,18 +262,18 @@
         "twigs": 1
       }
     },
-    "master_world_digest": "8369176fbdb66e93c45cfec5f32ed470",
+    "master_world_digest": "41431f06cb4218f4246e612f2c534ccd",
     "ok": true,
     "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\06_reconnected_dual_shard.png",
     "shard_digests": {
-      "caves": "149d6bbc6c40d83b5ca9718b3d746a6f",
-      "master": "8369176fbdb66e93c45cfec5f32ed470"
+      "caves": "ebce3401b9d6c2eed4b56c59a102c787",
+      "master": "41431f06cb4218f4246e612f2c534ccd"
     },
     "exit_code": 0
   },
   "save_check_master": {
     "shard": "master",
-    "path": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v09_e2e_w21_2bni\\master",
+    "path": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v09_e2e_1fseja9o\\master",
     "exists": true,
     "files": [
       "day1_save.odsv",
@@ -282,12 +282,12 @@
     ],
     "tmp_leftovers": [],
     "stuck_wal_entries": [],
-    "save_version": 7,
+    "save_version": 8,
     "ok": true
   },
   "save_check_caves": {
     "shard": "caves",
-    "path": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v09_e2e_w21_2bni\\caves",
+    "path": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v09_e2e_1fseja9o\\caves",
     "exists": true,
     "files": [
       "day1_save.odsv",
@@ -296,7 +296,7 @@
     ],
     "tmp_leftovers": [],
     "stuck_wal_entries": [],
-    "save_version": 7,
+    "save_version": 8,
     "ok": true
   },
   "screenshots": [
@@ -304,10 +304,10 @@
       "name": "01_forest_sinkhole.png",
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\01_forest_sinkhole.png",
       "exists": true,
-      "bytes": 835062,
+      "bytes": 833166,
       "width": 1280,
       "height": 720,
-      "sha256": "77145826295240309794c356c68cbacbf98ad943c907841c0d5c630a1d795514",
+      "sha256": "4b52d203f341a1ba84f813a68d69504106e5169c517205edf7699126255c2d4b",
       "valid": true,
       "error": null
     },
@@ -315,10 +315,10 @@
       "name": "02_caves_arrival_dark.png",
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\02_caves_arrival_dark.png",
       "exists": true,
-      "bytes": 520383,
+      "bytes": 520432,
       "width": 1280,
       "height": 720,
-      "sha256": "31aa851e743593fc34fd28e6a8fedad3a5c16fe125706115933671ac45e5eeb3",
+      "sha256": "a311887e9745c5a285930cd9110bd849ab72e30c096de7d8ec480dc52f3c256c",
       "valid": true,
       "error": null
     },
@@ -326,10 +326,10 @@
       "name": "03_lantern_lightbulbs.png",
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\03_lantern_lightbulbs.png",
       "exists": true,
-      "bytes": 583550,
+      "bytes": 591341,
       "width": 1280,
       "height": 720,
-      "sha256": "6cf270e6fdaec7d1179be5ca983631e00a3e6d6952ecf2af94e05907ab037e9c",
+      "sha256": "3cdc03332fda538201cdb45f4b2e748ba0644a10b81811af7c57bf80f54b49f8",
       "valid": true,
       "error": null
     },
@@ -337,10 +337,10 @@
       "name": "04_bat_combat_quake.png",
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\04_bat_combat_quake.png",
       "exists": true,
-      "bytes": 520080,
+      "bytes": 547214,
       "width": 1280,
       "height": 720,
-      "sha256": "6bbccbe2becb09d81d7643ff175c4f04d04960bf2300e5fa389a417919639fb6",
+      "sha256": "6e376109701b2b95f1a3bb57017a07f52655510ac07b10187d1ddafc782f8119",
       "valid": true,
       "error": null
     },
@@ -348,10 +348,10 @@
       "name": "05_forest_return_save.png",
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\05_forest_return_save.png",
       "exists": true,
-      "bytes": 791595,
+      "bytes": 791464,
       "width": 1280,
       "height": 720,
-      "sha256": "1bd7a9862f76dfb567f528bd66b6c85d8f08b926900ed582571e15ac6eb5465c",
+      "sha256": "c37c83df1d0a58e88e5e116f09c6d463076bd498ce68174fc8b6e59c89760e06",
       "valid": true,
       "error": null
     },
@@ -359,10 +359,10 @@
       "name": "06_reconnected_dual_shard.png",
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v09\\06_reconnected_dual_shard.png",
       "exists": true,
-      "bytes": 861488,
+      "bytes": 866350,
       "width": 1280,
       "height": 720,
-      "sha256": "5da31506fb14cdb824a2e4dea5810fb09a137a610ae0385b4b5ae9faef7d4b5b",
+      "sha256": "e543ca42656ef46408c0a2d7b13a6148c079ffcadb8bdaed39f6d354e6242ca5",
       "valid": true,
       "error": null
     }
@@ -370,10 +370,10 @@
   "preview": {
     "ok": true,
     "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v09_preview.png",
-    "bytes": 1443491,
+    "bytes": 1452161,
     "width": 1960,
     "height": 842,
-    "banner": "Round 2 | 2026-12-26 05:10",
+    "banner": "Round 4 | 2026-12-26 06:20",
     "renderer": "pillow"
   },
   "oracle_tuning": {
@@ -394,19 +394,9 @@
     "mismatches": []
   },
   "perf_matrix": {
-    "provided": true,
+    "provided": false,
     "ok": true,
-    "env_class": "windows_local",
-    "full_production_path": true,
-    "sustain_secs": 2.0,
-    "highest_passing_tier": 70000,
-    "first_failing_tier": 200000,
-    "dense_70k_status": "PASS",
-    "dense_70k_p99_ms": 30.277,
-    "warnings": [
-      "SHORT WINDOW WARNING: measured 2.0s vs 1800.0s target"
-    ],
-    "errors": []
+    "note": "not_provided"
   },
   "evaluation": {
     "verdict": "PASS",
@@ -460,10 +450,10 @@
       "ok": true,
       "master_digest_match": true,
       "caves_digest_match": true,
-      "master_pre": "8369176fbdb66e93c45cfec5f32ed470",
-      "master_post": "8369176fbdb66e93c45cfec5f32ed470",
-      "caves_pre": "149d6bbc6c40d83b5ca9718b3d746a6f",
-      "caves_post": "149d6bbc6c40d83b5ca9718b3d746a6f",
+      "master_pre": "41431f06cb4218f4246e612f2c534ccd",
+      "master_post": "41431f06cb4218f4246e612f2c534ccd",
+      "caves_pre": "ebce3401b9d6c2eed4b56c59a102c787",
+      "caves_post": "ebce3401b9d6c2eed4b56c59a102c787",
       "state_diffs": {}
     }
   }

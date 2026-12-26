@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use opendst_vfs::{DstInstallation, VirtualFs};
 
 use crate::camera::DstCamera;
 use crate::catalog::{fallback_ground_textures, load_ground_textures, prefab_spec, tile_visual, SpriteLibrary};
+use crate::minimap::{AnimFrameClock, AnimPlaybackMode};
 use crate::types::{
     CameraMode, CameraUniform, FrameRenderPacket, PointLightGpu, SpriteBatch, SpriteVertex,
     TerrainVertex, TextureUpload, TimeOfDay,
@@ -20,7 +21,9 @@ pub const ANIM_PIXEL_TO_WU: f32 = 1.0 / 150.0;
 
 #[derive(Debug, Clone)]
 struct SceneEntity {
+    entity_id: u32,
     prefab_key: &'static str,
+    anim_clip_state: &'static str,
     x: f32,
     z: f32,
     phase_offset: f32,
@@ -44,6 +47,11 @@ pub struct WorldScene {
     procedural_sprites: bool,
     cave_mood: bool,
     player_light_override: Option<(f32, [f32; 3], f32)>,
+    active_character_id: u8,
+    active_wolfgang_form: u8,
+    entity_anim_clocks: HashMap<u32, (&'static str, AnimFrameClock)>,
+    anim_clips_played: BTreeSet<String>,
+    last_anim_time_sec: Option<f32>,
 }
 
 impl WorldScene {
@@ -72,7 +80,9 @@ impl WorldScene {
                 let tag_mask = if is_major { 1u64 } else { 2u64 };
                 spatial.insert(id, rec.x, rec.z, tag_mask);
                 entities.push(SceneEntity {
+                    entity_id: id,
                     prefab_key: spec.key,
+                    anim_clip_state: "idle",
                     x: rec.x,
                     z: rec.z,
                     phase_offset: phase,
@@ -87,7 +97,9 @@ impl WorldScene {
                         let fid = entities.len() as u32;
                         spatial.insert(fid, rec.x, rec.z + 0.02, 1u64);
                         entities.push(SceneEntity {
+                            entity_id: fid,
                             prefab_key: fspec.key,
+                            anim_clip_state: "idle",
                             x: rec.x,
                             z: rec.z + 0.02,
                             phase_offset: phase + 0.3,
@@ -110,7 +122,9 @@ impl WorldScene {
                 let (wx, wz) = (fx + 2.2, fz + 1.6);
                 spatial.insert(wid, wx, wz, 1u64);
                 entities.push(SceneEntity {
+                    entity_id: wid,
                     prefab_key: wspec.key,
+                    anim_clip_state: "idle",
                     x: wx,
                     z: wz,
                     phase_offset: 0.0,
@@ -130,7 +144,9 @@ impl WorldScene {
                 let id1 = entities.len() as u32;
                 spatial.insert(id1, fx, fz, 1u64);
                 entities.push(SceneEntity {
+                    entity_id: id1,
                     prefab_key: fp.key,
+                    anim_clip_state: "idle",
                     x: fx,
                     z: fz,
                     phase_offset: 0.0,
@@ -142,7 +158,9 @@ impl WorldScene {
                 let id2 = entities.len() as u32;
                 spatial.insert(id2, fx, fz + 0.02, 1u64);
                 entities.push(SceneEntity {
+                    entity_id: id2,
                     prefab_key: fl.key,
+                    anim_clip_state: "idle",
                     x: fx,
                     z: fz + 0.02,
                     phase_offset: 0.2,
@@ -173,6 +191,11 @@ impl WorldScene {
             procedural_sprites: false,
             cave_mood: false,
             player_light_override: None,
+            active_character_id: 0,
+            active_wolfgang_form: 1,
+            entity_anim_clocks: HashMap::new(),
+            anim_clips_played: BTreeSet::new(),
+            last_anim_time_sec: None,
         }
     }
 
@@ -230,6 +253,11 @@ impl WorldScene {
             procedural_sprites: vfs.is_none(),
             cave_mood: false,
             player_light_override: None,
+            active_character_id: 0,
+            active_wolfgang_form: 1,
+            entity_anim_clocks: HashMap::new(),
+            anim_clips_played: BTreeSet::new(),
+            last_anim_time_sec: None,
         }
     }
 
@@ -297,6 +325,11 @@ impl WorldScene {
             procedural_sprites: vfs.is_none(),
             cave_mood: false,
             player_light_override: None,
+            active_character_id: 0,
+            active_wolfgang_form: 1,
+            entity_anim_clocks: HashMap::new(),
+            anim_clips_played: BTreeSet::new(),
+            last_anim_time_sec: None,
         }
     }
 
@@ -365,6 +398,11 @@ impl WorldScene {
             procedural_sprites: vfs.is_none(),
             cave_mood: false,
             player_light_override: None,
+            active_character_id: 0,
+            active_wolfgang_form: 1,
+            entity_anim_clocks: HashMap::new(),
+            anim_clips_played: BTreeSet::new(),
+            last_anim_time_sec: None,
         };
         (scene, server_map, (sx, sz))
     }
@@ -433,6 +471,11 @@ impl WorldScene {
             procedural_sprites: vfs.is_none(),
             cave_mood: false,
             player_light_override: None,
+            active_character_id: 0,
+            active_wolfgang_form: 1,
+            entity_anim_clocks: HashMap::new(),
+            anim_clips_played: BTreeSet::new(),
+            last_anim_time_sec: None,
         }
     }
 
@@ -490,6 +533,11 @@ impl WorldScene {
             procedural_sprites: vfs.is_none(),
             cave_mood: true,
             player_light_override: None,
+            active_character_id: 0,
+            active_wolfgang_form: 1,
+            entity_anim_clocks: HashMap::new(),
+            anim_clips_played: BTreeSet::new(),
+            last_anim_time_sec: None,
         }
     }
 
@@ -501,11 +549,25 @@ impl WorldScene {
         self.cave_mood = cave_mood;
     }
 
+    pub fn set_active_character(&mut self, character_id: u8, wolfgang_form: u8) {
+        self.active_character_id = character_id.min(5);
+        self.active_wolfgang_form = wolfgang_form.min(2);
+    }
+
+    pub fn anim_clips_played(&self) -> Vec<String> {
+        self.anim_clips_played.iter().cloned().collect()
+    }
+
     pub fn sync_from_net_entities(&mut self, entities: &BTreeMap<u32, QuantizedEntityNetState>) {
         self.entities.clear();
         self.spatial = SpatialGrid2D::new(8.0);
         for state in entities.values() {
-            let Some(key) = prefab_name(state.prefab_id) else { continue };
+            let Some(raw_key) = prefab_name(state.prefab_id) else { continue };
+            let key = if state.prefab_id == 1 {
+                character_prefab_key(self.active_character_id)
+            } else {
+                raw_key
+            };
             let Some(spec) = prefab_spec(key) else { continue };
             let (x, z) = QuantizedEntityNetState::to_world_pos(state.x_q16, state.z_q16);
             let anim_state = state.sg_and_facing >> 2;
@@ -517,9 +579,33 @@ impl WorldScene {
             let extinguished = anim_state == 7 && key == "campfire";
             let lit = is_fire && (4..=6).contains(&anim_state);
             let cooking = key == "cookpot" && anim_state == 5;
+            let is_player = state.prefab_id == 1;
+            let anim_clip_state = if is_player {
+                match anim_state {
+                    1 => "run",
+                    2 => "chop",
+                    8 => "attack",
+                    9 => "sleep",
+                    _ => "idle",
+                }
+            } else if cooking {
+                "cook"
+            } else if key == "abigail" {
+                if anim_state == 2 { "attack" } else { "idle" }
+            } else if matches!(key, "spider" | "pigman" | "hound" | "firehound" | "icehound" | "bat" | "worm" | "monkey") {
+                match anim_state {
+                    1 => "run",
+                    2 => "attack",
+                    _ => "idle",
+                }
+            } else {
+                "idle"
+            };
             let render_key = if extinguished { "ash" } else { spec.key };
             let tint = if key == "ghost_player" {
                 [0.76, 0.92, 1.0, 0.68]
+            } else if key == "abigail" {
+                [0.88, 0.84, 1.0, 0.84]
             } else if key == "deerclops" && (state.hp_pct <= 50 || anim_state == 2) {
                 [0.86, 0.96, 1.18, 1.0]
             } else if key == "firehound" {
@@ -549,6 +635,12 @@ impl WorldScene {
                 0.62
             } else if extinguished {
                 0.78
+            } else if is_player && self.active_character_id == 2 {
+                match self.active_wolfgang_form {
+                    2 => 1.16,
+                    0 => 0.90,
+                    _ => 1.0,
+                }
             } else if key == "deerclops" && state.hp_pct <= 50 {
                 1.14
             } else if key == "deerclops" || key == "bearger" {
@@ -558,7 +650,7 @@ impl WorldScene {
             } else {
                 1.0
             };
-            let light = if key == "wilson" {
+            let light = if is_player {
                 self.player_light_override
             } else if lit {
                 let frac = (state.hp_pct as f32 / 100.0).clamp(0.15, 1.0);
@@ -581,6 +673,12 @@ impl WorldScene {
                 Some((6.5, [0.95, 0.96, 0.58], 1.05))
             } else if key == "ghost_player" {
                 Some((5.5, [0.68, 0.88, 1.0], 0.55))
+            } else if key == "abigail" {
+                Some((7.5, [0.78, 0.72, 1.0], 0.90))
+            } else if key == "researchlab2" {
+                Some((6.5, [0.48, 0.86, 1.0], 0.55))
+            } else if key == "researchlab4" {
+                Some((7.0, [0.74, 0.48, 1.0], 0.65))
             } else if key == "firehound" {
                 Some((5.5, [1.0, 0.42, 0.16], 0.65))
             } else if key == "icehound" {
@@ -590,13 +688,15 @@ impl WorldScene {
             } else if key == "resurrectionstone" {
                 Some((6.5, [0.62, 0.80, 1.0], 0.55))
             } else {
-                None
+                spec.light
             };
             let index = self.entities.len() as u32;
             let is_major = matches!(
                 key,
-                "wilson" | "ghost_player" | "evergreen" | "campfire" | "firepit" | "rock1"
-                    | "researchlab" | "cookpot" | "spiderden" | "pighouse"
+                "wilson" | "willow" | "wolfgang" | "wendy" | "wx78" | "wickerbottom"
+                    | "ghost_player" | "abigail" | "evergreen" | "campfire" | "firepit" | "rock1"
+                    | "researchlab" | "researchlab2" | "researchlab4" | "tent"
+                    | "cookpot" | "spiderden" | "pighouse"
                     | "spider" | "pigman" | "hound" | "firehound" | "icehound"
                     | "deerclops" | "bearger" | "resurrectionstone"
                     | "treasurechest" | "icebox" | "farm_plot"
@@ -606,7 +706,9 @@ impl WorldScene {
             );
             self.spatial.insert(index, x, z, if is_major { 1 } else { 2 });
             self.entities.push(SceneEntity {
+                entity_id: state.entity_id,
                 prefab_key: render_key,
+                anim_clip_state,
                 x,
                 z,
                 phase_offset,
@@ -630,7 +732,9 @@ impl WorldScene {
                     let crop_index = self.entities.len() as u32;
                     self.spatial.insert(crop_index, x, z + 0.04, 1);
                     self.entities.push(SceneEntity {
+                        entity_id: state.entity_id.wrapping_add(0x4000_0000),
                         prefab_key: crop_spec.key,
+                        anim_clip_state: "idle",
                         x,
                         z: z + 0.04,
                         phase_offset: phase_offset + 0.15,
@@ -646,7 +750,9 @@ impl WorldScene {
                     let fire_index = self.entities.len() as u32;
                     self.spatial.insert(fire_index, x, z + 0.02, 1);
                     self.entities.push(SceneEntity {
+                        entity_id: state.entity_id.wrapping_add(0x8000_0000),
                         prefab_key: fire_spec.key,
+                        anim_clip_state: "idle",
                         x,
                         z: z + 0.02,
                         phase_offset: phase_offset + 0.2,
@@ -852,16 +958,47 @@ impl WorldScene {
         let mut sprite_vertices = Vec::with_capacity(visible.len() * 96);
         let mut sprite_batches: Vec<SpriteBatch> = Vec::with_capacity(256);
 
+        let dt_sec = match self.last_anim_time_sec {
+            Some(prev) if anim_time_sec >= prev => (anim_time_sec - prev).min(0.25),
+            _ => 1.0 / 30.0,
+        };
+        self.last_anim_time_sec = Some(anim_time_sec);
+
         let mut rendered_count = 0usize;
         for &(_, idx) in &visible {
             let ent = self.entities[idx].clone();
-            let Some(cached) = self.sprites.get_or_load(ent.prefab_key) else {
+            let Some(cached) = self.sprites.get_or_load_for_state(ent.prefab_key, ent.anim_clip_state) else {
                 continue;
             };
             if cached.frames.is_empty() {
                 continue;
             }
-            let frame_idx = ((anim_time_sec + ent.phase_offset) * cached.fps).floor() as usize % cached.frames.len();
+            let frame_count = cached.frames.len();
+            let clip_fps = cached.fps;
+            let mode = match ent.anim_clip_state {
+                "sleep" => AnimPlaybackMode::OneShot,
+                _ => AnimPlaybackMode::Loop,
+            };
+            let frame_idx = {
+                let entry = self.entity_anim_clocks.entry(ent.entity_id).or_insert_with(|| {
+                    let mut clk = AnimFrameClock::new(frame_count, clip_fps, mode);
+                    clk.advance(ent.phase_offset);
+                    (ent.anim_clip_state, clk)
+                });
+                if entry.0 != ent.anim_clip_state || entry.1.frame_count() != frame_count {
+                    entry.0 = ent.anim_clip_state;
+                    entry.1 = AnimFrameClock::new(frame_count, clip_fps, mode);
+                }
+                entry.1.advance(dt_sec);
+                entry.1.current_frame() % frame_count
+            };
+            if matches!(
+                ent.prefab_key,
+                "wilson" | "willow" | "wolfgang" | "wendy" | "wx78" | "wickerbottom"
+                    | "abigail" | "cookpot" | "spider"
+            ) {
+                self.anim_clips_played.insert(ent.anim_clip_state.to_string());
+            }
             let eval_verts = &cached.frames[frame_idx];
             if eval_verts.is_empty() {
                 continue;
@@ -1042,13 +1179,69 @@ pub fn prefab_name(prefab_id: u16) -> Option<&'static str> {
         93 => Some("monkey"),
         94 => Some("ground_lantern"),
         95 => Some("quake_falling_debris"),
+        96 => Some("lighter"),
+        97 => Some("abigail_flower"),
+        98 => Some("gears"),
+        99 => Some("book_horticulture"),
+        100 => Some("transistor"),
+        101 => Some("tophat"),
+        102 => Some("footballhat"),
+        103 => Some("hambat"),
+        104 => Some("armormarble"),
+        105 => Some("nightsword"),
+        106 => Some("armorsanity"),
+        107 => Some("panflute"),
+        108 => Some("livinglog"),
+        109 => Some("nightmarefuel"),
+        110 => Some("papyrus"),
+        111 => Some("cutreeds"),
+        112 => Some("mandrake"),
+        113 => Some("rabbit"),
+        114 => Some("researchlab2"),
+        115 => Some("researchlab4"),
+        116 => Some("tent"),
+        117 => Some("abigail"),
         _ => None,
+    }
+}
+
+pub fn character_prefab_key(character_id: u8) -> &'static str {
+    match character_id {
+        1 => "willow",
+        2 => "wolfgang",
+        3 => "wendy",
+        4 => "wx78",
+        5 => "wickerbottom",
+        _ => "wilson",
     }
 }
 
 fn fallback_prefab_tint(key: &str) -> [f32; 4] {
     match key {
         "wilson" => [0.82, 0.24, 0.19, 1.0],
+        "willow" => [0.96, 0.36, 0.16, 1.0],
+        "wolfgang" => [0.92, 0.72, 0.24, 1.0],
+        "wendy" => [0.76, 0.56, 0.88, 1.0],
+        "wx78" => [0.44, 0.74, 0.86, 1.0],
+        "wickerbottom" => [0.68, 0.62, 0.80, 1.0],
+        "abigail" => [0.88, 0.84, 1.0, 0.84],
+        "researchlab2" => [0.46, 0.84, 0.96, 1.0],
+        "researchlab4" => [0.72, 0.44, 0.96, 1.0],
+        "tent" => [0.86, 0.78, 0.62, 1.0],
+        "lighter" => [0.98, 0.64, 0.22, 1.0],
+        "abigail_flower" => [0.86, 0.68, 0.96, 1.0],
+        "gears" | "transistor" => [0.78, 0.72, 0.44, 1.0],
+        "book_horticulture" => [0.42, 0.72, 0.36, 1.0],
+        "tophat" => [0.22, 0.22, 0.28, 1.0],
+        "footballhat" => [0.76, 0.52, 0.28, 1.0],
+        "hambat" => [0.86, 0.42, 0.36, 1.0],
+        "armormarble" => [0.88, 0.90, 0.94, 1.0],
+        "nightsword" | "armorsanity" | "nightmarefuel" => [0.46, 0.24, 0.76, 1.0],
+        "panflute" | "cutreeds" => [0.66, 0.78, 0.42, 1.0],
+        "livinglog" => [0.48, 0.32, 0.20, 1.0],
+        "papyrus" => [0.92, 0.88, 0.72, 1.0],
+        "mandrake" => [0.62, 0.84, 0.38, 1.0],
+        "rabbit" => [0.88, 0.84, 0.78, 1.0],
         "evergreen" => [0.28, 0.47, 0.25, 1.0],
         "sapling" => [0.42, 0.67, 0.30, 1.0],
         "grass" => [0.70, 0.68, 0.34, 1.0],

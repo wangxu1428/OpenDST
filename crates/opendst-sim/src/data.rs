@@ -85,6 +85,29 @@ pub mod tuning {
     pub const STACK_SIZE_LARGEITEM: f32 = 10.0;
     pub const STACK_SIZE_MEDITEM: f32 = 20.0;
     pub const STACK_SIZE_SMALLITEM: f32 = 40.0;
+
+    // Stage 6 (v1.0) tech prototyper & core station item oracle constants (exact Steam DST values).
+    pub const MAGIC_PROTOTYPER_SPAWN_RABBIT_CHANCE: f64 = 0.1;
+    pub const HAMBAT_DAMAGE: f32 = 59.5;
+    pub const HAMBAT_USES: f32 = 100.0;
+    pub const HAMBAT_MIN_DAMAGE_MODIFIER: f32 = 0.5;
+    pub const ARMOR_FOOTBALLHAT: f32 = 315.0;
+    pub const ARMOR_FOOTBALLHAT_ABSORPTION: f32 = 0.8;
+    pub const ARMORMARBLE: f32 = 735.0;
+    pub const ARMORMARBLE_ABSORPTION: f32 = 0.95;
+    pub const ARMORMARBLE_SLOW: f32 = 0.7;
+    pub const NIGHTSWORD_DAMAGE: f32 = 68.0;
+    pub const NIGHTSWORD_USES: f32 = 100.0;
+    pub const ARMOR_SANITY: f32 = 525.0;
+    pub const ARMOR_SANITY_ABSORPTION: f32 = 0.95;
+    pub const ARMOR_SANITY_DMG_AS_SANITY: f32 = 0.1;
+    pub const TOPHAT_PERISHTIME: f32 = 3840.0;
+    pub const TENT_USES: f32 = 15.0;
+    pub const PERISH_FRIDGE_MULT: f32 = 0.5;
+    pub const UMBRELLA_USES: f32 = 20.0;
+    pub const PANFLUTE_USES: f32 = 10.0;
+    pub const PANFLUTE_SLEEPRANGE: f32 = 15.0;
+    pub const PANFLUTE_SLEEPTIME: f32 = 20.0;
 }
 
 pub use tuning::*;
@@ -207,11 +230,13 @@ pub fn mob_def(kind: MobKind) -> MobDef {
     MOB_DEFS[kind as usize]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum TechTier {
     None = 0,
     ScienceOne = 1,
+    ScienceTwo = 2,
+    MagicOne = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -549,6 +574,42 @@ pub fn item_def(kind: ItemKind) -> ItemDef {
                 },
             });
         }
+        I::Lighter => {
+            def.weapon = Some(WeaponDef {
+                damage: crate::characters::tuning::LIGHTER_DAMAGE as f32,
+                uses: crate::characters::tuning::LIGHTER_FUEL as u16,
+            });
+        }
+        I::FootballHat => {
+            def.armor = Some(ArmorDef {
+                durability: tuning::ARMOR_FOOTBALLHAT,
+                absorption: tuning::ARMOR_FOOTBALLHAT_ABSORPTION,
+            });
+        }
+        I::HamBat => {
+            def.weapon = Some(WeaponDef {
+                damage: tuning::HAMBAT_DAMAGE,
+                uses: tuning::HAMBAT_USES as u16,
+            });
+        }
+        I::ArmorMarble => {
+            def.armor = Some(ArmorDef {
+                durability: tuning::ARMORMARBLE,
+                absorption: tuning::ARMORMARBLE_ABSORPTION,
+            });
+        }
+        I::NightSword => {
+            def.weapon = Some(WeaponDef {
+                damage: tuning::NIGHTSWORD_DAMAGE,
+                uses: tuning::NIGHTSWORD_USES as u16,
+            });
+        }
+        I::ArmorSanity => {
+            def.armor = Some(ArmorDef {
+                durability: tuning::ARMOR_SANITY,
+                absorption: tuning::ARMOR_SANITY_ABSORPTION,
+            });
+        }
         I::None
         | I::Twigs
         | I::CutGrass
@@ -585,7 +646,19 @@ pub fn item_def(kind: ItemKind) -> ItemDef {
         | I::MinerHat
         | I::Guano
         | I::Nitre
-        | I::Marble => {}
+        | I::Marble
+        | I::AbigailFlower
+        | I::Gears
+        | I::BookHorticulture
+        | I::ElectricalDoodad
+        | I::TopHat
+        | I::PanFlute
+        | I::LivingLog
+        | I::NightmareFuel
+        | I::Papyrus
+        | I::CutReeds
+        | I::Mandrake
+        | I::Rabbit => {}
     }
     def
 }
@@ -707,6 +780,113 @@ pub fn v08_tuning_entries() -> Vec<(&'static str, f64)> {
 /// `tools/v09_e2e_verify.py` (strictly excluding non-oracle engine defaults).
 pub fn v09_tuning_entries() -> Vec<(&'static str, f64)> {
     crate::caves::v09_tuning_entries()
+}
+
+/// Returns the exact 91 official Steam DST Stage 6 (`v1.0`) oracle tuning constants specified in
+/// `docs/V10_SPEC.md` §1 and verified by `tools/v10_e2e_verify.py` (`67` playable character
+/// constants + `24` tech prototyper & station item constants).
+pub fn v10_tuning_entries() -> Vec<(&'static str, f64)> {
+    use crate::characters::tuning as ct;
+    vec![
+        // Wilson (7)
+        ("WILSON_HEALTH", ct::WILSON_HEALTH),
+        ("WILSON_HUNGER", ct::WILSON_HUNGER),
+        ("WILSON_SANITY", ct::WILSON_SANITY),
+        ("WILSON_HUNGER_RATE", ct::WILSON_HUNGER_RATE),
+        ("WILSON_WALK_SPEED", ct::WILSON_WALK_SPEED),
+        ("WILSON_RUN_SPEED", ct::WILSON_RUN_SPEED),
+        ("WILSON_ATTACK_PERIOD", ct::WILSON_ATTACK_PERIOD),
+        // Willow (9)
+        ("WILLOW_HEALTH", ct::WILLOW_HEALTH),
+        ("WILLOW_HUNGER", ct::WILLOW_HUNGER),
+        ("WILLOW_SANITY", ct::WILLOW_SANITY),
+        ("WILLOW_SANITY_MODIFIER", ct::WILLOW_SANITY_MODIFIER),
+        ("WILLOW_FIRE_DAMAGE", ct::WILLOW_FIRE_DAMAGE),
+        ("WILLOW_LIGHTFIRE_SANITY_THRESH", ct::WILLOW_LIGHTFIRE_SANITY_THRESH),
+        ("WILLOW_CAMPFIRE_FUEL_MULT", ct::WILLOW_CAMPFIRE_FUEL_MULT),
+        ("LIGHTER_FUEL", ct::LIGHTER_FUEL),
+        ("LIGHTER_DAMAGE", ct::LIGHTER_DAMAGE),
+        // Wolfgang (22)
+        ("WOLFGANG_HEALTH", ct::WOLFGANG_HEALTH),
+        ("WOLFGANG_HEALTH_MIGHTY", ct::WOLFGANG_HEALTH_MIGHTY),
+        ("WOLFGANG_HEALTH_NORMAL", ct::WOLFGANG_HEALTH_NORMAL),
+        ("WOLFGANG_HEALTH_WIMPY", ct::WOLFGANG_HEALTH_WIMPY),
+        ("WOLFGANG_HUNGER", ct::WOLFGANG_HUNGER),
+        ("WOLFGANG_START_HUNGER", ct::WOLFGANG_START_HUNGER),
+        ("WOLFGANG_HUNGER_RATE_MULT_MIGHTY", ct::WOLFGANG_HUNGER_RATE_MULT_MIGHTY),
+        ("WOLFGANG_HUNGER_RATE_MULT_NORMAL", ct::WOLFGANG_HUNGER_RATE_MULT_NORMAL),
+        ("WOLFGANG_HUNGER_RATE_MULT_WIMPY", ct::WOLFGANG_HUNGER_RATE_MULT_WIMPY),
+        ("WOLFGANG_SANITY", ct::WOLFGANG_SANITY),
+        ("WOLFGANG_SANITY_DRAIN", ct::WOLFGANG_SANITY_DRAIN),
+        ("WOLFGANG_SANITY_NIGHT_DRAIN", ct::WOLFGANG_SANITY_NIGHT_DRAIN),
+        ("WOLFGANG_SANITY_NIGHT_DRAIN_SMALL", ct::WOLFGANG_SANITY_NIGHT_DRAIN_SMALL),
+        ("WOLFGANG_ATTACKMULT_MIGHTY_MAX", ct::WOLFGANG_ATTACKMULT_MIGHTY_MAX),
+        ("WOLFGANG_ATTACKMULT_MIGHTY_MIN", ct::WOLFGANG_ATTACKMULT_MIGHTY_MIN),
+        ("WOLFGANG_ATTACKMULT_NORMAL", ct::WOLFGANG_ATTACKMULT_NORMAL),
+        ("WOLFGANG_ATTACKMULT_WIMPY_MAX", ct::WOLFGANG_ATTACKMULT_WIMPY_MAX),
+        ("WOLFGANG_ATTACKMULT_WIMPY_MIN", ct::WOLFGANG_ATTACKMULT_WIMPY_MIN),
+        ("WOLFGANG_START_MIGHTY_THRESH", ct::WOLFGANG_START_MIGHTY_THRESH),
+        ("WOLFGANG_END_MIGHTY_THRESH", ct::WOLFGANG_END_MIGHTY_THRESH),
+        ("WOLFGANG_START_WIMPY_THRESH", ct::WOLFGANG_START_WIMPY_THRESH),
+        ("WOLFGANG_END_WIMPY_THRESH", ct::WOLFGANG_END_WIMPY_THRESH),
+        // Wendy (9)
+        ("WENDY_HEALTH", ct::WENDY_HEALTH),
+        ("WENDY_HUNGER", ct::WENDY_HUNGER),
+        ("WENDY_SANITY", ct::WENDY_SANITY),
+        ("WENDY_DAMAGE_MULT", ct::WENDY_DAMAGE_MULT),
+        ("WENDY_SANITY_MULT", ct::WENDY_SANITY_MULT),
+        ("ABIGAIL_HEALTH", ct::ABIGAIL_HEALTH),
+        ("ABIGAIL_DAMAGE_PER_SECOND", ct::ABIGAIL_DAMAGE_PER_SECOND),
+        ("ABIGAIL_DMG_PERIOD", ct::ABIGAIL_DMG_PERIOD),
+        ("ABIGAIL_SPEED", ct::ABIGAIL_SPEED),
+        // WX-78 (13)
+        ("WX78_HEALTH", ct::WX78_HEALTH),
+        ("WX78_HUNGER", ct::WX78_HUNGER),
+        ("WX78_SANITY", ct::WX78_SANITY),
+        ("WX78_MAX_HEALTH", ct::WX78_MAX_HEALTH),
+        ("WX78_MAX_HUNGER", ct::WX78_MAX_HUNGER),
+        ("WX78_MAX_SANITY", ct::WX78_MAX_SANITY),
+        ("WX78_MIN_HEALTH", ct::WX78_MIN_HEALTH),
+        ("WX78_MIN_HUNGER", ct::WX78_MIN_HUNGER),
+        ("WX78_MIN_SANITY", ct::WX78_MIN_SANITY),
+        ("WX78_RAIN_HURT_RATE", ct::WX78_RAIN_HURT_RATE),
+        ("WX78_MAX_MOISTURE_DAMAGE", ct::WX78_MAX_MOISTURE_DAMAGE),
+        ("WX78_MIN_MOISTURE_DAMAGE", ct::WX78_MIN_MOISTURE_DAMAGE),
+        ("REPAIR_GEARS_HEALTH", ct::REPAIR_GEARS_HEALTH),
+        // Wickerbottom (7)
+        ("WICKERBOTTOM_HEALTH", ct::WICKERBOTTOM_HEALTH),
+        ("WICKERBOTTOM_HUNGER", ct::WICKERBOTTOM_HUNGER),
+        ("WICKERBOTTOM_SANITY", ct::WICKERBOTTOM_SANITY),
+        ("WICKERBOTTOM_STALE_FOOD_HEALTH", ct::WICKERBOTTOM_STALE_FOOD_HEALTH),
+        ("WICKERBOTTOM_STALE_FOOD_HUNGER", ct::WICKERBOTTOM_STALE_FOOD_HUNGER),
+        ("WICKERBOTTOM_SPOILED_FOOD_HEALTH", ct::WICKERBOTTOM_SPOILED_FOOD_HEALTH),
+        ("WICKERBOTTOM_SPOILED_FOOD_HUNGER", ct::WICKERBOTTOM_SPOILED_FOOD_HUNGER),
+        // Tech Prototyper & Core Station Items (24)
+        ("MAGIC_PROTOTYPER_SPAWN_RABBIT_CHANCE", tuning::MAGIC_PROTOTYPER_SPAWN_RABBIT_CHANCE),
+        ("SANITY_MED", f64::from(tuning::SANITY_MED)),
+        ("SANITY_LARGE", f64::from(tuning::SANITY_LARGE)),
+        ("SANITY_HUGE", f64::from(tuning::SANITY_HUGE)),
+        ("HAMBAT_DAMAGE", f64::from(tuning::HAMBAT_DAMAGE)),
+        ("HAMBAT_USES", f64::from(tuning::HAMBAT_USES)),
+        ("HAMBAT_MIN_DAMAGE_MODIFIER", f64::from(tuning::HAMBAT_MIN_DAMAGE_MODIFIER)),
+        ("ARMOR_FOOTBALLHAT", f64::from(tuning::ARMOR_FOOTBALLHAT)),
+        ("ARMOR_FOOTBALLHAT_ABSORPTION", f64::from(tuning::ARMOR_FOOTBALLHAT_ABSORPTION)),
+        ("ARMORMARBLE", f64::from(tuning::ARMORMARBLE)),
+        ("ARMORMARBLE_ABSORPTION", f64::from(tuning::ARMORMARBLE_ABSORPTION)),
+        ("ARMORMARBLE_SLOW", f64::from(tuning::ARMORMARBLE_SLOW)),
+        ("NIGHTSWORD_DAMAGE", f64::from(tuning::NIGHTSWORD_DAMAGE)),
+        ("NIGHTSWORD_USES", f64::from(tuning::NIGHTSWORD_USES)),
+        ("ARMOR_SANITY", f64::from(tuning::ARMOR_SANITY)),
+        ("ARMOR_SANITY_ABSORPTION", f64::from(tuning::ARMOR_SANITY_ABSORPTION)),
+        ("ARMOR_SANITY_DMG_AS_SANITY", f64::from(tuning::ARMOR_SANITY_DMG_AS_SANITY)),
+        ("TOPHAT_PERISHTIME", f64::from(tuning::TOPHAT_PERISHTIME)),
+        ("TENT_USES", f64::from(tuning::TENT_USES)),
+        ("PERISH_FRIDGE_MULT", f64::from(tuning::PERISH_FRIDGE_MULT)),
+        ("UMBRELLA_USES", f64::from(tuning::UMBRELLA_USES)),
+        ("PANFLUTE_USES", f64::from(tuning::PANFLUTE_USES)),
+        ("PANFLUTE_SLEEPRANGE", f64::from(tuning::PANFLUTE_SLEEPRANGE)),
+        ("PANFLUTE_SLEEPTIME", f64::from(tuning::PANFLUTE_SLEEPTIME)),
+    ]
 }
 
 pub fn evaluate_crockpot(ingredients: [ItemKind; 4]) -> (ItemKind, f32) {
@@ -833,11 +1013,34 @@ mod tests {
             "MONKEY_WALK_SPEED",
             "MONKEY_RUN_SPEED",
         ] {
-            assert!(
-                !seen.contains(forbidden),
-                "non-oracle engine default {forbidden} must not appear in v09_tuning_entries()"
-            );
+        assert!(
+            !seen.contains(forbidden),
+            "non-oracle engine default {forbidden} must not appear in v09_tuning_entries()"
+        );
         }
+    }
+
+    #[test]
+    fn v10_tuning_table_exports_91_unique_finite_stage6_oracle_keys() {
+        let values = v10_tuning_entries();
+        assert_eq!(values.len(), 91, "expected exact 91 Stage 6 oracle constants");
+        let mut seen = std::collections::HashSet::new();
+        for &(key, val) in &values {
+            assert!(seen.insert(key), "duplicate Stage 6 oracle key {key}");
+            assert!(val.is_finite(), "non-finite value for Stage 6 key {key}: {val}");
+        }
+        assert_eq!(seen.len(), 91);
+        assert!(values.contains(&("WILSON_HEALTH", 150.0)));
+        assert!(values.contains(&("WILLOW_SANITY", 120.0)));
+        assert!(values.contains(&("WOLFGANG_HEALTH_MIGHTY", 300.0)));
+        assert!(values.contains(&("ABIGAIL_HEALTH", 600.0)));
+        assert!(values.contains(&("WX78_MIN_HEALTH", 150.0)));
+        assert!(values.contains(&("WX78_MAX_HEALTH", 400.0)));
+        assert!(values.contains(&("WICKERBOTTOM_SANITY", 250.0)));
+        assert!(values.contains(&("MAGIC_PROTOTYPER_SPAWN_RABBIT_CHANCE", 0.1)));
+        assert!(values.contains(&("HAMBAT_DAMAGE", 59.5)));
+        assert!(values.contains(&("NIGHTSWORD_DAMAGE", 68.0)));
+        assert!(values.contains(&("PANFLUTE_SLEEPTIME", 20.0)));
     }
 
     #[test]

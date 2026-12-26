@@ -27,8 +27,10 @@ pub const LEGACY_PERSISTENCE_SCHEMA_VERSION: u32 = 1;
 pub const SNAPSHOT_HEADER_SIZE: usize = 24;
 /// Magic bytes for the Day-1 survival save format.
 pub const SURVIVAL_MAGIC: [u8; 4] = *b"ODSV";
-/// Current Day-1/v0.6/v0.7/v0.8/v0.9 survival save schema (`ODSV` v7).
-pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 7;
+/// Current Day-1/v0.6/v0.7/v0.8/v0.9/v1.0 survival save schema (`ODSV` v8).
+pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 8;
+/// Previous Stage 5 (v0.9) survival save schema (`ODSV` v7).
+pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V7: u32 = 7;
 /// Previous Stage 4 (v0.8) survival save schema (`ODSV` v6).
 pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6: u32 = 6;
 /// Previous Stage 3 (v0.7) survival save schema (`ODSV` v5).
@@ -569,6 +571,7 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
     }
     let schema_version = u32::from_le_bytes(bytes[4..8].try_into().expect("fixed header range"));
     if schema_version != SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V7
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4
@@ -610,6 +613,8 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
         world.survival_digest_v5()
     } else if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6 {
         world.survival_digest_v6()
+    } else if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V7 {
+        world.survival_digest_v7()
     } else {
         world.survival_digest()
     };
@@ -2370,7 +2375,10 @@ mod tests {
             assert_eq!(written, expected);
             let raw = fs::read(path).unwrap();
             assert_eq!(&raw[..4], b"ODSV");
-            assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 7);
+            assert_eq!(
+                u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+            );
             let restored = load_day1_save_verified(path).unwrap();
             assert_eq!(restored, *world);
             assert_eq!(restored.survival_digest(), expected);
@@ -2401,5 +2409,91 @@ mod tests {
             assert_eq!(got_digest, digest, "tick {tick} digest parity");
             assert_eq!(restored, world, "tick {tick} exact state parity");
         }
+    }
+
+    fn encode_legacy_day1_v7(world: &Day1World) -> Vec<u8> {
+        let payload = serde_json::to_vec(world).unwrap();
+        let payload_len = u32::try_from(payload.len()).unwrap();
+        let digest = world.survival_digest_v7();
+        let mut bytes = Vec::with_capacity(SURVIVAL_HEADER_SIZE + payload.len());
+        bytes.extend_from_slice(&SURVIVAL_MAGIC);
+        bytes.extend_from_slice(&LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V7.to_le_bytes());
+        bytes.extend_from_slice(&world.tick.to_le_bytes());
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(&payload_len.to_le_bytes());
+        bytes.extend_from_slice(&crc32_of(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    #[test]
+    fn day1_save_loads_real_legacy_v7_file() {
+        let path = day1_test_path("legacy-v7");
+        remove_day1_test_files(&path);
+        let mut legacy_world = Day1World::new_v09_caves_master(1337);
+        legacy_world.step_tick(1.0 / 30.0, 8.0, &[]);
+        let bytes = encode_legacy_day1_v7(&legacy_world);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V7
+        );
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = load_day1_save_verified(&path).unwrap();
+        assert_eq!(loaded.tick, legacy_world.tick);
+        assert_eq!(loaded.seed, legacy_world.seed);
+        assert_eq!(loaded.survival_digest_v7(), legacy_world.survival_digest_v7());
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn v10_parity_schema_v8_roundtrip_and_invariant_validation() {
+        use opendst_sim::survival::SurvivalCommand;
+
+        let path = day1_test_path("v10-parity-v8");
+        remove_day1_test_files(&path);
+
+        let mut world = Day1World::new_v10_parity(1337);
+        world.step_tick(
+            1.0 / 30.0,
+            8.0,
+            &[
+                SurvivalCommand::SelectCharacter {
+                    player_slot: 0,
+                    character_id: 3, // Wendy
+                },
+                SurvivalCommand::UseCharacterPerk {
+                    player_slot: 0,
+                    action: 0,
+                    param: 0, // Summon Abigail
+                },
+            ],
+        );
+        let expected = world.survival_digest();
+        let written = write_day1_save_atomic(&path, &world).unwrap();
+        assert_eq!(written, expected);
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(&raw[..4], b"ODSV");
+        assert_eq!(
+            u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        );
+        let restored = load_day1_save_verified(&path).unwrap();
+        assert_eq!(restored, world);
+        assert_eq!(restored.survival_digest(), expected);
+        let hud = restored.v10_hud_fields(0).expect("v10 hud fields");
+        assert_eq!(hud.character_id, 3);
+        assert!(hud.abigail_active);
+        assert!(hud.revealed_chunks_count > 0);
+
+        let mut broken = world.clone();
+        broken.v10 = None;
+        let (bad_bytes, _) = encode_day1_save(&broken).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&bad_bytes),
+            Err(PersistenceError::InvalidWorldState(_))
+        ));
+
+        remove_day1_test_files(&path);
     }
 }

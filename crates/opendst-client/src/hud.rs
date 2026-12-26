@@ -1,5 +1,7 @@
 pub use crate::types::HudVertex;
-use crate::types::{GameplayHudState, HudStats, V07HudState, V08RaidHudState, V09CaveHudState};
+use crate::types::{
+    GameplayHudState, HudStats, V07HudState, V08RaidHudState, V09CaveHudState, V10ParityHudState,
+};
 
 /// 精简内置 5x7 清晰像素字模（高位在左，0 外部字体依赖）
 fn glyph_rows(ch: char) -> [u8; 7] {
@@ -164,6 +166,24 @@ fn item_code(item: u8) -> &'static str {
         59 => "WML",
         60 => "NTR",
         61 => "MBL",
+        62 => "LGT",
+        63 => "ABF",
+        64 => "GRS",
+        65 => "BKH",
+        66 => "DOD",
+        67 => "TOP",
+        68 => "FBH",
+        69 => "HMB",
+        70 => "AMB",
+        71 => "NSW",
+        72 => "ASN",
+        73 => "PFL",
+        74 => "LLG",
+        75 => "NMF",
+        76 => "PAP",
+        77 => "RDS",
+        78 => "MDR",
+        79 => "RBT",
         _ => "---",
     }
 }
@@ -200,6 +220,8 @@ fn armor_badge(body_item: u8, body_uses: u16) -> (String, [f32; 4]) {
         17 => (format!("ARMOR: GRASS 60% ({body_uses})"), [0.84, 0.90, 0.44, 1.0]),
         39 => (format!("BODY: RAINCOAT ({body_uses})"), [0.94, 0.84, 0.34, 1.0]),
         41 => ("BODY: BACKPACK (+8)".to_string(), [0.92, 0.76, 0.44, 1.0]),
+        70 => (format!("ARMOR: MARBLE 95% ({body_uses})"), [0.86, 0.90, 0.98, 1.0]),
+        72 => (format!("ARMOR: NIGHT 95% ({body_uses})"), [0.76, 0.56, 1.0, 1.0]),
         _ => ("ARMOR: NONE".to_string(), [0.68, 0.72, 0.76, 0.9]),
     }
 }
@@ -892,9 +914,228 @@ fn push_v09_overlays(out: &mut Vec<HudVertex>, gp: &GameplayHudState, v09: &V09C
     }
 }
 
+fn v10_character_perk_badge(v10: &V10ParityHudState) -> (String, [f32; 4]) {
+    match v10.character_id {
+        1 => (
+            format!("WILLOW [LIGHTER {:.0}S]", v10.lighter_fuel_s.max(0.0)),
+            [1.0, 0.56, 0.28, 1.0],
+        ),
+        2 => {
+            let form = match v10.wolfgang_form {
+                2 => "MIGHTY",
+                0 => "WIMPY",
+                _ => "NORMAL",
+            };
+            (format!("WOLFGANG [{form}]"), [0.98, 0.80, 0.34, 1.0])
+        }
+        3 => {
+            let tag = if v10.abigail_active {
+                format!("ABIGAIL {:.0}HP", v10.abigail_hp.max(0.0))
+            } else {
+                "FLOWER".to_string()
+            };
+            (format!("WENDY [{tag}]"), [0.86, 0.74, 1.0, 1.0])
+        }
+        4 => (
+            format!("WX-78 [GEARS:{}]", v10.wx78_gears_eaten),
+            [0.52, 0.88, 1.0, 1.0],
+        ),
+        5 => (
+            format!("WICKERBOTTOM [SCI-1/BOOK:{}]", v10.wickerbottom_book_uses),
+            [0.78, 0.84, 1.0, 1.0],
+        ),
+        _ => (
+            format!("WILSON [BEARD:{}D]", v10.beard_days),
+            [0.98, 0.84, 0.48, 1.0],
+        ),
+    }
+}
+
+fn tech_tier_label(tier: u8) -> &'static str {
+    match tier {
+        3 => "MAGIC-1",
+        2 => "SCI-2",
+        1 => "SCI-1",
+        _ => "TIER0",
+    }
+}
+
+fn push_v10_overlays(
+    out: &mut Vec<HudVertex>,
+    gp: &GameplayHudState,
+    v10: &V10ParityHudState,
+    vw: f32,
+    vh: f32,
+) {
+    let panel_w = 344.0;
+    let panel_x = (vw - panel_w - 14.0).max(14.0);
+    let top_y = 48.0;
+    push_panel(out, panel_x, top_y, panel_w, 336.0, vw, vh);
+    let bx = panel_x + 12.0;
+    let bar_w = panel_w - 28.0;
+
+    let (char_badge, char_col) = v10_character_perk_badge(v10);
+    push_text(out, &char_badge, bx, top_y + 9.0, 1.42, vw, vh, char_col);
+
+    push_bar(out, "HP", gp.hp, gp.max_hp, bx, top_y + 31.0, bar_w, vw, vh, [0.85, 0.20, 0.18, 1.0]);
+    push_bar(out, "HUNGER", gp.hunger, gp.max_hunger, bx, top_y + 57.0, bar_w, vw, vh, [0.90, 0.60, 0.16, 1.0]);
+    push_bar(out, "SANITY", gp.sanity, gp.max_sanity, bx, top_y + 83.0, bar_w, vw, vh, [0.36, 0.55, 0.94, 1.0]);
+
+    push_text(
+        out,
+        &format!("DAY {} [{}] | CHARLIE: {}", gp.day_count, phase_name(gp.phase), gp.charlie_hits),
+        bx,
+        top_y + 111.0,
+        1.25,
+        vw,
+        vh,
+        if gp.charlie_hits == 0 { [0.68, 0.96, 0.76, 1.0] } else { [1.0, 0.25, 0.25, 1.0] },
+    );
+
+    let effective_tier = gp.tech_tier.max(v10.highest_tech_tier);
+    let tier_col = match effective_tier {
+        3 => [0.82, 0.58, 1.0, 1.0],
+        2 => [0.46, 0.92, 1.0, 1.0],
+        1 => [0.56, 0.96, 0.66, 1.0],
+        _ => [0.78, 0.82, 0.86, 1.0],
+    };
+    push_text(
+        out,
+        &format!(
+            "TECH: {} | PROTO: {}",
+            tech_tier_label(effective_tier),
+            v10.prototyped_mask_u64.count_ones()
+        ),
+        bx,
+        top_y + 133.0,
+        1.30,
+        vw,
+        vh,
+        tier_col,
+    );
+
+    let lab2_col = if v10.has_researchlab2 { [0.42, 0.94, 1.0, 1.0] } else { [0.52, 0.56, 0.62, 0.85] };
+    let lab4_col = if v10.has_researchlab4 { [0.82, 0.54, 1.0, 1.0] } else { [0.52, 0.56, 0.62, 0.85] };
+    push_text(
+        out,
+        if v10.has_researchlab2 { "[LAB2: ALCHEMY ON]" } else { "[LAB2: ---]" },
+        bx,
+        top_y + 155.0,
+        1.22,
+        vw,
+        vh,
+        lab2_col,
+    );
+    push_text(
+        out,
+        if v10.has_researchlab4 { "[LAB4: MAGIC ON]" } else { "[LAB4: ---]" },
+        bx + 158.0,
+        top_y + 155.0,
+        1.22,
+        vw,
+        vh,
+        lab4_col,
+    );
+
+    let verified_chars = v10.characters_verified_mask.count_ones();
+    push_text(
+        out,
+        &format!(
+            "CHARS: {}/6 | FLUTE:{} | TENT-BLK:{}",
+            verified_chars,
+            if v10.panflute_used { "OK" } else { "--" },
+            if v10.tent_blocked_wickerbottom { "OK" } else { "--" }
+        ),
+        bx,
+        top_y + 177.0,
+        1.20,
+        vw,
+        vh,
+        if verified_chars >= 6 { [0.46, 0.98, 0.66, 1.0] } else { [0.96, 0.86, 0.52, 1.0] },
+    );
+
+    push_text(
+        out,
+        &format!("AUDIO EVTS: {} | ANIM TRANS: {}", v10.audio_events_emitted, v10.anim_state_transitions),
+        bx,
+        top_y + 199.0,
+        1.22,
+        vw,
+        vh,
+        [0.86, 0.94, 0.72, 1.0],
+    );
+    push_text(
+        out,
+        &format!(
+            "MAP CHUNKS: {} | TILES: {}",
+            v10.revealed_chunks_count,
+            u32::from(v10.revealed_chunks_count) * 64
+        ),
+        bx,
+        top_y + 221.0,
+        1.22,
+        vw,
+        vh,
+        [0.64, 0.88, 0.98, 1.0],
+    );
+
+    let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
+    push_text(out, &armor_text, bx, top_y + 243.0, 1.22, vw, vh, armor_color);
+    push_text(
+        out,
+        &format!(
+            "HED:{} HND:{} BDY:{}",
+            item_code(v10.head_item),
+            item_code(gp.hands_item),
+            item_code(gp.body_item)
+        ),
+        bx,
+        top_y + 265.0,
+        1.24,
+        vw,
+        vh,
+        [0.98, 0.86, 0.54, 1.0],
+    );
+    push_text(
+        out,
+        if v10.show_minimap { "[M] MINIMAP: ON" } else { "[M] MINIMAP: OFF" },
+        bx,
+        top_y + 287.0,
+        1.20,
+        vw,
+        vh,
+        [0.74, 0.84, 0.92, 0.95],
+    );
+
+    // Live multi-biome fog-of-war minimap widget (bottom-left above hotbar)
+    if v10.show_minimap && !v10.minimap_vertices.is_empty() {
+        out.extend_from_slice(&v10.minimap_vertices);
+        push_text(
+            out,
+            &format!("MINIMAP 128X128 | CHUNKS:{}", v10.revealed_chunks_count),
+            18.0,
+            416.0,
+            1.15,
+            vw,
+            vh,
+            [0.92, 0.86, 0.64, 1.0],
+        );
+    }
+
+    if v10.reconnected_banner {
+        let banner = "RECONNECTED - SCHEMA V8 DIGEST VERIFIED";
+        let bw = banner.len() as f32 * 9.0 + 28.0;
+        let rx = ((vw - bw) * 0.5).max(14.0);
+        push_panel(out, rx, 108.0, bw, 32.0, vw, vh);
+        push_text(out, banner, rx + 14.0, 118.0, 1.5, vw, vh, [0.36, 0.98, 0.62, 1.0]);
+    }
+}
+
 fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, vh: f32) {
     let (armor_text, armor_color) = armor_badge(gp.body_item, gp.body_uses);
-    if let Some(v09) = &gp.v09 {
+    if let Some(v10) = &gp.v10 {
+        push_v10_overlays(out, gp, v10, vw, vh);
+    } else if let Some(v09) = &gp.v09 {
         push_v09_overlays(out, gp, v09, vw, vh);
     } else if let Some(v08) = &gp.v08 {
         push_v08_overlays(out, gp, v08, vw, vh);
@@ -956,7 +1197,16 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
     }
 
     push_panel(out, 14.0, 108.0, 286.0, 162.0, vw, vh);
-    let tech_tag = if gp.tech_tier >= 1 { "CRAFT [SCI-1]" } else { "CRAFT [TIER0]" };
+    let effective_tier = gp
+        .v10
+        .as_ref()
+        .map_or(gp.tech_tier, |v| gp.tech_tier.max(v.highest_tech_tier));
+    let tech_tag = match effective_tier {
+        3 => "CRAFT [MAGIC-1]",
+        2 => "CRAFT [SCI-2]",
+        1 => "CRAFT [SCI-1]",
+        _ => "CRAFT [TIER0]",
+    };
     push_text(out, tech_tag, 24.0, 117.0, 1.55, vw, vh, [0.98, 0.84, 0.48, 1.0]);
     let craft_col = |bit: u16| {
         if gp.craftable_mask & bit != 0 {
@@ -982,7 +1232,7 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
     let slot_w = 44.0;
     let gap = 3.0;
     let equip_w = 90.0;
-    let head_extra = if gp.v07.is_some() || gp.v09.is_some() { equip_w + 4.0 } else { 0.0 };
+    let head_extra = if gp.v07.is_some() || gp.v09.is_some() || gp.v10.is_some() { equip_w + 4.0 } else { 0.0 };
     let total_w = 15.0 * slot_w + 14.0 * gap + 6.0 + head_extra + equip_w + 4.0 + equip_w;
     let start_x = ((vw - total_w) * 0.5).max(8.0);
     let y = vh - 72.0;
@@ -996,7 +1246,12 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
         }
     }
     let mut eq_x = start_x + 15.0 * (slot_w + gap) + 3.0;
-    if let Some(v07) = &gp.v07 {
+    if let Some(v10) = &gp.v10 {
+        push_panel(out, eq_x, y, equip_w, 56.0, vw, vh);
+        push_text(out, &format!("HED:{}", item_code(v10.head_item)), eq_x + 6.0, y + 11.0, 1.25, vw, vh, [0.58, 0.88, 1.0, 1.0]);
+        push_text(out, &format!("USE {}", v10.head_uses), eq_x + 6.0, y + 34.0, 1.2, vw, vh, [0.91, 0.93, 0.97, 1.0]);
+        eq_x += equip_w + 4.0;
+    } else if let Some(v07) = &gp.v07 {
         push_panel(out, eq_x, y, equip_w, 56.0, vw, vh);
         push_text(out, &format!("HED:{}", item_code(v07.head_item)), eq_x + 6.0, y + 11.0, 1.25, vw, vh, [0.58, 0.88, 1.0, 1.0]);
         push_text(out, &format!("USE {}", v07.head_uses), eq_x + 6.0, y + 34.0, 1.2, vw, vh, [0.91, 0.93, 0.97, 1.0]);
@@ -1057,7 +1312,9 @@ pub fn build_hud_vertices(stats: &HudStats, viewport_w: u32, viewport_h: u32) ->
     let mut out = Vec::with_capacity(6144);
 
     let safe_label: String = stats.world_label.chars().map(|c| if c.is_ascii() { c } else { '_' }).take(28).collect();
-    let engine_ver = if stats.gameplay.as_ref().is_some_and(|g| g.v09.is_some()) {
+    let engine_ver = if stats.gameplay.as_ref().is_some_and(|g| g.v10.is_some()) {
+        "V1.0"
+    } else if stats.gameplay.as_ref().is_some_and(|g| g.v09.is_some()) {
         "V0.9"
     } else if stats.gameplay.as_ref().is_some_and(|g| g.v08.is_some()) {
         "V0.8"

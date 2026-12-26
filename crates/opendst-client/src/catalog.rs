@@ -115,10 +115,40 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
         "cookpot" => spec!("cookpot", "cook_pot.zip", "cook_pot.zip", "idle_empty", 1.0),
         "icebox" => spec!("icebox", "ice_box.zip", "ice_box.zip", "closed", 1.0),
         "chester" => spec!("chester", "chester_build.zip", "chester.zip", "idle_loop", 0.95),
-        "tent" => spec!("tent", "tent.zip", "tent.zip", "idle", 1.0),
+        "tent" => PrefabSpec {
+            key: "tent",
+            build_zip: "tent.zip",
+            extra_build_zip: None,
+            anim_zip: "tent.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 1.0,
+            light: None,
+        },
         "researchlab" => spec!("researchlab", "researchlab.zip", "researchlab.zip", "idle", 1.0),
-        "researchlab2" => spec!("researchlab2", "researchlab2.zip", "researchlab2.zip", "idle", 1.0),
-        "researchlab4" => spec!("researchlab4", "researchlab4.zip", "researchlab4.zip", "idle", 1.0),
+        "researchlab2" => PrefabSpec {
+            key: "researchlab2",
+            build_zip: "researchlab2.zip",
+            extra_build_zip: None,
+            anim_zip: "researchlab2.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 1.05,
+            light: Some((6.0, [0.48, 0.86, 1.0], 0.45)),
+        },
+        "researchlab4" => PrefabSpec {
+            key: "researchlab4",
+            build_zip: "researchlab4.zip",
+            extra_build_zip: None,
+            anim_zip: "researchlab4.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 1.05,
+            light: Some((6.5, [0.72, 0.48, 1.0], 0.55)),
+        },
         "treasurechest" => spec!("treasurechest", "treasure_chest.zip", "treasure_chest.zip", "closed", 1.0),
         "slow_farmplot" | "farm_plot" | "fast_farmplot" => spec!("slow_farmplot", "farmplot.zip", "farmplot.zip", "full", 1.0),
         "resurrectionstone" => spec!("resurrectionstone", "resurrection_stone.zip", "resurrection_stone.zip", "idle_activate", 1.05),
@@ -386,6 +416,194 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
         "raincoat" => spec!("raincoat", "torso_rain.zip", "torso_rain.zip", "anim", 0.9),
         "heatrock" => spec!("heatrock", "heat_rock.zip", "heat_rock.zip", "3", 0.85),
         "backpack" => spec!("backpack", "swap_backpack.zip", "backpack.zip", "anim", 0.95),
+        // Stage 6 (v1.0) character signature items, Alchemy/Magic gear & spectral ally
+        "lighter" => PrefabSpec {
+            key: "lighter",
+            build_zip: "lighter.zip",
+            extra_build_zip: None,
+            anim_zip: "lighter.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.82,
+            light: Some((7.0, [1.0, 0.65, 0.25], 0.85)),
+        },
+        "abigail_flower" => PrefabSpec {
+            key: "abigail_flower",
+            build_zip: "abigail_flower.zip",
+            extra_build_zip: None,
+            anim_zip: "abigail_flower.zip",
+            clip: "idle_1",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.82,
+            light: Some((5.0, [0.85, 0.72, 1.0], 0.55)),
+        },
+        "gears" => PrefabSpec {
+            key: "gears",
+            build_zip: "gears.zip",
+            extra_build_zip: None,
+            anim_zip: "gears.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.82,
+            light: None,
+        },
+        "book_horticulture" => PrefabSpec {
+            key: "book_horticulture",
+            build_zip: "books.zip",
+            extra_build_zip: None,
+            anim_zip: "books.zip",
+            clip: "book_horticulture",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.85,
+            light: None,
+        },
+        "transistor" => PrefabSpec {
+            key: "transistor",
+            build_zip: "transistor.zip",
+            extra_build_zip: None,
+            anim_zip: "transistor.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.82,
+            light: None,
+        },
+        "tophat" => PrefabSpec {
+            key: "tophat",
+            build_zip: "hat_top.zip",
+            extra_build_zip: None,
+            anim_zip: "hat_top.zip",
+            clip: "anim",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.88,
+            light: None,
+        },
+        "hambat" => PrefabSpec {
+            key: "hambat",
+            build_zip: "ham_bat.zip",
+            extra_build_zip: None,
+            anim_zip: "ham_bat.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.88,
+            light: None,
+        },
+        "armormarble" => PrefabSpec {
+            key: "armormarble",
+            build_zip: "armor_marble.zip",
+            extra_build_zip: None,
+            anim_zip: "armor_marble.zip",
+            clip: "anim",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.90,
+            light: None,
+        },
+        "nightsword" => PrefabSpec {
+            key: "nightsword",
+            build_zip: "nightmaresword.zip",
+            extra_build_zip: None,
+            anim_zip: "nightmaresword.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.90,
+            light: Some((5.0, [0.45, 0.30, 0.75], 0.45)),
+        },
+        "armorsanity" => PrefabSpec {
+            key: "armorsanity",
+            build_zip: "armor_sanity.zip",
+            extra_build_zip: None,
+            anim_zip: "armor_sanity.zip",
+            clip: "anim",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.90,
+            light: None,
+        },
+        "panflute" => PrefabSpec {
+            key: "panflute",
+            build_zip: "pan_flute.zip",
+            extra_build_zip: None,
+            anim_zip: "pan_flute.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.85,
+            light: None,
+        },
+        "livinglog" => PrefabSpec {
+            key: "livinglog",
+            build_zip: "livinglog.zip",
+            extra_build_zip: None,
+            anim_zip: "livinglog.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.82,
+            light: None,
+        },
+        "nightmarefuel" => PrefabSpec {
+            key: "nightmarefuel",
+            build_zip: "nightmarefuel.zip",
+            extra_build_zip: None,
+            anim_zip: "nightmarefuel.zip",
+            clip: "idle_loop",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.82,
+            light: Some((4.5, [0.55, 0.32, 0.85], 0.40)),
+        },
+        "papyrus" => PrefabSpec {
+            key: "papyrus",
+            build_zip: "papyrus.zip",
+            extra_build_zip: None,
+            anim_zip: "papyrus.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.82,
+            light: None,
+        },
+        "cutreeds" => PrefabSpec {
+            key: "cutreeds",
+            build_zip: "cutreeds.zip",
+            extra_build_zip: None,
+            anim_zip: "cutreeds.zip",
+            clip: "idle",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.82,
+            light: None,
+        },
+        "mandrake" => PrefabSpec {
+            key: "mandrake",
+            build_zip: "mandrake.zip",
+            extra_build_zip: None,
+            anim_zip: "mandrake.zip",
+            clip: "ground",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.85,
+            light: None,
+        },
+        "abigail" => PrefabSpec {
+            key: "abigail",
+            build_zip: "ghost_abigail_build.zip",
+            extra_build_zip: None,
+            anim_zip: "ghost_abigail.zip",
+            clip: "idle_custom",
+            symbol_override: None,
+            preferred_facing: 0xFF,
+            scale: 0.95,
+            light: Some((7.0, [0.78, 0.72, 1.0], 0.85)),
+        },
         // Creatures & bosses
         "spider" => spec!("spider", "spider_build.zip", "ds_spider_basic.zip", "idle", 1.0),
         "deerclops" => spec!("deerclops", "deerclops_build.zip", "deerclops_basic.zip", "idle_loop", 1.45),
@@ -433,6 +651,8 @@ pub fn clip_name_for_state(base_clip: &str, state_name: &str) -> &'static str {
         "chop" => "chop",
         "mine" => "mine",
         "pick" => "pick",
+        "cook" => "cooking_loop",
+        "sleep" => "sleep_loop",
         "hit" => "hit",
         "death" => "death",
         _ => "idle",
@@ -449,12 +669,14 @@ pub fn select_best_clip(available_clips: &[String], base_clip: &str, state_name:
     let state = state_name.trim().to_ascii_lowercase();
     let mut candidates = vec![clip_name_for_state(base_clip, &state), base_clip];
     let aliases: &[&str] = match state.as_str() {
-        "idle" => &["idle_loop", "idle", "idle_loop_01"],
+        "idle" => &["idle_loop", "idle", "idle_custom", "idle_loop_01"],
         "run" => &["run_loop", "run", "walk_loop"],
         "attack" => &["atk", "attack", "attack_loop", "attack_pst"],
-        "chop" => &["chop", "chop_loop"],
+        "chop" => &["chop_loop", "chop"],
         "mine" => &["mine", "mine_loop"],
         "pick" => &["pick", "pick_loop"],
+        "cook" => &["cooking_loop", "research", "use", "proximity_loop"],
+        "sleep" => &["sleep_loop", "sleep", "enter"],
         "hit" => &["hit", "hit_loop"],
         "death" => &["death", "death_loop"],
         _ => &[],
@@ -646,6 +868,155 @@ impl SpriteLibrary {
         self.cached.get(spec.key).and_then(Option::as_ref)
     }
 
+    /// Resolves a state-driven BILD/ANIM clip (`idle`, `run`, `chop`, `attack`, `cook`, `sleep`)
+    /// for `prefab_key`, caching evaluated clips per `(prefab, state)` while sharing build textures.
+    /// Falls back cleanly to the base idle clip or placeholder quad if Steam DST assets are absent.
+    pub fn get_or_load_for_state(
+        &mut self,
+        prefab_key: &str,
+        state_name: &str,
+    ) -> Option<&CachedPrefabAnim> {
+        let state = state_name.trim();
+        if state.is_empty() || state.eq_ignore_ascii_case("idle") {
+            return self.get_or_load(prefab_key);
+        }
+        let base_spec = prefab_spec(prefab_key)?;
+        let cache_key = format!("{}::{}", base_spec.key, state.to_ascii_lowercase());
+        if !self.cached.contains_key(&cache_key) {
+            let mut state_spec = base_spec;
+            let is_playable_char = matches!(
+                base_spec.key,
+                "wilson" | "willow" | "wolfgang" | "wendy" | "wx78" | "wickerbottom"
+            );
+            let mut matched_override = false;
+            if is_playable_char {
+                match state.to_ascii_lowercase().as_str() {
+                    "run" => {
+                        state_spec.anim_zip = "player_basic.zip";
+                        state_spec.clip = "run_loop";
+                        state_spec.preferred_facing = 0x05;
+                        matched_override = true;
+                    }
+                    "chop" => {
+                        state_spec.anim_zip = "player_actions_axe.zip";
+                        state_spec.clip = "chop_loop";
+                        state_spec.preferred_facing = 0x05;
+                        matched_override = true;
+                    }
+                    "attack" => {
+                        state_spec.anim_zip = "player_attacks.zip";
+                        state_spec.clip = "atk";
+                        state_spec.preferred_facing = 0x05;
+                        matched_override = true;
+                    }
+                    "sleep" => {
+                        state_spec.anim_zip = "player_actions.zip";
+                        state_spec.clip = "sleep";
+                        state_spec.preferred_facing = 0xFF;
+                        matched_override = true;
+                    }
+                    "cook" => {
+                        state_spec.anim_zip = "player_actions.zip";
+                        state_spec.clip = "research";
+                        state_spec.preferred_facing = 0xFF;
+                        matched_override = true;
+                    }
+                    _ => {}
+                }
+            }
+            let built = if matched_override {
+                self.build_cached_entry(state_spec)
+                    .or_else(|| self.build_cached_entry(base_spec))
+                    .or_else(|| Some(fallback_cached_entry(base_spec)))
+            } else {
+                self.build_cached_entry_for_state(base_spec, state)
+                    .or_else(|| self.build_cached_entry(base_spec))
+                    .or_else(|| Some(fallback_cached_entry(base_spec)))
+            };
+            self.cached.insert(cache_key.clone(), built);
+        }
+        self.cached.get(&cache_key).and_then(Option::as_ref)
+    }
+
+    fn build_cached_entry_for_state(
+        &mut self,
+        spec: PrefabSpec,
+        state_name: &str,
+    ) -> Option<CachedPrefabAnim> {
+        let anim_zip = self.load_zip_cached(spec.anim_zip)?.clone();
+        let bank = anim_zip.bank.as_ref()?;
+        let available: Vec<String> = bank.clips.iter().map(|c| c.name.clone()).collect();
+        let chosen = select_best_clip(&available, spec.clip, state_name)?;
+        if chosen == spec.clip {
+            return self.build_cached_entry(spec);
+        }
+        let build_zip = self.load_zip_cached(spec.build_zip)?.clone();
+        let build = build_zip.build.clone()?;
+        let clip = anim::find_clip(bank, &chosen, spec.preferred_facing)?;
+        if clip.frames.is_empty() {
+            return None;
+        }
+        let atlas_count = build.atlases.len().max(build_zip.textures.len()).max(1);
+        let mut atlas_texture_ids = Vec::with_capacity(atlas_count);
+        for atlas_idx in 0..atlas_count {
+            let key = (spec.build_zip.to_string(), atlas_idx);
+            let tex_id = if let Some(&existing) = self.build_texture_ids.get(&key) {
+                existing
+            } else {
+                let id = self.next_tex_id;
+                self.next_tex_id += 1;
+                self.build_texture_ids.insert(key, id);
+                let img = build_zip
+                    .textures
+                    .get(atlas_idx)
+                    .or_else(|| anim_zip.textures.get(atlas_idx))
+                    .cloned()
+                    .unwrap_or_else(|| noise_image(id));
+                self.pending_uploads.push(TextureUpload {
+                    id,
+                    label: format!("{}#atlas{}", spec.build_zip, atlas_idx),
+                    width: img.width,
+                    height: img.height,
+                    rgba: img.rgba,
+                });
+                id
+            };
+            atlas_texture_ids.push(tex_id);
+        }
+        let symbol_overrides: Vec<(u32, String)> = spec
+            .symbol_override
+            .map(|(from, to)| vec![(anim::klei_hash(from), to.to_string())])
+            .unwrap_or_default();
+        let mut frames = Vec::with_capacity(clip.frames.len());
+        let mut max_h = 80.0f32;
+        let mut max_w = 40.0f32;
+        for fidx in 0..clip.frames.len() {
+            let verts = anim::evaluate_frame(clip, fidx, &build, &symbol_overrides);
+            if fidx == 0 {
+                for v in &verts {
+                    if v.y > max_h {
+                        max_h = v.y;
+                    }
+                    if v.x.abs() > max_w {
+                        max_w = v.x.abs();
+                    }
+                }
+            }
+            frames.push(verts);
+        }
+        if frames.iter().all(|f| f.is_empty()) {
+            return None;
+        }
+        Some(CachedPrefabAnim {
+            spec,
+            fps: if clip.fps > 1.0 { clip.fps } else { 30.0 },
+            atlas_texture_ids,
+            frames,
+            max_height_px: max_h.clamp(40.0, 900.0),
+            half_width_px: max_w.clamp(25.0, 450.0),
+        })
+    }
+
     fn build_cached_entry(&mut self, spec: PrefabSpec) -> Option<CachedPrefabAnim> {
         let build_zip = self.load_zip_cached(spec.build_zip)?.clone();
         let mut build = build_zip.build.clone()?;
@@ -777,8 +1148,10 @@ impl SpriteLibrary {
 
 fn fallback_cached_entry(spec: PrefabSpec) -> CachedPrefabAnim {
     let (half_width, height) = match spec.key {
-        "wilson" => (48.0, 118.0),
-        "ghost_player" => (46.0, 124.0),
+        "wilson" | "willow" | "wolfgang" | "wendy" | "wx78" | "wickerbottom" => (48.0, 118.0),
+        "ghost_player" | "abigail" => (46.0, 124.0),
+        "researchlab" | "researchlab2" | "researchlab4" => (68.0, 146.0),
+        "tent" => (82.0, 110.0),
         "deerclops" | "bearger" => (128.0, 290.0),
         "hound" | "firehound" | "icehound" => (56.0, 74.0),
         "resurrectionstone" => (64.0, 112.0),
@@ -894,7 +1267,26 @@ mod tests {
         "wendy",
         "wx78",
         "wickerbottom",
+        "researchlab2",
         "researchlab4",
+        "tent",
+        "abigail",
+        "lighter",
+        "abigail_flower",
+        "gears",
+        "book_horticulture",
+        "transistor",
+        "tophat",
+        "hambat",
+        "armormarble",
+        "nightsword",
+        "armorsanity",
+        "panflute",
+        "livinglog",
+        "nightmarefuel",
+        "papyrus",
+        "cutreeds",
+        "mandrake",
     ];
 
     const ALL_CATALOG_KEYS: &[&str] = &[
@@ -1032,6 +1424,23 @@ mod tests {
         "wx78",
         "wickerbottom",
         "researchlab4",
+        "abigail",
+        "lighter",
+        "abigail_flower",
+        "gears",
+        "book_horticulture",
+        "transistor",
+        "tophat",
+        "hambat",
+        "armormarble",
+        "nightsword",
+        "armorsanity",
+        "panflute",
+        "livinglog",
+        "nightmarefuel",
+        "papyrus",
+        "cutreeds",
+        "mandrake",
     ];
 
     #[test]

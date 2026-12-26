@@ -8,8 +8,9 @@ use clap::{Parser, ValueEnum};
 use opendst_client::camera::{fixed_camera_path, DstCamera};
 use opendst_client::minimap::MinimapFogOfWar;
 use opendst_client::network::{
-    build_v07_minimap_overlay, gameplay_hud, gameplay_hud_v07, gameplay_hud_v08, gameplay_hud_v09,
-    phase_time, spawn_host_server, NetworkClient,
+    build_v07_minimap_overlay, build_v10_minimap_overlay, gameplay_hud, gameplay_hud_v07,
+    gameplay_hud_v08, gameplay_hud_v09, gameplay_hud_v10, phase_time, spawn_host_server,
+    NetworkClient,
 };
 use opendst_client::renderer::WgpuRenderer;
 use opendst_client::scene::WorldScene;
@@ -155,6 +156,12 @@ struct Args {
     /// Verify restored v0.9 live dual-shard Master + Caves parity after cold restart
     #[arg(long)]
     play_v09_reconnect_check: bool,
+    /// Run the real UDP and Vulkan v1.0 multi-character, Alchemy/Magic, minimap & anim E2E driver
+    #[arg(long)]
+    play_v10_e2e: bool,
+    /// Verify restored v1.0 live state & Schema v8 digest parity after cold restart
+    #[arg(long)]
+    play_v10_reconnect_check: bool,
     /// Output directory for E2E PNG captures
     #[arg(long)]
     screenshots_dir: Option<PathBuf>,
@@ -611,6 +618,7 @@ struct InteractiveApp {
     keys_held: [bool; 4], // W, S, A, D
     network: Option<NetworkClient>,
     v07_minimap: Option<(ServerMap, MinimapFogOfWar)>,
+    show_minimap: bool,
     last_move_sent: Instant,
     _host_server: Option<JoinHandle<()>>,
     window: Option<Arc<Window>>,
@@ -746,13 +754,17 @@ impl ApplicationHandler for InteractiveApp {
                             }
                         }
                         KeyCode::KeyM if pressed => {
-                            self.mode = match self.mode {
-                                CameraMode::Base => CameraMode::Overview,
-                                CameraMode::Overview => CameraMode::Base,
-                                CameraMode::Showcase => CameraMode::Base,
-                            };
-                            self.camera
-                                .set_mode(self.mode, self.scene.default_focus, self.scene.world_span);
+                            if self.v07_minimap.is_some() {
+                                self.show_minimap = !self.show_minimap;
+                            } else {
+                                self.mode = match self.mode {
+                                    CameraMode::Base => CameraMode::Overview,
+                                    CameraMode::Overview => CameraMode::Base,
+                                    CameraMode::Showcase => CameraMode::Base,
+                                };
+                                self.camera
+                                    .set_mode(self.mode, self.scene.default_focus, self.scene.world_span);
+                            }
                         }
                         KeyCode::Escape if pressed => event_loop.exit(),
                         _ => {}
@@ -803,6 +815,9 @@ impl ApplicationHandler for InteractiveApp {
                         if let Some((map, fog)) = &mut self.v07_minimap {
                             fog.reveal_world_radius(map, px, pz, 28.0);
                         }
+                        if let Some(v10) = &network.last_v10 {
+                            self.scene.set_active_character(v10.character_id, v10.wolfgang_form);
+                        }
                         self.scene.sync_from_net_entities(&network.client_replica);
                     }
                 } else {
@@ -845,19 +860,42 @@ impl ApplicationHandler for InteractiveApp {
                     }
                     let gameplay = self.network.as_ref().and_then(|network| {
                         network.last_hud.as_ref().map(|hud| {
-                            if let Some(cave) = &network.last_cave {
+                            if let Some(v10) = &network.last_v10 {
+                                let minimap_verts = if self.show_minimap {
+                                    self.v07_minimap
+                                        .as_ref()
+                                        .map(|(map, fog)| {
+                                            build_v10_minimap_overlay(
+                                                map,
+                                                fog,
+                                                &network.client_replica,
+                                                hud,
+                                                w,
+                                                h,
+                                            )
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
+                                gameplay_hud_v10(hud, v10, minimap_verts, self.show_minimap, false)
+                            } else if let Some(cave) = &network.last_cave {
                                 gameplay_hud_v09(hud, cave, false)
                             } else if let Some(raid) = &network.last_raid {
                                 gameplay_hud_v08(hud, raid, &network.client_replica, false)
                             } else if let Some((map, fog)) = &self.v07_minimap {
-                                let minimap_verts = build_v07_minimap_overlay(
-                                    map,
-                                    fog,
-                                    &network.client_replica,
-                                    hud,
-                                    w,
-                                    h,
-                                );
+                                let minimap_verts = if self.show_minimap {
+                                    build_v07_minimap_overlay(
+                                        map,
+                                        fog,
+                                        &network.client_replica,
+                                        hud,
+                                        w,
+                                        h,
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
                                 gameplay_hud_v07(hud, minimap_verts, false)
                             } else {
                                 gameplay_hud(hud)
@@ -917,7 +955,9 @@ fn main() {
         + usize::from(args.play_v08_coop_p2)
         + usize::from(args.play_v08_reconnect_check)
         + usize::from(args.play_v09_shard_e2e)
-        + usize::from(args.play_v09_reconnect_check);
+        + usize::from(args.play_v09_reconnect_check)
+        + usize::from(args.play_v10_e2e)
+        + usize::from(args.play_v10_reconnect_check);
     if driver_count > 1 {
         eprintln!("[OpenDST] choose only one E2E driver mode");
         std::process::exit(2);
@@ -930,7 +970,8 @@ fn main() {
         || args.play_v06_e2e
         || args.play_v07_e2e
         || args.play_v08_coop_p1
-        || args.play_v09_shard_e2e)
+        || args.play_v09_shard_e2e
+        || args.play_v10_e2e)
         && args.screenshots_dir.is_none()
     {
         eprintln!("[OpenDST] E2E playthrough mode requires --screenshots-dir <PATH>");
@@ -954,6 +995,10 @@ fn main() {
     }
     if args.play_v09_reconnect_check && args.screenshots_dir.is_none() && args.screenshot_out.is_none() {
         eprintln!("[OpenDST] --play-v09-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
+        std::process::exit(2);
+    }
+    if args.play_v10_reconnect_check && args.screenshots_dir.is_none() && args.screenshot_out.is_none() {
+        eprintln!("[OpenDST] --play-v10-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
         std::process::exit(2);
     }
     if args.host_play && args.connect.is_some() {
@@ -1110,6 +1155,34 @@ fn main() {
         }
         return;
     }
+    if args.play_v10_e2e {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v10_e2e(address, args.screenshots_dir.as_deref().unwrap()) {
+            Ok(report) => println!("{}", report),
+            Err(error) => {
+                eprintln!("[OpenDST] v1.0 parity E2E failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v10_reconnect_check {
+        let address = args.connect.as_deref().unwrap_or_default();
+        let shot_path = args.screenshot_out.clone().unwrap_or_else(|| {
+            args.screenshots_dir
+                .as_ref()
+                .expect("checked above")
+                .join("06_reconnected_v10.png")
+        });
+        match opendst_client::network::run_v10_reconnect_check(address, &shot_path) {
+            Ok(report) => println!("{}", report),
+            Err(error) => {
+                eprintln!("[OpenDST] v1.0 reconnect check failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
 
     let legacy_render = args.screenshot.is_some() || args.bench_frames.is_some();
     let networked_window = !legacy_render && (args.host_play || args.connect.is_some());
@@ -1140,12 +1213,15 @@ fn main() {
         } else if client.last_raid.is_some() {
             WorldScene::build_v08_raid_scene(args.dst_dir.as_deref())
         } else if let Some(welcome) = client.welcome.as_ref().filter(|w| w.world_w == 128 && w.world_h == 128) {
-            let (v07_scene, server_map, (sx, sz)) = WorldScene::build_v07_world_scene(
+            let (mut v07_scene, server_map, (sx, sz)) = WorldScene::build_v07_world_scene(
                 welcome.world_seed,
                 welcome.world_w,
                 welcome.world_h,
                 args.dst_dir.as_deref(),
             );
+            if client.last_v10.is_some() {
+                v07_scene.world_label = format!("V10_PARITY_{}", welcome.world_seed);
+            }
             let mut fog = MinimapFogOfWar::for_map(&server_map);
             fog.reveal_world_radius(&server_map, sx, sz, 28.0);
             v07_minimap = Some((server_map, fog));
@@ -1211,6 +1287,7 @@ fn main() {
         keys_held: [false; 4],
         network,
         v07_minimap,
+        show_minimap: true,
         last_move_sent: Instant::now() - Duration::from_millis(33),
         _host_server: host_server,
         window: None,

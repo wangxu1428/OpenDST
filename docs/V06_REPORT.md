@@ -1,6 +1,6 @@
 # OpenDST v0.6 Combat, AI, Tech & Cooking E2E Report
 
-> **Round 8 | 2026-12-26 05:13** | Verdict: **PASS**
+> **Round 10 | 2026-12-26 06:23** | Verdict: **PASS**
 
 ## 1. Check Matrix
 
@@ -32,11 +32,11 @@
 ## 3. Live Playthrough & Cold-Restart Parity
 
 - **Charlie hits**: `0` | **SaveAck**: `True`
-- **Pre-save world digest**: `746aacb8da7463e7ccfc47f838b1fb00`
-- **Post-reconnect world digest**: `746aacb8da7463e7ccfc47f838b1fb00` (`match=True`)
+- **Pre-save world digest**: `7540fa835bb9d05bf4bbced2f3aa6002`
+- **Post-reconnect world digest**: `7540fa835bb9d05bf4bbced2f3aa6002` (`match=True`)
 - **State fields match**: `True`
 - **Screenshots**: `6/6` valid, `6` distinct SHA-256
-- **Preview**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v06_preview.png` (`1831217` / `2097152` bytes, method=`pillow_grid_3x2`)
+- **Preview**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v06_preview.png` (`1829628` / `2097152` bytes, method=`pillow_grid_3x2`)
 
 ## 4. Oracle 68-Key TUNING Cross-Check
 

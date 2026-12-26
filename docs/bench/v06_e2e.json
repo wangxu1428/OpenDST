@@ -1,9 +1,9 @@
 {
   "schema": "opendst_v06_e2e_v1",
-  "round_header": "Round 8 | 2026-12-26 05:13",
+  "round_header": "Round 10 | 2026-12-26 06:23",
   "ports": {
-    "server_1": 49695,
-    "server_2": 52482
+    "server_1": 62948,
+    "server_2": 64736
   },
   "time_scale": 8.0,
   "seed": 1337,
@@ -90,7 +90,7 @@
     "final_state": {
       "body": {
         "item": 16,
-        "uses": 283
+        "uses": 299
       },
       "charlie_hits": 0,
       "cookpot": {
@@ -108,8 +108,8 @@
         "item": 15,
         "uses": 147
       },
-      "hp": 145.0,
-      "hunger": 125.45953369140625,
+      "hp": 149.0,
+      "hunger": 126.04289245605469,
       "inventory": [
         [
           3,
@@ -158,7 +158,7 @@
       "mined_rock": true
     },
     "ok": true,
-    "save_ack_digest": "746aacb8da7463e7ccfc47f838b1fb00",
+    "save_ack_digest": "7540fa835bb9d05bf4bbced2f3aa6002",
     "save_ack_received": true,
     "screenshots": {
       "01_spawn_clearing": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\01_spawn_clearing.png",
@@ -167,14 +167,14 @@
       "04_spider_slain_loot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\04_spider_slain_loot.png",
       "05_cookpot_meatballs": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\05_cookpot_meatballs.png"
     },
-    "world_digest": "746aacb8da7463e7ccfc47f838b1fb00",
+    "world_digest": "7540fa835bb9d05bf4bbced2f3aa6002",
     "exit_code": 0
   },
   "reconnect": {
     "final_state": {
       "body": {
         "item": 16,
-        "uses": 283
+        "uses": 299
       },
       "charlie_hits": 0,
       "cookpot": {
@@ -192,8 +192,8 @@
         "item": 15,
         "uses": 147
       },
-      "hp": 145.0,
-      "hunger": 125.45953369140625,
+      "hp": 149.0,
+      "hunger": 126.04289245605469,
       "inventory": [
         [
           3,
@@ -232,21 +232,21 @@
     },
     "ok": true,
     "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\06_reconnected_v06.png",
-    "world_digest": "746aacb8da7463e7ccfc47f838b1fb00",
+    "world_digest": "7540fa835bb9d05bf4bbced2f3aa6002",
     "exit_code": 0
   },
   "save_check": {
     "ok": true,
-    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v06_save_vtq_wq6y",
+    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v06_save_ddnxyknd",
     "committed_count": 1,
     "files": [
       {
         "rel": "day1_save.odsv",
-        "bytes": 25730,
+        "bytes": 26299,
         "is_tmp": false,
-        "sha256": "72b4c8b1c1f67ef9128be94e341460cc9ad2db67f19aad3b500b0279f940f70f",
+        "sha256": "b407bbfa3edbb680f4d80d1f3424ccce898a4c85e2cf4876bd7750b060006ced",
         "magic": "ODSV",
-        "schema_version": 7
+        "schema_version": 8
       }
     ],
     "error": null
@@ -255,62 +255,62 @@
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\01_spawn_clearing.png",
       "valid": true,
-      "bytes": 1543510,
+      "bytes": 1544502,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "c0a378bb91b01fa2afda0c3921641f9acc8ddbbbcca3ae288c9a8b2fb52360ac"
+      "sha256": "55b593a7dadc51e31ade84f4096ad5615eac10647be674dba0be242466112f9a"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\02_mine_and_science.png",
       "valid": true,
-      "bytes": 1390692,
+      "bytes": 1390791,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "fca18cabc4c687143c21cfa568f92070c183db4865ded199911a5485aeedb269"
+      "sha256": "be2fc65636d2f19b4bf7678bbcdeb344ca1c2443b9a0f84d34031141e1b5c8a8"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\03_armed_combat.png",
       "valid": true,
-      "bytes": 1529755,
+      "bytes": 1527390,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "f7e92440aba339cd21f51f6f927446aa9fae33692c8d026b93f0a1aae34bf671"
+      "sha256": "7ea0fb708402c4731aaf62297cf6ed7d51fc2ee21cff8f56b00a0e2bb8420526"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\04_spider_slain_loot.png",
       "valid": true,
-      "bytes": 1521942,
+      "bytes": 1520645,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "78767dccb7c837840a7201f22a99fd37cbe58dc07f4e3590e5856ef4c440564a"
+      "sha256": "a61aae76b7dce9d0311914663f901f4bf4aa77c7de8810986258359fb4f76166"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\05_cookpot_meatballs.png",
       "valid": true,
-      "bytes": 1499007,
+      "bytes": 1498667,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "19e824543d2581dc727660d2820977df1702bd79eb5c5a5cf470545e22cde2b2"
+      "sha256": "b018059413ae6f83d3e912453f597c604f552fcbaefddc3e40c66b667e1b23b9"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v06\\06_reconnected_v06.png",
       "valid": true,
-      "bytes": 1546973,
+      "bytes": 1540359,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "165285c55d964cd181c877055357239dfbbbcff399e5d5c42463d9eb6fd19b95"
+      "sha256": "d690c2c669169ce59bb3c57eb2cfd9386aee851db69cf897be04cba4c80de7fe"
     }
   ],
   "preview": {
@@ -319,10 +319,10 @@
     "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v06_preview.png",
     "width": 1728,
     "height": 744,
-    "bytes": 1831217,
+    "bytes": 1829628,
     "max_bytes": 2097152,
-    "watermark": "Round 8 | 2026-12-26 05:13",
-    "sha256": "db9be4dd647aa74e8868738c8985f8890f1da31c1351ea49ffdaeda992b58182"
+    "watermark": "Round 10 | 2026-12-26 06:23",
+    "sha256": "b964838538aca02c64533337651a358c052d9093a6a0e194c14c200fffe29261"
   },
   "oracle_tuning": {
     "oracle_present": true,
@@ -709,22 +709,22 @@
     },
     "restart_parity": {
       "ok": true,
-      "pre_world_digest": "746aacb8da7463e7ccfc47f838b1fb00",
-      "post_world_digest": "746aacb8da7463e7ccfc47f838b1fb00",
+      "pre_world_digest": "7540fa835bb9d05bf4bbced2f3aa6002",
+      "post_world_digest": "7540fa835bb9d05bf4bbced2f3aa6002",
       "digest_match": true,
       "fields_match": true,
       "field_checks": [
         {
           "field": "hp",
           "ok": true,
-          "pre": 145.0,
-          "post": 145.0
+          "pre": 149.0,
+          "post": 149.0
         },
         {
           "field": "hunger",
           "ok": true,
-          "pre": 125.45953369140625,
-          "post": 125.45953369140625
+          "pre": 126.04289245605469,
+          "post": 126.04289245605469
         },
         {
           "field": "sanity",
@@ -755,11 +755,11 @@
           "ok": true,
           "pre": {
             "item": 16,
-            "uses": 283
+            "uses": 299
           },
           "post": {
             "item": 16,
-            "uses": 283
+            "uses": 299
           }
         },
         {
@@ -874,7 +874,7 @@
       "all_valid": true,
       "distinct_sha256_count": 6
     },
-    "preview_bytes": 1831217,
+    "preview_bytes": 1829628,
     "max_preview_bytes": 2097152,
     "parity_ledger": [
       {

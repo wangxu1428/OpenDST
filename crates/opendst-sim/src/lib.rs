@@ -6,6 +6,7 @@ pub mod data;
 pub mod ai;
 pub mod bosses;
 pub mod caves;
+pub mod characters;
 pub mod climate;
 pub mod scheduler;
 pub mod shard;
@@ -23,10 +24,10 @@ pub use sim::{
     SIM_CHUNK_SIZE, SIM_WORLD_BOUND,
 };
 pub use survival::{
-    craft_recipe_from_code, pack_sg_facing, v09_player_id_to_slot, CraftRecipe, Day1World,
-    DayPhase, EntityAnimState, InventorySlot, ItemKind, PendingOutFreeze, PlayerLightState,
-    PlayerSurvivalState, PromptKind, ShardWalRecord, ShardWalState, SurvivalCommand,
-    SurvivalEntity, SurvivalEntityKind, SurvivalNetEntity, SurvivalScenario, V07HudFields,
-    V07WorldData, V08CasOutcome, V08RaidData, V08RaidHudFields, V09CaveHudFields, V09ShardData,
-    WorldClock,
+    craft_recipe_from_code, pack_sg_facing, v09_player_id_to_slot, AudioEvent, AudioEventKind,
+    CraftRecipe, Day1World, DayPhase, EntityAnimState, InventorySlot, ItemKind, PendingOutFreeze,
+    PlayerLightState, PlayerSurvivalState, PromptKind, ShardWalRecord, ShardWalState,
+    SurvivalCommand, SurvivalEntity, SurvivalEntityKind, SurvivalNetEntity, SurvivalScenario,
+    V07HudFields, V07WorldData, V08CasOutcome, V08RaidData, V08RaidHudFields, V09CaveHudFields,
+    V09ShardData, V10ParityData, V10ParityHudFields, WorldClock,
 };

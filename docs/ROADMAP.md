@@ -71,13 +71,13 @@
     - [x] 全生产路径性能再审计（按 v0.4 §6/§7 严格分表，Windows [v09_scale_windows.json](docs/bench/v09_scale_windows.json) 与 Cloud A100 Linux [v09_scale_linux_a100.json](docs/bench/v09_scale_linux_a100.json) 独立记账）：本地 Windows `70,000 dense_zone` 从 N5 `321.079 ms (24.33% FAIL)` 降至 **`30.277 ms (0.00% miss PASS，10.60× 提速)`**，达标上限由 `20,000` 升至 **`70,000`**（首个失败档 `200,000`）；Cloud A100 Linux `20,000 dense_zone` `12.444 ms (0% miss PASS，53.6× 提速)`，且 **Windows vs A100 Linux 静态 `musl` ELF 全部 `9/9` 容量格与 `1..20` 线程 128 位状态摘要逐位一致**（已显式标注 `SHORT WINDOW WARNING`）
     - [x] `tools/v09_e2e_verify.py --round 2` **13/13 PASS**（Master `8369176f...` & Caves `149d6bbc...` 双分片冷重启逐位一致、6 帧实机洞穴迁徙预览 `1.38 MiB` 主控亲眼核验）+ `v08` 9/9 + `v07` 10/10 + `v06` 9/9 + `v05` 8/8 + `261/261` Release 单测 0 警告 + `n0_isolation_audit` **5/5 PASS** + A100 Linux 静态 `musl` ELF 全绿 + 双轮零上下文盲审 **APPROVED（0 P0/P1）**
 
-- [ ] **Stage 6 (`v1.0-vanilla-parity-release`) — 原版核心玩法收官、多角色体系与全量一致性总审**
-  - **目标**：补齐多角色特性、核心科技与内容覆盖、完整动画帧播放与小地图 UI，交付纯 Rust 主线 `v1.0` 发布候选版本。
-  - **核心交付项**：
-    - [ ] 经典多角色可选体系：`wilson`、`willow`、`wolfgang`、`wendy`、`wx78`、`wickerbottom` 完整三围与原版专属特性规则（对照官方真值表）
-    - [ ] 炼金引擎（`researchlab2` / `SCIENCE_TWO`）与魔法初阶（`researchlab4`）核心配方补全、关键生物/资源生态闭环与客户端完整 BILD/ANIM 骨骼动画/音效钩子/小地图渲染
-    - [ ] 15 大原版子系统一致性总审报告（`docs/V10_PARITY_REPORT.md`）：逐项给出实测证据、对照用例与诚实剩余差异边界
-    - [ ] 干净源码跨平台（Windows + 静态无头 Linux musl）全量复建、`tools/v10_e2e_verify.py` 综合验收、零上下文盲审 → 打勾并 `git push private`
+- [x] **Stage 6 (`v1.0-vanilla-parity-release`) — 原版核心玩法收官、多角色体系与全量一致性总审**
+  - **状态**：已完成并验收结项 · Tag: `v1.0-vanilla-parity-release` · 报告：[docs/V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) · 规格：[docs/V10_SPEC.md](docs/V10_SPEC.md) · 实机预览：[opendst_v10_preview.png](docs/screenshots/opendst_v10_preview.png)
+  - **已交付核验**：
+    - [x] 经典 6 大角色可选与原版专属机制全实测（`crates/opendst-sim/src/characters.rs`，**91/91** 官方常量全绿）：`wilson`（胡须隔热与剃须）、`willow`（120 理智/火免/1.5×燃料/600s 打火机）、`wolfgang`（三形态滞回 300/200/150 HP 与 0.5–2.0× 攻击倍率）、`wendy`（0.75× 攻击/理智衰减 + 阿比盖尔 600 HP 20 DPS 召唤）、`wx78`（齿轮永久升级至 400/200/300 + 淋雨电击）、`wickerbottom`（内置 `SCIENCE_ONE` + 园艺书催熟 + 禁睡帐篷 + 腐烂惩罚）
+    - [x] 炼金引擎（`researchlab2` / `SCIENCE_TWO`）与灵子分解器（`researchlab4` / `MAGIC_ONE`，含 `0.1` 兔子概率钩子）全套 36 项权威配方（含火腿棒/橄榄球头盔/大理石甲/冰箱/帐篷/影刀/夜魔盔甲/排箫）、真实服务端复制 BILD/ANIM 动作切片（`attack`/`chop`/`idle`/`run`/`sleep`）、`[M]` 可切换 128×128 迷雾小地图（`12` 区块 / `768` 格）与 64 槽确定性 `AudioEvent` 音效事件环
+    - [x] 15 大原版子系统诚实总审报告（[docs/V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md)）：`15/15` 全覆核（`verified_core=4`、`verified_subset=11`、`unverified=0`，诚实列出每项剩余未移植边界，零虚假“100% 一致”宣称）
+    - [x] 从零干净源码跨平台复建（`cargo clean` + `293/293` Release 单测 0 警告 + Linux 静态 `musl` ELF 0 警告 + A100 Linux 实跑全绿）+ `tools/v10_e2e_verify.py --round 2` **10/10 PASS**（Schema v8 冷重启摘要逐位一致 `d2741bc80c7cda33ac552fda5953527b`、6 帧实机预览 `1.62 MiB` 主控亲眼核验）+ `v09/v08/v07/v06/v05` 五代全回归全绿 + `n0_isolation_audit` **5/5 PASS** + 双轮零上下文盲审 **APPROVED（0 发现）**
 
 - [ ] **Stage 7 (`v1.1-workshop-sidecar`) — 创意工坊 Mod 物理隔离兼容副仓（决策 2A）**
   - **目标**：在**物理独立仓库、独立进程、独立构建与独立发布周期**内验证外部 Mod 兼容副仓，严守 v0.4 §5 隔离铁律（主线 `opendst` 仓**零新增兼容代码、零 Lua、零阻塞**）。
@@ -92,18 +92,18 @@
 
 | # | 子系统 (`subsystem`) | 当前状态 | 对应验证阶段 | 证据 / 说明 |
 |---|---|---|---|---|
-| 1 | `day_night_dusk_cycle` | `已测(四季昼/黄昏/夜段表 + 冬至极夜)` | Stage 1 / Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 2 | `hunger_sanity_temperature` | `已测(独立逐玩家三围/体温/冻伤过热/潮湿/隔热防水)` | Stage 1 / Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 3 | `inventory_and_containers` | `已测(15格+8格背囊+头/手/身装备+9格箱子/冰箱+多因子腐烂)` | Stage 1–3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3–v7 双分片协调存档+WAL崩溃对账+float_roundtrip)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
-| 5 | `multiplayer_sync` | `已测(10/10矩阵+2-4并发实机UDP+CAS零复制+双分片HMAC-SHA256 IPC迁徙)` | Stage 0–5 (v0.9) | [N4_REPORT.md](docs/N4_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
-| 6 | `crafting_and_recipes` | `已测(24项含提灯/矿工帽; 炼金/魔法待Stage 6)` | Stage 1–5 / Stage 6 | [V09_REPORT.md](docs/V09_REPORT.md) |
-| 7 | `prefab_lifecycle` | `已测(地表/巨兽/复活石/落水洞/荧光花/洞穴生物; 115项目录全校验)` | Stage 1–5 / Stage 6 | [V09_REPORT.md](docs/V09_REPORT.md) |
-| 8 | `combat_and_health` | `已测(武器/护甲溢伤/幽灵复活/巨鹿4000HP合击/蝙蝠洞穴实战)` | Stage 2, 4–5 | [V08_REPORT.md](docs/V08_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
-| 9 | `ai_and_stategraphs` | `已测(蜘蛛/猪人/猎犬/巨鹿/熊獾/蝙蝠/深渊蠕虫/穴居猴/兔人确定性StateGraph)` | Stage 2, 4–5 (v0.9) | [V08_REPORT.md](docs/V08_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
-| 10 | `farming_and_cooking` | `已测(烹饪锅6配方+烤制+基础农田播种/浇水/施肥/生长)` | Stage 2–3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 11 | `worldgen` | `已测(v0.7纯Rust 7群系大陆/5环海洋/道路/1000种子Linux零错压测)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 12 | `tiles_and_biomes` | `已测(76/76官方GROUND地皮ID+7种洞穴地皮+迷雾小地图)` | Stage 3 & 5 (v0.9) | [V07_REPORT.md](docs/V07_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
-| 13 | `seasons_and_weather` | `已测(秋冬春夏轮转/降雨潮湿/雨伞防水/范围雷击/洞穴温湿缩放)` | Stage 3 & 5 (v0.9) | [V07_REPORT.md](docs/V07_REPORT.md) / [V09_REPORT.md](docs/V09_REPORT.md) |
-| 14 | `bosses_and_raids` | `已测(周期猎犬潮+巨鹿4000HP多人实机击杀+熊獾单测+复活+CAS箱子)` | Stage 4 (v0.8) | [V08_REPORT.md](docs/V08_REPORT.md) |
-| 15 | `caves_and_shards` | `已测(双进程Master↔Caves两阶段WAL原子迁徙+提灯/荧光果/地震/蝙蝠+70k达标)` | Stage 5 (v0.9) | [V09_REPORT.md](docs/V09_REPORT.md) |
+| 1 | `day_night_dusk_cycle` | `verified_core` | Stage 1, 3, 6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 2 | `hunger_sanity_temperature` | `verified_subset` | Stage 1, 3, 6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 3 | `inventory_and_containers` | `verified_subset` | Stage 1–4, 6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 4 | `persistence_and_rollback` | `verified_core` | Stage 0–6 (ODSV v8 + v1–v7 兼容) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 5 | `multiplayer_sync` | `verified_core` | Stage 0–6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 6 | `crafting_and_recipes` | `verified_subset` | Stage 1–6 (36项 Tier0/SCI-1/SCI-2/MAGIC-1) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 7 | `prefab_lifecycle` | `verified_subset` | Stage 1–6 (117 项核心 Prefab 实测) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 8 | `combat_and_health` | `verified_subset` | Stage 2, 4–6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 9 | `ai_and_stategraphs` | `verified_subset` | Stage 2, 4–6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 10 | `farming_and_cooking` | `verified_subset` | Stage 2–3, 6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 11 | `worldgen` | `verified_subset` | Stage 3, 6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 12 | `tiles_and_biomes` | `verified_core` | Stage 3, 5–6 (76/76 官方地皮) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 13 | `seasons_and_weather` | `verified_subset` | Stage 3, 5–6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 14 | `bosses_and_raids` | `verified_subset` | Stage 4, 6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |
+| 15 | `caves_and_shards` | `verified_subset` | Stage 5–6 (v1.0) | [V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md) |

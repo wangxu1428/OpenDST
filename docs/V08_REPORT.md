@@ -1,15 +1,15 @@
-# OpenDST v0.8 E2E Verification Report (Round 4 | 2026-12-26 05:10)
+# OpenDST v0.8 E2E Verification Report (Round 6 | 2026-12-26 06:20)
 
 - **Verdict**: **PASS**
 - **Scenario**: `v08_raid_coop` (1 server + 2 concurrent real UDP/Vulkan clients + cold-restart reconnect)
-- **World Digest (pre / post)**: `280f86af595c17b29c621820906e682e` / `280f86af595c17b29c621820906e682e` (match=`True`)
+- **World Digest (pre / post)**: `9cdd7f43661c3a176c0611ec609d0def` / `9cdd7f43661c3a176c0611ec609d0def` (match=`True`)
 - **Oracle Stage 4 Tuning**: `55/55` matched (`mismatches=0`, `missing_in_oracle=0`)
 - **Boss Co-op DPS**: P1=`1428.0`, P2=`2572.0`
 - **Revival**: count=`1`, method=`resurrectionstone`
 - **Shared Chest CAS**: arbitrated=`1`, duplicated=`0`, conservation_ok=`True`
 - **Charlie Hits**: P1=`0`, P2=`0`
 - **Screenshots**: `6/6` valid, `6` distinct SHA-256
-- **Preview**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v08_preview.png` (`1910452` bytes / max `2097152` bytes)
+- **Preview**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v08_preview.png` (`1913252` bytes / max `2097152` bytes)
 
 ## Gate Checks
 

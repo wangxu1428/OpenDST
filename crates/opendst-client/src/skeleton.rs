@@ -256,11 +256,52 @@ impl EquipmentPaperdollSpec {
         &self.overrides
     }
 
-    /// Load all referenced equipment swap zips via `cache`, skipping missing zips gracefully.
+    /// Build a paperdoll spec from canonical prefab names (`hand`, `body`, `head`).
+    pub fn from_keys(
+        character_key: &str,
+        hand_key: Option<&str>,
+        body_key: Option<&str>,
+        head_key: Option<&str>,
+    ) -> Self {
+        let character_id = character_id_by_key(character_key).unwrap_or(0);
+        let (canonical_key, character_build_zip) = character_build_spec(character_id);
+        let mut overrides = Vec::with_capacity(4);
+        if let Some(hand) = hand_key.and_then(hand_override_by_key) {
+            overrides.push(hand);
+        }
+        if let Some(body) = body_key.and_then(body_override_by_key) {
+            overrides.push(body);
+        }
+        if let Some(head) = head_key.and_then(head_override_by_key) {
+            overrides.push(head);
+        }
+        Self {
+            character_id,
+            character_key: canonical_key,
+            character_build_zip,
+            hand_item: 0,
+            body_item: 0,
+            head_item: 0,
+            overrides,
+        }
+    }
+
+    /// Apply all configured paperdoll equipment overrides via `cache`, verifying symbol presence.
+    pub fn apply_equipment_swaps(&self, cache: &mut SkeletonCache) -> SymbolOverrideMap {
+        self.build_override_map(cache)
+    }
+
+    /// Load all referenced equipment swap zips via `cache`, skipping missing zips/symbols gracefully.
     pub fn build_override_map(&self, cache: &mut SkeletonCache) -> SymbolOverrideMap {
         let mut map = SymbolOverrideMap::new();
         for spec in &self.overrides {
             if let Some(build_id) = cache.load_build_zip(spec.zip_name) {
+                let has_sym = cache
+                    .get_build(build_id)
+                    .is_some_and(|b| b.has_symbol(spec.target_symbol));
+                if !has_sym {
+                    continue;
+                }
                 map.set_override_name(spec.slot_name, build_id, spec.target_symbol, spec.frame_offset);
                 if spec.slot_name == symbols::SWAP_HAT && spec.hides_hair {
                     map.set_hat_hides_hair(true);
@@ -271,7 +312,170 @@ impl EquipmentPaperdollSpec {
     }
 }
 
-/// Canonical `(character_key, build_zip)` lookup for playable DST characters `0..=5`.
+/// Type alias matching the Stage 15B paperdoll equipment API naming.
+pub type PaperdollEquipment = EquipmentPaperdollSpec;
+
+/// Canonical `(character_key, build_zip)` lookup for all 18 playable DST characters (`0..=17`).
+pub const PLAYER_CHARACTER_KEYS: [&str; 18] = [
+    "wilson",
+    "willow",
+    "wolfgang",
+    "wendy",
+    "wx78",
+    "wickerbottom",
+    "woodie",
+    "wes",
+    "waxwell",
+    "wathgrithr",
+    "webber",
+    "winona",
+    "warly",
+    "wortox",
+    "wormwood",
+    "wurt",
+    "walter",
+    "wanda",
+];
+
+/// Reverse lookup from canonical DST character prefab key (or display alias) to roster ID `0..=17`.
+pub fn character_id_by_key(key: &str) -> Option<u8> {
+    match key {
+        "wilson" => Some(0),
+        "willow" => Some(1),
+        "wolfgang" => Some(2),
+        "wendy" => Some(3),
+        "wx78" => Some(4),
+        "wickerbottom" => Some(5),
+        "woodie" => Some(6),
+        "wes" => Some(7),
+        "waxwell" | "maxwell" => Some(8),
+        "wathgrithr" | "wigfrid" => Some(9),
+        "webber" => Some(10),
+        "winona" => Some(11),
+        "warly" => Some(12),
+        "wortox" => Some(13),
+        "wormwood" => Some(14),
+        "wurt" => Some(15),
+        "walter" => Some(16),
+        "wanda" => Some(17),
+        _ => None,
+    }
+}
+
+/// High-level category for skeleton registry LOD and Steam archive resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkeletonCategory {
+    Character,
+    Boss,
+    Mob,
+    Boat,
+    Structure,
+}
+
+/// Registry entry mapping a canonical prefab key to Steam DST `BILD` and `ANIM` zip archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkeletonEntitySpec {
+    pub key: &'static str,
+    pub build_zip: &'static str,
+    pub bank_zips: &'static [&'static str],
+    pub fallback_build_zip: Option<&'static str>,
+    pub category: SkeletonCategory,
+}
+
+const PLAYER_BANKS: &[&str] = &[
+    "player_idles.zip",
+    "player_basic.zip",
+    "player_actions_axe.zip",
+    "player_actions_pickaxe.zip",
+    "player_actions_shovel.zip",
+    "player_attacks.zip",
+    "player_actions.zip",
+];
+
+const SKELETON_ENTITY_SPECS: &[SkeletonEntitySpec] = &[
+    // 18 Playable Characters (DLC 12..=17 use dynamic .dyn in Steam; fall back cleanly to wilson.zip)
+    SkeletonEntitySpec { key: "wilson", build_zip: "wilson.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: None, category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "willow", build_zip: "willow.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wolfgang", build_zip: "wolfgang.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wendy", build_zip: "wendy.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wx78", build_zip: "wx78.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wickerbottom", build_zip: "wickerbottom.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "woodie", build_zip: "woodie.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wes", build_zip: "wes.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "waxwell", build_zip: "waxwell.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wathgrithr", build_zip: "wathgrithr.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "webber", build_zip: "webber.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "winona", build_zip: "winona.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "warly", build_zip: "warly.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wortox", build_zip: "wortox.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wormwood", build_zip: "wormwood.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wurt", build_zip: "wurt.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "walter", build_zip: "walter.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    SkeletonEntitySpec { key: "wanda", build_zip: "wanda.zip", bank_zips: PLAYER_BANKS, fallback_build_zip: Some("wilson.zip"), category: SkeletonCategory::Character },
+    // 12 Major Bosses
+    SkeletonEntitySpec { key: "deerclops", build_zip: "deerclops_build.zip", bank_zips: &["deerclops_basic.zip", "deerclops_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "bearger", build_zip: "bearger_build.zip", bank_zips: &["bearger_basic.zip", "bearger_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "dragonfly", build_zip: "dragonfly_build.zip", bank_zips: &["dragonfly_basic.zip", "dragonfly_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "moose", build_zip: "goosemoose_build.zip", bank_zips: &["goosemoose_basic.zip", "goosemoose_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "antlion", build_zip: "antlion_build.zip", bank_zips: &["antlion_basic.zip", "antlion_action.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "beequeen", build_zip: "bee_queen_build.zip", bank_zips: &["bee_queen_basic.zip", "bee_queen_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "klaus", build_zip: "klaus_build.zip", bank_zips: &["klaus_basic.zip", "klaus_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "toadstool", build_zip: "toadstool_build.zip", bank_zips: &["toadstool_basic.zip", "toadstool_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "malbatross", build_zip: "malbatross_build.zip", bank_zips: &["malbatross_basic.zip", "malbatross_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "stalker_atrium", build_zip: "stalker_atrium_build.zip", bank_zips: &["stalker_atrium.zip", "stalker_basic.zip", "stalker_action.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "alterguardian_phase1", build_zip: "alterguardian_phase1.zip", bank_zips: &["alterguardian_phase1.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    SkeletonEntitySpec { key: "minotaur", build_zip: "rook_rhino.zip", bank_zips: &["rook.zip", "rook_attacks.zip"], fallback_build_zip: None, category: SkeletonCategory::Boss },
+    // 13 Key Mobs & Ecosystem (+ existing abigail/worm/firehound/icehound/evergreen)
+    SkeletonEntitySpec { key: "spider", build_zip: "spider_build.zip", bank_zips: &["ds_spider_basic.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "hound", build_zip: "hound.zip", bank_zips: &["hound_basic.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "firehound", build_zip: "hound.zip", bank_zips: &["hound_basic.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "icehound", build_zip: "hound.zip", bank_zips: &["hound_basic.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "pigman", build_zip: "pig_build.zip", bank_zips: &["ds_pig_basic.zip", "ds_pig_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "beefalo", build_zip: "beefalo_build.zip", bank_zips: &["beefalo_basic.zip", "beefalo_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "bunnyman", build_zip: "manrabbit_build.zip", bank_zips: &["manrabbit_basic.zip", "manrabbit_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "knight", build_zip: "knight_build.zip", bank_zips: &["knight.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "bishop", build_zip: "bishop_build.zip", bank_zips: &["bishop.zip", "bishop_attack.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "rook", build_zip: "rook_build.zip", bank_zips: &["rook.zip", "rook_attacks.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "tallbird", build_zip: "ds_tallbird_basic.zip", bank_zips: &["ds_tallbird_basic.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "walrus", build_zip: "walrus_build.zip", bank_zips: &["walrus_basic.zip", "walrus_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "tentacle", build_zip: "tentacle.zip", bank_zips: &["tentacle.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "merm", build_zip: "merm_build.zip", bank_zips: &["ds_pig_basic.zip", "ds_pig_actions.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "bat", build_zip: "bat_basic.zip", bank_zips: &["bat_basic.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "abigail", build_zip: "ghost_abigail_build.zip", bank_zips: &["ghost_abigail.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "worm", build_zip: "worm.zip", bank_zips: &["worm.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    // Boats & Core Interactive Structures (11 + evergreen)
+    SkeletonEntitySpec { key: "boat_player", build_zip: "boat_test.zip", bank_zips: &["boat_test.zip"], fallback_build_zip: None, category: SkeletonCategory::Boat },
+    SkeletonEntitySpec { key: "cookpot", build_zip: "cook_pot.zip", bank_zips: &["cook_pot.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "researchlab", build_zip: "researchlab.zip", bank_zips: &["researchlab.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "researchlab2", build_zip: "researchlab2.zip", bank_zips: &["researchlab2.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "researchlab4", build_zip: "researchlab4.zip", bank_zips: &["researchlab4.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "campfire", build_zip: "campfire.zip", bank_zips: &["campfire.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "firepit", build_zip: "firepit.zip", bank_zips: &["firepit.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "treasurechest", build_zip: "treasure_chest.zip", bank_zips: &["treasure_chest.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "icebox", build_zip: "ice_box.zip", bank_zips: &["ice_box.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "tent", build_zip: "tent.zip", bank_zips: &["tent.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "beebox", build_zip: "bee_box.zip", bank_zips: &["bee_box.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+    SkeletonEntitySpec { key: "evergreen", build_zip: "evergreen_new.zip", bank_zips: &["evergreen_short_normal.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
+];
+
+/// Return the full verified multi-entity skeleton registry.
+pub fn all_skeleton_entity_specs() -> &'static [SkeletonEntitySpec] {
+    SKELETON_ENTITY_SPECS
+}
+
+/// Resolve a prefab key (or canonical alias) to its registered [`SkeletonEntitySpec`].
+pub fn entity_skeleton_spec(key: &str) -> Option<&'static SkeletonEntitySpec> {
+    let canonical = match key {
+        "maxwell" => "waxwell",
+        "wigfrid" => "wathgrithr",
+        "goosemoose" => "moose",
+        "boat" => "boat_player",
+        other => other,
+    };
+    SKELETON_ENTITY_SPECS.iter().find(|s| s.key == canonical)
+}
+
+/// Canonical `(character_key, build_zip)` lookup for all 18 playable DST characters (`0..=17`).
 pub const fn character_build_spec(character_id: u8) -> (&'static str, &'static str) {
     match character_id {
         1 => ("willow", "willow.zip"),
@@ -279,6 +483,18 @@ pub const fn character_build_spec(character_id: u8) -> (&'static str, &'static s
         3 => ("wendy", "wendy.zip"),
         4 => ("wx78", "wx78.zip"),
         5 => ("wickerbottom", "wickerbottom.zip"),
+        6 => ("woodie", "woodie.zip"),
+        7 => ("wes", "wes.zip"),
+        8 => ("waxwell", "waxwell.zip"),
+        9 => ("wathgrithr", "wathgrithr.zip"),
+        10 => ("webber", "webber.zip"),
+        11 => ("winona", "winona.zip"),
+        12 => ("warly", "warly.zip"),
+        13 => ("wortox", "wortox.zip"),
+        14 => ("wormwood", "wormwood.zip"),
+        15 => ("wurt", "wurt.zip"),
+        16 => ("walter", "walter.zip"),
+        17 => ("wanda", "wanda.zip"),
         _ => ("wilson", "wilson.zip"),
     }
 }
@@ -349,14 +565,34 @@ pub const fn head_override_for_item(item_id: u8) -> Option<SymbolOverrideSpec> {
 pub fn hand_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
     let (zip_name, target_symbol) = match key {
         "axe" | "swap_axe" => ("swap_axe.zip", "swap_axe"),
+        "goldenaxe" | "swap_goldenaxe" => ("swap_goldenaxe.zip", "swap_goldenaxe"),
         "pickaxe" | "swap_pickaxe" => ("swap_pickaxe.zip", "swap_pickaxe"),
+        "goldenpickaxe" | "swap_goldenpickaxe" => ("swap_goldenpickaxe.zip", "swap_goldenpickaxe"),
+        "shovel" | "swap_shovel" => ("swap_shovel.zip", "swap_shovel"),
+        "goldenshovel" | "swap_goldenshovel" => ("swap_goldenshovel.zip", "swap_goldenshovel"),
         "spear" | "swap_spear" => ("swap_spear.zip", "swap_spear"),
-        "torch" | "swap_torch" => ("swap_torch.zip", "swap_torch"),
         "hambat" | "ham_bat" | "swap_ham_bat" => ("swap_ham_bat.zip", "swap_ham_bat"),
         "nightsword" | "nightmaresword" | "swap_nightmaresword" => {
             ("swap_nightmaresword.zip", "swap_nightmaresword")
         }
+        "tentaclespike" | "tentacle_spike" | "swap_spike" => ("swap_spike.zip", "swap_spike"),
+        "torch" | "swap_torch" => ("swap_torch.zip", "swap_torch"),
         "lantern" | "swap_lantern" => ("swap_lantern.zip", "swap_lantern"),
+        "cane" | "walking_cane" | "swap_cane" => ("swap_cane.zip", "swap_cane"),
+        "staff" | "firestaff" | "redstaff" | "swap_redstaff" => {
+            ("swap_staffs.zip", "swap_redstaff")
+        }
+        "icestaff" | "bluestaff" | "swap_bluestaff" => ("swap_staffs.zip", "swap_bluestaff"),
+        "telestaff" | "purplestaff" | "swap_purplestaff" => {
+            ("swap_staffs.zip", "swap_purplestaff")
+        }
+        "yellowstaff" | "swap_yellowstaff" => ("swap_staffs.zip", "swap_yellowstaff"),
+        "orangestaff" | "swap_orangestaff" => ("swap_staffs.zip", "swap_orangestaff"),
+        "greenstaff" | "swap_greenstaff" => ("swap_staffs.zip", "swap_greenstaff"),
+        "opalstaff" | "swap_opalstaff" => ("swap_staffs.zip", "swap_opalstaff"),
+        "fishingrod" | "swap_fishingrod" => ("swap_fishingrod.zip", "swap_fishingrod"),
+        "umbrella" | "swap_umbrella" => ("swap_umbrella.zip", "swap_umbrella"),
+        "lighter" | "swap_lighter" => ("swap_lighter.zip", "swap_lighter"),
         _ => return None,
     };
     Some(SymbolOverrideSpec {
@@ -374,8 +610,10 @@ pub fn body_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
         "armorgrass" | "armor_grass" => "armor_grass.zip",
         "armorwood" | "armor_wood" => "armor_wood.zip",
         "armormarble" | "armor_marble" => "armor_marble.zip",
+        "armorruins" | "armor_ruins" => "armor_ruins.zip",
         "armorsanity" | "armor_sanity" => "armor_sanity.zip",
         "backpack" | "swap_backpack" => "swap_backpack.zip",
+        "krampus_sack" | "krampussack" | "swap_krampus_sack" => "swap_krampus_sack.zip",
         _ => return None,
     };
     Some(SymbolOverrideSpec {
@@ -387,14 +625,19 @@ pub fn body_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
     })
 }
 
-/// Name-based head override lookup (includes `eyebrellahat` -> `hat_eyebrella.zip`).
+/// Name-based head override lookup (includes `eyebrellahat`, `ruins_hat`, `hivehat`, `alterguardianhat`).
 pub fn head_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
     let (zip_name, hides_hair) = match key {
         "winterhat" | "hat_winter" => ("hat_winter.zip", true),
         "beefalohat" | "hat_beefalo" => ("hat_beefalo.zip", true),
-        "footballhat" | "hat_football" => ("hat_football.zip", true),
+        "footballhat" | "footballhelm" | "hat_football" => ("hat_football.zip", true),
         "minerhat" | "hat_miner" => ("hat_miner.zip", true),
-        "eyebrellahat" | "eyebrella" | "hat_eyebrella" => ("hat_eyebrella.zip", true),
+        "eyebrellahat" | "eyerbrellahat" | "eyebrella" | "hat_eyebrella" => {
+            ("hat_eyebrella.zip", true)
+        }
+        "ruinshat" | "ruins_hat" | "hat_ruins" => ("hat_ruins.zip", true),
+        "hivehat" | "hat_hive" => ("hat_hive.zip", true),
+        "alterguardianhat" | "hat_alterguardian" => ("hat_alterguardian.zip", true),
         "tophat" | "hat_top" => ("hat_top.zip", true),
         "strawhat" | "hat_straw" => ("hat_straw.zip", true),
         "rainhat" | "hat_rain" => ("hat_rain.zip", true),
@@ -408,6 +651,134 @@ pub fn head_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
         frame_offset: 0,
         hides_hair,
     })
+}
+
+/// Resolve any equipment item key across hand, body, and head slots.
+pub fn equipment_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
+    hand_override_by_key(key)
+        .or_else(|| body_override_by_key(key))
+        .or_else(|| head_override_by_key(key))
+}
+
+/// Canonical StateGraph animation state codes for Stage 15B multi-entity clip resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SgAnimState {
+    Idle = 0,
+    Run = 1,
+    Chop = 2,
+    Mine = 3,
+    Work = 4,
+    Hit = 5,
+    Death = 6,
+    Sleep = 7,
+    Attack = 8,
+}
+
+impl SgAnimState {
+    /// Convert numeric `sg_state` (`0=Idle..=8=Attack`) to [`SgAnimState`].
+    pub const fn from_sg_code(code: u8) -> Self {
+        match code {
+            1 => Self::Run,
+            2 => Self::Chop,
+            3 => Self::Mine,
+            4 => Self::Work,
+            5 => Self::Hit,
+            6 => Self::Death,
+            7 => Self::Sleep,
+            8 => Self::Attack,
+            _ => Self::Idle,
+        }
+    }
+
+    /// Map a scene state name (`"idle"`, `"run"`, `"walk"`, `"chop"`, `"mine"`, `"work"`, `"cook"`, `"hit"`, `"death"`, `"sleep"`, `"attack"`, `"atk"`) to [`SgAnimState`].
+    pub fn from_state_name(name: &str) -> Self {
+        match name {
+            "run" | "walk" | "walk_loop" | "run_loop" => Self::Run,
+            "chop" | "chop_loop" => Self::Chop,
+            "mine" | "mine_loop" => Self::Mine,
+            "work" | "dig" | "dig_loop" | "cook" | "cooking_loop" => Self::Work,
+            "hit" => Self::Hit,
+            "death" | "dead" | "die" => Self::Death,
+            "sleep" | "sleep_loop" => Self::Sleep,
+            "attack" | "atk" | "atk_pre" => Self::Attack,
+            _ => Self::Idle,
+        }
+    }
+
+    /// Whether the state normally loops when evaluated over time.
+    pub const fn is_looping(self) -> bool {
+        !matches!(self, Self::Hit | Self::Death)
+    }
+}
+
+/// Ordered authentic DST animation clip fallback chain for `sg_state` (`0=Idle..=8=Attack`).
+pub const fn sg_clip_candidates(sg_state: u8) -> &'static [&'static str] {
+    match sg_state {
+        1 => &[
+            "run_loop", "walk_loop", "run", "walk", "glide_loop", "fly_loop", "idle_loop", "idle",
+        ],
+        2 => &["chop_loop", "chop_pre", "chop", "work", "atk", "attack", "idle_loop", "idle"],
+        3 => &["mine_loop", "mine_pre", "mine", "work", "atk", "attack", "idle_loop", "idle"],
+        4 => &[
+            "dig_loop",
+            "dig",
+            "work_loop",
+            "work",
+            "cook",
+            "cooking_loop",
+            "build_loop",
+            "pickup",
+            "open",
+            "idle_loop",
+            "idle",
+        ],
+        5 => &["hit", "hit_pst", "hit_loop", "atk", "idle_loop", "idle"],
+        6 => &["death", "death_pst", "dead", "die", "open", "idle_loop", "idle"],
+        7 => &["sleep_loop", "sleep_pre", "sleep", "idle_loop", "idle"],
+        8 => &[
+            "atk",
+            "attack",
+            "atk_pre",
+            "atk_loop",
+            "taunt",
+            "charge_loop",
+            "hit",
+            "idle_loop",
+            "idle",
+        ],
+        _ => &[
+            "idle_loop",
+            "idle",
+            "closed",
+            "idle_empty",
+            "idle_activate",
+            "idle_loop_short",
+            "sway1_loop_short",
+            "fly_loop",
+            "swarm_loop",
+        ],
+    }
+}
+
+/// Resolve the best matching clip in `package` for `sg_state` (`0..=8`) and `facing`,
+/// falling back to the first available clip in the package if no candidate matches.
+pub fn resolve_sg_clip<'a>(
+    package: &'a AnimPackage,
+    sg_state: u8,
+    facing: FacingDir,
+) -> Option<(&'a AnimClip, bool)> {
+    for &cand in sg_clip_candidates(sg_state) {
+        if let Some(found) = package.find_clip(cand, facing) {
+            return Some(found);
+        }
+    }
+    for bank in &package.banks {
+        if let Some(clip) = bank.clips.first() {
+            return Some((clip, facing.needs_flip_x(clip.facing_byte)));
+        }
+    }
+    None
 }
 
 /// Four-way billboard facing selection matching Klei `ANIM` facing masks.
@@ -426,6 +797,16 @@ impl FacingDir {
             1 => Self::SideRight,
             2 => Self::Up,
             3 => Self::SideLeft,
+            _ => Self::Down,
+        }
+    }
+
+    /// Convert StateGraph 4-way facing (`0=Down, 1=Up, 2=Left, 3=Right`) to [`FacingDir`].
+    pub const fn from_sg_facing(facing: u8) -> Self {
+        match facing & 0x03 {
+            1 => Self::Up,
+            2 => Self::SideLeft,
+            3 => Self::SideRight,
             _ => Self::Down,
         }
     }
@@ -678,6 +1059,8 @@ pub struct SkeletonCache {
     build_ids_by_zip: HashMap<String, BuildAssetId>,
     packages: HashMap<String, AnimPackage>,
     bank_cache: HashMap<String, Arc<KleiAnimBank>>,
+    missing_zips: HashSet<String>,
+    failed_packages: HashSet<String>,
     pending_textures: Vec<TextureUpload>,
     next_tex_id: u32,
 }
@@ -690,6 +1073,8 @@ impl SkeletonCache {
             build_ids_by_zip: HashMap::new(),
             packages: HashMap::new(),
             bank_cache: HashMap::new(),
+            missing_zips: HashSet::new(),
+            failed_packages: HashSet::new(),
             pending_textures: Vec::new(),
             next_tex_id: 10_000,
         }
@@ -703,9 +1088,15 @@ impl SkeletonCache {
             build_ids_by_zip: HashMap::new(),
             packages: HashMap::new(),
             bank_cache: HashMap::new(),
+            missing_zips: HashSet::new(),
+            failed_packages: HashSet::new(),
             pending_textures: Vec::new(),
             next_tex_id: 10_000,
         }
+    }
+
+    pub fn missing_zip_count(&self) -> usize {
+        self.missing_zips.len()
     }
 
     pub fn with_tex_id_start(mut self, start_id: u32) -> Self {
@@ -755,9 +1146,18 @@ impl SkeletonCache {
         if let Some(&id) = self.build_ids_by_zip.get(&norm) {
             return Some(id);
         }
+        if self.missing_zips.contains(&norm) {
+            return None;
+        }
         let vfs = self.vfs.clone()?;
-        let bytes = vfs.read_anim_zip(zip_name).ok()?;
-        let loaded = load_anim_zip(&bytes).ok()?;
+        let Ok(bytes) = vfs.read_anim_zip(zip_name) else {
+            self.missing_zips.insert(norm);
+            return None;
+        };
+        let Ok(loaded) = load_anim_zip(&bytes) else {
+            self.missing_zips.insert(norm);
+            return None;
+        };
         if let Some(bank) = loaded.bank {
             self.bank_cache.insert(norm.clone(), Arc::new(bank));
         }
@@ -783,9 +1183,18 @@ impl SkeletonCache {
         if let Some(bank) = self.bank_cache.get(&norm) {
             return Some(Arc::clone(bank));
         }
+        if self.missing_zips.contains(&norm) {
+            return None;
+        }
         let vfs = self.vfs.clone()?;
-        let bytes = vfs.read_anim_zip(zip_name).ok()?;
-        let loaded = load_anim_zip(&bytes).ok()?;
+        let Ok(bytes) = vfs.read_anim_zip(zip_name) else {
+            self.missing_zips.insert(norm);
+            return None;
+        };
+        let Ok(loaded) = load_anim_zip(&bytes) else {
+            self.missing_zips.insert(norm);
+            return None;
+        };
         if let Some(build) = loaded.build {
             if !self.build_ids_by_zip.contains_key(&norm) {
                 let mut atlas_texture_ids = Vec::with_capacity(loaded.textures.len());
@@ -859,42 +1268,97 @@ impl SkeletonCache {
         self.packages.get(&key_owned)
     }
 
-    /// Load a playable DST character build paired with standard idle/run/chop/mine/attack banks.
+    /// Load a playable DST character build (`0..=17`) paired with shared player banks,
+    /// falling back to `wilson.zip` when DLC character builds are stored in `.dyn` bundles.
     pub fn load_character_package(&mut self, character_id: u8) -> Option<&AnimPackage> {
         let (key, build_zip) = character_build_spec(character_id);
-        const PLAYER_BANKS: &[&str] = &[
-            "player_idles.zip",
-            "player_basic.zip",
-            "player_actions_axe.zip",
-            "player_actions_pickaxe.zip",
-            "player_attacks.zip",
-            "player_actions.zip",
-        ];
-        self.load_package(key, build_zip, PLAYER_BANKS)
+        if self.packages.contains_key(key) {
+            return self.packages.get(key);
+        }
+        if self.failed_packages.contains(key) {
+            return None;
+        }
+        let fallback = (build_zip != "wilson.zip").then_some("wilson.zip");
+        self.load_package_with_fallback(key, build_zip, PLAYER_BANKS, fallback)
     }
 
-    /// Load common DST mob, boss, tree, or structure skeletal packages by canonical prefab key.
+    /// Load a playable DST character package by prefab key or alias (`"maxwell"`, `"wigfrid"`).
+    pub fn load_character_by_key(&mut self, key: &str) -> Option<&AnimPackage> {
+        let id = character_id_by_key(key)?;
+        self.load_character_package(id)
+    }
+
+    /// Load any registered character, boss, mob, boat, or structure skeleton package by prefab key.
+    pub fn load_entity_package(&mut self, key: &str) -> Option<&AnimPackage> {
+        let spec = entity_skeleton_spec(key)?;
+        if self.packages.contains_key(spec.key) {
+            return self.packages.get(spec.key);
+        }
+        if self.failed_packages.contains(spec.key) {
+            return None;
+        }
+        self.load_package_with_fallback(
+            spec.key,
+            spec.build_zip,
+            spec.bank_zips,
+            spec.fallback_build_zip,
+        )
+    }
+
+    /// Load common DST mob, boss, tree, boat, or structure skeletal packages by canonical prefab key.
     pub fn load_mob_package(&mut self, mob_key: &str) -> Option<&AnimPackage> {
-        let (build_zip, banks): (&str, &[&str]) = match mob_key {
-            "spider" => ("spider_build.zip", &["ds_spider_basic.zip"]),
-            "pigman" => ("pig_build.zip", &["ds_pig_basic.zip"]),
-            "hound" => ("hound.zip", &["hound_basic.zip"]),
-            "deerclops" => ("deerclops_build.zip", &["deerclops_basic.zip"]),
-            "bearger" => ("bearger_build.zip", &["bearger_basic.zip"]),
-            "abigail" => ("ghost_abigail_build.zip", &["ghost_abigail.zip"]),
-            "bat" => ("bat_basic.zip", &["bat_basic.zip"]),
-            "worm" => ("worm.zip", &["worm.zip"]),
-            "beefalo" => ("beefalo_build.zip", &["beefalo_basic.zip"]),
-            "evergreen" => ("evergreen_new.zip", &["evergreen_short_normal.zip"]),
-            "firepit" => ("firepit.zip", &["firepit.zip"]),
-            "campfire" => ("campfire.zip", &["campfire.zip"]),
-            "researchlab" => ("researchlab.zip", &["researchlab.zip"]),
-            "researchlab2" => ("researchlab2.zip", &["researchlab2.zip"]),
-            "cookpot" => ("cook_pot.zip", &["cook_pot.zip"]),
-            "tent" => ("tent.zip", &["tent.zip"]),
-            _ => return None,
-        };
-        self.load_package(mob_key, build_zip, banks)
+        self.load_entity_package(mob_key)
+    }
+
+    fn load_package_with_fallback(
+        &mut self,
+        key: &str,
+        build_zip: &str,
+        anim_zips: &[&str],
+        fallback_build_zip: Option<&str>,
+    ) -> Option<&AnimPackage> {
+        let mut build_id = self.load_build_zip(build_zip);
+        if build_id.is_none() {
+            if let Some(fb) = fallback_build_zip {
+                build_id = self.load_build_zip(fb);
+            }
+        }
+        let atlas_texture_ids = build_id
+            .and_then(|id| self.get_build(id))
+            .map(|b| b.atlas_texture_ids.clone())
+            .unwrap_or_default();
+        let mut banks = Vec::new();
+        let build_norm = build_zip.to_ascii_lowercase();
+        if anim_zips.is_empty() {
+            if let Some(bank) = self.bank_cache.get(&build_norm) {
+                banks.push((**bank).clone());
+            }
+        } else {
+            for zip_name in anim_zips {
+                if let Some(bank) = self.load_bank_zip(zip_name) {
+                    banks.push((*bank).clone());
+                }
+            }
+            if banks.is_empty() {
+                if let Some(bank) = self.bank_cache.get(&build_norm) {
+                    banks.push((**bank).clone());
+                }
+            }
+        }
+        if build_id.is_none() && banks.is_empty() {
+            self.failed_packages.insert(key.to_string());
+            return None;
+        }
+        self.packages.insert(
+            key.to_string(),
+            AnimPackage {
+                key: key.to_string(),
+                build_id,
+                banks,
+                atlas_texture_ids,
+            },
+        );
+        self.packages.get(key)
     }
 }
 
@@ -1130,9 +1594,10 @@ impl SkeletonEvaluator {
         let frame1 = &clip.frames[next_frame_index];
         let do_blend = self.subframe_blend && blend_alpha > 1e-4 && frame_index != next_frame_index;
 
-        let mut sorted_elems: Vec<&AnimElement> = frame0.elements.iter().collect();
-        // Descending z = painter's order back-to-front in Klei ANIM v4.
-        sorted_elems.sort_by(|a, b| b.z.total_cmp(&a.z));
+        let mut sorted_elems: Vec<(usize, &AnimElement)> =
+            frame0.elements.iter().enumerate().collect();
+        // Deterministic painter's order back-to-front: descending Klei z, then source layer order.
+        sorted_elems.sort_by(|(ia, a), (ib, b)| b.z.total_cmp(&a.z).then_with(|| ia.cmp(ib)));
 
         let next_lookup = if do_blend {
             Some(build_next_frame_index(frame1))
@@ -1153,7 +1618,7 @@ impl SkeletonEvaluator {
         let mut layers = Vec::with_capacity(sorted_elems.len());
         let mut bounds = SkeletonBounds::empty();
 
-        for elem0 in sorted_elems {
+        for (_, elem0) in sorted_elems {
             if overrides.is_hidden(elem0.symbol_hash) {
                 continue;
             }
@@ -1244,6 +1709,33 @@ impl SkeletonEvaluator {
             blend_alpha: if do_blend { blend_alpha } else { 0.0 },
             flipped_x: flip_x,
         }
+    }
+
+    /// Evaluate a StateGraph state code (`0=Idle..=8=Attack`) using ordered per-entity clip fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_sg_state(
+        &self,
+        cache: &SkeletonCache,
+        package: &AnimPackage,
+        sg_state: u8,
+        time_sec: f32,
+        facing: FacingDir,
+        overrides: &SymbolOverrideMap,
+        tint: [f32; 4],
+    ) -> Option<EvaluatedSkeleton> {
+        let base_build_id = package.build_id?;
+        let (clip, _) = resolve_sg_clip(package, sg_state, facing)?;
+        let looping = SgAnimState::from_sg_code(sg_state).is_looping();
+        Some(self.evaluate(
+            cache,
+            base_build_id,
+            clip,
+            time_sec,
+            looping,
+            facing,
+            overrides,
+            tint,
+        ))
     }
 
     /// Convenience helper resolving `clip_name` inside an [`AnimPackage`] and evaluating it.
@@ -1485,10 +1977,16 @@ fn emit_symbol_quads(
         let (p2, uv2, _) = xform(&verts[2]);
         let (p3, uv3, _) = xform(&verts[3]);
         let layer_idx = layers.len();
+        // Preserve triangle winding orientation under horizontal mirror flip by swapping (1, 3).
+        let (corners_local, uvs) = if flip_x {
+            ([p0, p3, p2, p1], [uv0, uv3, uv2, uv1])
+        } else {
+            ([p0, p1, p2, p3], [uv0, uv1, uv2, uv3])
+        };
         layers.push(EvaluatedLayerQuad {
             texture_id: build.texture_id_for_atlas(a0),
-            corners_local: [p0, p1, p2, p3],
-            uvs: [uv0, uv1, uv2, uv3],
+            corners_local,
+            uvs,
             color: tint,
             layer_idx,
         });
@@ -1512,10 +2010,15 @@ fn emit_symbol_quads(
                 let (p2, uv2, _) = xform(c);
                 let (p3, uv3, _) = xform(f);
                 let layer_idx = layers.len();
+                let (corners_local, uvs) = if flip_x {
+                    ([p0, p3, p2, p1], [uv0, uv3, uv2, uv1])
+                } else {
+                    ([p0, p1, p2, p3], [uv0, uv1, uv2, uv3])
+                };
                 layers.push(EvaluatedLayerQuad {
                     texture_id: build.texture_id_for_atlas(a0),
-                    corners_local: [p0, p1, p2, p3],
-                    uvs: [uv0, uv1, uv2, uv3],
+                    corners_local,
+                    uvs,
                     color: tint,
                     layer_idx,
                 });
@@ -1528,10 +2031,15 @@ fn emit_symbol_quads(
                 let (p2, uv2, _) = xform(b);
                 let (p3, uv3, _) = xform(c);
                 let layer_idx = layers.len();
+                let (corners_local, uvs) = if flip_x {
+                    ([p0, p3, p2, p1], [uv0, uv3, uv2, uv1])
+                } else {
+                    ([p0, p1, p2, p3], [uv0, uv1, uv2, uv3])
+                };
                 layers.push(EvaluatedLayerQuad {
                     texture_id: build.texture_id_for_atlas(a0),
-                    corners_local: [p0, p1, p2, p3],
-                    uvs: [uv0, uv1, uv2, uv3],
+                    corners_local,
+                    uvs,
                     color: tint,
                     layer_idx,
                 });
@@ -1543,10 +2051,15 @@ fn emit_symbol_quads(
         let (p1, uv1, _) = xform(b);
         let (p2, uv2, _) = xform(c);
         let layer_idx = layers.len();
+        let (corners_local, uvs) = if flip_x {
+            ([p0, p2, p1, p1], [uv0, uv2, uv1, uv1])
+        } else {
+            ([p0, p1, p2, p2], [uv0, uv1, uv2, uv2])
+        };
         layers.push(EvaluatedLayerQuad {
             texture_id: build.texture_id_for_atlas(a0),
-            corners_local: [p0, p1, p2, p2],
-            uvs: [uv0, uv1, uv2, uv2],
+            corners_local,
+            uvs,
             color: tint,
             layer_idx,
         });
@@ -1903,5 +2416,199 @@ mod tests {
             w_t0.bounds,
             d_t0.bounds
         );
+    }
+
+    #[test]
+    fn stage15b_registry_sg_states_winding_and_equipment_keys() {
+        // All 18 playable characters registered uniquely.
+        assert_eq!(PLAYER_CHARACTER_KEYS.len(), 18);
+        for id in 0u8..18 {
+            let (key, zip) = character_build_spec(id);
+            assert_eq!(key, PLAYER_CHARACTER_KEYS[id as usize]);
+            assert!(zip.ends_with(".zip"));
+            assert_eq!(character_id_by_key(key), Some(id));
+            assert!(entity_skeleton_spec(key).is_some());
+        }
+        assert_eq!(character_id_by_key("maxwell"), Some(8));
+        assert_eq!(character_id_by_key("wigfrid"), Some(9));
+        assert!(entity_skeleton_spec("goosemoose").is_some());
+        assert!(entity_skeleton_spec("boat").is_some());
+
+        // Facing SG codes: 0=Down, 1=Up, 2=Left, 3=Right.
+        assert_eq!(FacingDir::from_sg_facing(0), FacingDir::Down);
+        assert_eq!(FacingDir::from_sg_facing(1), FacingDir::Up);
+        assert_eq!(FacingDir::from_sg_facing(2), FacingDir::SideLeft);
+        assert_eq!(FacingDir::from_sg_facing(3), FacingDir::SideRight);
+
+        // StateGraph clip fallback chains.
+        assert!(!SgAnimState::Death.is_looping());
+        assert!(!SgAnimState::Hit.is_looping());
+        assert!(SgAnimState::Run.is_looping());
+        assert_eq!(sg_clip_candidates(8)[0], "atk");
+        assert!(sg_clip_candidates(8).contains(&"attack"));
+        assert!(sg_clip_candidates(8).contains(&"idle_loop"));
+        assert_eq!(sg_clip_candidates(6)[0], "death");
+        assert_eq!(SgAnimState::from_state_name("cook"), SgAnimState::Work);
+
+        // Expanded hand/head/body paperdoll key mappings.
+        for hand in [
+            "axe", "goldenaxe", "pickaxe", "goldenpickaxe", "shovel", "spear",
+            "hambat", "nightsword", "tentaclespike", "torch", "lantern", "cane",
+            "staff", "fishingrod",
+        ] {
+            assert_eq!(hand_override_by_key(hand).map(|s| s.slot_name), Some(symbols::SWAP_OBJECT), "hand={hand}");
+        }
+        for head in [
+            "strawhat", "footballhelm", "winterhat", "beefalohat", "tophat",
+            "minerhat", "eyerbrellahat", "ruins_hat", "hivehat", "alterguardianhat",
+        ] {
+            assert_eq!(head_override_by_key(head).map(|s| s.slot_name), Some(symbols::SWAP_HAT), "head={head}");
+        }
+        for body in [
+            "armorgrass", "armorwood", "armormarble", "armorruins", "backpack", "krampus_sack",
+        ] {
+            assert_eq!(body_override_by_key(body).map(|s| s.slot_name), Some(symbols::SWAP_BODY), "body={body}");
+        }
+        let pd = PaperdollEquipment::from_keys("wanda", Some("tentaclespike"), Some("krampus_sack"), Some("alterguardianhat"));
+        assert_eq!(pd.overrides().len(), 3);
+        assert_eq!(pd.character_key, "wanda");
+        assert!(equipment_override_by_key("unknown_widget").is_none());
+
+        // Horizontal flip preserves signed 2D winding area sign!
+        let mut cache = SkeletonCache::empty();
+        let build_id = cache.insert_build("quad", make_test_build("quad", "body", 20.0, 30.0, 0.0), vec![1]);
+        let clip = AnimClip {
+            name: "idle_loop".into(),
+            facing_byte: facing_bits::RIGHT,
+            root_hash: 0,
+            fps: 30.0,
+            frames: vec![AnimFrame {
+                bbox: [0.0; 4],
+                events: vec![],
+                elements: vec![elem("body", 0, 1.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0)],
+            }],
+        };
+        let eval = SkeletonEvaluator::new();
+        let right = eval.evaluate(&cache, build_id, &clip, 0.0, true, FacingDir::SideRight, &SymbolOverrideMap::new(), [1.0; 4]);
+        let left = eval.evaluate(&cache, build_id, &clip, 0.0, true, FacingDir::SideLeft, &SymbolOverrideMap::new(), [1.0; 4]);
+        let signed_area = |q: &EvaluatedLayerQuad| {
+            let [a, b, c, _] = q.corners_local;
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        assert!(signed_area(&right.layers[0]).signum() == signed_area(&left.layers[0]).signum());
+        assert_eq!(left.layers[0].uvs[1], right.layers[0].uvs[3]);
+    }
+
+    #[test]
+    fn steam_vfs_all_stage15b_entities_and_equipment() {
+        let Ok(install) = DstInstallation::discover() else {
+            eprintln!("Steam DST not installed; skipping Stage 15B real zip test");
+            return;
+        };
+        let Ok(vfs) = VirtualFs::open(install) else {
+            eprintln!("Failed to open Steam VirtualFs; skipping Stage 15B real zip test");
+            return;
+        };
+        let mut cache = SkeletonCache::new(Arc::new(vfs));
+        let evaluator = SkeletonEvaluator::new();
+        let empty = SymbolOverrideMap::new();
+
+        let mut chars_ok = 0usize;
+        for id in 0u8..18 {
+            if let Some(pkg) = cache.load_character_package(id).cloned() {
+                if let Some(ev) = evaluator.evaluate_sg_state(&cache, &pkg, 0, 0.0, FacingDir::Down, &empty, [1.0; 4]) {
+                    if !ev.layers.is_empty() {
+                        chars_ok += 1;
+                    }
+                }
+            }
+        }
+
+        let bosses = [
+            "deerclops", "bearger", "dragonfly", "moose", "antlion", "beequeen",
+            "klaus", "toadstool", "malbatross", "stalker_atrium", "alterguardian_phase1", "minotaur",
+        ];
+        let mobs = [
+            "spider", "hound", "pigman", "beefalo", "bunnyman", "knight",
+            "bishop", "rook", "tallbird", "walrus", "tentacle", "merm", "bat",
+        ];
+        let structures = [
+            "boat_player", "cookpot", "researchlab", "researchlab2", "researchlab4",
+            "campfire", "firepit", "treasurechest", "icebox", "tent", "beebox",
+        ];
+        let mut bosses_ok = 0usize;
+        let mut mobs_ok = 0usize;
+        let mut structs_ok = 0usize;
+        let mut total_layers = 0usize;
+        let mut failures = Vec::new();
+
+        for (group_name, list, counter) in [
+            ("boss", &bosses[..], &mut bosses_ok),
+            ("mob", &mobs[..], &mut mobs_ok),
+            ("struct", &structures[..], &mut structs_ok),
+        ] {
+            for &key in list {
+                let loaded = cache.load_entity_package(key).cloned();
+                let ev = loaded.as_ref().and_then(|pkg| {
+                    evaluator.evaluate_sg_state(&cache, pkg, 0, 0.0, FacingDir::Down, &empty, [1.0; 4])
+                });
+                match ev {
+                    Some(e) if !e.layers.is_empty() => {
+                        *counter += 1;
+                        total_layers += e.layers.len();
+                        let atk_clip = loaded
+                            .as_ref()
+                            .and_then(|pkg| resolve_sg_clip(pkg, 8, FacingDir::SideRight))
+                            .map(|(c, _)| c.name.as_str())
+                            .unwrap_or("none");
+                        eprintln!("STAGE15B_ENT {group_name}:{key} layers={} idle_clip={} atk_clip={atk_clip}", e.layers.len(), e.clip_name);
+                    }
+                    _ => failures.push(format!("{group_name}:{key}")),
+                }
+            }
+        }
+
+        // Verify ALL requested paperdoll equipment zips and target symbols resolve in real Steam archives!
+        let hand_keys = [
+            "axe", "goldenaxe", "pickaxe", "goldenpickaxe", "shovel", "spear",
+            "hambat", "nightsword", "tentaclespike", "torch", "lantern", "cane",
+            "staff", "fishingrod",
+        ];
+        let head_keys = [
+            "strawhat", "footballhelm", "winterhat", "beefalohat", "tophat",
+            "minerhat", "eyerbrellahat", "ruins_hat", "hivehat", "alterguardianhat",
+        ];
+        let body_keys = [
+            "armorgrass", "armorwood", "armormarble", "armorruins", "backpack", "krampus_sack",
+        ];
+        let mut gear_ok = 0usize;
+        let mut gear_miss = Vec::new();
+        for k in hand_keys.into_iter().chain(head_keys).chain(body_keys) {
+            let Some(spec) = equipment_override_by_key(k) else {
+                gear_miss.push(k);
+                continue;
+            };
+            let ov = PaperdollEquipment::from_keys("wilson", None, None, None)
+                .with_override(spec)
+                .apply_equipment_swaps(&mut cache);
+            if ov.get_by_name(spec.slot_name).is_some() {
+                gear_ok += 1;
+            } else {
+                gear_miss.push(k);
+            }
+        }
+
+        let total_gear = hand_keys.len() + head_keys.len() + body_keys.len();
+        eprintln!(
+            "STAGE15B_STEAM_SUMMARY chars={chars_ok}/18 bosses={bosses_ok}/{} mobs={mobs_ok}/{} structs={structs_ok}/{} gear={gear_ok}/{total_gear} total_layers={total_layers} failures={failures:?} gear_miss={gear_miss:?}",
+            bosses.len(),
+            mobs.len(),
+            structures.len(),
+        );
+        assert_eq!(chars_ok, 18, "all 18 chars should evaluate (DLC fallback to wilson.zip)");
+        assert_eq!(bosses_ok, bosses.len(), "missing bosses: {failures:?}");
+        assert_eq!(mobs_ok, mobs.len(), "missing mobs: {failures:?}");
+        assert_eq!(structs_ok, structures.len(), "missing structures: {failures:?}");
+        assert_eq!(gear_ok, total_gear, "missing gear: {gear_miss:?}");
     }
 }

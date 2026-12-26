@@ -12,7 +12,8 @@ use crate::camera::DstCamera;
 use crate::catalog::{fallback_ground_textures, load_ground_textures, prefab_spec, tile_visual, SpriteLibrary};
 use crate::minimap::{AnimFrameClock, AnimPlaybackMode};
 use crate::skeleton::{
-    emit_sprite_vertices, EquipmentPaperdollSpec, FacingDir, SkeletonCache, SkeletonEvaluator,
+    character_id_by_key, emit_sprite_vertices, entity_skeleton_spec, EquipmentPaperdollSpec,
+    FacingDir, SgAnimState, SkeletonCache, SkeletonCategory, SkeletonEvaluator, SymbolOverrideMap,
 };
 use crate::terrain_blend::build_blended_terrain_mesh;
 use crate::types::{
@@ -22,6 +23,15 @@ use crate::types::{
 
 /// Klei 2D 骨骼像素坐标 → DST 3D 世界单位换算（约 150px = 1.0 wu）
 pub const ANIM_PIXEL_TO_WU: f32 = 1.0 / 150.0;
+
+/// Strict per-frame skeletal quad budget to prevent GPU vertex-buffer spikes with 500+ entities.
+const MAX_SKELETON_QUAD_BUDGET: usize = 16_384;
+/// Maximum number of distinct skeletal entities evaluated per frame (nearest entities prioritized).
+const MAX_SKELETON_ENTITIES_PER_FRAME: usize = 128;
+/// Squared camera-target LOD distances by skeleton category (beyond threshold -> billboard fallback).
+const SKELETON_LOD_DIST_SQ_HERO: f32 = 120.0 * 120.0;
+const SKELETON_LOD_DIST_SQ_MOB: f32 = 55.0 * 55.0;
+const SKELETON_LOD_DIST_SQ_STRUCTURE: f32 = 38.0 * 38.0;
 
 #[derive(Debug, Clone)]
 struct SceneEntity {
@@ -648,7 +658,11 @@ impl WorldScene {
             } else {
                 raw_key
             };
-            let Some(spec) = prefab_spec(key) else { continue };
+            let Some(spec) = prefab_spec(key).or_else(|| {
+                (state.prefab_id == 1).then(|| prefab_spec("wilson")).flatten()
+            }) else {
+                continue;
+            };
             let (x, z) = QuantizedEntityNetState::to_world_pos(state.x_q16, state.z_q16);
             let anim_state = state.sg_and_facing >> 2;
             let facing = state.sg_and_facing & 0x03;
@@ -664,18 +678,29 @@ impl WorldScene {
                 match anim_state {
                     1 => "run",
                     2 => "chop",
+                    3 => "mine",
+                    4 => "work",
+                    5 => "hit",
+                    6 => "death",
+                    7 | 9 => "sleep",
                     8 => "attack",
-                    9 => "sleep",
                     _ => "idle",
                 }
             } else if cooking {
                 "cook"
+            } else if is_fire {
+                "idle"
             } else if key == "abigail" {
-                if anim_state == 2 { "attack" } else { "idle" }
-            } else if matches!(key, "spider" | "pigman" | "hound" | "firehound" | "icehound" | "bat" | "worm" | "monkey") {
+                if anim_state == 2 || anim_state == 8 { "attack" } else { "idle" }
+            } else if entity_skeleton_spec(key).is_some_and(|s| matches!(s.category, SkeletonCategory::Boss | SkeletonCategory::Mob))
+                || matches!(key, "spider" | "pigman" | "hound" | "firehound" | "icehound" | "bat" | "worm" | "monkey")
+            {
                 match anim_state {
                     1 => "run",
-                    2 => "attack",
+                    2 | 8 => "attack",
+                    5 => "hit",
+                    6 => "death",
+                    7 => "sleep",
                     _ => "idle",
                 }
             } else {
@@ -1048,107 +1073,142 @@ impl WorldScene {
         };
         self.last_anim_time_sec = Some(anim_time_sec);
 
+        // Prioritize nearest eligible entities for skeletal evaluation while preserving
+        // back-to-front painter's order for alpha blending.
+        let mut skeleton_allowed: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        if self.use_skeletons && self.skeleton_cache.is_some() {
+            let mut candidates: Vec<(f32, usize)> = Vec::new();
+            for &(_, idx) in &visible {
+                let ent = &self.entities[idx];
+                if let Some(spec) = entity_skeleton_spec(ent.prefab_key) {
+                    let dx = ent.x - camera.target_x;
+                    let dz = ent.z - camera.target_z;
+                    let dist_sq = dx * dx + dz * dz;
+                    let lod_limit_sq = match spec.category {
+                        SkeletonCategory::Character | SkeletonCategory::Boss => {
+                            SKELETON_LOD_DIST_SQ_HERO
+                        }
+                        SkeletonCategory::Mob | SkeletonCategory::Boat => SKELETON_LOD_DIST_SQ_MOB,
+                        SkeletonCategory::Structure => SKELETON_LOD_DIST_SQ_STRUCTURE,
+                    };
+                    if dist_sq <= lod_limit_sq {
+                        candidates.push((dist_sq, idx));
+                    }
+                }
+            }
+            if candidates.len() > MAX_SKELETON_ENTITIES_PER_FRAME {
+                candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                candidates.truncate(MAX_SKELETON_ENTITIES_PER_FRAME);
+            }
+            for (_, idx) in candidates {
+                skeleton_allowed.insert(idx);
+            }
+        }
+
         let mut rendered_count = 0usize;
+        let mut skeleton_quads_emitted = 0usize;
+        let mut skeleton_entities_emitted = 0usize;
+        let empty_overrides = SymbolOverrideMap::new();
         self.skeleton_layers_rendered = 0;
         self.paperdoll_swaps_active = 0;
         for &(_, idx) in &visible {
             let ent = self.entities[idx].clone();
-            if self.use_skeletons {
-                let is_player = matches!(
-                    ent.prefab_key,
-                    "wilson" | "willow" | "wolfgang" | "wendy" | "wx78" | "wickerbottom"
-                );
-                let is_skel_mob = matches!(
-                    ent.prefab_key,
-                    "deerclops" | "spider" | "pigman" | "hound" | "beefalo" | "bearger" | "abigail"
-                );
-                if (is_player || is_skel_mob) && self.skeleton_cache.is_some() {
-                    let clip_name = match (is_player, ent.anim_clip_state) {
-                        (true, "run") => "run_loop",
-                        (true, "chop") => "chop_loop",
-                        (true, "attack") => "atk",
-                        (true, _) => "idle_loop",
-                        (false, "run") => "run_loop",
-                        (false, "attack") => "atk",
-                        (false, _) => "idle_loop",
-                    };
-                    let facing = FacingDir::from_net_facing(ent.facing);
-                    let skel_res = {
-                        let cache = self.skeleton_cache.as_mut().unwrap();
-                        if is_player {
-                            let char_id = self.active_character_id.min(5);
-                            let paperdoll = EquipmentPaperdollSpec::from_equipment(
-                                char_id,
-                                self.player_equipment.0,
-                                self.player_equipment.1,
-                                self.player_equipment.2,
-                            );
-                            let swap_count = paperdoll.overrides().len() as u32;
-                            let overrides = paperdoll.build_override_map(cache);
-                            let pkg = cache.load_character_package(char_id).cloned();
-                            pkg.and_then(|p| {
-                                self.skeleton_evaluator
-                                    .evaluate_named(
-                                        cache,
-                                        &p,
-                                        clip_name,
-                                        anim_time_sec + ent.phase_offset,
-                                        true,
-                                        facing,
-                                        &overrides,
-                                        ent.tint,
-                                    )
-                                    .map(|ev| (ev, swap_count))
-                            })
-                        } else {
-                            let empty_overrides = crate::skeleton::SymbolOverrideMap::new();
-                            let pkg = cache.load_mob_package(ent.prefab_key).cloned();
-                            pkg.and_then(|p| {
-                                self.skeleton_evaluator
-                                    .evaluate_named(
-                                        cache,
-                                        &p,
-                                        clip_name,
-                                        anim_time_sec + ent.phase_offset,
-                                        true,
-                                        facing,
-                                        &empty_overrides,
-                                        ent.tint,
-                                    )
-                                    .map(|ev| (ev, 0u32))
-                            })
-                        }
-                    };
-                    if let Some((evaluated, swaps)) = skel_res {
-                        if !evaluated.layers.is_empty() {
-                            let scale = ANIM_PIXEL_TO_WU * ent.scale_mul;
-                            rendered_count += 1;
-                            self.skeleton_layers_rendered = self
-                                .skeleton_layers_rendered
-                                .saturating_add(evaluated.layers.len() as u32);
-                            self.paperdoll_swaps_active = self.paperdoll_swaps_active.max(swaps);
-                            self.anim_clips_played.insert(ent.anim_clip_state.to_string());
-                            emit_directional_shadow(
-                                &mut shadow_vertices,
-                                ent.x,
-                                ent.z,
-                                (evaluated.bounds.width() * scale * 0.45).clamp(0.45, 2.2),
-                                (evaluated.bounds.height() * scale).clamp(0.6, 5.5),
-                                proj_x,
-                                proj_z,
-                                shadow_alpha,
-                            );
-                            emit_sprite_vertices(
-                                Vec3::new(ent.x, 0.0, ent.z),
-                                cam_right,
-                                Vec3::Y,
-                                scale,
-                                [1.0, 1.0, 1.0, 1.0],
-                                &evaluated.layers,
-                                &mut sprite_vertices,
-                                &mut sprite_batches,
-                            );
-                            continue;
+            if self.use_skeletons && self.skeleton_cache.is_some() && skeleton_allowed.contains(&idx)
+            {
+                let char_key_id = character_id_by_key(ent.prefab_key);
+                let skel_spec = entity_skeleton_spec(ent.prefab_key);
+                if let Some(spec) = skel_spec {
+                    let within_budget = skeleton_entities_emitted < MAX_SKELETON_ENTITIES_PER_FRAME
+                        && skeleton_quads_emitted < MAX_SKELETON_QUAD_BUDGET;
+                    if within_budget {
+                        let sg_code = SgAnimState::from_state_name(ent.anim_clip_state) as u8;
+                        let facing = FacingDir::from_net_facing(ent.facing);
+                        let is_player = char_key_id.is_some();
+                        let skel_res = {
+                            let cache = self.skeleton_cache.as_mut().unwrap();
+                            if is_player {
+                                let char_id =
+                                    char_key_id.unwrap_or_else(|| self.active_character_id.min(17));
+                                let paperdoll = EquipmentPaperdollSpec::from_equipment(
+                                    char_id,
+                                    self.player_equipment.0,
+                                    self.player_equipment.1,
+                                    self.player_equipment.2,
+                                );
+                                let overrides = paperdoll.apply_equipment_swaps(cache);
+                                let swap_count = overrides.len() as u32;
+                                let pkg = cache.load_character_package(char_id).cloned();
+                                pkg.and_then(|p| {
+                                    self.skeleton_evaluator
+                                        .evaluate_sg_state(
+                                            cache,
+                                            &p,
+                                            sg_code,
+                                            anim_time_sec + ent.phase_offset,
+                                            facing,
+                                            &overrides,
+                                            ent.tint,
+                                        )
+                                        .map(|ev| (ev, swap_count))
+                                })
+                            } else {
+                                let pkg = cache.load_entity_package(spec.key).cloned();
+                                pkg.and_then(|p| {
+                                    self.skeleton_evaluator
+                                        .evaluate_sg_state(
+                                            cache,
+                                            &p,
+                                            sg_code,
+                                            anim_time_sec + ent.phase_offset,
+                                            facing,
+                                            &empty_overrides,
+                                            ent.tint,
+                                        )
+                                        .map(|ev| (ev, 0u32))
+                                })
+                            }
+                        };
+                        if let Some((evaluated, swaps)) = skel_res {
+                            let layer_count = evaluated.layers.len();
+                            if layer_count > 0
+                                && skeleton_quads_emitted.saturating_add(layer_count)
+                                    <= MAX_SKELETON_QUAD_BUDGET
+                            {
+                                let scale = ANIM_PIXEL_TO_WU * ent.scale_mul;
+                                rendered_count += 1;
+                                skeleton_entities_emitted += 1;
+                                skeleton_quads_emitted =
+                                    skeleton_quads_emitted.saturating_add(layer_count);
+                                self.skeleton_layers_rendered = self
+                                    .skeleton_layers_rendered
+                                    .saturating_add(layer_count as u32);
+                                self.paperdoll_swaps_active =
+                                    self.paperdoll_swaps_active.max(swaps);
+                                self.anim_clips_played
+                                    .insert(ent.anim_clip_state.to_string());
+                                emit_directional_shadow(
+                                    &mut shadow_vertices,
+                                    ent.x,
+                                    ent.z,
+                                    (evaluated.bounds.width() * scale * 0.45).clamp(0.45, 2.2),
+                                    (evaluated.bounds.height() * scale).clamp(0.6, 5.5),
+                                    proj_x,
+                                    proj_z,
+                                    shadow_alpha,
+                                );
+                                emit_sprite_vertices(
+                                    Vec3::new(ent.x, 0.0, ent.z),
+                                    cam_right,
+                                    Vec3::Y,
+                                    scale,
+                                    [1.0, 1.0, 1.0, 1.0],
+                                    &evaluated.layers,
+                                    &mut sprite_vertices,
+                                    &mut sprite_batches,
+                                );
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1398,6 +1458,18 @@ pub fn character_prefab_key(character_id: u8) -> &'static str {
         3 => "wendy",
         4 => "wx78",
         5 => "wickerbottom",
+        6 => "woodie",
+        7 => "wes",
+        8 => "waxwell",
+        9 => "wathgrithr",
+        10 => "webber",
+        11 => "winona",
+        12 => "warly",
+        13 => "wortox",
+        14 => "wormwood",
+        15 => "wurt",
+        16 => "walter",
+        17 => "wanda",
         _ => "wilson",
     }
 }
@@ -1670,5 +1742,91 @@ mod tests {
                 rpkt.sprite_vertices.len() / 3
             );
         }
+    }
+
+    #[test]
+    fn stage15b_multi_entity_scene_skeletons_and_budget_cap() {
+        let Ok(install) = DstInstallation::discover() else {
+            eprintln!("DST 未安装，跳过 Stage 15B scene 多实体骨骼测试");
+            return;
+        };
+        let vfs = Arc::new(VirtualFs::open(install).unwrap());
+        let mut scene = WorldScene::build_showcase_scene(vfs);
+        scene.enable_skeleton_rendering();
+        scene.set_player_equipment(15, 16, 33); // spear + armorwood + winterhat
+
+        // Add representative bosses, mobs, boat, and structures near focus.
+        let (fx, fz) = scene.default_focus;
+        let extras = [
+            ("dragonfly", 2.0, 0.0),
+            ("moose", -2.5, 1.0),
+            ("bunnyman", 1.5, 2.0),
+            ("knight", -1.5, -2.0),
+            ("tallbird", 3.0, -1.5),
+            ("boat_player", -3.0, -2.5),
+            ("cookpot", 0.5, -2.0),
+            ("beebox", 2.5, 2.5),
+            ("icebox", -0.5, 2.5),
+            ("researchlab2", -2.0, 2.0),
+        ];
+        let mut next_id = 50_000u32;
+        for (key, ox, oz) in extras {
+            let idx = scene.entities.len() as u32;
+            scene.entities.push(SceneEntity {
+                entity_id: next_id,
+                prefab_key: key,
+                anim_clip_state: "idle",
+                x: fx + ox,
+                z: fz + oz,
+                phase_offset: 0.0,
+                facing: 0,
+                scale_mul: 1.0,
+                tint: [1.0; 4],
+                light: None,
+            });
+            scene.spatial.insert(idx, fx + ox, fz + oz, 1);
+            next_id += 1;
+        }
+        // Inject 500 distant mobs to stress LOD + quad budget cap!
+        for i in 0..500u32 {
+            let col = (i % 25) as f32;
+            let row = (i / 25) as f32;
+            let x = fx + 8.0 + col * 2.5;
+            let z = fz + 8.0 + row * 2.5;
+            let idx = scene.entities.len() as u32;
+            scene.entities.push(SceneEntity {
+                entity_id: next_id + i,
+                prefab_key: if i % 2 == 0 { "spider" } else { "pigman" },
+                anim_clip_state: "run",
+                x,
+                z,
+                phase_offset: 0.0,
+                facing: (i % 4) as u8,
+                scale_mul: 1.0,
+                tint: [1.0; 4],
+                light: None,
+            });
+            scene.spatial.insert(idx, x, z, 1);
+        }
+
+        let mut cam = DstCamera::new(fx, fz);
+        cam.set_mode_immediate(CameraMode::Base, (fx, fz), scene.world_span);
+        let pkt = scene.build_frame_packet(&cam, 16.0 / 9.0, TimeOfDay::Day, 0.25, CameraMode::Base);
+        assert!(scene.skeleton_layers_rendered() > 50, "layers={}", scene.skeleton_layers_rendered());
+        assert!(
+            scene.skeleton_layers_rendered() as usize <= MAX_SKELETON_QUAD_BUDGET,
+            "skeleton layers exceeded budget: {}",
+            scene.skeleton_layers_rendered()
+        );
+        assert!(scene.paperdoll_swaps_active() >= 3, "swaps={}", scene.paperdoll_swaps_active());
+        assert!(pkt.visible_entities > 20, "visible={}", pkt.visible_entities);
+        eprintln!(
+            "STAGE15B_SCENE_OK visible={} skel_layers={} swaps={} verts={} batches={}",
+            pkt.visible_entities,
+            scene.skeleton_layers_rendered(),
+            scene.paperdoll_swaps_active(),
+            pkt.sprite_vertices.len(),
+            pkt.sprite_batches.len()
+        );
     }
 }

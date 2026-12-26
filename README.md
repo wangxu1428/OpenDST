@@ -2,7 +2,7 @@
 
 > **许可证**　`LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
 
-**当前主线 `main` · Phase 4（`v4.0` → `v4.5`）** 采用 OpenMW 范式。继 `v4.0-hybrid-foundation` 后，最新结项标签 **`v4.1-headless-official-sim`** 已在 Windows 和 Linux 无头专服上运行未修改的正版脚本。**M4.2 正在接通实时渲染与音频**，原版 UI、社区工坊 Mod 运行时兼容和混合引擎多人联机分列 M4.3–M4.5。
+**当前主线 `main` · Phase 4（`v4.0` → `v4.5`）** 采用 OpenMW 范式。继 `v4.0-hybrid-foundation` 与 `v4.1-headless-official-sim` 后，最新结项标签 **`v4.2-live-240hz-hybrid-client`** 已在本地 RTX 4060 上由 30Hz 未修改正版 `sim_main.lua` 实时驱动 `486.10 FPS` Vulkan 渲染与 `.fev` → FSB5 Vorbis 音频。**M4.3 正在推进原生 UI Widget 引擎与输入系统**，社区工坊 Mod 运行时兼容与混合引擎多人联机分列 M4.4–M4.5。
 
 **已归档 · Phase 1–3** 纯 Rust 里程碑（Stage 0–18，`v0.4-n5` → `v3.4-a100-deep-perf-and-final-signoff`）已完整验收，136k LOC，453/453 单测通过，永久封存于远端分支 `archive/v3.4-pure-rust`（`72badd3`）。详见 [路线图与验收总账](docs/ROADMAP.md) 和 [Phase 3 总审报告](docs/V34_PHASE3_PARITY_REPORT.md)。
 
@@ -17,8 +17,10 @@
   - 实现 42/42 个 `entity:Add*()` 组件。核心绑定覆盖 1,079/1,179（91.52%），其中原生 C++ 类方法覆盖 100%，其余方法由 Lua 脚本动态挂载。`TheSim:FindEntities` 使用 `FlatSpatialGrid` 的 O(1) 空间哈希定位候选网格，再按距离与标签筛选。
   - **Windows Release** 全仓单测与 E2E 共 `529/529` 通过，0 警告。未修改的正版 `scripts.zip` 跑满 `14,402 ticks`，经历白天、黄昏、黑夜并达到 `cycles=1`。Lua 与 Rust 的 `22,172` 个实体 1:1 对齐。Wilson 造斧、用烹饪锅制作肉丸、存档后在全新 VM 中冷重载均通过。
   - **云端 A100 Linux `musl` 静态 ELF** 用同一套未修改的正版脚本执行 `--hybrid-ticks 14400`，耗时 158.4 秒（`3.03×` 实时）。Lua 与 Rust 的 `19,552` 个实体 1:1 对齐，Wilson 造斧和烹饪肉丸均通过。
-- [ ] **Stage M4.2 (`v4.2-live-240hz-hybrid-client`)** — **推进中**。由 30Hz LuaJIT 权威模拟实时驱动 240Hz+ Vulkan 渲染与 `.fev` → FSB5 Vorbis 音效播放。
-- [ ] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`)** — 实现原生 `TheFrontEnd` UI Widget 引擎与输入事件系统，由正版脚本驱动界面。
+- [x] **Stage M4.2 (`v4.2-live-240hz-hybrid-client`)** — 30Hz 正版 `sim_main.lua` 实时驱动 240Hz+ Vulkan 渲染与 `.fev` → FSB5 Vorbis 音频，R3 盲审 `APPROVED`。
+  - **Windows RTX 4060 `--verify-hybrid-240hz`**：实测 `486.10 FPS`（`1% Low 475.87 FPS`、`p50=1.25ms`、`p99=2.10ms`，218 个亚帧 `alpha`、233 个独立角色位置）；实绘 `425×425` Forest 与 `2,558–2,712` 实时骨骼四边面（近景 0 兜底精灵），`59` 个 `.fev` / `6,093` 音效事件解析 `730` 次 0 错误（`audio_rms=0.1303`），昼夜光影调色单调递减（`day=0.535 > dusk=0.426 > night=0.303`）。
+  - 双端 Release 0 警告全绿（`opendst-client` 125/125、`opendst-formats` 48/48、Linux `musl` 静态无头专服），`n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**。
+- [ ] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`)** — **推进中**。实现原生 `TheFrontEnd` UI Widget 引擎与输入事件系统，由正版脚本驱动界面。
 - [ ] **Stage M4.4 (`v4.4-community-workshop-mods`)** — 实现社区创意工坊 Mod 运行时兼容，验证订阅 Mod 的界面与逻辑。
 - [ ] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`)** — 打通多人联机与地表、洞穴切服，完成热点加速、云端 A100 压测和最终验收。
 

@@ -214,10 +214,11 @@
       - **本地 Windows Release（`5fe443e`/`3870bd3`）**：全仓 `529/529` 单测+E2E 0 警告 PASS；未修改正版 Steam `scripts.zip`（4,119 Lua 文件）完整跑满 `14,402 ticks`（480.07s = 1 完整饥荒日，穿过 `day/dusk/night` 达 `cycles=1`），`num_ents_lua=22,172 == live_entities_rust=22,172`，Wilson 原版出生/造斧（`crafted_axe=true`）/煮锅肉丸（`cooked_food_prefab="meatballs"`）/`hunger=75.00`/`sanity=139.93`/`temp=29.70°C`/`FindEntities=36==暴力36`，`SaveGame()` 存档并在全新 VM 冷重载通过；`n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**（0 Klei 资产、0 MIT、0 跨边界泄漏）
       - **云端 A100 Linux `x86_64-unknown-linux-musl` 静态 ELF（`Linux 6.6.159+`, 12 vCPUs）**：`static-pie linked`、`HAS_PT_INTERP: False`、`DT_NEEDED: 0`、`ldd: statically linked`；`--check-boot` exit 0；`--hybrid-lua-day --hybrid-ticks 14400` 实跑未修改正版 `scripts.zip` **exit 0**（tick 墙钟 `158.4s` = **3.03x 实时**，`19,552` 实体 Lua/Rust 1:1 对齐，Wilson 造斧+煮锅肉丸全绿，跑完即焚 0 版权残留）
 
-- [ ] **Stage M4.2 (`v4.2-live-240hz-hybrid-client`) — 实时接通 `opendst-lua` 权威模拟到 240Hz Vulkan 渲染与 `.fev` 真音频**
-  - **目标交付**：
-    - [ ] 30Hz LuaJIT 权威模拟线程通过无锁双缓冲 `RenderSnapshot` 实时驱动 240Hz+ Vulkan `wgpu v24` 渲染线程，渲染正版 `sim_main.lua` 全部实体（多图层 BILD/ANIM + `.dyn` 骨骼 + 2D 动态光照 + 官方 `colour_cubes` + 地形融合）与 `.fev` → FSB5 Vorbis 真音效
-    - [ ] 实机 240Hz 帧时证明 + 6 帧实机拼接预览图由主控亲眼核验 + 盲审 `APPROVED`
+- [x] **Stage M4.2 (`v4.2-live-240hz-hybrid-client`) — 实时接通 `opendst-lua` 权威模拟到 240Hz Vulkan 渲染与 `.fev` 真音频**
+  - **状态**：已完成并验收结项 · Tag: `v4.2-live-240hz-hybrid-client`（代码定格 `f8d39d1`，含 `fsb5.rs` 二次名表 OOM 封顶与 `fev_audio.rs` 缓存失效加固；R3 零上下文盲审 `50222430` `No findings. VERDICT: APPROVED`）
+  - **已交付核验**：
+    - [x] 30Hz LuaJIT 权威模拟线程通过无锁双缓冲 `RenderSnapshot`（`opendst-lua` → `opendst-client` 原子相机合并 + 有界控制通道）实时驱动 240Hz+ Vulkan `wgpu v24` 渲染线程，实绘正版 `sim_main.lua` `425×425` Forest 全部实体（多图层 `BILD`/`ANIM` + `.dyn` 骨骼 + 负缓存防帧内重解、`2,558–2,712` 实时骨骼四边面、近景 `0` 兜底精灵、2D 动态火光与黑夜查理暗影、官方 `colour_cubes` 调色 `day=0.535 > dusk=0.426 > night=0.303`）与 `.fev` → FSB5 Vorbis 真音效路由（`59` 个 `.fev` / `6,093` 音效事件 / `730` 实解析 / `0` 未解析 / `0` 解码错 / `audio_rms=0.1303`）
+    - [x] 本地 RTX 4060 `--verify-hybrid-240hz` 实机验收全绿：**`avg_fps = 486.10 FPS`**、**`1% Low = 475.87 FPS`**、`p50 = 1.25ms`、`p99 = 2.10ms`（260 帧 / 534.87ms，13 个独立 30Hz 模拟刻、218 个独立亚帧 `alpha`、233 个独立威尔逊位置）；6 帧实机拼接预览图由主控亲眼核验通过；Windows Release（`opendst-client` 125/125、`opendst-formats` 48/48）与 Linux `musl` 静态无头专服 0 警告全绿 + `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS** + R3 盲审 `APPROVED`
 
 - [ ] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`) — 原生 `TheFrontEnd` UI Widget 引擎与输入事件系统**
   - **目标交付**：

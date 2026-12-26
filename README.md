@@ -1,29 +1,100 @@
-# OpenDST — 100% 原生 Rust 重写《饥荒联机版》
+# OpenDST — OpenMW 范式混合架构《饥荒联机版》240Hz 引擎（纯 Rust 底座 + 隔离 LuaJIT 兼容正版脚本与工坊 Mod）
 
-> **许可证：** `LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
-> **当前里程碑：** **全路线图 Phase 1 + Phase 2 + Phase 3（Stage 0–18，`v0.4-n5` → `v3.4-a100-deep-perf-and-final-signoff`）全部验收通关** — 100% 纯原生 Rust 主线 + **143/143 Steam FSB5 原生 Vorbis 音频真解码** + **18 全角色/烹饪锅/箱子/大地图/Boss 血条/LAN 服务器浏览器** + **全实体多图层真实骨骼（4,768 图层实机同框）** + **海洋月岛群岛世界生成与自动轮转回档** + **453/453 单测 0 警告 & 零上下文盲审 R2 `APPROVED`**；完整总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)** 与 **[docs/V34_PHASE3_PARITY_REPORT.md](docs/V34_PHASE3_PARITY_REPORT.md)**
-> **里程碑标签：** `v0.4-n5` .. `v2.5-a100-full-soak-and-polish`、`v3.0-native-fsb5-vorbis-audio` .. `v3.4-a100-deep-perf-and-final-signoff`（独立副仓 `v2.4-real-workshop-mod-sidecar`）
+> **许可证**　`LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
 
-## 项目目标与工程边界
+**当前主线 `main` · Phase 4（`v4.0` → `v4.5`）** 采用 OpenMW 范式。继 `v4.0-hybrid-foundation` 后，最新结项标签 **`v4.1-headless-official-sim`** 已在 Windows 和 Linux 无头专服上运行未修改的正版脚本。**M4.2 正在接通实时渲染与音频**，原版 UI、社区工坊 Mod 运行时兼容和混合引擎多人联机分列 M4.3–M4.5。
 
-- **纯原生 Rust 主线**：权威世界状态、规则、物理、存档演进、网络同步与客户端交互全部由 Rust 编译；安装、构建、启动与完整运行期间，主程序**不依赖 Lua、LuaJIT、任何脚本虚拟机或创意工坊适配器**。
-- **原版玩法硬要求**：按阶段逐项重建原版《饥荒联机版》玩法与游戏逻辑，严禁通过简化规则换取性能数字；未实测子系统一律在 [docs/ROADMAP.md](docs/ROADMAP.md) 如实标注为 `未测`。
-- **创意工坊物理隔离**：工坊 Mod 兼容由独立仓库、独立进程与独立周期推进（Stage 7 / 决策 2A），主线不含任何兼容字段、回调、开关或扫描逻辑。
-- **正版依托与净室合规**：玩家须拥有本机正版 Steam DST；仓库内 **0** Klei 版权资产，绝不绕过 Klei 官服鉴权或付费皮肤校验。
+**已归档 · Phase 1–3** 纯 Rust 里程碑（Stage 0–18，`v0.4-n5` → `v3.4-a100-deep-perf-and-final-signoff`）已完整验收，136k LOC，453/453 单测通过，永久封存于远端分支 `archive/v3.4-pure-rust`（`72badd3`）。详见 [路线图与验收总账](docs/ROADMAP.md) 和 [Phase 3 总审报告](docs/V34_PHASE3_PARITY_REPORT.md)。
 
-## 9-Crate 工作区结构
+## 里程碑进度速览
 
-1. `crates/opendst-vfs` — 本机正版 Steam DST 只读资产 VFS 与本地存档探测（零工坊扫描、零运行时 `scripts.zip` 加载）
-2. `crates/opendst-formats` — 纯 Rust KTEX / Atlas XML / BILD v6 / ANIM v4 / `VRSN` 存档编解码器
-3. `crates/opendst-world` — 代际 `EntityId`、SoA 世界状态列、`FlatSpatialGrid` / `SpatialGrid2D`、`ServerMap` / `Pathfinder`、`NetVarStore` 与世界几何工具
-4. `crates/opendst-sim` — 权威模拟层、共享 Rayon 线程预算、冲突裁决、生存/玩法规则与跨平台确定性 128 位权威状态摘要
-5. `crates/opendst-persistence` — 原子落盘（临时文件 + `sync_all` + 原子重命名）、`ODSS` / `ODSV` schema 版本演进与 CRC32 校验恢复
-6. `crates/opendst-net` — 16B `ODST` + CRC32 原生 UDP 协议帧、AOI 增量与实时玩家 HUD/指令同步
-7. `crates/opendst-server` — 跨平台零 GPU / 零桌面无头专服二进制（Windows 与 `x86_64-unknown-linux-musl` 静态 ELF）
-8. `crates/opendst-client` — `wgpu v24` + Vulkan 2.5D 真实资产表现与可玩客户端（`--host-play` / `--connect`）
-9. `crates/opendst-bench` — 生产路径压测与确定性回放 CLI
+### Phase 4 混合引擎（`v4.0` → `v4.5`，当前主线）
 
-## 里程碑进度速览（详见 [docs/ROADMAP.md](docs/ROADMAP.md)）
+- [x] **Stage M4.0 (`v4.0-hybrid-foundation`)** — 归档 `v3.4`，恢复 `opendst-lua`（LuaJIT 2.1 GC64）。全仓 500/500 单测通过，0 警告，v4 隔离审计 5/5 PASS，R4 盲审 `APPROVED`。
+  - 未修改的正版 `worldgen_main.lua` 生成 Forest（16k+ 实体）和 Caves（10k+ 实体）。解析 59/59 个 `.fev` 文件中的 6,093 个音效事件，`anim_dynamic.zip` 加载 18/18 个角色。
+  - 30Hz → 240Hz+ 无锁三缓冲插值管线在 RTX 4060 上实测 `392.81 FPS`，完成 2D 动态光照与黑夜查理暗影通道。
+- [x] **Stage M4.1 (`v4.1-headless-official-sim`)** — 无头运行正版 `sim_main.lua`，R5 盲审 `APPROVED`。
+  - 实现 42/42 个 `entity:Add*()` 组件。核心绑定覆盖 1,079/1,179（91.52%），其中原生 C++ 类方法覆盖 100%，其余方法由 Lua 脚本动态挂载。`TheSim:FindEntities` 使用 `FlatSpatialGrid` 的 O(1) 空间哈希定位候选网格，再按距离与标签筛选。
+  - **Windows Release** 全仓单测与 E2E 共 `529/529` 通过，0 警告。未修改的正版 `scripts.zip` 跑满 `14,402 ticks`，经历白天、黄昏、黑夜并达到 `cycles=1`。Lua 与 Rust 的 `22,172` 个实体 1:1 对齐。Wilson 造斧、用烹饪锅制作肉丸、存档后在全新 VM 中冷重载均通过。
+  - **云端 A100 Linux `musl` 静态 ELF** 用同一套未修改的正版脚本执行 `--hybrid-ticks 14400`，耗时 158.4 秒（`3.03×` 实时）。Lua 与 Rust 的 `19,552` 个实体 1:1 对齐，Wilson 造斧和烹饪肉丸均通过。
+- [ ] **Stage M4.2 (`v4.2-live-240hz-hybrid-client`)** — **推进中**。由 30Hz LuaJIT 权威模拟实时驱动 240Hz+ Vulkan 渲染与 `.fev` → FSB5 Vorbis 音效播放。
+- [ ] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`)** — 实现原生 `TheFrontEnd` UI Widget 引擎与输入事件系统，由正版脚本驱动界面。
+- [ ] **Stage M4.4 (`v4.4-community-workshop-mods`)** — 实现社区创意工坊 Mod 运行时兼容，验证订阅 Mod 的界面与逻辑。
+- [ ] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`)** — 打通多人联机与地表、洞穴切服，完成热点加速、云端 A100 压测和最终验收。
+
+## 项目架构与 v4 净室工程边界
+
+v4 复用 **85%+ 的纯 Rust 240Hz 引擎底座**，包括 VFS、格式编解码、`FlatSpatialGrid` 空间网格、Vulkan（`wgpu v24`）渲染、网络与持久化。隔离的 `crates/opendst-lua` 通过 `mlua 0.10` 接入 LuaJIT 2.1 GC64，运行正版世界生成与模拟脚本。
+
+玩家须在本机安装正版 Steam DST。引擎在运行时通过 VFS 只读挂载 `databundles/scripts.zip` 与 `workshop/content/322330/*` 下的社区工坊 Mod。现有挂载能力与 M4.4 的 Mod 运行时兼容验收分开记录。
+
+1. **版权资产零入库**。禁止提交 Klei 或 Mod 作者的脚本、资源包及提取内容，禁止绕过 Klei 官服鉴权或付费皮肤校验。
+2. **全仓 0 MIT、禁商用**。统一使用 `LicenseRef-Freeware-Non-Commercial` / All Rights Reserved。
+3. **Lua 运行时严格隔离**。仅限 `opendst-lua` 与入口层，严禁渗透 `opendst-formats`、`opendst-world`、`opendst-sim`、`opendst-persistence`、`opendst-net`、`opendst-vfs`。M4.1 的 `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` 审计结果为 **5/5 PASS**。
+4. **无头专服零图形与音频依赖**。Linux `x86_64-unknown-linux-musl` 静态专服保持 0 GPU、GUI、音频及 Vorbis 依赖。
+
+## 10-Crate 工作区结构
+
+按根目录 [Cargo.toml](Cargo.toml) 中的成员顺序排列。
+
+| Crate | 职责 |
+| --- | --- |
+| `crates/opendst-vfs` | 只读挂载本机正版 `scripts.zip`、动态角色资源（`.dyn` / `anim_dynamic.zip`）与工坊 Mod 目录，探测本地存档 |
+| `crates/opendst-formats` | 纯 Rust KTEX、Atlas XML、BILD v6、ANIM v4、`VRSN` 编解码，`.fev` 事件映射 59/59、`anim_dynamic.zip` 角色加载 18/18、FSB5 Vorbis 音频库解码 143/143 |
+| `crates/opendst-world` | 代际 `EntityId`、SoA 世界状态、`FlatSpatialGrid` O(1) 空间哈希、`ServerMap`、`Pathfinder` 与 `NetVarStore` |
+| `crates/opendst-lua` | 隔离的 LuaJIT 2.1 GC64 运行时、沙箱与原生 API 绑定，承载正版 `worldgen_main.lua` 和 `sim_main.lua` |
+| `crates/opendst-sim` | 纯 Rust 权威模拟、Rayon 线程预算、冲突裁决、生存规则与跨平台确定性 128 位状态摘要 |
+| `crates/opendst-persistence` | 原子落盘、`ODSS` / `ODSV` 存档版本演进与 CRC32 校验恢复 |
+| `crates/opendst-net` | 原生 UDP 协议帧、AOI 增量、玩家 HUD 与指令同步、局域网发现 |
+| `crates/opendst-server` | `--hybrid-lua-day` 无头运行正版 `scripts.zip`，支持 Windows 与 Linux `musl` 静态专服，零音频和 GUI 依赖 |
+| `crates/opendst-client` | Vulkan（`wgpu v24`）、30Hz → 240Hz+ 无锁三缓冲 `RenderSnapshotChannel` 与 2D 动态光照。M4.2 验证入口 `--verify-hybrid-240hz`，交互入口 `--hybrid-live` |
+| `crates/opendst-bench` | 生产路径压测与确定性回放 CLI |
+
+## 快速启动与常用命令
+
+### Phase 4 混合引擎
+
+在仓库根目录使用 PowerShell。无头满日命令按 Linux 验收参数推进 14,400 ticks。Windows 满日 E2E 会继续推进到换日，验收时共计 14,402 ticks。
+
+```powershell
+# 构建 Windows Release 专服与客户端
+.\tools\cargo_run.ps1 build -p opendst-server -p opendst-client --release
+
+# 无头运行本机正版脚本，验证 Wilson 造斧与烹饪肉丸
+.\target\release\opendst-server.exe --hybrid-lua-day --hybrid-ticks 14400
+
+# 全工作区 Release 测试
+.\tools\cargo_run.ps1 test --workspace --release
+
+# 交叉编译 Linux x86_64 musl 静态专服与压测程序
+.\tools\cargo_run.ps1 build -p opendst-server -p opendst-bench --release --target x86_64-unknown-linux-musl
+
+# v4 净室审计，传入双端产物以执行二进制检查和启动测试
+python tools/n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree `
+    --linux-bin .\target\x86_64-unknown-linux-musl\release\opendst-server `
+    --win-bins .\target\release\opendst-server.exe .\target\release\opendst-client.exe `
+    --win-server .\target\release\opendst-server.exe
+
+# 扫描本机正版脚本，统计 API 绑定覆盖率
+python tools/v4_api_coverage.py
+```
+
+### Phase 3 菜单与局域网联机
+
+```powershell
+# 本地开房试玩（18 角色选人 / LAN 联机大厅 / 实时 UDP 回路 + Vulkan 窗口）
+.\target\release\opendst-client.exe --menu
+
+# 启动带局域网广播与自动轮转存盘的海洋月岛专服
+.\target\release\opendst-server.exe --serve 0.0.0.0:10999 --scenario archipelago --lan-beacon --server-name "OpenDST LAN" --auto-save-secs 300 --save-dir .\saves
+
+# Phase 3 实机视觉、Vorbis PCM 与 LAN 发现验收
+python tools/v30_p3_e2e_verify.py --round 1
+```
+
+## Phase 1–3 历史纯 Rust 里程碑（Stage 0–18，`v0.4` → `v3.4`）
+
+以下 13 条均已验收，封存于 `archive/v3.4-pure-rust`。各阶段验收范围详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 - [x] **Stage 0 (`v0.4-n5`)**：9-Crate 零 Lua 引擎工程基线 N0–N5（[Full_Handover.md](docs/Full_Handover.md)）
 - [x] **Stage 1 (`v0.5-slice`)**：Day-1 实时 UDP 生存可玩纵切 + 22/22 官方数值对齐 + 双轮零上下文盲审（[V05_REPORT.md](docs/V05_REPORT.md)）
@@ -38,22 +109,3 @@
 - [x] **Stage 12 (`v2.4-real-workshop-mod-sidecar`)**：独立隔离副仓实扫本地 Steam 101 目录解析 84 个真订阅工坊项 + 对 Phase 2 专服 30s `T1–T6` 6/6 PASS + R2 `APPROVED`
 - [x] **Stage 13 (`v2.5-a100-full-soak-and-polish`)**：云端 A100 真 30 分钟 `3.294M` ticks 长稳 + `10,000` 种子 Fuzz + 20k/70k/200k/500k CUDA 剖析 + Win↔Linux 跨平台位一致 + 全历史 15/15 门禁通关（[V25_PHASE2_PARITY_REPORT.md](docs/V25_PHASE2_PARITY_REPORT.md)）
 - [x] **Stage 14–18 (`v3.0` – `v3.4`)**：143/143 Steam FSB5 原生 Vorbis 真解码（90.8M 帧 PCM，专服 0 音频依赖）+ 18 全角色/4 格烹饪锅/12 格箱子/交互大地图/Boss 血条/LAN 服务器浏览器 + 全实体 6,454 图层多图层真实骨骼 + `FullDstArchipelago` 海洋月岛世界生成 + 自动轮转存盘回档 + 453/453 单测 0w + R2 `APPROVED`（[V34_PHASE3_PARITY_REPORT.md](docs/V34_PHASE3_PARITY_REPORT.md)）
-
-## 快速启动与常用命令
-
-```powershell
-# 一键本地开房试玩当前已验收版本（18 角色选人 / LAN 联机大厅 / 实时 UDP 回路 + Vulkan 窗口）
-.\target\release\opendst-client.exe --menu
-
-# 启动带局域网广播与自动轮转存盘的海洋月岛专服
-.\target\release\opendst-server.exe --serve 0.0.0.0:10999 --scenario archipelago --lan-beacon --server-name "OpenDST LAN" --auto-save-secs 300 --save-dir .\saves
-
-# 全工作区 Release 编译与测试（Windows GNU + Zig 0.17.1，453/453 PASS 0 warnings）
-.\tools\cargo_run.ps1 test --workspace --release
-
-# 交叉编译静态无头 Linux x86_64 musl ELF（零共享库依赖、0 音频/Vorbis 依赖、0 warnings）
-.\tools\cargo_run.ps1 build -p opendst-server -p opendst-bench --release --target x86_64-unknown-linux-musl
-
-# 运行 Phase 3 12 门禁实机视觉 + 真 Vorbis PCM + 真 LAN 发现验收
-python tools/v30_p3_e2e_verify.py --round 1
-```

@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zip::ZipArchive;
 
+pub mod workshop;
+
+pub use workshop::{
+    discover_workshop_root, parse_modinfo_metadata, ParsedModInfo, WorkshopModInfo,
+    WorkshopModRegistry, MAX_MODINFO_BYTES,
+};
+
 #[derive(Debug, Error)]
 pub enum VfsError {
     #[error("未找到正版饥荒联机版安装目录")]
@@ -93,10 +100,19 @@ struct EntrySource {
     name: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountedWorkshopMod {
+    pub workshop_id: String,
+    pub mod_dir_name: String,
+    pub priority: f64,
+    pub root_path: PathBuf,
+}
+
 pub struct VirtualFs {
     install: DstInstallation,
     entries: HashMap<String, Vec<EntrySource>>,
     mod_roots: Vec<PathBuf>,
+    workshop_mods: Vec<MountedWorkshopMod>,
 }
 
 impl VirtualFs {
@@ -125,7 +141,7 @@ impl VirtualFs {
                 }
             }
         }
-        Ok(Self { install, entries, mod_roots: Vec::new() })
+        Ok(Self { install, entries, mod_roots: Vec::new(), workshop_mods: Vec::new() })
     }
 
     pub fn entry_count(&self) -> usize {
@@ -160,23 +176,113 @@ impl VirtualFs {
         &self.mod_roots
     }
 
+    pub fn mounted_workshop_mods(&self) -> &[MountedWorkshopMod] {
+        &self.workshop_mods
+    }
+
+    /// Mounts a scanned Workshop mod as a read-only overlay ordered by `(priority desc, workshop_id asc)`.
+    pub fn mount_workshop_mod(&mut self, mod_info: &WorkshopModInfo) -> Result<(), VfsError> {
+        if !mod_info.root_path.is_dir() {
+            return Err(VfsError::NotFound(mod_info.root_path.display().to_string()));
+        }
+        let canonical = fs::canonicalize(&mod_info.root_path)?;
+        let priority = if mod_info.priority.is_finite() {
+            mod_info.priority
+        } else {
+            0.0
+        };
+        self.workshop_mods
+            .retain(|m| m.workshop_id != mod_info.workshop_id && m.root_path != canonical);
+        self.workshop_mods.push(MountedWorkshopMod {
+            workshop_id: mod_info.workshop_id.clone(),
+            mod_dir_name: mod_info.mod_dir_name.clone(),
+            priority,
+            root_path: canonical.clone(),
+        });
+        self.workshop_mods.sort_by(|a, b| {
+            b.priority
+                .total_cmp(&a.priority)
+                .then_with(|| a.workshop_id.cmp(&b.workshop_id))
+        });
+
+        let anim_dir = canonical.join("anim");
+        if anim_dir.is_dir() && is_within_root(&canonical, &anim_dir) {
+            for path in walk_files(&anim_dir)? {
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    && is_within_root(&canonical, &path)
+                {
+                    let rel = path
+                        .strip_prefix(&canonical)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let slot = self.entries.entry(rel.to_ascii_lowercase()).or_default();
+                    if !slot.iter().any(|s| s.archive == path) {
+                        slot.push(EntrySource {
+                            archive: path,
+                            name: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Mounts multiple scanned Workshop mods in deterministic priority order.
+    pub fn mount_workshop_mods(&mut self, mods: &[WorkshopModInfo]) -> Result<(), VfsError> {
+        for mod_info in mods {
+            self.mount_workshop_mod(mod_info)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves a read-only file inside a specific mounted Workshop mod (`mod_name` accepts
+    /// `mod_dir_name`, numeric `workshop_id`, or `workshop-<id>`).
+    pub fn resolve_mod_file(&self, mod_name: &str, rel_path: &str) -> Result<Vec<u8>, VfsError> {
+        let norm = normalize(rel_path);
+        if norm.is_empty() || norm.contains('\0') || !is_safe_relative(&norm) {
+            return Err(VfsError::NotFound(format!("mods/{mod_name}/{rel_path}")));
+        }
+        let Some(mounted) = self.find_mounted_workshop_mod(mod_name) else {
+            return Err(VfsError::NotFound(format!("mods/{mod_name}/{rel_path}")));
+        };
+        read_within_root(&mounted.root_path, &norm)
+            .ok_or_else(|| VfsError::NotFound(format!("mods/{mod_name}/{rel_path}")))
+    }
+
+    fn find_mounted_workshop_mod(&self, mod_name: &str) -> Option<&MountedWorkshopMod> {
+        let needle = mod_name.to_ascii_lowercase();
+        self.workshop_mods.iter().find(|m| {
+            m.mod_dir_name.eq_ignore_ascii_case(&needle)
+                || m.workshop_id.eq_ignore_ascii_case(&needle)
+                || format!("workshop-{}", m.workshop_id).eq_ignore_ascii_case(&needle)
+        })
+    }
+
     pub fn install(&self) -> &DstInstallation { &self.install }
 
     pub fn read_file(&self, rel_path: &str) -> Result<Vec<u8>, VfsError> {
         let norm = normalize(rel_path);
-        if !is_safe_relative(&norm) {
+        if !is_safe_relative(&norm) || norm.contains('\0') {
             return Err(VfsError::NotFound(rel_path.to_owned()));
+        }
+        if let Some(rest) = strip_mods_prefix(&norm) {
+            if let Some((mod_name, inner)) = rest.split_once('/') {
+                return self.resolve_mod_file(mod_name, inner);
+            }
+            return Err(VfsError::NotFound(rel_path.to_owned()));
+        }
+        // 优先查找高优先级已挂载的创意工坊 Mod 覆盖层
+        for mod_entry in &self.workshop_mods {
+            if let Some(bytes) = read_within_root(&mod_entry.root_path, &norm) {
+                return Ok(bytes);
+            }
         }
         // 优先查找最新挂载的 Mod 覆盖层（后挂载优先）
         for mod_root in self.mod_roots.iter().rev() {
-            let candidate = mod_root.join(&norm);
-            if candidate.is_file() && is_within_root(mod_root, &candidate) {
-                return fs::read(candidate).map_err(VfsError::Io);
-            }
-            if let Some(found) = find_case_insensitive(mod_root, &norm) {
-                if found.is_file() && is_within_root(mod_root, &found) {
-                    return fs::read(found).map_err(VfsError::Io);
-                }
+            if let Some(bytes) = read_within_root(mod_root, &norm) {
+                return Ok(bytes);
             }
         }
         let disk = self.install.data_dir.join(&norm);
@@ -200,18 +306,28 @@ impl VirtualFs {
 
     pub fn exists(&self, rel_path: &str) -> bool {
         let norm = normalize(rel_path);
-        if norm.is_empty() || !is_safe_relative(&norm) {
+        if norm.is_empty() || !is_safe_relative(&norm) || norm.contains('\0') {
             return false;
         }
-        for mod_root in self.mod_roots.iter().rev() {
-            let candidate = mod_root.join(&norm);
-            if candidate.is_file() && is_within_root(mod_root, &candidate) {
+        if let Some(rest) = strip_mods_prefix(&norm) {
+            let Some((mod_name, inner)) = rest.split_once('/') else {
+                return false;
+            };
+            if inner.is_empty() || !is_safe_relative(inner) {
+                return false;
+            }
+            return self
+                .find_mounted_workshop_mod(mod_name)
+                .is_some_and(|m| exists_within_root(&m.root_path, inner));
+        }
+        for mod_entry in &self.workshop_mods {
+            if exists_within_root(&mod_entry.root_path, &norm) {
                 return true;
             }
-            if let Some(found) = find_case_insensitive(mod_root, &norm) {
-                if found.is_file() && is_within_root(mod_root, &found) {
-                    return true;
-                }
+        }
+        for mod_root in self.mod_roots.iter().rev() {
+            if exists_within_root(mod_root, &norm) {
+                return true;
             }
         }
         let key = norm.to_ascii_lowercase();
@@ -401,6 +517,36 @@ fn walk_files(root: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(out)
+}
+
+fn strip_mods_prefix(norm: &str) -> Option<&str> {
+    let prefix = "mods/";
+    if norm.len() >= prefix.len() && norm[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&norm[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn read_within_root(root: &Path, norm: &str) -> Option<Vec<u8>> {
+    let candidate = root.join(norm);
+    if candidate.is_file() && is_within_root(root, &candidate) {
+        return fs::read(candidate).ok();
+    }
+    let found = find_case_insensitive(root, norm)?;
+    if found.is_file() && is_within_root(root, &found) {
+        return fs::read(found).ok();
+    }
+    None
+}
+
+fn exists_within_root(root: &Path, norm: &str) -> bool {
+    let candidate = root.join(norm);
+    if candidate.is_file() && is_within_root(root, &candidate) {
+        return true;
+    }
+    find_case_insensitive(root, norm)
+        .is_some_and(|found| found.is_file() && is_within_root(root, &found))
 }
 
 fn is_within_root(root: &Path, candidate: &Path) -> bool {

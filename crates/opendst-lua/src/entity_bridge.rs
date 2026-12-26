@@ -186,11 +186,12 @@ fn clear_entity_aux_state(lua: &Lua, guid: u32) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Retires `guid` inside `EntityStore` (releasing the lock before calling Lua)
-/// and invokes global `OnRemoveEntity(guid)` once if the entity was live.
+/// Retires `guid` inside `EntityStore` (releasing the lock before touching netvars or Lua),
+/// removes all netvars owned by `guid`, and invokes global `OnRemoveEntity(guid)` once if live.
 fn retire_entity_and_notify(
     lua: &Lua,
     entities: &Arc<Mutex<EntityStore>>,
+    netvars: &Arc<Mutex<opendst_world::netvars::NetVarStore>>,
     guid: u32,
 ) -> mlua::Result<()> {
     let was_live = {
@@ -200,11 +201,31 @@ fn retire_entity_and_notify(
     if !was_live {
         return Ok(());
     }
+    if let Ok(mut nv) = netvars.lock() {
+        nv.remove_entity(guid);
+    }
     clear_entity_aux_state(lua, guid)?;
     if let Value::Function(on_remove) = lua.globals().get::<Value>("OnRemoveEntity")? {
         on_remove.call::<()>(guid as i64)?;
     }
     Ok(())
+}
+
+/// Unconditionally retires a native entity and purges its netvars + aux state (used during
+/// failure rollback even when Lua `ent:Remove()` threw).
+pub(crate) fn force_retire_entity_and_netvars(lua: &Lua, bridge: &SimWorldBridge, guid: u32) {
+    let was_live = lock_entities(&bridge.entities)
+        .map(|mut store| store.retire(guid))
+        .unwrap_or(false);
+    if let Ok(mut nv) = bridge.netvars.lock() {
+        nv.remove_entity(guid);
+    }
+    if was_live {
+        let _ = clear_entity_aux_state(lua, guid);
+        if let Ok(Value::Function(on_remove)) = lua.globals().get::<Value>("OnRemoveEntity") {
+            let _ = on_remove.call::<()>(guid as i64);
+        }
+    }
 }
 
 /// Resolves summed ancestor yaw rotation (degrees) up to depth 16.
@@ -884,21 +905,23 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     }
     {
         let e = Arc::clone(&bridge.entities);
+        let nv = Arc::clone(&bridge.netvars);
         proto.set(
             "Retire",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                retire_entity_and_notify(lua, &e, guid)
+                retire_entity_and_notify(lua, &e, &nv, guid)
             })?,
         )?;
     }
     {
         let e = Arc::clone(&bridge.entities);
+        let nv = Arc::clone(&bridge.netvars);
         proto.set(
             "Remove",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                retire_entity_and_notify(lua, &e, guid)
+                retire_entity_and_notify(lua, &e, &nv, guid)
             })?,
         )?;
     }

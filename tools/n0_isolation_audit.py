@@ -343,10 +343,40 @@ def audit_gate1_cargo(
     is_v4 = policy == "v4-hybrid"
     present_pure_crates: List[str] = []
     has_server_crate = False
+    root_ws_deps: Dict[str, Dict[str, Any]] = {}
+    if is_v4:
+        root_toml = repo / "Cargo.toml"
+        if root_toml.is_file():
+            try:
+                root_doc = tomllib.loads(root_toml.read_text(encoding="utf-8-sig"))
+                ws_tbl = root_doc.get("workspace")
+                ws_deps_tbl = ws_tbl.get("dependencies") if isinstance(ws_tbl, dict) else None
+                if isinstance(ws_deps_tbl, dict):
+                    for ws_key, ws_spec in ws_deps_tbl.items():
+                        ws_target = ws_key
+                        ws_use_default = True
+                        ws_feats: Set[str] = set()
+                        if isinstance(ws_spec, dict):
+                            if isinstance(ws_spec.get("package"), str):
+                                ws_target = ws_spec["package"]
+                            if "default-features" in ws_spec:
+                                ws_use_default = bool(ws_spec["default-features"])
+                            if isinstance(ws_spec.get("features"), list):
+                                ws_feats = {str(f) for f in ws_spec["features"] if isinstance(f, str)}
+                        root_ws_deps[ws_key] = {
+                            "package": ws_target,
+                            "use_default": ws_use_default,
+                            "features": ws_feats,
+                        }
+            except Exception:
+                # Parse errors are reported in the main Cargo.toml loop below.
+                pass
+
     ws_non_opt_deps: Dict[str, Set[str]] = {}
-    ws_opt_deps: Dict[str, Dict[str, str]] = {}  # crate -> {dep_key: target_pkg_name}
+    ws_opt_deps: Dict[str, Dict[str, Set[str]]] = {}  # crate -> {dep_key: {target_pkg_name}}
     ws_features: Dict[str, Dict[str, List[str]]] = {}  # crate -> {feat: [vals]}
-    ws_dep_edges: Dict[str, List[Tuple[str, str, bool, List[str], bool]]] = {}  # crate -> [(dep_key, target_pkg, use_default, feats, is_optional)]
+    # crate -> dep_key -> {"targets": Set[str], "use_default": bool, "req_feats": Set[str], "is_opt": bool}
+    ws_dep_edge_map: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
     for toml_path in toml_files:
         rel = _norm_rel(toml_path, repo)
@@ -372,29 +402,50 @@ def audit_gate1_cargo(
                 for fname, fvals in raw_feats.items():
                     if isinstance(fvals, list):
                         fmap[str(fname)] = [str(v) for v in fvals if isinstance(v, str)]
-            edges = ws_dep_edges.setdefault(pkg_name, [])
+            agg_edges = ws_dep_edge_map.setdefault(pkg_name, {})
             for section, dep_tbl in _iter_dep_tables(doc):
-                # Skip workspace.dependencies and dev-dependencies when modeling runtime feature activation.
+                # workspace.dependencies is already resolved into root_ws_deps;
+                # dev-dependencies are not linked into the runtime server binary.
                 if section.endswith("workspace.dependencies") or section.endswith("dev-dependencies"):
                     continue
                 for dep_key, dep_spec in dep_tbl.items():
                     target_pkg = dep_key
                     is_opt = False
                     use_default = True
-                    req_feats: List[str] = []
+                    req_feats: Set[str] = set()
                     if isinstance(dep_spec, dict):
+                        if dep_spec.get("workspace") is True and dep_key in root_ws_deps:
+                            ws_info = root_ws_deps[dep_key]
+                            target_pkg = str(ws_info["package"])
+                            use_default = bool(ws_info["use_default"]) or bool(dep_spec.get("default-features", False))
+                            req_feats.update(ws_info["features"])
+                        else:
+                            if "default-features" in dep_spec:
+                                use_default = bool(dep_spec["default-features"])
                         if isinstance(dep_spec.get("package"), str):
                             target_pkg = dep_spec["package"]
                         is_opt = bool(dep_spec.get("optional", False))
-                        if "default-features" in dep_spec:
-                            use_default = bool(dep_spec.get("default-features"))
                         if isinstance(dep_spec.get("features"), list):
-                            req_feats = [str(f) for f in dep_spec["features"] if isinstance(f, str)]
-                    if is_opt:
-                        opt_map[dep_key] = target_pkg
-                    else:
+                            req_feats.update(str(f) for f in dep_spec["features"] if isinstance(f, str))
+                    if not is_opt:
                         non_opt.add(target_pkg)
-                    edges.append((dep_key, target_pkg, use_default, req_feats, is_opt))
+                    if dep_key not in agg_edges:
+                        agg_edges[dep_key] = {
+                            "targets": {target_pkg},
+                            "use_default": use_default,
+                            "req_feats": set(req_feats),
+                            "is_opt": is_opt,
+                        }
+                    else:
+                        entry = agg_edges[dep_key]
+                        entry["targets"].add(target_pkg)
+                        entry["use_default"] = bool(entry["use_default"]) or use_default
+                        entry["req_feats"].update(req_feats)
+                        entry["is_opt"] = bool(entry["is_opt"]) and is_opt
+            # Rebuild optional map strictly from aggregated edges where ALL occurrences are optional.
+            for dk, entry in agg_edges.items():
+                if entry["is_opt"]:
+                    opt_map[dk] = set(entry["targets"])
 
         if is_v4:
             # Disallow non-LuaJIT Lua bindings everywhere.
@@ -480,10 +531,14 @@ def audit_gate1_cargo(
 
                     # Transitive guard for headless opendst-server inside Cargo.lock.
                     # Cargo.lock lists optional workspace deps unconditionally; prune only
-                    # edges declared `optional = true` in a local Cargo.toml whose gating
-                    # features are provably inactive from opendst-server.
+                    # edges declared `optional = true` in ALL local Cargo.toml sections whose
+                    # gating features are provably inactive even when ALL declared features
+                    # on opendst-server are enabled.
                     if "opendst-server" in pkg_adj:
-                        active_feats: Dict[str, Set[str]] = {"opendst-server": {"default"}}
+                        server_seed_feats: Set[str] = {"default"}
+                        server_seed_feats.update(ws_features.get("opendst-server", {}).keys())
+                        server_seed_feats.update(ws_opt_deps.get("opendst-server", {}).keys())
+                        active_feats: Dict[str, Set[str]] = {"opendst-server": server_seed_feats}
                         active_opt_keys: Dict[str, Set[str]] = {}
                         changed = True
                         while changed:
@@ -491,11 +546,8 @@ def audit_gate1_cargo(
                             for cname in list(active_feats.keys()):
                                 fmap = ws_features.get(cname, {})
                                 cfeats = active_feats[cname]
-                                edges = ws_dep_edges.get(cname, [])
+                                agg_edges = ws_dep_edge_map.get(cname, {})
                                 opt_keys = ws_opt_deps.get(cname, {})
-                                edge_by_key: Dict[str, Tuple[str, bool, List[str], bool]] = {
-                                    ek: (tp, ud, rf, io) for ek, tp, ud, rf, io in edges
-                                }
                                 # Expand declared features inside crate `cname`.
                                 feat_q = deque(list(cfeats))
                                 seen_q: Set[str] = set()
@@ -518,41 +570,51 @@ def audit_gate1_cargo(
                                             dep_part, sub_feat = val.split("/", 1)
                                             weak = dep_part.endswith("?")
                                             dk = dep_part[:-1] if weak else dep_part
-                                            if dk in edge_by_key:
-                                                tp, _ud, _rf, is_opt = edge_by_key[dk]
+                                            if dk in agg_edges:
+                                                entry = agg_edges[dk]
+                                                is_opt = bool(entry["is_opt"])
                                                 if not weak and is_opt and dk not in active_opt_keys.setdefault(cname, set()):
                                                     active_opt_keys[cname].add(dk)
                                                     changed = True
-                                                if (not is_opt or dk in active_opt_keys.get(cname, ())) and tp in ws_features:
-                                                    if sub_feat not in active_feats.setdefault(tp, set()):
-                                                        active_feats[tp].add(sub_feat)
-                                                        changed = True
+                                                if not is_opt or dk in active_opt_keys.get(cname, ()):
+                                                    for tp in entry["targets"]:
+                                                        if tp in ws_features and sub_feat not in active_feats.setdefault(tp, set()):
+                                                            active_feats[tp].add(sub_feat)
+                                                            changed = True
                                         else:
                                             if val not in cfeats:
                                                 cfeats.add(val)
                                                 feat_q.append(val)
                                                 changed = True
                                 # Propagate active non-optional and activated optional dependency edges.
-                                for dk, tp, use_default, req_feats, is_opt in edges:
-                                    if is_opt and dk not in active_opt_keys.get(cname, ()):
+                                for dk, entry in agg_edges.items():
+                                    if entry["is_opt"] and dk not in active_opt_keys.get(cname, ()):
                                         continue
-                                    if tp in ws_features:
-                                        tfeats = active_feats.setdefault(tp, set())
-                                        if use_default and "default" not in tfeats:
-                                            tfeats.add("default")
-                                            changed = True
-                                        for rf in req_feats:
-                                            if rf not in tfeats:
-                                                tfeats.add(rf)
+                                    use_default = bool(entry["use_default"])
+                                    req_feats = entry["req_feats"]
+                                    for tp in entry["targets"]:
+                                        if tp in ws_features:
+                                            tfeats = active_feats.setdefault(tp, set())
+                                            if use_default and "default" not in tfeats:
+                                                tfeats.add("default")
                                                 changed = True
+                                            for rf in req_feats:
+                                                if rf not in tfeats:
+                                                    tfeats.add(rf)
+                                                    changed = True
 
                         server_adj: Dict[str, Set[str]] = {}
                         for src_pkg, dsts in pkg_adj.items():
                             non_opt = ws_non_opt_deps.get(src_pkg, set())
                             opt_map = ws_opt_deps.get(src_pkg, {})
-                            opt_targets = set(opt_map.values())
+                            opt_targets: Set[str] = set()
+                            for tset in opt_map.values():
+                                opt_targets.update(tset)
                             act_keys = active_opt_keys.get(src_pkg, set())
-                            act_opt_targets = {opt_map[k] for k in act_keys if k in opt_map}
+                            act_opt_targets: Set[str] = set()
+                            for k in act_keys:
+                                if k in opt_map:
+                                    act_opt_targets.update(opt_map[k])
                             kept: Set[str] = set()
                             for d in dsts:
                                 if (
@@ -1721,6 +1783,98 @@ def run_self_test() -> int:
             "v4_neg_activated_optional_vorbis_fails",
             r_opt_bad.status == "FAIL" and any(f.get("kind") == "server_transitive_lock_forbidden_dep" and f.get("token") == "lewton" for f in r_opt_bad.findings),
             r_opt_bad.summary,
+        )
+
+        # Bypass (a): inherited [workspace.dependencies] features = ["vorbis"] via `.workspace = true`
+        hyb_ws_inh = base / "hyb_ws_inherited_vorbis"
+        _write_clean_hybrid_fixture(hyb_ws_inh)
+        (hyb_ws_inh / "Cargo.toml").write_text(
+            '[workspace]\nmembers = ["crates/opendst-world", "crates/opendst-formats", "crates/opendst-vfs", "crates/opendst-lua", "crates/opendst-server"]\nresolver = "2"\n\n'
+            f'[workspace.package]\nversion = "0.4.0"\nlicense = "{ALLOWED_LICENSE}"\n\n'
+            '[workspace.dependencies]\n'
+            'mlua = { version = "0.10", features = ["luajit", "vendored"] }\n'
+            'opendst-formats = { path = "crates/opendst-formats", features = ["vorbis"] }\n',
+            encoding="utf-8",
+        )
+        (hyb_ws_inh / "crates" / "opendst-formats" / "src").mkdir(parents=True)
+        (hyb_ws_inh / "crates" / "opendst-formats" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-formats"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[features]\ndefault = []\nvorbis = ["dep:lewton"]\n\n'
+            '[dependencies]\nlewton = { version = "0.10", optional = true }\n',
+            encoding="utf-8",
+        )
+        (hyb_ws_inh / "crates" / "opendst-formats" / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        (hyb_ws_inh / "crates" / "opendst-world" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nopendst-formats = { workspace = true }\n',
+            encoding="utf-8",
+        )
+        (hyb_ws_inh / "Cargo.lock").write_text(lock_opt, encoding="utf-8")
+        r_ws_inh = audit_gate1_cargo(hyb_ws_inh, policy="v4-hybrid")
+        check(
+            "v4_neg_ws_inherited_vorbis_fails",
+            r_ws_inh.status == "FAIL" and any(f.get("kind") == "server_transitive_lock_forbidden_dep" and f.get("token") == "lewton" for f in r_ws_inh.findings),
+            r_ws_inh.summary,
+        )
+
+        # Bypass (b): duplicate dep_key across [dependencies] and [target.*.dependencies]
+        hyb_dup_key = base / "hyb_dup_dep_key"
+        _write_clean_hybrid_fixture(hyb_dup_key)
+        (hyb_dup_key / "crates" / "opendst-formats" / "src").mkdir(parents=True)
+        (hyb_dup_key / "crates" / "opendst-formats" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-formats"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[features]\ndefault = []\nvorbis = ["dep:lewton"]\n\n'
+            '[dependencies]\nlewton = { version = "0.10", optional = true }\n',
+            encoding="utf-8",
+        )
+        (hyb_dup_key / "crates" / "opendst-formats" / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        (hyb_dup_key / "crates" / "opendst-world" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[features]\ndefault = ["enable_fmt"]\nenable_fmt = ["fmt/vorbis"]\n\n'
+            '[dependencies]\nfmt = { package = "opendst-formats", path = "../opendst-formats" }\n\n'
+            "[target.'cfg(unix)'.dependencies]\n"
+            'fmt = { package = "opendst-formats", path = "../opendst-formats", optional = true }\n',
+            encoding="utf-8",
+        )
+        (hyb_dup_key / "Cargo.lock").write_text(lock_opt, encoding="utf-8")
+        r_dup_key = audit_gate1_cargo(hyb_dup_key, policy="v4-hybrid")
+        check(
+            "v4_neg_dup_dep_key_target_overwrite_fails",
+            r_dup_key.status == "FAIL" and any(f.get("kind") == "server_transitive_lock_forbidden_dep" and f.get("token") == "lewton" for f in r_dup_key.findings),
+            r_dup_key.summary,
+        )
+
+        # Bypass (c): non-default feature on opendst-server activating vorbis/lewton indirectly
+        hyb_srv_feat = base / "hyb_server_non_default_feat"
+        _write_clean_hybrid_fixture(hyb_srv_feat)
+        (hyb_srv_feat / "crates" / "opendst-formats" / "src").mkdir(parents=True)
+        (hyb_srv_feat / "crates" / "opendst-formats" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-formats"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[features]\ndefault = []\nvorbis = ["dep:lewton"]\n\n'
+            '[dependencies]\nlewton = { version = "0.10", optional = true }\n',
+            encoding="utf-8",
+        )
+        (hyb_srv_feat / "crates" / "opendst-formats" / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        (hyb_srv_feat / "crates" / "opendst-world" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[features]\ndefault = []\naudio = ["opendst-formats/vorbis"]\n\n'
+            '[dependencies]\nopendst-formats = { path = "../opendst-formats" }\n',
+            encoding="utf-8",
+        )
+        (hyb_srv_feat / "crates" / "opendst-server" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-server"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[features]\ndefault = []\nextra = ["opendst-world/audio"]\n\n'
+            '[dependencies]\nopendst-world = { path = "../opendst-world" }\n'
+            'opendst-vfs = { path = "../opendst-vfs" }\n'
+            'opendst-lua = { path = "../opendst-lua" }\n',
+            encoding="utf-8",
+        )
+        (hyb_srv_feat / "Cargo.lock").write_text(lock_opt, encoding="utf-8")
+        r_srv_feat = audit_gate1_cargo(hyb_srv_feat, policy="v4-hybrid")
+        check(
+            "v4_neg_server_non_default_feature_vorbis_fails",
+            r_srv_feat.status == "FAIL" and any(f.get("kind") == "server_transitive_lock_forbidden_dep" and f.get("token") == "lewton" for f in r_srv_feat.findings),
+            r_srv_feat.summary,
         )
 
         # mlua token inside pure-Rust core crate source

@@ -20,5 +20,6 @@ pub enum FormatError {
 
 pub mod anim;
 pub mod atlas;
+pub mod fsb5;
 pub mod ktex;
 pub mod save;

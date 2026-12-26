@@ -1,0 +1,1272 @@
+//! Client-only real-time audio mixer, FSB5 sound bank catalog, and Windows `winmm` output.
+//!
+//! Keeps zero audio dependencies in `opendst-server` and `opendst-sim`. When `muted` is true,
+//! on non-Windows targets, or when no audio device is available (e.g. headless E2E runners),
+//! mixing runs cleanly in silent headless mode without failing.
+
+use std::collections::HashMap;
+use std::f32::consts::{FRAC_PI_4, TAU};
+use std::fs::File;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use opendst_formats::fsb5::{Fsb5Bank, Fsb5Codec};
+use opendst_formats::FormatError;
+use opendst_sim::{AudioEvent, AudioEventKind};
+use opendst_vfs::VirtualFs;
+
+pub const SAMPLE_RATE: u32 = 44_100;
+pub const CHANNELS: u16 = 2;
+pub const MAX_VOICES: usize = 32;
+
+const MAX_AUDIBLE_DIST: f32 = 64.0;
+const DIST_HALF_SCALE: f32 = 12.0;
+const PAN_SCALE: f32 = 18.0;
+const MAX_DECODED_PCM_BANK_BYTES: u64 = 3 * 1024 * 1024;
+const MAX_DECODED_SAMPLES_PER_BANK: usize = 16;
+
+/// Client-side Foley categories tuned to *Don't Starve Together* sound design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FoleyKind {
+    Footstep,
+    Chop,
+    Mine,
+    WeaponSwing,
+    HitImpact,
+    Hurt,
+    Eat,
+    Craft,
+    Deploy,
+    CampfireIgnite,
+    CookFinish,
+    PhaseChange,
+    Thunder,
+    BossRoar,
+    PortalHum,
+    Prototype,
+    PerkProc,
+    UiClick,
+}
+
+impl FoleyKind {
+    pub fn from_sim_kind(kind: AudioEventKind) -> Self {
+        match kind {
+            AudioEventKind::Swing => Self::WeaponSwing,
+            AudioEventKind::Hit => Self::HitImpact,
+            AudioEventKind::Chop => Self::Chop,
+            AudioEventKind::Mine => Self::Mine,
+            AudioEventKind::Prototype => Self::Prototype,
+            AudioEventKind::CookFinish => Self::CookFinish,
+            AudioEventKind::PhaseChange => Self::PhaseChange,
+            AudioEventKind::Thunder => Self::Thunder,
+            AudioEventKind::BossRoar => Self::BossRoar,
+            AudioEventKind::PerkProc => Self::PerkProc,
+        }
+    }
+
+    pub fn from_raw_u8(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::WeaponSwing),
+            2 => Some(Self::HitImpact),
+            3 => Some(Self::Chop),
+            4 => Some(Self::Mine),
+            5 => Some(Self::Prototype),
+            6 => Some(Self::CookFinish),
+            7 => Some(Self::PhaseChange),
+            8 => Some(Self::Thunder),
+            9 => Some(Self::BossRoar),
+            10 => Some(Self::PerkProc),
+            _ => None,
+        }
+    }
+}
+
+/// Looping procedural ambient soundscape bed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AmbientBed {
+    #[default]
+    DayBreeze,
+    DuskCrickets,
+    NightCrickets,
+    FireCrackle,
+    RainPatter,
+    CaveDrip,
+    None,
+}
+
+/// Independent gain controls (`0.0..=1.5`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeControls {
+    pub master: f32,
+    pub sfx: f32,
+    pub ambient: f32,
+}
+
+impl Default for VolumeControls {
+    fn default() -> Self {
+        Self {
+            master: 0.75,
+            sfx: 0.90,
+            ambient: 0.35,
+        }
+    }
+}
+
+/// Lock-free runtime audio telemetry snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AudioTelemetry {
+    pub backend_active: bool,
+    pub muted: bool,
+    pub fsb_banks_indexed: u32,
+    pub fsb_samples_indexed: u32,
+    pub voices_played: u64,
+    pub samples_mixed: u64,
+    pub active_voices: usize,
+}
+
+/// Indexed metadata for a mounted FSB5 bank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioCatalogEntry {
+    pub bank_name: String,
+    pub codec: Fsb5Codec,
+    pub sample_count: u32,
+    pub sample_names: Vec<String>,
+}
+
+struct DecodedClip {
+    samples: Arc<[f32]>,
+    sample_rate: u32,
+}
+
+enum MixerCmd {
+    PlayFoley {
+        kind: FoleyKind,
+        world_xz: (f32, f32),
+        listener_xz: (f32, f32),
+        gain: f32,
+        clip: Option<DecodedClip>,
+    },
+    SetMuted(bool),
+    SetVolumes(VolumeControls),
+    SetListener((f32, f32)),
+    SetAmbient(AmbientBed, f32),
+    Shutdown,
+}
+
+struct SharedTelemetry {
+    backend_active: AtomicBool,
+    muted: AtomicBool,
+    fsb_banks_indexed: AtomicU32,
+    fsb_samples_indexed: AtomicU32,
+    voices_played: AtomicU64,
+    samples_mixed: AtomicU64,
+    active_voices: AtomicUsize,
+}
+
+impl SharedTelemetry {
+    fn new(muted: bool) -> Self {
+        Self {
+            backend_active: AtomicBool::new(false),
+            muted: AtomicBool::new(muted),
+            fsb_banks_indexed: AtomicU32::new(0),
+            fsb_samples_indexed: AtomicU32::new(0),
+            voices_played: AtomicU64::new(0),
+            samples_mixed: AtomicU64::new(0),
+            active_voices: AtomicUsize::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> AudioTelemetry {
+        AudioTelemetry {
+            backend_active: self.backend_active.load(Ordering::Relaxed),
+            muted: self.muted.load(Ordering::Relaxed),
+            fsb_banks_indexed: self.fsb_banks_indexed.load(Ordering::Relaxed),
+            fsb_samples_indexed: self.fsb_samples_indexed.load(Ordering::Relaxed),
+            voices_played: self.voices_played.load(Ordering::Relaxed),
+            samples_mixed: self.samples_mixed.load(Ordering::Relaxed),
+            active_voices: self.active_voices.load(Ordering::Relaxed),
+        }
+    }
+}
+
+enum VoiceSource {
+    Synth(FoleyKind),
+    Pcm {
+        samples: Arc<[f32]>,
+        cursor: f64,
+        step: f64,
+    },
+}
+
+struct Voice {
+    source: VoiceSource,
+    age_samples: u32,
+    max_samples: u32,
+    gain_l: f32,
+    gain_r: f32,
+    phase: f32,
+    rng: u64,
+}
+
+struct MixerCore {
+    voices: Vec<Voice>,
+    volumes: VolumeControls,
+    muted: bool,
+    listener_xz: (f32, f32),
+    ambient_bed: AmbientBed,
+    ambient_intensity: f32,
+    ambient_phase: f32,
+    rng: u64,
+    next_seed: u64,
+}
+
+impl MixerCore {
+    fn new(muted: bool) -> Self {
+        Self {
+            voices: Vec::with_capacity(MAX_VOICES),
+            volumes: VolumeControls::default(),
+            muted,
+            listener_xz: (0.0, 0.0),
+            ambient_bed: AmbientBed::DayBreeze,
+            ambient_intensity: 0.4,
+            ambient_phase: 0.0,
+            rng: 0x9E37_79B9_7F4A_7C15,
+            next_seed: 1,
+        }
+    }
+
+    fn spawn_voice(
+        &mut self,
+        kind: FoleyKind,
+        world_xz: (f32, f32),
+        listener_xz: (f32, f32),
+        gain: f32,
+        clip: Option<DecodedClip>,
+    ) -> bool {
+        let (gain_l, gain_r) = compute_pan_gains(world_xz, listener_xz, gain);
+        if gain_l + gain_r <= 0.001 {
+            return false;
+        }
+        let seed = self
+            .next_seed
+            .wrapping_mul(0xD134_2543_DE82_EF95)
+            .wrapping_add(0x1405_7B7E_F767_814F);
+        self.next_seed = self.next_seed.wrapping_add(1);
+
+        let (source, max_samples) = if let Some(c) = clip {
+            let step = (c.sample_rate.max(1) as f64) / (SAMPLE_RATE as f64);
+            let len = ((c.samples.len() as f64) / step).ceil().max(1.0) as u32;
+            (
+                VoiceSource::Pcm {
+                    samples: c.samples,
+                    cursor: 0.0,
+                    step,
+                },
+                len.min(SAMPLE_RATE * 6),
+            )
+        } else {
+            (VoiceSource::Synth(kind), foley_duration_samples(kind))
+        };
+
+        let voice = Voice {
+            source,
+            age_samples: 0,
+            max_samples,
+            gain_l,
+            gain_r,
+            phase: 0.0,
+            rng: seed | 1,
+        };
+
+        if self.voices.len() >= MAX_VOICES {
+            // Steal the oldest voice to preserve polyphony ceiling deterministically.
+            if let Some((idx, _)) = self
+                .voices
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, v)| v.age_samples)
+            {
+                self.voices.swap_remove(idx);
+            }
+        }
+        self.voices.push(voice);
+        true
+    }
+
+    fn mix_into(&mut self, out_interleaved: &mut [i16]) -> (u64, usize) {
+        let frames = out_interleaved.len() / 2;
+        if self.muted {
+            out_interleaved.fill(0);
+            // Advance & expire voices silently so telemetry/lifecycle stay consistent.
+            for v in &mut self.voices {
+                v.age_samples = v.age_samples.saturating_add(frames as u32);
+            }
+            self.voices.retain(|v| v.age_samples < v.max_samples);
+            return (frames as u64, self.voices.len());
+        }
+
+        let master = self.volumes.master.clamp(0.0, 1.5);
+        let sfx_gain = self.volumes.sfx.clamp(0.0, 1.5) * master;
+        let amb_gain = self.volumes.ambient.clamp(0.0, 1.5) * self.ambient_intensity.clamp(0.0, 1.0) * master;
+
+        for frame in 0..frames {
+            let mut l = 0.0f32;
+            let mut r = 0.0f32;
+
+            if amb_gain > 0.001 && self.ambient_bed != AmbientBed::None {
+                let a = synth_ambient(self.ambient_bed, &mut self.ambient_phase, &mut self.rng);
+                l += a.0 * amb_gain;
+                r += a.1 * amb_gain;
+            }
+
+            for v in &mut self.voices {
+                if v.age_samples >= v.max_samples {
+                    continue;
+                }
+                let s = match &mut v.source {
+                    VoiceSource::Synth(kind) => synth_foley(
+                        *kind,
+                        v.age_samples,
+                        v.max_samples,
+                        &mut v.phase,
+                        &mut v.rng,
+                    ),
+                    VoiceSource::Pcm {
+                        samples,
+                        cursor,
+                        step,
+                    } => {
+                        let idx = *cursor as usize;
+                        *cursor += *step;
+                        samples.get(idx).copied().unwrap_or(0.0)
+                    }
+                };
+                v.age_samples = v.age_samples.saturating_add(1);
+                l += s * v.gain_l * sfx_gain;
+                r += s * v.gain_r * sfx_gain;
+            }
+
+            // Soft limiter prevents harsh digital clipping when stacking 32 voices.
+            let sl = soft_limit(l);
+            let sr = soft_limit(r);
+            out_interleaved[frame * 2] = (sl * 32767.0).round() as i16;
+            out_interleaved[frame * 2 + 1] = (sr * 32767.0).round() as i16;
+        }
+
+        self.voices.retain(|v| v.age_samples < v.max_samples);
+        (frames as u64, self.voices.len())
+    }
+}
+
+/// Real-time client audio engine with optional WinMM playback and deterministic headless mixing.
+pub struct AudioEngine {
+    shared: Arc<SharedTelemetry>,
+    tx: Option<Sender<MixerCmd>>,
+    worker: Option<JoinHandle<()>>,
+    offline_core: Option<MixerCore>,
+    catalog: Vec<AudioCatalogEntry>,
+    decoded_clips: HashMap<String, DecodedClip>,
+    listener_xz: (f32, f32),
+    muted: bool,
+}
+
+impl AudioEngine {
+    /// Create a live audio engine spawning a dedicated mixer thread.
+    ///
+    /// On Windows with `muted == false`, attempts to open `winmm.dll` waveOut stereo 44.1kHz PCM.
+    /// If opening fails (e.g. headless VM), gracefully runs silent mixing with `backend_active = false`.
+    pub fn new(muted: bool) -> Self {
+        let shared = Arc::new(SharedTelemetry::new(muted));
+        let (tx, rx) = mpsc::channel();
+        let thread_shared = Arc::clone(&shared);
+        let (tx, worker) = match thread::Builder::new()
+            .name("opendst-audio".into())
+            .spawn(move || mixer_thread_main(rx, thread_shared, muted))
+        {
+            Ok(handle) => (Some(tx), Some(handle)),
+            Err(_) => (None, None),
+        };
+
+        Self {
+            shared,
+            tx,
+            worker,
+            offline_core: None,
+            catalog: Vec::new(),
+            decoded_clips: HashMap::new(),
+            listener_xz: (0.0, 0.0),
+            muted,
+        }
+    }
+
+    /// Create a deterministic synchronous headless audio engine (no background thread / OS device).
+    pub fn new_headless(muted: bool) -> Self {
+        Self {
+            shared: Arc::new(SharedTelemetry::new(muted)),
+            tx: None,
+            worker: None,
+            offline_core: Some(MixerCore::new(muted)),
+            catalog: Vec::new(),
+            decoded_clips: HashMap::new(),
+            listener_xz: (0.0, 0.0),
+            muted,
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.shared.muted.store(muted, Ordering::Relaxed);
+        if let Some(core) = &mut self.offline_core {
+            core.muted = muted;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(MixerCmd::SetMuted(muted));
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_volumes(&mut self, volumes: VolumeControls) {
+        if let Some(core) = &mut self.offline_core {
+            core.volumes = volumes;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(MixerCmd::SetVolumes(volumes));
+        }
+    }
+
+    pub fn set_listener(&mut self, listener_xz: (f32, f32)) {
+        self.listener_xz = listener_xz;
+        if let Some(core) = &mut self.offline_core {
+            core.listener_xz = listener_xz;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(MixerCmd::SetListener(listener_xz));
+        }
+    }
+
+    pub fn set_ambient(&mut self, bed: AmbientBed, intensity: f32) {
+        if let Some(core) = &mut self.offline_core {
+            core.ambient_bed = bed;
+            core.ambient_intensity = intensity.clamp(0.0, 1.0);
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(MixerCmd::SetAmbient(bed, intensity.clamp(0.0, 1.0)));
+        }
+    }
+
+    /// Mount and catalog all `data/sound/*.fsb` headers via `VirtualFs`.
+    ///
+    /// Only reads header/sample-header/name-table prefixes for indexing speed, and selectively
+    /// decodes up to a few small `Pcm16` banks into memory for direct playback.
+    pub fn mount_vfs(&mut self, vfs: &VirtualFs) -> usize {
+        let sound_dir = vfs.install().data_dir.join("sound");
+        if !sound_dir.is_dir() {
+            return 0;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&sound_dir) else {
+            return 0;
+        };
+
+        let mut paths: Vec<_> = read_dir
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("fsb"))
+            })
+            .collect();
+        paths.sort();
+
+        let mut mounted = 0usize;
+        for path in paths {
+            let bank_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_owned();
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let Ok(mut file) = File::open(&path) else {
+                continue;
+            };
+
+            let mut hdr_buf = [0u8; 64];
+            if file.read_exact(&mut hdr_buf).is_err() {
+                continue;
+            }
+            let Ok(header) = Fsb5Bank::parse_header(&hdr_buf) else {
+                continue;
+            };
+            if header.data_offset > 4 * 1024 * 1024 {
+                continue;
+            }
+
+            let mut prefix = vec![0u8; header.data_offset];
+            prefix[..64].copy_from_slice(&hdr_buf);
+            if header.data_offset > 64 && file.read_exact(&mut prefix[64..]).is_err() {
+                continue;
+            }
+
+            let Ok(bank) = Fsb5Bank::parse_header_only(&prefix) else {
+                continue;
+            };
+            self.record_catalog(&bank_name, &bank);
+            mounted += 1;
+
+            // Opportunistically decode small PCM16 banks for authentic decoded samples.
+            if bank.header.codec == Fsb5Codec::Pcm16
+                && meta.len() <= MAX_DECODED_PCM_BANK_BYTES
+                && self.decoded_clips.len() < 64
+            {
+                if let Ok(full_bytes) = std::fs::read(&path) {
+                    self.cache_decoded_samples(&bank_name, &bank, &full_bytes);
+                }
+            }
+        }
+        mounted
+    }
+
+    /// Index an in-memory FSB5 bank (and cache decoded PCM/ADPCM samples when supported).
+    pub fn index_fsb_bytes(&mut self, bank_name: &str, bytes: &[u8]) -> Result<usize, FormatError> {
+        let bank = Fsb5Bank::parse_header_only(bytes)?;
+        let count = bank.samples.len();
+        self.record_catalog(bank_name, &bank);
+        if bank.header.codec.is_directly_decodable()
+            && bytes.len() >= bank.header.data_offset + bank.header.data_size as usize
+        {
+            self.cache_decoded_samples(bank_name, &bank, bytes);
+        }
+        Ok(count)
+    }
+
+    pub fn catalog(&self) -> &[AudioCatalogEntry] {
+        &self.catalog
+    }
+
+    pub fn decoded_clip_count(&self) -> usize {
+        self.decoded_clips.len()
+    }
+
+    /// Trigger a spatialized Foley sound effect (or decoded PCM clip when matched).
+    pub fn play_foley(
+        &mut self,
+        kind: FoleyKind,
+        world_xz: (f32, f32),
+        listener_xz: (f32, f32),
+        gain: f32,
+    ) {
+        self.listener_xz = listener_xz;
+        let clip = self.lookup_clip_for_foley(kind);
+        if let Some(core) = &mut self.offline_core {
+            if core.spawn_voice(kind, world_xz, listener_xz, gain, clip) {
+                self.shared.voices_played.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .active_voices
+                    .store(core.voices.len(), Ordering::Relaxed);
+            }
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(MixerCmd::PlayFoley {
+                kind,
+                world_xz,
+                listener_xz,
+                gain,
+                clip,
+            });
+        }
+    }
+
+    pub fn play_ui_click(&mut self) {
+        self.play_foley(FoleyKind::UiClick, self.listener_xz, self.listener_xz, 0.7);
+    }
+
+    /// Ingest simulation `AudioEvent` hooks (emitted deterministically by `opendst_sim`).
+    pub fn ingest_net_events(&mut self, listener_xz: (f32, f32), events: &[AudioEvent]) {
+        for ev in events {
+            let kind = FoleyKind::from_sim_kind(ev.kind);
+            self.play_foley(kind, (ev.x, ev.z), listener_xz, 1.0);
+        }
+    }
+
+    /// Bridge `V10ParitySnapshot` audio counter deltas into live Foley triggers.
+    pub fn ingest_v10_delta(
+        &mut self,
+        prev_emitted: u32,
+        curr_emitted: u32,
+        last_kind: u8,
+        listener_xz: (f32, f32),
+    ) {
+        if curr_emitted > prev_emitted {
+            let kind = FoleyKind::from_raw_u8(last_kind).unwrap_or(FoleyKind::UiClick);
+            self.play_foley(kind, listener_xz, listener_xz, 0.9);
+        }
+    }
+
+    /// Synchronously mix `frames` stereo samples (`frames * 2` interleaved `i16` values)
+    /// for deterministic unit testing and offline inspection.
+    pub fn mix_block_for_test(&mut self, frames: usize) -> Vec<i16> {
+        let mut out = vec![0i16; frames.saturating_mul(2)];
+        let core = self
+            .offline_core
+            .get_or_insert_with(|| MixerCore::new(self.muted));
+        let (mixed, active) = core.mix_into(&mut out);
+        self.shared.samples_mixed.fetch_add(mixed, Ordering::Relaxed);
+        self.shared.active_voices.store(active, Ordering::Relaxed);
+        out
+    }
+
+    pub fn telemetry(&self) -> AudioTelemetry {
+        self.shared.snapshot()
+    }
+
+    fn record_catalog(&mut self, bank_name: &str, bank: &Fsb5Bank) {
+        let names: Vec<String> = bank
+            .samples
+            .iter()
+            .filter_map(|s| s.name.clone())
+            .collect();
+        self.catalog.push(AudioCatalogEntry {
+            bank_name: bank_name.to_owned(),
+            codec: bank.header.codec,
+            sample_count: bank.header.num_samples,
+            sample_names: names,
+        });
+        self.shared.fsb_banks_indexed.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .fsb_samples_indexed
+            .fetch_add(bank.header.num_samples, Ordering::Relaxed);
+    }
+
+    fn cache_decoded_samples(&mut self, bank_name: &str, bank: &Fsb5Bank, full_bytes: &[u8]) {
+        for (i, sample) in bank.samples.iter().take(MAX_DECODED_SAMPLES_PER_BANK).enumerate() {
+            if let Ok(pcm) = bank.decode_sample_f32(full_bytes, i) {
+                if pcm.is_empty() {
+                    continue;
+                }
+                let ch = usize::from(sample.channels.max(1));
+                let mono: Vec<f32> = if ch == 1 {
+                    pcm
+                } else {
+                    pcm.chunks(ch)
+                        .map(|frame| frame.iter().copied().sum::<f32>() / (frame.len() as f32))
+                        .collect()
+                };
+                let key = format!(
+                    "{}/{}",
+                    bank_name.to_ascii_lowercase(),
+                    sample
+                        .name
+                        .as_deref()
+                        .unwrap_or(&format!("sample_{i}"))
+                        .to_ascii_lowercase()
+                );
+                self.decoded_clips.insert(
+                    key,
+                    DecodedClip {
+                        samples: Arc::from(mono),
+                        sample_rate: sample.sample_rate.max(8_000),
+                    },
+                );
+            }
+        }
+    }
+
+    fn lookup_clip_for_foley(&self, kind: FoleyKind) -> Option<DecodedClip> {
+        let needle = match kind {
+            FoleyKind::UiClick => "ui",
+            FoleyKind::Prototype => "proto",
+            _ => return None,
+        };
+        self.decoded_clips
+            .iter()
+            .find(|(k, _)| k.contains(needle))
+            .map(|(_, v)| DecodedClip {
+                samples: Arc::clone(&v.samples),
+                sample_rate: v.sample_rate,
+            })
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(MixerCmd::Shutdown);
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn compute_pan_gains(world_xz: (f32, f32), listener_xz: (f32, f32), gain: f32) -> (f32, f32) {
+    let dx = world_xz.0 - listener_xz.0;
+    let dz = world_xz.1 - listener_xz.1;
+    let dist = (dx * dx + dz * dz).sqrt();
+    if dist > MAX_AUDIBLE_DIST {
+        return (0.0, 0.0);
+    }
+    let atten = (1.0 / (1.0 + (dist / DIST_HALF_SCALE).powi(2))) * gain.clamp(0.0, 2.0);
+    let pan = (dx / PAN_SCALE).clamp(-1.0, 1.0);
+    let theta = (pan + 1.0) * FRAC_PI_4;
+    (theta.cos() * atten, theta.sin() * atten)
+}
+
+fn soft_limit(x: f32) -> f32 {
+    x / (1.0 + x.abs() * 0.75)
+}
+
+fn next_noise(rng: &mut u64) -> f32 {
+    let mut x = *rng;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *rng = x;
+    ((x as i32) as f32) / (i32::MAX as f32)
+}
+
+fn foley_duration_samples(kind: FoleyKind) -> u32 {
+    let ms = match kind {
+        FoleyKind::UiClick => 35,
+        FoleyKind::Footstep => 90,
+        FoleyKind::Chop => 160,
+        FoleyKind::Mine => 210,
+        FoleyKind::WeaponSwing => 180,
+        FoleyKind::HitImpact => 140,
+        FoleyKind::Hurt => 280,
+        FoleyKind::Eat => 260,
+        FoleyKind::Craft => 240,
+        FoleyKind::Deploy => 200,
+        FoleyKind::CampfireIgnite => 320,
+        FoleyKind::CookFinish => 420,
+        FoleyKind::PhaseChange => 650,
+        FoleyKind::Thunder => 1100,
+        FoleyKind::BossRoar => 900,
+        FoleyKind::PortalHum => 550,
+        FoleyKind::Prototype => 480,
+        FoleyKind::PerkProc => 260,
+    };
+    (SAMPLE_RATE * ms) / 1000
+}
+
+fn synth_foley(kind: FoleyKind, age: u32, max: u32, phase: &mut f32, rng: &mut u64) -> f32 {
+    let t = (age as f32) / (max.max(1) as f32);
+    let env = (1.0 - t).powf(1.8);
+    let sr = SAMPLE_RATE as f32;
+    let noise = next_noise(rng);
+
+    match kind {
+        FoleyKind::Footstep => {
+            *phase += TAU * (95.0 - 40.0 * t) / sr;
+            ((*phase).sin() * 0.45 + noise * 0.25) * env * 0.45
+        }
+        FoleyKind::Chop => {
+            *phase += TAU * (180.0 - 95.0 * t) / sr;
+            ((*phase).sin() * 0.65 + noise * 0.55) * (1.0 - t).powf(2.6) * 0.8
+        }
+        FoleyKind::Mine => {
+            *phase += TAU * (1420.0 - 180.0 * t) / sr;
+            let ring = (*phase).sin() + ((*phase * 2.41).sin() * 0.45);
+            (ring * 0.45 + noise * 0.25) * (1.0 - t).powf(2.0) * 0.75
+        }
+        FoleyKind::WeaponSwing => {
+            let swoosh = (t * std::f32::consts::PI).sin();
+            noise * swoosh * 0.55
+        }
+        FoleyKind::HitImpact => {
+            *phase += TAU * (140.0 - 80.0 * t) / sr;
+            ((*phase).sin() * 0.8 + noise * 0.45) * (1.0 - t).powf(2.8) * 0.85
+        }
+        FoleyKind::Hurt => {
+            *phase += TAU * (260.0 - 120.0 * t) / sr;
+            ((*phase).sin() + (*phase * 1.49).sin() * 0.5) * env * 0.5
+        }
+        FoleyKind::Eat => {
+            let pulse = ((t * 18.0).sin().max(0.0)).powf(2.0);
+            noise * pulse * (1.0 - t * 0.5) * 0.55
+        }
+        FoleyKind::Craft => {
+            *phase += TAU * (520.0 + 260.0 * t) / sr;
+            ((*phase).sin() * 0.6 + noise * 0.15) * env * 0.55
+        }
+        FoleyKind::Deploy => {
+            *phase += TAU * (130.0 - 50.0 * t) / sr;
+            ((*phase).sin() * 0.75 + noise * 0.2) * env * 0.7
+        }
+        FoleyKind::CampfireIgnite => {
+            let swell = (t * 4.0).min(1.0) * (1.0 - t);
+            noise * swell * 0.85
+        }
+        FoleyKind::CookFinish => {
+            let freq = if t < 0.45 { 587.33 } else { 880.0 };
+            *phase += TAU * freq / sr;
+            (*phase).sin() * (1.0 - (t % 0.45) * 1.6).max(0.0) * 0.55
+        }
+        FoleyKind::PhaseChange => {
+            *phase += TAU * (220.0 + 55.0 * (1.0 - t)) / sr;
+            ((*phase).sin() * 0.5 + (*phase * 1.5).sin() * 0.3) * (t * std::f32::consts::PI).sin() * 0.4
+        }
+        FoleyKind::Thunder => {
+            *phase += TAU * (58.0 - 22.0 * t) / sr;
+            let rumble = (*phase).sin() * 0.4 + noise * 0.65;
+            rumble * (1.0 - t).powf(1.2) * 0.9
+        }
+        FoleyKind::BossRoar => {
+            *phase += TAU * (110.0 - 45.0 * t) / sr;
+            let growl = (*phase).sin() + (*phase * 1.98).sin() * 0.45 + noise * 0.35;
+            growl * (t * 6.0).min(1.0) * (1.0 - t) * 0.75
+        }
+        FoleyKind::PortalHum => {
+            *phase += TAU * (164.81 + 8.0 * (t * TAU * 3.0).sin()) / sr;
+            ((*phase).sin() * 0.6 + (*phase * 2.0).sin() * 0.25) * (t * std::f32::consts::PI).sin() * 0.45
+        }
+        FoleyKind::Prototype => {
+            let step = (t * 4.0) as usize;
+            let freq = match step {
+                0 => 440.0,
+                1 => 554.37,
+                2 => 659.25,
+                _ => 880.0,
+            };
+            *phase += TAU * freq / sr;
+            (*phase).sin() * env * 0.55
+        }
+        FoleyKind::PerkProc => {
+            *phase += TAU * (740.0 + 440.0 * t) / sr;
+            (*phase).sin() * env * 0.45
+        }
+        FoleyKind::UiClick => {
+            *phase += TAU * 1120.0 / sr;
+            (*phase).sin() * (1.0 - t).powf(3.0) * 0.4
+        }
+    }
+}
+
+fn synth_ambient(bed: AmbientBed, phase: &mut f32, rng: &mut u64) -> (f32, f32) {
+    let sr = SAMPLE_RATE as f32;
+    let n = next_noise(rng);
+    match bed {
+        AmbientBed::DayBreeze => {
+            *phase += TAU * 0.25 / sr;
+            let swell = 0.5 + 0.5 * (*phase).sin();
+            let v = n * 0.04 * swell;
+            (v, v * 0.92)
+        }
+        AmbientBed::DuskCrickets | AmbientBed::NightCrickets => {
+            *phase += TAU * 3.2 / sr;
+            let gate = ((*phase).sin() > 0.72) as u8 as f32;
+            let v = (n * 0.02 + (*phase * 920.0).sin() * 0.03 * gate) * 0.8;
+            (v * 0.85, v)
+        }
+        AmbientBed::FireCrackle => {
+            let crack = if n.abs() > 0.985 { n * 0.28 } else { n * 0.025 };
+            (crack, crack * 0.95)
+        }
+        AmbientBed::RainPatter => {
+            let v = n * 0.075;
+            (v, v * 0.98)
+        }
+        AmbientBed::CaveDrip => {
+            *phase += TAU * 0.4 / sr;
+            let drip = if (*phase).sin() > 0.995 {
+                (*phase * 300.0).sin() * 0.14
+            } else {
+                0.0
+            };
+            (drip + n * 0.012, drip + n * 0.012)
+        }
+        AmbientBed::None => (0.0, 0.0),
+    }
+}
+
+fn mixer_thread_main(rx: Receiver<MixerCmd>, shared: Arc<SharedTelemetry>, initial_muted: bool) {
+    let mut core = MixerCore::new(initial_muted);
+    let mut sink = AudioOutputSink::open_if_allowed(!initial_muted);
+    shared
+        .backend_active
+        .store(sink.is_active(), Ordering::Relaxed);
+
+    let mut scratch = vec![0i16; 1024 * 2];
+
+    loop {
+        let mut shutdown = false;
+        loop {
+            match rx.try_recv() {
+                Ok(MixerCmd::PlayFoley {
+                    kind,
+                    world_xz,
+                    listener_xz,
+                    gain,
+                    clip,
+                }) => {
+                    if core.spawn_voice(kind, world_xz, listener_xz, gain, clip) {
+                        shared.voices_played.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Ok(MixerCmd::SetMuted(m)) => {
+                    core.muted = m;
+                    if m {
+                        sink.close();
+                    } else if !sink.is_active() {
+                        sink = AudioOutputSink::open_if_allowed(true);
+                    }
+                    shared
+                        .backend_active
+                        .store(sink.is_active(), Ordering::Relaxed);
+                }
+                Ok(MixerCmd::SetVolumes(v)) => core.volumes = v,
+                Ok(MixerCmd::SetListener(pos)) => core.listener_xz = pos,
+                Ok(MixerCmd::SetAmbient(bed, intensity)) => {
+                    core.ambient_bed = bed;
+                    core.ambient_intensity = intensity;
+                }
+                Ok(MixerCmd::Shutdown) | Err(TryRecvError::Disconnected) => {
+                    shutdown = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if shutdown {
+            break;
+        }
+
+        if sink.is_active() {
+            if let Some(frames_written) = sink.try_write(|buf| core.mix_into(buf)) {
+                shared
+                    .samples_mixed
+                    .fetch_add(frames_written.0, Ordering::Relaxed);
+                shared
+                    .active_voices
+                    .store(frames_written.1, Ordering::Relaxed);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            let (mixed, active) = core.mix_into(&mut scratch);
+            shared.samples_mixed.fetch_add(mixed, Ordering::Relaxed);
+            shared.active_voices.store(active, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    sink.close();
+    shared.backend_active.store(false, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "windows")]
+mod winmm_sink {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use super::{CHANNELS, SAMPLE_RATE};
+
+    const WAVE_MAPPER: u32 = u32::MAX;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const MMSYSERR_NOERROR: u32 = 0;
+    const WHDR_DONE: u32 = 0x0000_0001;
+    const WHDR_PREPARED: u32 = 0x0000_0002;
+    const CALLBACK_NULL: u32 = 0;
+
+    const RING_BUFFERS: usize = 4;
+    const BUFFER_FRAMES: usize = 1024;
+    const BUFFER_SAMPLES: usize = BUFFER_FRAMES * 2;
+
+    #[repr(C)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C)]
+    struct WaveHdr {
+        lp_data: *mut u8,
+        dw_buffer_length: u32,
+        dw_bytes_recorded: u32,
+        dw_user: usize,
+        dw_flags: u32,
+        dw_loops: u32,
+        lp_next: *mut WaveHdr,
+        reserved: usize,
+    }
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn waveOutOpen(
+            phwo: *mut isize,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
+        ) -> u32;
+        fn waveOutPrepareHeader(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutWrite(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutUnprepareHeader(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutReset(hwo: isize) -> u32;
+        fn waveOutClose(hwo: isize) -> u32;
+    }
+
+    struct RingSlot {
+        data: Box<[i16; BUFFER_SAMPLES]>,
+        hdr: Box<WaveHdr>,
+        in_flight: bool,
+    }
+
+    pub struct AudioOutputSink {
+        handle: isize,
+        slots: Vec<RingSlot>,
+    }
+
+    impl AudioOutputSink {
+        pub fn open_if_allowed(allowed: bool) -> Self {
+            if !allowed {
+                return Self {
+                    handle: 0,
+                    slots: Vec::new(),
+                };
+            }
+            let block_align = CHANNELS * 2;
+            let fmt = WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: CHANNELS,
+                n_samples_per_sec: SAMPLE_RATE,
+                n_avg_bytes_per_sec: SAMPLE_RATE * u32::from(block_align),
+                n_block_align: block_align,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            let mut handle: isize = 0;
+            // SAFETY: Valid stack pointer to `handle` and `WaveFormatEx` with `CALLBACK_NULL`.
+            let rc = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) };
+            if rc != MMSYSERR_NOERROR || handle == 0 {
+                return Self {
+                    handle: 0,
+                    slots: Vec::new(),
+                };
+            }
+
+            let mut slots = Vec::with_capacity(RING_BUFFERS);
+            for _ in 0..RING_BUFFERS {
+                let mut data = Box::new([0i16; BUFFER_SAMPLES]);
+                let hdr = Box::new(WaveHdr {
+                    lp_data: data.as_mut_ptr().cast::<u8>(),
+                    dw_buffer_length: (BUFFER_SAMPLES * 2) as u32,
+                    dw_bytes_recorded: 0,
+                    dw_user: 0,
+                    dw_flags: 0,
+                    dw_loops: 0,
+                    lp_next: ptr::null_mut(),
+                    reserved: 0,
+                });
+                slots.push(RingSlot {
+                    data,
+                    hdr,
+                    in_flight: false,
+                });
+            }
+            let _ = std::mem::size_of::<*mut c_void>();
+            Self { handle, slots }
+        }
+
+        pub fn is_active(&self) -> bool {
+            self.handle != 0
+        }
+
+        pub fn try_write<F>(&mut self, mut fill: F) -> Option<(u64, usize)>
+        where
+            F: FnMut(&mut [i16]) -> (u64, usize),
+        {
+            if self.handle == 0 {
+                return None;
+            }
+            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+            for slot in &mut self.slots {
+                if slot.in_flight {
+                    if (slot.hdr.dw_flags & WHDR_DONE) == 0 {
+                        continue;
+                    }
+                    // SAFETY: Buffer finished playback (`WHDR_DONE` is set); safe to unprepare.
+                    unsafe {
+                        waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
+                    }
+                    slot.in_flight = false;
+                }
+
+                let stats = fill(&mut slot.data[..]);
+                slot.hdr.dw_flags = 0;
+                slot.hdr.lp_data = slot.data.as_mut_ptr().cast::<u8>();
+                slot.hdr.dw_buffer_length = (BUFFER_SAMPLES * 2) as u32;
+
+                // SAFETY: `slot.data` and `slot.hdr` are heap-allocated and stay alive until
+                // `WHDR_DONE` or `waveOutReset` + `waveOutUnprepareHeader` in `close`.
+                unsafe {
+                    if waveOutPrepareHeader(self.handle, slot.hdr.as_mut(), hdr_size)
+                        != MMSYSERR_NOERROR
+                    {
+                        return None;
+                    }
+                    if waveOutWrite(self.handle, slot.hdr.as_mut(), hdr_size) != MMSYSERR_NOERROR {
+                        if (slot.hdr.dw_flags & WHDR_PREPARED) != 0 {
+                            waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
+                        }
+                        return None;
+                    }
+                }
+                slot.in_flight = true;
+                return Some(stats);
+            }
+            None
+        }
+
+        pub fn close(&mut self) {
+            if self.handle == 0 {
+                return;
+            }
+            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+            // SAFETY: Reset stops all pending playback so headers can be safely unprepared.
+            unsafe {
+                waveOutReset(self.handle);
+                for slot in &mut self.slots {
+                    if slot.in_flight || (slot.hdr.dw_flags & WHDR_PREPARED) != 0 {
+                        waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
+                        slot.in_flight = false;
+                    }
+                }
+                waveOutClose(self.handle);
+            }
+            self.slots.clear();
+            self.handle = 0;
+        }
+    }
+
+    impl Drop for AudioOutputSink {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod winmm_sink {
+    pub struct AudioOutputSink;
+
+    impl AudioOutputSink {
+        pub fn open_if_allowed(_allowed: bool) -> Self {
+            Self
+        }
+        pub fn is_active(&self) -> bool {
+            false
+        }
+        pub fn try_write<F>(&mut self, _fill: F) -> Option<(u64, usize)>
+        where
+            F: FnMut(&mut [i16]) -> (u64, usize),
+        {
+            None
+        }
+        pub fn close(&mut self) {}
+    }
+}
+
+use winmm_sink::AudioOutputSink;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_mixer_produces_nonzero_foley_and_updates_telemetry() {
+        let mut engine = AudioEngine::new_headless(false);
+        engine.set_ambient(AmbientBed::None, 0.0);
+        engine.play_foley(FoleyKind::Chop, (2.0, 0.0), (0.0, 0.0), 1.0);
+        engine.play_foley(FoleyKind::Mine, (-2.0, 1.0), (0.0, 0.0), 0.9);
+
+        let block = engine.mix_block_for_test(2048);
+        assert_eq!(block.len(), 4096);
+        assert!(block.iter().any(|&s| s.abs() > 200));
+
+        let tel = engine.telemetry();
+        assert_eq!(tel.voices_played, 2);
+        assert_eq!(tel.samples_mixed, 2048);
+        assert!(!tel.backend_active);
+    }
+
+    #[test]
+    fn mute_silences_output_and_caps_polyphony() {
+        let mut engine = AudioEngine::new_headless(false);
+        engine.set_ambient(AmbientBed::None, 0.0);
+        for i in 0..48 {
+            engine.play_foley(FoleyKind::Thunder, (i as f32 * 0.1, 0.0), (0.0, 0.0), 1.0);
+        }
+        assert!(engine.telemetry().active_voices <= MAX_VOICES);
+
+        engine.set_muted(true);
+        let muted_block = engine.mix_block_for_test(512);
+        assert!(muted_block.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn stereo_panning_attenuates_by_direction_and_distance() {
+        let (l_left, r_left) = compute_pan_gains((-12.0, 0.0), (0.0, 0.0), 1.0);
+        let (l_right, r_right) = compute_pan_gains((12.0, 0.0), (0.0, 0.0), 1.0);
+        let (l_far, r_far) = compute_pan_gains((100.0, 0.0), (0.0, 0.0), 1.0);
+
+        assert!(l_left > r_left);
+        assert!(r_right > l_right);
+        assert_eq!((l_far, r_far), (0.0, 0.0));
+    }
+
+    #[test]
+    fn ingests_sim_audio_events_and_v10_deltas() {
+        let mut engine = AudioEngine::new_headless(false);
+        let events = [
+            AudioEvent {
+                tick: 10,
+                kind: AudioEventKind::Swing,
+                entity_id: 1,
+                x: 1.0,
+                z: 0.0,
+            },
+            AudioEvent {
+                tick: 11,
+                kind: AudioEventKind::BossRoar,
+                entity_id: 2,
+                x: -4.0,
+                z: 3.0,
+            },
+        ];
+        engine.ingest_net_events((0.0, 0.0), &events);
+        engine.ingest_v10_delta(2, 5, 8, (0.0, 0.0)); // Thunder
+        assert_eq!(engine.telemetry().voices_played, 3);
+    }
+
+    #[test]
+    fn mounts_local_steam_sound_banks_if_present() {
+        let Ok(install) = opendst_vfs::DstInstallation::discover() else {
+            return;
+        };
+        let Ok(vfs) = VirtualFs::open(install) else {
+            return;
+        };
+        let mut engine = AudioEngine::new_headless(true);
+        let count = engine.mount_vfs(&vfs);
+        assert!(count > 50, "expected >50 FSB5 banks in local Steam DST, got {count}");
+        let tel = engine.telemetry();
+        assert_eq!(tel.fsb_banks_indexed as usize, count);
+        assert!(tel.fsb_samples_indexed > 500);
+    }
+}

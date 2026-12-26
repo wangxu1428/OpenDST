@@ -1306,6 +1306,35 @@ fn push_gameplay_hud(out: &mut Vec<HudVertex>, gp: &GameplayHudState, vw: f32, v
     }
 }
 
+pub fn build_phase2_banner_vertices(
+    lines: &[String],
+    viewport_w: u32,
+    viewport_h: u32,
+) -> Vec<HudVertex> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let vw = viewport_w.max(1) as f32;
+    let vh = viewport_h.max(1) as f32;
+    let mut out = Vec::with_capacity(lines.len() * 180);
+    let scale = 1.45;
+    let max_chars = lines.iter().map(|s| s.len()).max().unwrap_or(1) as f32;
+    let w = (max_chars * 6.0 * scale + 24.0).min(vw - 24.0);
+    let h = lines.len() as f32 * 16.0 + 16.0;
+    let x = ((vw - w) * 0.5).max(12.0);
+    let y = 14.0;
+    push_panel(&mut out, x, y, w, h, vw, vh);
+    for (i, line) in lines.iter().enumerate() {
+        let color = if i == 0 {
+            [0.98, 0.84, 0.44, 1.0]
+        } else {
+            [0.92, 0.94, 0.90, 1.0]
+        };
+        push_text(&mut out, line, x + 12.0, y + 8.0 + i as f32 * 16.0, scale, vw, vh, color);
+    }
+    out
+}
+
 pub fn build_hud_vertices(stats: &HudStats, viewport_w: u32, viewport_h: u32) -> Vec<HudVertex> {
     let vw = viewport_w.max(1) as f32;
     let vh = viewport_h.max(1) as f32;

@@ -122,6 +122,14 @@ pub struct HudVertex {
     pub color: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct UiIconVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
 /// 交给渲染器的 HUD 遥测快照（纯 ASCII 友好，内置 5x7 位图字体零外依赖渲染）
 #[derive(Debug, Clone)]
 pub struct HudStats {

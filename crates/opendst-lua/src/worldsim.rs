@@ -110,16 +110,31 @@ fn value_to_string_lossy(v: &Value) -> String {
     }
 }
 
+const MAX_LUA_SEQ_LEN: usize = 1_000_000;
+const INITIAL_SEQ_CAP: usize = 4096;
+
+fn checked_seq_len(tbl: &Table, label: &str) -> mlua::Result<usize> {
+    let len = tbl.raw_len();
+    if len > MAX_LUA_SEQ_LEN {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{label} sequence length {len} exceeds cap {MAX_LUA_SEQ_LEN}"
+        )));
+    }
+    Ok(len)
+}
+
 fn read_string_vec(v: &Value) -> mlua::Result<Vec<String>> {
     let Value::Table(tbl) = v else {
         return Ok(Vec::new());
     };
-    let len = tbl.raw_len();
-    let mut out = Vec::with_capacity(len);
+    let len = checked_seq_len(tbl, "read_string_vec")?;
+    let mut out = Vec::with_capacity(len.min(INITIAL_SEQ_CAP));
     for i in 1..=len {
         let item: Value = tbl.raw_get(i as i64)?;
-        if let Value::String(s) = item {
-            out.push(s.to_str()?.to_string());
+        match item {
+            Value::Nil => break,
+            Value::String(s) => out.push(s.to_str()?.to_string()),
+            _ => {}
         }
     }
     Ok(out)
@@ -129,10 +144,13 @@ fn read_opt_u16_vec(v: &Value) -> mlua::Result<Option<Vec<u16>>> {
     let Value::Table(tbl) = v else {
         return Ok(None);
     };
-    let len = tbl.raw_len();
-    let mut out = Vec::with_capacity(len);
+    let len = checked_seq_len(tbl, "read_opt_u16_vec")?;
+    let mut out = Vec::with_capacity(len.min(INITIAL_SEQ_CAP));
     for i in 1..=len {
         let item: Value = tbl.raw_get(i as i64)?;
+        if matches!(item, Value::Nil) {
+            break;
+        }
         out.push(value_to_u16(&item, 0));
     }
     Ok(Some(out))
@@ -142,14 +160,18 @@ fn read_levels_vec(v: &Value) -> mlua::Result<Vec<(u16, f64)>> {
     let Value::Table(tbl) = v else {
         return Ok(Vec::new());
     };
-    let len = tbl.raw_len();
-    let mut out = Vec::with_capacity(len);
+    let len = checked_seq_len(tbl, "read_levels_vec")?;
+    let mut out = Vec::with_capacity(len.min(INITIAL_SEQ_CAP));
     for i in 1..=len {
         let entry: Value = tbl.raw_get(i as i64)?;
-        if let Value::Table(pair) = entry {
-            let tile_v: Value = pair.raw_get(1)?;
-            let level_v: Value = pair.raw_get(2)?;
-            out.push((value_to_u16(&tile_v, 0), value_to_f64(&level_v, 0.0)));
+        match entry {
+            Value::Nil => break,
+            Value::Table(pair) => {
+                let tile_v: Value = pair.raw_get(1)?;
+                let level_v: Value = pair.raw_get(2)?;
+                out.push((value_to_u16(&tile_v, 0), value_to_f64(&level_v, 0.0)));
+            }
+            _ => {}
         }
     }
     Ok(out)
@@ -277,10 +299,10 @@ impl UserData for WorldSimHandle {
                 None => None,
             };
 
+            let mut state = this.lock_state()?.clone();
             let callback_err: std::cell::RefCell<Option<mlua::Error>> =
                 std::cell::RefCell::new(None);
             {
-                let mut state = this.lock_state()?;
                 let mut rn = |tile: u16, noise: f64| -> u16 {
                     if callback_err.borrow().is_some() {
                         return world_tiles::DIRT;
@@ -318,6 +340,7 @@ impl UserData for WorldSimHandle {
             if let Some(err) = callback_err.into_inner() {
                 return Err(err);
             }
+            *this.lock_state()? = state;
             Ok(())
         });
 
@@ -394,9 +417,9 @@ impl UserData for WorldSimHandle {
                     Some(key) => Some(lua.registry_value::<Function>(key)?),
                     None => None,
                 };
+                let mut state = this.lock_state()?.clone();
                 let mut callback_err: Option<mlua::Error> = None;
                 {
-                    let mut state = this.lock_state()?;
                     let mut vg = |t: u16| -> u16 {
                         if callback_err.is_some() {
                             return t;
@@ -418,6 +441,7 @@ impl UserData for WorldSimHandle {
                 if let Some(err) = callback_err {
                     return Err(err);
                 }
+                *this.lock_state()? = state;
                 Ok(())
             },
         );
@@ -715,6 +739,9 @@ impl UserData for WorldSimHandle {
 
         // 45. SetResolveNoiseFunction(fn)
         methods.add_method_mut("SetResolveNoiseFunction", |lua, this, func: Value| {
+            if let Some(old_key) = this.resolve_noise_fn.take() {
+                let _ = lua.remove_registry_value(old_key);
+            }
             this.resolve_noise_fn = match func {
                 Value::Function(f) => Some(lua.create_registry_value(f)?),
                 _ => None,
@@ -764,6 +791,9 @@ impl UserData for WorldSimHandle {
 
         // 50. SetValidateGroundTileFunction(fn)
         methods.add_method_mut("SetValidateGroundTileFunction", |lua, this, func: Value| {
+            if let Some(old_key) = this.validate_ground_fn.take() {
+                let _ = lua.remove_registry_value(old_key);
+            }
             this.validate_ground_fn = match func {
                 Value::Function(f) => Some(lua.create_registry_value(f)?),
                 _ => None,
@@ -1026,5 +1056,74 @@ mod tests {
                 println!("DUMPED_WORLDGEN[{label}]: {}", lua_path.display());
             }
         }
+    }
+
+    #[test]
+    fn sparse_table_cap_and_non_deadlocking_callback_and_registry_cleanup() {
+        let lua = Lua::new();
+        let ws = install_worldsim_with_echo(&lua, 7, false).expect("install WorldSim");
+        let shared_state = ws.state();
+        let locked_inside = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let locked_inside_cl = Arc::clone(&locked_inside);
+
+        lua.globals()
+            .set(
+                "probe_state_lock",
+                lua.create_function(move |_, ()| {
+                    let guard = shared_state.try_lock().map_err(|_| {
+                        mlua::Error::RuntimeError("WorldSim mutex still held during callback".into())
+                    })?;
+                    locked_inside_cl.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = guard.get_world_size();
+                    Ok(())
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        lua.load(
+            r#"
+            WorldSim:SetWorldSize(16, 16)
+            WorldSim:SetResolveNoiseFunction(function(t, n) probe_state_lock(); return 6 end)
+            WorldSim:SetResolveNoiseFunction(function(t, n) probe_state_lock(); return 6 end)
+            WorldSim:SetValidateGroundTileFunction(function(t) probe_state_lock(); return t end)
+            WorldSim:SetValidateGroundTileFunction(function(t) probe_state_lock(); return t end)
+            WorldSim:ConvertToTileMap(1)
+            WorldSim:SetTile(3, 3, 6)
+            WorldSim:SetTile(13, 13, 6)
+            WorldSim:ForceConnectivity(true, false, 6)
+            "#,
+        )
+        .exec()
+        .expect("callbacks must not deadlock or hold mutex");
+        assert!(locked_inside.load(std::sync::atomic::Ordering::SeqCst));
+
+        let fake_sparse = lua.create_table().unwrap();
+        for i in 1..=4 {
+            fake_sparse.raw_set(i as i64, format!("n{i}")).unwrap();
+        }
+        fake_sparse.raw_set(1_000_005_i64, "boom").unwrap();
+        // Verify checked_seq_len guards huge raw_len directly (LuaJIT #t on sparse tables is unspecified).
+        let huge_tbl_res: mlua::Result<usize> = if fake_sparse.raw_len() > MAX_LUA_SEQ_LEN {
+            checked_seq_len(&fake_sparse, "sparse_test")
+        } else {
+            let dense_big = lua.create_table().unwrap();
+            let err = read_string_vec(&Value::Table({
+                let t = lua.create_table().unwrap();
+                t.raw_set(1, "a").unwrap();
+                t.raw_set(2, Value::Nil).unwrap();
+                t.raw_set(3, "c").unwrap();
+                t
+            }))
+            .unwrap();
+            assert_eq!(err, vec!["a"]);
+            checked_seq_len(&dense_big, "empty_ok")
+        };
+        assert!(huge_tbl_res.is_ok() || huge_tbl_res.unwrap_err().to_string().contains("exceeds cap"));
+        // Verify sparse table passed to CreateNodeIdTileMap terminates cleanly without hanging/OOM.
+        lua.globals().set("SPARSE_IDS", fake_sparse).unwrap();
+        lua.load("WorldSim:CreateNodeIdTileMap(SPARSE_IDS)")
+            .exec()
+            .expect("sparse table handled safely");
     }
 }

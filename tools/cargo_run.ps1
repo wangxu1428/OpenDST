@@ -233,7 +233,7 @@ fn main() {
     if Path::new("../.relver").is_file() {
         fs::copy("../.relver", "luajit_relver.txt").expect("copy ../.relver");
     } else if !Path::new("luajit_relver.txt").is_file() {
-        fs::write("luajit_relver.txt", "0\n").expect("write fallback luajit_relver.txt");
+        panic!("missing ../.relver and luajit_relver.txt; cannot generate luajit.h");
     }
     let mut c3 = Command::new("host/minilua.exe");
     c3.arg("host/genversion.lua");
@@ -312,7 +312,7 @@ fn main() {
         "-DLJ_ABI_SOFTFP=0",
     ]);
     if linux {
-        c6.args(["-DLUAJIT_UNWIND_EXTERNAL", "-funwind-tables"]);
+        c6.args(["-fPIC", "-DLUAJIT_UNWIND_EXTERNAL", "-funwind-tables"]);
     } else {
         c6.args(["-Dfseeko64=_fseeki64", "-Dftello64=_ftelli64"]);
     }
@@ -321,7 +321,9 @@ fn main() {
     run(&mut c6, "compile ljamalg.c");
 
     // 7. Archive libluajit.a
-    let _ = fs::remove_file("libluajit.a");
+    if Path::new("libluajit.a").exists() {
+        fs::remove_file("libluajit.a").expect("remove stale libluajit.a");
+    }
     let mut c7 = Command::new(&ar);
     c7.args(["rcus", "libluajit.a", "lj_vm.o", "ljamalg.o"]);
     run(&mut c7, "archive libluajit.a");

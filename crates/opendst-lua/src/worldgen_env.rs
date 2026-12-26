@@ -289,12 +289,28 @@ pub fn install_worldgen_globals(lua: &Lua, config: &WorldGenConfig) -> Result<()
 /// `getmetatable(TileGroupManager).__index`).
 pub(crate) fn install_tile_group_manager(lua: &Lua) -> Result<(), LuaError> {
     let globals = lua.globals();
+    // Preserve an already-populated TileGroupManager (e.g. after `boot_official_core()`
+    // ran `scripts/tilegroups.lua` which writes predicates into `mt.__index`).
+    if let Value::Table(existing) = globals.get::<Value>("TileGroupManager")? {
+        if let Some(mt) = existing.metatable() {
+            if let Ok(Value::Table(idx)) = mt.get::<Value>("__index") {
+                if idx.pairs::<Value, Value>().next().is_some() {
+                    return Ok(());
+                }
+            }
+        }
+    }
     let tgm = lua.create_table()?;
     let mt = lua.create_table()?;
     let index_tbl = lua.create_table()?;
     mt.set("__index", index_tbl)?;
     tgm.set_metatable(Some(mt));
     globals.set("TileGroupManager", tgm)?;
+    if let Ok(Value::Table(package)) = globals.get::<Value>("package") {
+        if let Ok(Value::Table(loaded)) = package.get::<Value>("loaded") {
+            let _ = loaded.set("tilegroups", Value::Nil);
+        }
+    }
     Ok(())
 }
 
@@ -786,6 +802,79 @@ mod tests {
                 .eval()
                 .expect("real Steam worldgen prereq chain");
             assert!(verified);
+        }
+    }
+
+    #[test]
+    fn preserve_populated_tile_group_manager_across_boot_and_worldgen() {
+        struct StaticProvider;
+        impl ScriptProvider for StaticProvider {
+            fn read_script(&self, path: &str) -> Result<String, LuaError> {
+                match path {
+                    "scripts/class.lua" => {
+                        Ok("function Class() return function() return {} end end".to_string())
+                    }
+                    "scripts/constants.lua" => Ok("WORLD_TILES = { GRASS = 6 }".to_string()),
+                    "scripts/tuning.lua" => Ok("TUNING = { TEST = 1 }".to_string()),
+                    _ => Err(LuaError::Provider(format!("missing: {path}"))),
+                }
+            }
+        }
+
+        let rt = LuaRuntime::new(Arc::new(StaticProvider)).expect("runtime");
+
+        rt.boot_official_core().expect("boot core");
+        rt.lua()
+            .load(
+                r#"
+                local tgm = {}
+                local idx = { CustomPredicate = function(self) return true end }
+                setmetatable(tgm, { __index = idx })
+                TileGroupManager = tgm
+                package.loaded["tilegroups"] = true
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        install_tile_group_manager(rt.lua()).expect("install_tile_group_manager");
+        let preserved: bool = rt
+            .lua()
+            .load("return TileGroupManager:CustomPredicate() and package.loaded['tilegroups'] == true")
+            .eval()
+            .unwrap();
+        assert!(preserved, "populated TileGroupManager must not be clobbered");
+
+        // Replacing an unpopulated stub must clear package.loaded["tilegroups"].
+        let rt2 = LuaRuntime::new(Arc::new(EmptyProvider)).expect("runtime2");
+        rt2.lua()
+            .load(
+                r#"
+                local tgm = {}
+                setmetatable(tgm, { __index = {} })
+                TileGroupManager = tgm
+                package.loaded["tilegroups"] = true
+                "#,
+            )
+            .exec()
+            .unwrap();
+        install_tile_group_manager(rt2.lua()).expect("replace empty tgm");
+        let cleared: bool = rt2
+            .lua()
+            .load("return package.loaded['tilegroups'] == nil")
+            .eval()
+            .unwrap();
+        assert!(cleared, "replacing TileGroupManager must clear package.loaded['tilegroups']");
+
+        // Full real Steam boot_official_core() -> generate_world() on the same LuaRuntime if installed.
+        if let Ok(install) = opendst_vfs::DstInstallation::discover() {
+            let vfs = Arc::new(opendst_vfs::VirtualFs::open(install).expect("open VirtualFs"));
+            let rt_real = LuaRuntime::new(vfs).expect("real runtime");
+            rt_real.boot_official_core().expect("boot official core");
+            let out = rt_real
+                .generate_world(&WorldGenConfig::forest(123456))
+                .expect("generate_world after boot_official_core");
+            assert_eq!(out.width, 425);
         }
     }
 }

@@ -356,6 +356,9 @@ pub enum WorldGenPreset {
     ForestContinent,
     /// Underground interconnected DST cavern chambers surrounded by impassable rock void.
     CavesUnderground,
+    /// Full DST archipelago: mainland continent with cave sinkholes, 4-tier ocean bathymetry,
+    /// and a boat-reachable Lunar Island across navigable ocean waters.
+    FullDstArchipelago,
 }
 
 impl Default for WorldGenPreset {
@@ -400,6 +403,11 @@ impl WorldGenConfig {
         Self { seed, width, height, preset: WorldGenPreset::CavesUnderground }
     }
 
+    /// Convenience builder for a full [`WorldGenPreset::FullDstArchipelago`] world.
+    pub const fn archipelago(seed: u64, width: u32, height: u32) -> Self {
+        Self { seed, width, height, preset: WorldGenPreset::FullDstArchipelago }
+    }
+
     /// Generate a deterministic world from this configuration.
     pub fn generate(&self) -> GeneratedWorld {
         generate_world(self)
@@ -421,6 +429,10 @@ pub enum BiomeKind {
     Mud,
     Fungal,
     Ruins,
+    LunarIsland,
+    OceanSwell,
+    OceanRough,
+    OceanHazardous,
 }
 
 impl BiomeKind {
@@ -439,12 +451,24 @@ impl BiomeKind {
             Self::Mud => ground::MUD,
             Self::Fungal => ground::FUNGUS,
             Self::Ruins => ground::TILES,
+            Self::LunarIsland => ground::METEOR,
+            Self::OceanSwell => ground::OCEAN_SWELL,
+            Self::OceanRough => ground::OCEAN_ROUGH,
+            Self::OceanHazardous => ground::OCEAN_HAZARDOUS,
         }
     }
 
-    /// Whether this biome represents walkable land (surface or cave floor).
+    /// Whether this biome represents walkable land (surface, lunar island, or cave floor).
     pub const fn is_land(self) -> bool {
-        !matches!(self, Self::Ocean)
+        !self.is_ocean()
+    }
+
+    /// Whether this biome represents ocean water (any bathymetry tier).
+    pub const fn is_ocean(self) -> bool {
+        matches!(
+            self,
+            Self::Ocean | Self::OceanSwell | Self::OceanRough | Self::OceanHazardous
+        )
     }
 
     /// Whether this biome is an underground cave biome.
@@ -467,6 +491,10 @@ impl BiomeKind {
             Self::Mud => "mud",
             Self::Fungal => "fungal",
             Self::Ruins => "ruins",
+            Self::LunarIsland => "lunar_island",
+            Self::OceanSwell => "ocean_swell",
+            Self::OceanRough => "ocean_rough",
+            Self::OceanHazardous => "ocean_hazardous",
         }
     }
 
@@ -488,6 +516,11 @@ impl BiomeKind {
         &[Self::Sinkhole, Self::Mud, Self::Fungal, Self::Ruins]
     }
 
+    /// All 4 ocean bathymetry biome buckets used in [`WorldGenPreset::FullDstArchipelago`].
+    pub const fn ocean_biomes() -> &'static [BiomeKind] {
+        &[Self::Ocean, Self::OceanSwell, Self::OceanRough, Self::OceanHazardous]
+    }
+
     const fn discriminant_u8(self) -> u8 {
         match self {
             Self::Forest => 1,
@@ -502,8 +535,46 @@ impl BiomeKind {
             Self::Mud => 10,
             Self::Fungal => 11,
             Self::Ruins => 12,
+            Self::LunarIsland => 13,
+            Self::OceanSwell => 14,
+            Self::OceanRough => 15,
+            Self::OceanHazardous => 16,
         }
     }
+}
+
+/// Paired cave sinkhole metadata on the mainland continent of an archipelago world.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaveSinkholeMeta {
+    pub id: u8,
+    pub tile: (u32, u32),
+    pub x: f32,
+    pub z: f32,
+    pub biome: BiomeKind,
+    pub target_shard_id: u32,
+}
+
+/// Metadata describing the separate boat-reachable Lunar Island landmass.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LunarIslandMeta {
+    pub center_tile: (u32, u32),
+    pub center: (f32, f32),
+    pub landing_shore_tile: (u32, u32),
+    pub landing_shore: (f32, f32),
+    pub celestial_altar_tile: (u32, u32),
+    pub celestial_altar: (f32, f32),
+    pub land_tile_count: usize,
+}
+
+/// Spawn coordinate metadata for Lunar Island and ocean points of interest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct OceanPoiMeta {
+    pub moon_glass: Vec<(f32, f32)>,
+    pub lunar_fissures: Vec<(f32, f32)>,
+    pub bullkelp_beds: Vec<(f32, f32)>,
+    pub salt_formations: Vec<(f32, f32)>,
+    pub sea_stacks: Vec<(f32, f32)>,
+    pub driftwood: Vec<(f32, f32)>,
 }
 
 /// Deterministic resource or structural landmark placement in world coordinates.
@@ -541,6 +612,9 @@ pub struct GeneratedWorld {
     pub biome_counts: BTreeMap<BiomeKind, usize>,
     pub landmarks: Vec<WorldLandmark>,
     pub roads: Vec<RoadSegment>,
+    pub sinkholes: Vec<CaveSinkholeMeta>,
+    pub lunar_island: Option<LunarIslandMeta>,
+    pub ocean_pois: OceanPoiMeta,
     pub digest_128: u128,
 }
 
@@ -806,6 +880,7 @@ pub fn generate_world(config: &WorldGenConfig) -> GeneratedWorld {
     match effective_config.preset {
         WorldGenPreset::ForestContinent => generate_forest_continent(&effective_config),
         WorldGenPreset::CavesUnderground => generate_caves_underground(&effective_config),
+        WorldGenPreset::FullDstArchipelago => generate_full_dst_archipelago(&effective_config),
     }
 }
 
@@ -2146,6 +2221,7 @@ fn compute_world_digest(
     h.mix_u32(match config.preset {
         WorldGenPreset::ForestContinent => 1,
         WorldGenPreset::CavesUnderground => 2,
+        WorldGenPreset::FullDstArchipelago => 3,
     });
     h.mix_f32(spawn.0);
     h.mix_f32(spawn.1);
@@ -2430,6 +2506,9 @@ fn generate_forest_continent(config: &WorldGenConfig) -> GeneratedWorld {
         biome_counts,
         landmarks,
         roads,
+        sinkholes: Vec::new(),
+        lunar_island: None,
+        ocean_pois: OceanPoiMeta::default(),
         digest_128,
     }
 }
@@ -2799,6 +2878,791 @@ fn generate_caves_underground(config: &WorldGenConfig) -> GeneratedWorld {
         biome_counts,
         landmarks,
         roads,
+        sinkholes: Vec::new(),
+        lunar_island: None,
+        ocean_pois: OceanPoiMeta::default(),
+        digest_128,
+    }
+}
+
+/// Compute a canonical 128-bit digest for [`WorldGenPreset::FullDstArchipelago`], covering
+/// all base world artifacts plus sinkholes, Lunar Island metadata, and ocean POIs.
+#[allow(clippy::too_many_arguments)]
+fn compute_archipelago_digest(
+    config: &WorldGenConfig,
+    map: &ServerMap,
+    spawn: (f32, f32),
+    biome_counts: &BTreeMap<BiomeKind, usize>,
+    landmarks: &[WorldLandmark],
+    roads: &[RoadSegment],
+    sinkholes: &[CaveSinkholeMeta],
+    lunar_island: Option<&LunarIslandMeta>,
+    ocean_pois: &OceanPoiMeta,
+) -> u128 {
+    let base = compute_world_digest(config, map, spawn, biome_counts, landmarks, roads);
+    let mut h = Digest128::new();
+    h.mix_u64(base as u64);
+    h.mix_u64((base >> 64) as u64);
+
+    h.mix_u64(sinkholes.len() as u64);
+    for sh in sinkholes {
+        h.mix_u32(sh.id as u32);
+        h.mix_u32(sh.tile.0);
+        h.mix_u32(sh.tile.1);
+        h.mix_f32(sh.x);
+        h.mix_f32(sh.z);
+        h.mix_u32(sh.biome.discriminant_u8() as u32);
+        h.mix_u32(sh.target_shard_id);
+    }
+
+    match lunar_island {
+        Some(li) => {
+            h.mix_u32(1);
+            h.mix_u32(li.center_tile.0);
+            h.mix_u32(li.center_tile.1);
+            h.mix_f32(li.center.0);
+            h.mix_f32(li.center.1);
+            h.mix_u32(li.landing_shore_tile.0);
+            h.mix_u32(li.landing_shore_tile.1);
+            h.mix_f32(li.landing_shore.0);
+            h.mix_f32(li.landing_shore.1);
+            h.mix_u32(li.celestial_altar_tile.0);
+            h.mix_u32(li.celestial_altar_tile.1);
+            h.mix_f32(li.celestial_altar.0);
+            h.mix_f32(li.celestial_altar.1);
+            h.mix_u64(li.land_tile_count as u64);
+        }
+        None => h.mix_u32(0),
+    }
+
+    for list in [
+        &ocean_pois.moon_glass,
+        &ocean_pois.lunar_fissures,
+        &ocean_pois.bullkelp_beds,
+        &ocean_pois.salt_formations,
+        &ocean_pois.sea_stacks,
+        &ocean_pois.driftwood,
+    ] {
+        h.mix_u64(list.len() as u64);
+        for &(x, z) in list {
+            h.mix_f32(x);
+            h.mix_f32(z);
+        }
+    }
+
+    h.finish()
+}
+
+/// Deterministically select spaced tile coordinates from a candidate list.
+fn pick_spaced_tiles(
+    candidates: &mut [(u32, u32)],
+    target: usize,
+    min_dist_tiles: i32,
+    rng: &mut DeterministicRng,
+    reserved: &[(u32, u32)],
+) -> Vec<(u32, u32)> {
+    rng.shuffle(candidates);
+    let min_d2 = (min_dist_tiles as i64) * (min_dist_tiles as i64);
+    let mut picked: Vec<(u32, u32)> = Vec::with_capacity(target);
+    for &(tx, ty) in candidates.iter() {
+        if picked.len() >= target {
+            break;
+        }
+        let too_close = reserved
+            .iter()
+            .chain(picked.iter())
+            .any(|&(rx, ry)| {
+                let dx = tx as i64 - rx as i64;
+                let dy = ty as i64 - ry as i64;
+                dx * dx + dy * dy < min_d2
+            });
+        if !too_close {
+            picked.push((tx, ty));
+        }
+    }
+    picked
+}
+
+/// Full DST archipelago generator: mainland 7-biome continent with 2-3 paired cave sinkholes,
+/// 4-tier ocean bathymetry, and a separate boat-reachable Lunar Island across open water.
+fn generate_full_dst_archipelago(config: &WorldGenConfig) -> GeneratedWorld {
+    let w = config.width;
+    let h = config.height;
+    let len = (w as usize) * (h as usize);
+    let min_dim = w.min(h);
+
+    let mut rng = DeterministicRng::from_seed(config.seed ^ 0xA9C4_19E1_A600_0003);
+    let m_coast = NoiseLayer::from_rng(&mut rng);
+    let m_fine = NoiseLayer::from_rng(&mut rng);
+    let l_coast = NoiseLayer::from_rng(&mut rng);
+    let warp_x = NoiseLayer::from_rng(&mut rng);
+    let warp_y = NoiseLayer::from_rng(&mut rng);
+    let detail_a = NoiseLayer::from_rng(&mut rng);
+    let detail_b = NoiseLayer::from_rng(&mut rng);
+    let road_noise = NoiseLayer::from_rng(&mut rng);
+
+    // 1. Place Mainland and Lunar Island inside an inscribed ocean-bordered circle so
+    // every angle and seed guarantees a wide open-water strait and outer ocean rings.
+    let mid_x = (w as f64 - 1.0) * 0.5;
+    let mid_y = (h as f64 - 1.0) * 0.5;
+    let outer_pad = (min_dim as f64 * 0.0625).clamp(2.0, 11.0);
+    let usable_r = (min_dim as f64 * 0.5 - outer_pad).max(6.0);
+
+    let bearing = rng.range_f64(0.0, std::f64::consts::TAU);
+    let ux = det_cos(bearing);
+    let uy = det_sin(bearing);
+
+    let m_cx = mid_x - ux * (usable_r * 0.30);
+    let m_cy = mid_y - uy * (usable_r * 0.30);
+    let m_r_cap = (usable_r * 0.58).max(4.0);
+
+    let l_cx = mid_x + ux * (usable_r * 0.70);
+    let l_cy = mid_y + uy * (usable_r * 0.70);
+    let l_r_cap = (usable_r * 0.255).max(2.5);
+
+    let mp2 = rng.range_f64(0.0, std::f64::consts::TAU);
+    let mp3 = rng.range_f64(0.0, std::f64::consts::TAU);
+    let mp5 = rng.range_f64(0.0, std::f64::consts::TAU);
+    let ma2 = rng.range_f64(0.04, 0.09);
+    let ma3 = rng.range_f64(0.03, 0.07);
+    let ma5 = rng.range_f64(0.02, 0.04);
+
+    let lp2 = rng.range_f64(0.0, std::f64::consts::TAU);
+    let lp3 = rng.range_f64(0.0, std::f64::consts::TAU);
+    let la2 = rng.range_f64(0.06, 0.14);
+    let la3 = rng.range_f64(0.03, 0.08);
+
+    let coast_freq = (4.2 / (min_dim as f64)).clamp(0.015, 0.16);
+    let fine_freq = coast_freq * 2.3;
+    let lunar_freq = (7.5 / (min_dim as f64)).clamp(0.025, 0.22);
+
+    let mut mainland = vec![false; len];
+    let mut lunar_land = vec![false; len];
+
+    let inner_max_x = w.saturating_sub(1);
+    let inner_max_y = h.saturating_sub(1);
+    let lunar_min = if min_dim >= 32 { 2 } else { 1 };
+    let lunar_max_x = w.saturating_sub(lunar_min);
+    let lunar_max_y = h.saturating_sub(lunar_min);
+
+    for ty in 1..inner_max_y {
+        for tx in 1..inner_max_x {
+            let idx = tile_idx(tx, ty, w);
+            // Mainland continent mask.
+            let mdx = tx as f64 - m_cx;
+            let mdy = ty as f64 - m_cy;
+            let mr = (mdx * mdx + mdy * mdy).sqrt() / m_r_cap;
+            if mr <= 1.0 {
+                let mtheta = det_atan2(mdy, mdx);
+                let lobe = 0.80
+                    + ma2 * det_cos(2.0 * mtheta + mp2)
+                    + ma3 * det_cos(3.0 * mtheta + mp3)
+                    + ma5 * det_cos(5.0 * mtheta + mp5);
+                let c_n = (m_coast.fbm(tx as f64, ty as f64, coast_freq, 3) - 0.5) * 0.28;
+                let f_n = (m_fine.fbm(tx as f64, ty as f64, fine_freq, 2) - 0.5) * 0.12;
+                let radius = (lobe + c_n + f_n).clamp(0.46, 0.98);
+                if mr <= radius || mr <= 0.36 {
+                    mainland[idx] = true;
+                }
+            }
+
+            // Separate Lunar Island mask.
+            if tx >= lunar_min && tx < lunar_max_x && ty >= lunar_min && ty < lunar_max_y {
+                let ldx = tx as f64 - l_cx;
+                let ldy = ty as f64 - l_cy;
+                let lr = (ldx * ldx + ldy * ldy).sqrt() / l_r_cap;
+                if lr <= 1.0 {
+                    let ltheta = det_atan2(ldy, ldx);
+                    let lobe = 0.80
+                        + la2 * det_cos(2.0 * ltheta + lp2)
+                        + la3 * det_cos(3.0 * ltheta + lp3);
+                    let ln = (l_coast.fbm(tx as f64, ty as f64, lunar_freq, 3) - 0.5) * 0.24;
+                    let radius = (lobe + ln).clamp(0.56, 0.98);
+                    if lr <= radius || lr <= 0.42 {
+                        lunar_land[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    retain_connected_land(&mut mainland, w, h, None);
+    fill_pinholes(&mut mainland, w, h);
+    retain_connected_land(&mut lunar_land, w, h, None);
+    fill_pinholes(&mut lunar_land, w, h);
+
+    // Belt-and-suspenders moat guarantee: clear any lunar tile within 2 tiles of mainland.
+    let mut cleared_moat = false;
+    for ty in 0..h {
+        for tx in 0..w {
+            let idx = tile_idx(tx, ty, w);
+            if !lunar_land[idx] {
+                continue;
+            }
+            let x0 = tx.saturating_sub(2);
+            let y0 = ty.saturating_sub(2);
+            let x1 = (tx + 2).min(w - 1);
+            let y1 = (ty + 2).min(h - 1);
+            'check: for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if mainland[tile_idx(nx, ny, w)] {
+                        lunar_land[idx] = false;
+                        cleared_moat = true;
+                        break 'check;
+                    }
+                }
+            }
+        }
+    }
+    if cleared_moat {
+        retain_connected_land(&mut lunar_land, w, h, None);
+    }
+
+    let mut combined_land = vec![false; len];
+    for i in 0..len {
+        combined_land[i] = mainland[i] || lunar_land[i];
+    }
+
+    // 2. Distance fields for mainland inland, lunar inland, and combined ocean bathymetry.
+    let ocean_dist = bfs_distance_from_mask(&combined_land, w, h, true);
+    let mainland_inland = bfs_distance_from_mask(&mainland, w, h, false);
+    let lunar_inland = bfs_distance_from_mask(&lunar_land, w, h, false);
+
+    // 3. Mainland spawn + 7 classic surface biomes.
+    let mut site_rng = rng.fork(0x517E_0003);
+    let spawn_tile = select_spawn_tile(&mainland, &mainland_inland, w, h, &mut site_rng);
+
+    let mut other_primary = [
+        BiomeKind::Forest,
+        BiomeKind::Savanna,
+        BiomeKind::Rocky,
+        BiomeKind::Marsh,
+        BiomeKind::Deciduous,
+        BiomeKind::Mosaic,
+    ];
+    site_rng.shuffle(&mut other_primary);
+
+    let mainland_count = mainland.iter().filter(|&&b| b).count();
+    let satellite_count = (mainland_count / 1_100).min(10);
+    let surface_pool = BiomeKind::surface_land_biomes();
+    let mut satellites = Vec::with_capacity(satellite_count);
+    for _ in 0..satellite_count {
+        satellites.push(surface_pool[site_rng.range_usize(surface_pool.len())]);
+    }
+
+    let (sites, primary_count) = sample_biome_sites(
+        &mainland,
+        &mainland_inland,
+        w,
+        h,
+        spawn_tile,
+        BiomeKind::Grasslands,
+        &other_primary,
+        &satellites,
+        &mut site_rng,
+    );
+
+    let (mut biome_grid, mut node_id_map) = assign_warped_voronoi(
+        &mainland,
+        w,
+        h,
+        &sites,
+        primary_count,
+        &warp_x,
+        &warp_y,
+        Some(BiomeKind::Ocean),
+    );
+
+    let lunar_node_id = (sites.len() + 1) as u16;
+    for i in 0..len {
+        if lunar_land[i] {
+            biome_grid[i] = Some(BiomeKind::LunarIsland);
+            node_id_map[i] = lunar_node_id;
+        }
+    }
+
+    // 4. Identify Lunar Island center, boat landing shore, and Celestial Altar coordinates.
+    let mut lunar_tiles: Vec<(u32, u32)> = Vec::new();
+    let mut lunar_shore_tiles: Vec<(u32, u32)> = Vec::new();
+    let mut lunar_interior_tiles: Vec<(u32, u32)> = Vec::new();
+    let mut sum_x = 0u64;
+    let mut sum_y = 0u64;
+    for ty in 0..h {
+        for tx in 0..w {
+            let idx = tile_idx(tx, ty, w);
+            if lunar_land[idx] {
+                lunar_tiles.push((tx, ty));
+                sum_x += tx as u64;
+                sum_y += ty as u64;
+                if lunar_inland[idx] <= 1 {
+                    lunar_shore_tiles.push((tx, ty));
+                } else {
+                    lunar_interior_tiles.push((tx, ty));
+                }
+            }
+        }
+    }
+    let lunar_count = lunar_tiles.len();
+    let avg_lx = if lunar_count > 0 { sum_x as f64 / lunar_count as f64 } else { l_cx };
+    let avg_ly = if lunar_count > 0 { sum_y as f64 / lunar_count as f64 } else { l_cy };
+
+    let lunar_center_tile = lunar_tiles
+        .iter()
+        .copied()
+        .min_by(|&(ax, ay), &(bx, by)| {
+            let da = (ax as f64 - avg_lx).powi(2) + (ay as f64 - avg_ly).powi(2);
+            let db = (bx as f64 - avg_lx).powi(2) + (by as f64 - avg_ly).powi(2);
+            da.total_cmp(&db).then_with(|| (ay, ax).cmp(&(by, bx)))
+        })
+        .unwrap_or((l_cx.round() as u32, l_cy.round() as u32));
+
+    let landing_shore_tile = lunar_shore_tiles
+        .iter()
+        .copied()
+        .min_by(|&(ax, ay), &(bx, by)| {
+            let da = (ax as f64 - m_cx).powi(2) + (ay as f64 - m_cy).powi(2);
+            let db = (bx as f64 - m_cx).powi(2) + (by as f64 - m_cy).powi(2);
+            da.total_cmp(&db).then_with(|| (ay, ax).cmp(&(by, bx)))
+        })
+        .unwrap_or(lunar_center_tile);
+
+    let celestial_altar_tile = lunar_tiles
+        .iter()
+        .copied()
+        .max_by(|&(ax, ay), &(bx, by)| {
+            let da = lunar_inland[tile_idx(ax, ay, w)];
+            let db = lunar_inland[tile_idx(bx, by, w)];
+            da.cmp(&db)
+                .then_with(|| {
+                    let ca = (ax as f64 - avg_lx).powi(2) + (ay as f64 - avg_ly).powi(2);
+                    let cb = (bx as f64 - avg_lx).powi(2) + (by as f64 - avg_ly).powi(2);
+                    cb.total_cmp(&ca)
+                })
+                .then_with(|| (by, bx).cmp(&(ay, ax)))
+        })
+        .unwrap_or(lunar_center_tile);
+
+    // 5. Rasterize tiles: Mainland 7 biomes, Lunar Island (PEBBLEBEACH/SHELLBEACH/METEOR),
+    // and 4-tier official DST ocean bathymetry (+ shoreline ring).
+    let detail_freq = (7.0 / (min_dim as f64)).clamp(0.03, 0.22);
+    let mut tiles = vec![ground::IMPASSABLE; len];
+    let mut nav_map = vec![0u16; len];
+    let mut biome_counts: BTreeMap<BiomeKind, usize> = BTreeMap::new();
+
+    let mut max_od = 0u32;
+    for ty in 1..h.saturating_sub(1) {
+        for tx in 1..w.saturating_sub(1) {
+            let idx = tile_idx(tx, ty, w);
+            if !combined_land[idx] && ocean_dist[idx] != u32::MAX {
+                max_od = max_od.max(ocean_dist[idx]);
+            }
+        }
+    }
+    let (coastal_end, swell_end, rough_end) = if max_od >= 5 {
+        let coastal = (max_od / 5).clamp(2, 4).min(max_od - 3);
+        let swell = (max_od * 2 / 5).max(coastal + 1).min(max_od - 2);
+        let rough = (max_od * 7 / 10).max(swell + 1).min(max_od - 1);
+        (coastal, swell, rough)
+    } else {
+        (2, 3, 4)
+    };
+
+    let mut shellbeach_count = 0usize;
+    let mut pebblebeach_count = 0usize;
+    let mut meteor_count = 0usize;
+    let mut coastal_tiles: Vec<(u32, u32)> = Vec::new();
+    let mut swell_tiles: Vec<(u32, u32)> = Vec::new();
+    let mut rough_tiles: Vec<(u32, u32)> = Vec::new();
+
+    for ty in 0..h {
+        for tx in 0..w {
+            let idx = tile_idx(tx, ty, w);
+            if mainland[idx] {
+                let biome = biome_grid[idx].unwrap_or(BiomeKind::Grasslands);
+                tiles[idx] = surface_biome_tile(biome, tx, ty, &detail_a, &detail_b, detail_freq);
+                nav_map[idx] = 1;
+                *biome_counts.entry(biome).or_insert(0) += 1;
+            } else if lunar_land[idx] {
+                let d = lunar_inland[idx];
+                let na = detail_a.fbm(tx as f64, ty as f64, detail_freq * 1.4, 2);
+                let nb = detail_b.fbm(tx as f64, ty as f64, detail_freq * 1.2, 2);
+                let tile_id = if d <= 1 {
+                    if na < 0.56 {
+                        ground::PEBBLEBEACH
+                    } else {
+                        ground::SHELLBEACH
+                    }
+                } else if d == 2 {
+                    if nb < 0.52 {
+                        ground::PEBBLEBEACH
+                    } else {
+                        ground::METEOR
+                    }
+                } else if na > 0.80 {
+                    ground::PEBBLEBEACH
+                } else {
+                    ground::METEOR
+                };
+                tiles[idx] = tile_id;
+                nav_map[idx] = 1;
+                match tile_id {
+                    ground::SHELLBEACH => shellbeach_count += 1,
+                    ground::PEBBLEBEACH => pebblebeach_count += 1,
+                    ground::METEOR => meteor_count += 1,
+                    _ => {}
+                }
+                *biome_counts.entry(BiomeKind::LunarIsland).or_insert(0) += 1;
+            } else {
+                let is_rim = tx == 0 || ty == 0 || tx + 1 == w || ty + 1 == h;
+                let od = ocean_dist[idx];
+                let (tile_id, ocean_biome) = if is_rim {
+                    (ground::IMPASSABLE, BiomeKind::Ocean)
+                } else if od <= 1 {
+                    coastal_tiles.push((tx, ty));
+                    (ground::OCEAN_COASTAL_SHORE, BiomeKind::Ocean)
+                } else if od <= coastal_end {
+                    coastal_tiles.push((tx, ty));
+                    (ground::OCEAN_COASTAL, BiomeKind::Ocean)
+                } else if od <= swell_end {
+                    swell_tiles.push((tx, ty));
+                    (ground::OCEAN_SWELL, BiomeKind::OceanSwell)
+                } else if od <= rough_end {
+                    rough_tiles.push((tx, ty));
+                    (ground::OCEAN_ROUGH, BiomeKind::OceanRough)
+                } else {
+                    (ground::OCEAN_HAZARDOUS, BiomeKind::OceanHazardous)
+                };
+                tiles[idx] = tile_id;
+                biome_grid[idx] = Some(ocean_biome);
+                *biome_counts.entry(ocean_biome).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // Guarantee landing shore is PEBBLEBEACH, Celestial Altar is METEOR, and all 3 lunar turfs appear.
+    let landing_idx = tile_idx(landing_shore_tile.0, landing_shore_tile.1, w);
+    if tiles[landing_idx] != ground::PEBBLEBEACH {
+        if tiles[landing_idx] == ground::SHELLBEACH {
+            shellbeach_count = shellbeach_count.saturating_sub(1);
+        } else if tiles[landing_idx] == ground::METEOR {
+            meteor_count = meteor_count.saturating_sub(1);
+        }
+        tiles[landing_idx] = ground::PEBBLEBEACH;
+        pebblebeach_count += 1;
+    }
+    let altar_idx = tile_idx(celestial_altar_tile.0, celestial_altar_tile.1, w);
+    if tiles[altar_idx] != ground::METEOR && altar_idx != landing_idx {
+        if tiles[altar_idx] == ground::SHELLBEACH {
+            shellbeach_count = shellbeach_count.saturating_sub(1);
+        } else if tiles[altar_idx] == ground::PEBBLEBEACH {
+            pebblebeach_count = pebblebeach_count.saturating_sub(1);
+        }
+        tiles[altar_idx] = ground::METEOR;
+        meteor_count += 1;
+    }
+    if shellbeach_count == 0 {
+        if let Some(&t) = lunar_shore_tiles
+            .iter()
+            .find(|&&t| t != landing_shore_tile && t != celestial_altar_tile)
+        {
+            tiles[tile_idx(t.0, t.1, w)] = ground::SHELLBEACH;
+        }
+    }
+    if pebblebeach_count == 0 && landing_idx < len {
+        tiles[landing_idx] = ground::PEBBLEBEACH;
+    }
+    if meteor_count == 0 && altar_idx < len {
+        tiles[altar_idx] = ground::METEOR;
+    }
+
+    // Clean Grasslands spawn clearing on Mainland.
+    let clear_r = spawn_clearing_radius(min_dim).min(5);
+    for dy in -clear_r..=clear_r {
+        for dx in -clear_r..=clear_r {
+            if dx * dx + dy * dy > clear_r * clear_r {
+                continue;
+            }
+            let nx = spawn_tile.0 as i32 + dx;
+            let ny = spawn_tile.1 as i32 + dy;
+            if nx >= 0 && ny >= 0 && (nx as u32) < w && (ny as u32) < h {
+                let nidx = tile_idx(nx as u32, ny as u32, w);
+                if mainland[nidx] {
+                    tiles[nidx] = ground::GRASS;
+                }
+            }
+        }
+    }
+
+    // 6. Build mainland road network and commit tiles.
+    let mut map = ServerMap::from_raw(w, h, tiles).with_tile_scale(DEFAULT_TILE_SCALE);
+    let (roads, is_road_tile, road_writes) = build_road_network(
+        &mainland,
+        &mainland_inland,
+        w,
+        h,
+        &sites[..primary_count],
+        &road_noise,
+        &map,
+        false,
+    );
+    let spawn_idx = tile_idx(spawn_tile.0, spawn_tile.1, w);
+    for (idx, tile_id) in road_writes {
+        if idx == spawn_idx {
+            continue;
+        }
+        let tx = (idx % w as usize) as i32;
+        let ty = (idx / w as usize) as i32;
+        if tile_id == ground::DIRT && map.get_tile(tx, ty) == ground::ROAD {
+            continue;
+        }
+        map.set_tile(tx, ty, tile_id);
+    }
+    map.set_node_id_map(node_id_map);
+    map.set_nav_map(nav_map);
+    populate_tile_names(&mut map);
+
+    let spawn = map.tile_to_world_center(spawn_tile.0, spawn_tile.1);
+    let lunar_center = map.tile_to_world_center(lunar_center_tile.0, lunar_center_tile.1);
+    let landing_shore = map.tile_to_world_center(landing_shore_tile.0, landing_shore_tile.1);
+    let celestial_altar = map.tile_to_world_center(celestial_altar_tile.0, celestial_altar_tile.1);
+
+    // 7. Place mainland landmarks strictly on mainland.
+    let mut lm_rng = rng.fork(0x1A1D_0003);
+    let mut landmarks = place_surface_landmarks(
+        &map,
+        &mainland,
+        &biome_grid,
+        &is_road_tile,
+        w,
+        h,
+        spawn_tile,
+        spawn,
+        &sites[..primary_count],
+        &mut lm_rng,
+    );
+
+    // 8. Place 2-3 paired Cave Sinkholes across mainland non-spawn biomes.
+    let mut sink_rng = rng.fork(0xCA7E_514C);
+    let sinkhole_target = 2 + (sink_rng.next_u64() % 2) as usize;
+    let min_spawn_dist = ((min_dim / 14) as i32).clamp(3, 8);
+    let min_pair_dist = ((min_dim / 12) as i32).clamp(4, 10);
+    let mut sink_candidates_by_hub: Vec<(u32, u32)> = Vec::new();
+    for site in sites.iter().take(primary_count).skip(1) {
+        'find_site: for r in 1..=7i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let nx = site.tx as i32 + dx;
+                    let ny = site.ty as i32 + dy;
+                    if nx < 0 || ny < 0 || (nx as u32) >= w || (ny as u32) >= h {
+                        continue;
+                    }
+                    let tx = nx as u32;
+                    let ty = ny as u32;
+                    let idx = tile_idx(tx, ty, w);
+                    if !mainland[idx] || is_road_tile[idx] {
+                        continue;
+                    }
+                    let sdx = tx as i64 - spawn_tile.0 as i64;
+                    let sdy = ty as i64 - spawn_tile.1 as i64;
+                    if sdx * sdx + sdy * sdy >= (min_spawn_dist as i64).pow(2) {
+                        sink_candidates_by_hub.push((tx, ty));
+                        break 'find_site;
+                    }
+                }
+            }
+        }
+    }
+    let mut sink_tiles = pick_spaced_tiles(
+        &mut sink_candidates_by_hub,
+        sinkhole_target,
+        min_pair_dist,
+        &mut sink_rng,
+        &[spawn_tile],
+    );
+    if sink_tiles.len() < sinkhole_target {
+        let mut fallback: Vec<(u32, u32)> = (0..h)
+            .flat_map(|ty| (0..w).map(move |tx| (tx, ty)))
+            .filter(|&(tx, ty)| {
+                let idx = tile_idx(tx, ty, w);
+                let sdx = tx as i64 - spawn_tile.0 as i64;
+                let sdy = ty as i64 - spawn_tile.1 as i64;
+                mainland[idx]
+                    && !is_road_tile[idx]
+                    && sdx * sdx + sdy * sdy >= (min_spawn_dist as i64).pow(2)
+            })
+            .collect();
+        let mut reserved = vec![spawn_tile];
+        reserved.extend_from_slice(&sink_tiles);
+        let extra = pick_spaced_tiles(
+            &mut fallback,
+            sinkhole_target - sink_tiles.len(),
+            min_pair_dist.min(5),
+            &mut sink_rng,
+            &reserved,
+        );
+        sink_tiles.extend(extra);
+    }
+
+    let mut sinkholes: Vec<CaveSinkholeMeta> = Vec::with_capacity(sink_tiles.len());
+    for (idx_sh, (tx, ty)) in sink_tiles.into_iter().enumerate() {
+        let (x, z) = map.tile_to_world_center(tx, ty);
+        let biome = biome_grid[tile_idx(tx, ty, w)].unwrap_or(BiomeKind::Forest);
+        sinkholes.push(CaveSinkholeMeta {
+            id: idx_sh as u8,
+            tile: (tx, ty),
+            x,
+            z,
+            biome,
+            target_shard_id: 1,
+        });
+        if !landmarks
+            .iter()
+            .any(|l| l.prefab == "cave_entrance" && l.tile == (tx, ty))
+        {
+            landmarks.push(WorldLandmark {
+                prefab: "cave_entrance".to_string(),
+                x,
+                z,
+                tile: (tx, ty),
+                biome,
+            });
+        }
+    }
+
+    // 9. Populate Celestial Altar, Moon Glass, Fissures, Driftwood, Bullkelp, Salt & Sea Stacks.
+    let mut poi_rng = rng.fork(0x0CEA_9010);
+    landmarks.push(WorldLandmark {
+        prefab: "moon_altar".to_string(),
+        x: celestial_altar.0,
+        z: celestial_altar.1,
+        tile: celestial_altar_tile,
+        biome: BiomeKind::LunarIsland,
+    });
+
+    let mut lunar_reserved = vec![landing_shore_tile, celestial_altar_tile];
+    let mut mg_pool: Vec<(u32, u32)> = lunar_tiles
+        .iter()
+        .copied()
+        .filter(|t| *t != landing_shore_tile && *t != celestial_altar_tile)
+        .collect();
+    let mg_tiles = pick_spaced_tiles(
+        &mut mg_pool,
+        (lunar_count / 55).clamp(4, 14),
+        2,
+        &mut poi_rng,
+        &lunar_reserved,
+    );
+    lunar_reserved.extend_from_slice(&mg_tiles);
+
+    let mut fissure_pool: Vec<(u32, u32)> = if lunar_interior_tiles.len() >= 4 {
+        lunar_interior_tiles.clone()
+    } else {
+        lunar_tiles.clone()
+    };
+    let fissure_tiles = pick_spaced_tiles(
+        &mut fissure_pool,
+        (lunar_count / 140).clamp(2, 5),
+        3,
+        &mut poi_rng,
+        &lunar_reserved,
+    );
+    lunar_reserved.extend_from_slice(&fissure_tiles);
+
+    let mut driftwood_pool: Vec<(u32, u32)> = lunar_shore_tiles
+        .iter()
+        .copied()
+        .filter(|t| *t != landing_shore_tile && *t != celestial_altar_tile)
+        .collect();
+    let driftwood_tiles = pick_spaced_tiles(
+        &mut driftwood_pool,
+        (lunar_count / 90).clamp(2, 8),
+        2,
+        &mut poi_rng,
+        &lunar_reserved,
+    );
+
+    let kelp_tiles = pick_spaced_tiles(
+        &mut coastal_tiles,
+        (min_dim as usize / 12).clamp(4, 16),
+        4,
+        &mut poi_rng,
+        &[],
+    );
+    let salt_tiles = pick_spaced_tiles(
+        &mut swell_tiles,
+        (min_dim as usize / 18).clamp(3, 10),
+        4,
+        &mut poi_rng,
+        &[],
+    );
+    let mut stack_pool: Vec<(u32, u32)> = swell_tiles
+        .iter()
+        .copied()
+        .chain(rough_tiles.iter().copied())
+        .collect();
+    let stack_tiles = pick_spaced_tiles(
+        &mut stack_pool,
+        (min_dim as usize / 16).clamp(4, 12),
+        5,
+        &mut poi_rng,
+        &salt_tiles,
+    );
+
+    let mut ocean_pois = OceanPoiMeta::default();
+    let mut record_poi = |tiles_list: Vec<(u32, u32)>,
+                          prefab: &str,
+                          target_vec: &mut Vec<(f32, f32)>| {
+        for (tx, ty) in tiles_list {
+            let (x, z) = map.tile_to_world_center(tx, ty);
+            let biome = biome_grid[tile_idx(tx, ty, w)].unwrap_or(BiomeKind::Ocean);
+            target_vec.push((x, z));
+            landmarks.push(WorldLandmark {
+                prefab: prefab.to_string(),
+                x,
+                z,
+                tile: (tx, ty),
+                biome,
+            });
+        }
+    };
+    record_poi(mg_tiles, "moonglass_rock", &mut ocean_pois.moon_glass);
+    record_poi(fissure_tiles, "moon_fissure", &mut ocean_pois.lunar_fissures);
+    record_poi(driftwood_tiles, "driftwood_log", &mut ocean_pois.driftwood);
+    record_poi(kelp_tiles, "bullkelp_plant", &mut ocean_pois.bullkelp_beds);
+    record_poi(salt_tiles, "saltstack", &mut ocean_pois.salt_formations);
+    record_poi(stack_tiles, "seastack", &mut ocean_pois.sea_stacks);
+
+    let lunar_island = Some(LunarIslandMeta {
+        center_tile: lunar_center_tile,
+        center: lunar_center,
+        landing_shore_tile,
+        landing_shore,
+        celestial_altar_tile,
+        celestial_altar,
+        land_tile_count: lunar_count,
+    });
+
+    let digest_128 = compute_archipelago_digest(
+        config,
+        &map,
+        spawn,
+        &biome_counts,
+        &landmarks,
+        &roads,
+        &sinkholes,
+        lunar_island.as_ref(),
+        &ocean_pois,
+    );
+
+    GeneratedWorld {
+        map,
+        spawn,
+        biome_counts,
+        landmarks,
+        roads,
+        sinkholes,
+        lunar_island,
+        ocean_pois,
         digest_128,
     }
 }
@@ -3338,5 +4202,206 @@ mod tests {
                 "128x128 continent missing ocean bathymetry ring tile {ring}"
             );
         }
+    }
+
+    #[test]
+    fn existing_forest_and_caves_seed_1337_digest_regression() {
+        let forest = WorldGenConfig::forest(1337, 128, 128).generate();
+        let caves = WorldGenConfig::caves(1337, 128, 128).generate();
+        assert_eq!(
+            format!("{:032x}", forest.digest_128),
+            "9d4a7a00729a100ed0ddb0a94595767a",
+            "ForestContinent seed 1337 digest regressed"
+        );
+        assert_eq!(
+            format!("{:032x}", caves.digest_128),
+            "a58141954a626846abde57c131e35c73",
+            "CavesUnderground seed 1337 digest regressed"
+        );
+        assert!(forest.sinkholes.is_empty());
+        assert!(forest.lunar_island.is_none());
+        assert!(caves.sinkholes.is_empty());
+        assert!(caves.lunar_island.is_none());
+    }
+
+    #[test]
+    fn full_dst_archipelago_100_seed_fuzz_and_connectivity() {
+        let land_only = PathFlags { allow_water: false, ignore_walls: false };
+        let with_boat = PathFlags { allow_water: true, ignore_walls: false };
+
+        let mut total_sinkholes = 0usize;
+        let mut total_lunar_tiles = 0usize;
+        let mut total_kelp = 0usize;
+        let mut total_salt = 0usize;
+        let mut total_stacks = 0usize;
+        let mut total_moonglass = 0usize;
+        let mut total_fissures = 0usize;
+        let mut total_driftwood = 0usize;
+
+        for seed in 0..100u64 {
+            let s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD570_A9C4;
+            let cfg = WorldGenConfig::archipelago(s, 160, 160);
+            let world = generate_world(&cfg);
+
+            // Determinism check on every 10th seed (keeps release fuzz fast).
+            if seed % 10 == 0 {
+                let repeat = generate_world(&cfg);
+                assert_eq!(world.digest_128, repeat.digest_128, "seed {seed}: nondeterministic digest");
+                assert_eq!(world.spawn, repeat.spawn);
+                assert_eq!(world.sinkholes, repeat.sinkholes);
+                assert_eq!(world.lunar_island, repeat.lunar_island);
+                assert_eq!(world.ocean_pois, repeat.ocean_pois);
+            }
+
+            let (w, h) = world.map.get_size();
+            assert_eq!((w, h), (160, 160));
+            let tile_sum: usize = world.biome_counts.values().sum();
+            assert_eq!(tile_sum, (w * h) as usize, "seed {seed}: biome count sum mismatch");
+
+            // All 7 classic mainland biomes + LunarIsland + all 4 ocean tiers present.
+            for &b in BiomeKind::surface_land_biomes() {
+                assert!(
+                    world.biome_counts.get(&b).copied().unwrap_or(0) > 0,
+                    "seed {seed}: missing mainland biome {b:?}"
+                );
+            }
+            assert!(
+                world.biome_counts.get(&BiomeKind::LunarIsland).copied().unwrap_or(0) >= 80,
+                "seed {seed}: Lunar Island too small"
+            );
+            for &ob in BiomeKind::ocean_biomes() {
+                assert!(
+                    world.biome_counts.get(&ob).copied().unwrap_or(0) > 0,
+                    "seed {seed}: missing ocean biome tier {ob:?}"
+                );
+            }
+
+            let tiles = world.map.tiles();
+            for required_tile in [
+                ground::OCEAN_COASTAL_SHORE,
+                ground::OCEAN_COASTAL,
+                ground::OCEAN_SWELL,
+                ground::OCEAN_ROUGH,
+                ground::OCEAN_HAZARDOUS,
+                ground::PEBBLEBEACH,
+                ground::METEOR,
+                ground::SHELLBEACH,
+            ] {
+                assert!(
+                    tiles.contains(&required_tile),
+                    "seed {seed}: missing required DST tile {required_tile}"
+                );
+            }
+
+            // Spawn must be passable mainland.
+            assert!(
+                world.map.is_passable_at_point(world.spawn.0, 0.0, world.spawn.1, false, true),
+                "seed {seed}: spawn not passable land"
+            );
+            assert!(!world.map.is_ocean_tile_at_point(world.spawn.0, 0.0, world.spawn.1));
+
+            // 2-3 paired cave sinkholes strictly on passable mainland.
+            assert!(
+                (2..=3).contains(&world.sinkholes.len()),
+                "seed {seed}: expected 2-3 cave sinkholes, got {}",
+                world.sinkholes.len()
+            );
+            for sh in &world.sinkholes {
+                assert!(world.map.is_passable_at_point(sh.x, 0.0, sh.z, false, true));
+                assert_eq!(sh.target_shard_id, 1);
+            }
+            total_sinkholes += world.sinkholes.len();
+
+            // Lunar Island metadata + POIs strictly valid.
+            let lunar = world.lunar_island.as_ref().expect("missing Lunar Island metadata");
+            assert!(world.map.is_passable_at_point(
+                lunar.landing_shore.0,
+                0.0,
+                lunar.landing_shore.1,
+                false,
+                true
+            ));
+            assert!(world.map.is_passable_at_point(
+                lunar.celestial_altar.0,
+                0.0,
+                lunar.celestial_altar.1,
+                false,
+                true
+            ));
+            assert_eq!(
+                world.map.get_tile(lunar.landing_shore_tile.0 as i32, lunar.landing_shore_tile.1 as i32),
+                ground::PEBBLEBEACH
+            );
+            assert_eq!(
+                world.map.get_tile(lunar.celestial_altar_tile.0 as i32, lunar.celestial_altar_tile.1 as i32),
+                ground::METEOR
+            );
+            total_lunar_tiles += lunar.land_tile_count;
+
+            assert!(!world.ocean_pois.moon_glass.is_empty());
+            assert!(!world.ocean_pois.lunar_fissures.is_empty());
+            assert!(!world.ocean_pois.bullkelp_beds.is_empty());
+            assert!(!world.ocean_pois.salt_formations.is_empty());
+            assert!(!world.ocean_pois.sea_stacks.is_empty());
+            assert!(!world.ocean_pois.driftwood.is_empty());
+            total_moonglass += world.ocean_pois.moon_glass.len();
+            total_fissures += world.ocean_pois.lunar_fissures.len();
+            total_kelp += world.ocean_pois.bullkelp_beds.len();
+            total_salt += world.ocean_pois.salt_formations.len();
+            total_stacks += world.ocean_pois.sea_stacks.len();
+            total_driftwood += world.ocean_pois.driftwood.len();
+
+            for &(x, z) in &world.ocean_pois.bullkelp_beds {
+                assert!(world.map.is_ocean_tile_at_point(x, 0.0, z), "seed {seed}: kelp not in ocean");
+            }
+            for &(x, z) in &world.ocean_pois.salt_formations {
+                assert!(world.map.is_ocean_tile_at_point(x, 0.0, z), "seed {seed}: salt not in ocean");
+            }
+            for &(x, z) in &world.ocean_pois.sea_stacks {
+                assert!(world.map.is_ocean_tile_at_point(x, 0.0, z), "seed {seed}: seastack not in ocean");
+            }
+            for &(x, z) in &world.ocean_pois.moon_glass {
+                assert!(!world.map.is_ocean_tile_at_point(x, 0.0, z), "seed {seed}: moon glass in ocean");
+            }
+
+            // Pathfinder checks:
+            // 1) All mainland hubs reachable on foot.
+            // 2) Lunar Island NOT reachable on foot (requires a Boat!).
+            // 3) Lunar landing shore <-> Celestial Altar reachable on foot.
+            // 4) Spawn -> Lunar landing shore reachable with allow_water=true.
+            let mut pf = Pathfinder::new().with_max_steps(65_536);
+            for (biome, hub_pos) in world.biome_hubs() {
+                let handle = pf.submit_search(&world.map, world.spawn, hub_pos, land_only);
+                assert_eq!(
+                    pf.get_search_status(handle),
+                    Some(PathStatus::Found),
+                    "seed {seed}: mainland hub {biome:?} unreachable"
+                );
+            }
+            let h_lunar_walk = pf.submit_search(&world.map, world.spawn, lunar.landing_shore, land_only);
+            assert_ne!(
+                pf.get_search_status(h_lunar_walk),
+                Some(PathStatus::Found),
+                "seed {seed}: Lunar Island must be separated by navigable ocean!"
+            );
+            let h_lunar_internal =
+                pf.submit_search(&world.map, lunar.landing_shore, lunar.celestial_altar, land_only);
+            assert_eq!(
+                pf.get_search_status(h_lunar_internal),
+                Some(PathStatus::Found),
+                "seed {seed}: Lunar landing shore cannot reach Celestial Altar"
+            );
+            let h_lunar_boat =
+                pf.submit_search(&world.map, world.spawn, lunar.landing_shore, with_boat);
+            assert_eq!(
+                pf.get_search_status(h_lunar_boat),
+                Some(PathStatus::Found),
+                "seed {seed}: Boat route from spawn to Lunar landing shore failed"
+            );
+        }
+
+        println!(
+            "ARCHIPELAGO_100_SEED_STATS sinkholes={total_sinkholes} lunar_tiles={total_lunar_tiles} moonglass={total_moonglass} fissures={total_fissures} kelp={total_kelp} salt={total_salt} seastacks={total_stacks} driftwood={total_driftwood}"
+        );
     }
 }

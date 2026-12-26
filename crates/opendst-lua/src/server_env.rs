@@ -1,22 +1,24 @@
 //! Headless dedicated server environment, singletons, and `Map`/`Pathfinder`
-//! `mlua::UserData` bindings for OpenDST M2 (`docs/M2_SERVER_CONTRACT.md`).
+//! `mlua::UserData` bindings for OpenDST M2 / M4.1 (`docs/M2_SERVER_CONTRACT.md`).
 //!
 //! Strictly per-world isolated (zero process-global statics).
+//! License: LicenseRef-Freeware-Non-Commercial
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
+use opendst_formats::save::{decode_vrsn_tiles, encode_vrsn_tiles};
 use opendst_world::map_grid::{PathFlags, PathHandle, PathStatus, Pathfinder, ServerMap};
+use opendst_world::netvars::NetVarStore;
 use opendst_world::world::ShardKind;
 use opendst_world::worldsim::{is_land_tile, is_ocean_tile, world_tiles};
-use opendst_formats::save::{decode_vrsn_tiles, encode_vrsn_tiles};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::entity_store::{lock_entities, make_component_instance, EntityStore, SimWorldBridge};
 use crate::netvar_bindings::install_netvar_constructors;
 use crate::save_loader::PersistentStore;
-use opendst_world::netvars::NetVarStore;
 
 /// Per-world configuration for booting a headless DST dedicated server shard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +46,17 @@ impl DedicatedServerConfig {
     }
 }
 
+/// Connected player record exposed by `TheNet:GetClientTable()` and `GetClientTableForUser()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectedClient {
+    pub userid: String,
+    pub name: String,
+    pub prefab: String,
+    pub admin: bool,
+    pub performance: u32,
+    pub colour: [f32; 4],
+}
+
 /// Mutable per-world runtime state backing `TheSim`, `TheNet`, `TheShard`, and `TheSystemService`.
 #[derive(Debug, Clone)]
 pub struct ServerRuntimeState {
@@ -56,8 +69,15 @@ pub struct ServerRuntimeState {
     pub time_sec: f64,
     pub time_scale: f32,
     pub paused: bool,
+    pub debug_paused: bool,
     pub autopaused: bool,
     pub saving: bool,
+    pub world_resetting: bool,
+    pub match_starting: bool,
+    pub client_in_world: bool,
+    pub allow_new_players: bool,
+    pub pvp_enabled: bool,
+    pub max_players: u32,
     pub snapshot: u32,
     pub secondary_loading: bool,
     pub stalling: bool,
@@ -67,11 +87,14 @@ pub struct ServerRuntimeState {
     pub playstyle: String,
     pub season: String,
     pub game_data: String,
+    pub server_tags: String,
+    pub server_description: String,
     pub active_area_center: [f32; 3],
     pub registered_prefabs: Vec<String>,
     pub loaded_prefabs: Vec<String>,
     pub announcements: Vec<String>,
     pub pending_migrations: Vec<(u32, String)>,
+    pub connected_clients: Vec<ConnectedClient>,
 }
 
 impl ServerRuntimeState {
@@ -86,8 +109,15 @@ impl ServerRuntimeState {
             time_sec: 0.0,
             time_scale: 1.0,
             paused: false,
+            debug_paused: false,
             autopaused: false,
             saving: false,
+            world_resetting: false,
+            match_starting: false,
+            client_in_world: false,
+            allow_new_players: true,
+            pvp_enabled: false,
+            max_players: 6,
             snapshot: 1,
             secondary_loading: false,
             stalling: false,
@@ -97,11 +127,14 @@ impl ServerRuntimeState {
             playstyle: "survival".to_string(),
             season: "autumn".to_string(),
             game_data: String::new(),
+            server_tags: String::new(),
+            server_description: String::new(),
             active_area_center: [0.0, 0.0, 0.0],
             registered_prefabs: Vec::new(),
             loaded_prefabs: Vec::new(),
             announcements: Vec::new(),
             pending_migrations: Vec::new(),
+            connected_clients: Vec::new(),
         }
     }
 
@@ -143,7 +176,7 @@ impl MapHandle {
 const MAX_MAP_DIM: u32 = 4096;
 /// Maximum total tile count allowed by `MapHandle:SetSize`.
 const MAX_MAP_TILES: usize = (MAX_MAP_DIM as usize) * (MAX_MAP_DIM as usize);
-/// Maximum Lua sequence length accepted by `TheSim:LoadPrefabs`.
+/// Maximum Lua sequence length accepted by `TheSim:LoadPrefabs`, tag queries, and `WorldPointInPoly`.
 const MAX_LUA_SEQ_LEN: usize = 1_000_000;
 
 fn lock_state(
@@ -152,6 +185,140 @@ fn lock_state(
     state
         .lock()
         .map_err(|_| mlua::Error::RuntimeError("server state lock poisoned".to_string()))
+}
+
+fn parse_tag_list(val: &Value) -> mlua::Result<Vec<String>> {
+    match val {
+        Value::Nil => Ok(Vec::new()),
+        Value::String(s) => Ok(vec![s.to_str()?.to_string()]),
+        Value::Table(tbl) => {
+            let len = tbl.raw_len();
+            if len > MAX_LUA_SEQ_LEN {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "tag list sequence length {len} exceeds cap {MAX_LUA_SEQ_LEN}"
+                )));
+            }
+            let mut tags = Vec::with_capacity(len.min(64));
+            for i in 1..=len {
+                let item: Value = tbl.raw_get(i as i64)?;
+                match item {
+                    Value::Nil => break,
+                    Value::String(s) => tags.push(s.to_str()?.to_string()),
+                    _ => {}
+                }
+            }
+            Ok(tags)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn guids_to_ents_table(lua: &Lua, guids: &[u32]) -> mlua::Result<Table> {
+    let out = lua.create_table_with_capacity(guids.len(), 0)?;
+    let ents_opt = match lua.globals().get::<Value>("Ents")? {
+        Value::Table(t) => Some(t),
+        _ => None,
+    };
+    let Some(ents) = ents_opt else {
+        return Ok(out);
+    };
+    let mut idx = 1i64;
+    for &guid in guids {
+        let inst: Value = ents.raw_get(guid as i64)?;
+        if !matches!(inst, Value::Nil) {
+            out.raw_set(idx, inst)?;
+            idx += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_poly_points(tbl: &Table) -> mlua::Result<Vec<(f64, f64)>> {
+    let len = tbl.raw_len();
+    if len > MAX_LUA_SEQ_LEN {
+        return Err(mlua::Error::RuntimeError(format!(
+            "TheSim:WorldPointInPoly vertex count {len} exceeds cap {MAX_LUA_SEQ_LEN}"
+        )));
+    }
+    let mut pts = Vec::with_capacity(len.min(256));
+    for i in 1..=len {
+        let entry: Value = tbl.raw_get(i as i64)?;
+        let Value::Table(pt) = entry else {
+            if matches!(entry, Value::Nil) {
+                break;
+            }
+            continue;
+        };
+        let xy = match (pt.raw_get::<Option<f64>>(1)?, pt.raw_get::<Option<f64>>(2)?) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => {
+                let x = pt.get::<Option<f64>>("x")?;
+                let y = pt.get::<Option<f64>>("y")?.or(pt.get::<Option<f64>>("z")?);
+                x.zip(y)
+            }
+        };
+        if let Some((x, y)) = xy {
+            if x.is_finite() && y.is_finite() {
+                pts.push((x, y));
+            }
+        }
+    }
+    Ok(pts)
+}
+
+fn point_in_poly_2d(px: f64, pz: f64, poly: &[(f64, f64)]) -> bool {
+    if poly.len() < 3 || !px.is_finite() || !pz.is_finite() {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let intersects = ((yi > pz) != (yj > pz))
+            && (px < (xj - xi) * (pz - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn client_to_lua_table(lua: &Lua, c: &ConnectedClient) -> mlua::Result<Table> {
+    let tbl = lua.create_table_with_capacity(0, 12)?;
+    tbl.set("userid", c.userid.as_str())?;
+    tbl.set("netid", c.userid.as_str())?;
+    tbl.set("name", c.name.as_str())?;
+    tbl.set("prefab", c.prefab.as_str())?;
+    tbl.set("admin", c.admin)?;
+    tbl.set("performance", c.performance as i64)?;
+    let colour = lua.create_table_with_capacity(4, 0)?;
+    colour.raw_set(1i64, c.colour[0] as f64)?;
+    colour.raw_set(2i64, c.colour[1] as f64)?;
+    colour.raw_set(3i64, c.colour[2] as f64)?;
+    colour.raw_set(4i64, c.colour[3] as f64)?;
+    tbl.set("colour", colour)?;
+    tbl.set("equip", lua.create_table()?)?;
+    tbl.set("vanity", lua.create_table()?)?;
+    tbl.set("skillselection", lua.create_table()?)?;
+    tbl.set("eventlevel", 0i64)?;
+    tbl.set("userflags", 0i64)?;
+    tbl.set("playerage", 1i64)?;
+    tbl.set("muted", false)?;
+    tbl.set("friend", false)?;
+    Ok(tbl)
+}
+
+fn value_to_setting_string(val: Value) -> mlua::Result<Option<String>> {
+    match val {
+        Value::Nil => Ok(None),
+        Value::String(s) => Ok(Some(s.to_str()?.to_string())),
+        Value::Integer(n) => Ok(Some(n.to_string())),
+        Value::Number(n) => Ok(Some(n.to_string())),
+        Value::Boolean(b) => Ok(Some(if b { "true" } else { "false" }.to_string())),
+        other => Ok(Some(format!("{other:?}"))),
+    }
 }
 
 impl UserData for MapHandle {
@@ -539,9 +706,8 @@ impl UserData for PathfinderHandle {
     }
 }
 
-/// Install the complete M2 headless dedicated server pre-boot environment into `lua`.
-///
-/// Covers `docs/M2_SERVER_CONTRACT.md` §1.2, §3, and §4 (zero process-global statics).
+/// Backward-compatible M2 entrypoint: creates a fresh [`EntityStore`] and [`SimWorldBridge`]
+/// and delegates to [`install_server_env_with_bridge`].
 #[allow(clippy::too_many_arguments)]
 pub fn install_server_env(
     lua: &Lua,
@@ -551,6 +717,18 @@ pub fn install_server_env(
     netvars: Arc<Mutex<NetVarStore>>,
     map: Arc<Mutex<ServerMap>>,
     pathfinder: Arc<Mutex<Pathfinder>>,
+) -> mlua::Result<()> {
+    let entities = Arc::new(Mutex::new(EntityStore::new()));
+    let bridge = SimWorldBridge::new(entities, map, pathfinder, netvars, state, persistent_store);
+    install_server_env_with_bridge(lua, config, &bridge)
+}
+
+/// Install the complete M4.1 headless dedicated server environment and all global
+/// singletons backed by the shared per-world [`SimWorldBridge`].
+pub fn install_server_env_with_bridge(
+    lua: &Lua,
+    config: &DedicatedServerConfig,
+    bridge: &SimWorldBridge,
 ) -> mlua::Result<()> {
     let globals = lua.globals();
 
@@ -584,21 +762,43 @@ pub fn install_server_env(
     globals.set("TileGroupManager", tgm)?;
 
     // Install all 15 native net_* global constructors.
-    install_netvar_constructors(lua, netvars)?;
+    install_netvar_constructors(lua, Arc::clone(&bridge.netvars))?;
 
-    // Expose typed Map / Pathfinder helpers for runtime inspection or Track B Part 2 wiring.
-    globals.set("OPENDST_MAP", MapHandle::new(Arc::clone(&map)))?;
+    // Expose typed Map / Pathfinder helpers for runtime inspection or native wiring.
+    globals.set("OPENDST_MAP", MapHandle::new(Arc::clone(&bridge.map)))?;
     globals.set(
         "OPENDST_PATHFINDER",
-        PathfinderHandle::new(Arc::clone(&pathfinder), Arc::clone(&map)),
+        PathfinderHandle::new(Arc::clone(&bridge.pathfinder), Arc::clone(&bridge.map)),
     )?;
 
-    install_the_sim(lua, persistent_store, Arc::clone(&state))?;
-    install_the_net(lua, Arc::clone(&state))?;
-    install_the_shard(lua, Arc::clone(&state))?;
-    install_the_system_service(lua, Arc::clone(&state))?;
+    install_the_sim(
+        lua,
+        bridge.persistent_store.clone(),
+        Arc::clone(&bridge.state),
+        Arc::clone(&bridge.entities),
+    )?;
+    install_the_net(lua, Arc::clone(&bridge.state))?;
+    install_the_shard(lua, Arc::clone(&bridge.state))?;
+    install_the_system_service(lua, Arc::clone(&bridge.state))?;
     install_the_inventory(lua)?;
+    install_the_items(lua)?;
     install_the_input_proxy(lua)?;
+
+    // Safe headless configuration and debug imgui globals.
+    let the_config = lua.create_table()?;
+    the_config.set("IsEnabled", lua.create_function(|_, _args: MultiValue| Ok(false))?)?;
+    the_config.set("GetValue", lua.create_function(|_, _args: MultiValue| Ok(Value::Nil))?)?;
+    globals.set("TheConfig", the_config)?;
+
+    let raw_imgui = lua.create_table()?;
+    let raw_imgui_mt = lua.create_table()?;
+    let imgui_noop = lua.create_function(|_, _args: MultiValue| Ok(Value::Nil))?;
+    raw_imgui_mt.set(
+        "__index",
+        lua.create_function(move |_, _args: MultiValue| Ok(imgui_noop.clone()))?,
+    )?;
+    raw_imgui.set_metatable(Some(raw_imgui_mt));
+    globals.set("TheRawImgui", raw_imgui)?;
 
     Ok(())
 }
@@ -614,14 +814,32 @@ fn install_the_sim(
     lua: &Lua,
     store: PersistentStore,
     state: Arc<Mutex<ServerRuntimeState>>,
+    entities: Arc<Mutex<EntityStore>>,
 ) -> mlua::Result<()> {
     let the_sim = lua.create_table()?;
+    let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
+    let ret_true = lua.create_function(|_, _args: MultiValue| Ok(true))?;
+    let ret_false = lua.create_function(|_, _args: MultiValue| Ok(false))?;
+    let ret_zero = lua.create_function(|_, _args: MultiValue| Ok(0i64))?;
+    let ret_zero_f = lua.create_function(|_, _args: MultiValue| Ok(0.0_f64))?;
+    let ret_empty_str = lua.create_function(|_, _args: MultiValue| Ok(""))?;
+    let ret_empty_tbl = lua.create_function(|lua, _args: MultiValue| lua.create_table())?;
+    let ret_nil = lua.create_function(|_, _args: MultiValue| Ok(Value::Nil))?;
+    let passthrough_str = lua.create_function(|_, (_self, s): (Value, Option<mlua::String>)| Ok(s))?;
+    let screen_size = lua.create_function(|_, _self: Value| Ok((1280i64, 720i64)))?;
 
-    // Tick & clock queries.
+    // Tick, clock & debug pause controls.
     {
         let st = Arc::clone(&state);
         the_sim.set(
             "GetTick",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.tick as i64))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_sim.set(
+            "GetStep",
             lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.tick as i64))?,
         )?;
     }
@@ -650,6 +868,13 @@ fn install_the_sim(
     {
         let st = Arc::clone(&state);
         the_sim.set(
+            "GetTimeScale",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.time_scale as f64))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_sim.set(
             "SetTimeScale",
             lua.create_function(move |_, (_self, scale): (Value, f32)| {
                 lock_state(&st)?.time_scale = scale;
@@ -668,6 +893,348 @@ fn install_the_sim(
             })?,
         )?;
     }
+    {
+        let st = Arc::clone(&state);
+        the_sim.set(
+            "IsDebugPaused",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.debug_paused))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_sim.set(
+            "ToggleDebugPause",
+            lua.create_function(move |_, _self: Value| {
+                let mut g = lock_state(&st)?;
+                g.debug_paused = !g.debug_paused;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_sim.set(
+            "Step",
+            lua.create_function(move |_, _self: Value| {
+                let mut g = lock_state(&st)?;
+                g.tick = g.tick.saturating_add(1);
+                g.time_sec += 1.0_f64 / 30.0_f64;
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // Entity creation, prefab spawning, spatial hash queries & lighting.
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "CreateEntity",
+            lua.create_function(move |lua, _self: Value| {
+                let guid = lock_entities(&ent)?
+                    .create_entity()
+                    .map_err(mlua::Error::RuntimeError)?;
+                make_component_instance(lua, "Entity", guid)
+            })?,
+        )?;
+    }
+    the_sim.set(
+        "SpawnPrefab",
+        lua.create_function(
+            |lua,
+             (_self, name, _skin, _skin_id, _creator, _skin_custom): (
+                Value,
+                String,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+            )| {
+                let Ok(Value::Function(spawn_fn)) =
+                    lua.globals().get::<Value>("SpawnPrefabFromSim")
+                else {
+                    return Ok(-1i64);
+                };
+                match spawn_fn.call::<Value>(name) {
+                    Ok(Value::Integer(g)) => Ok(g),
+                    Ok(Value::Number(n)) if n.is_finite() => Ok(n as i64),
+                    _ => Ok(-1i64),
+                }
+            },
+        )?,
+    )?;
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "FindEntities",
+            lua.create_function(
+                move |lua,
+                      (_self, x, _y, z, radius, must_v, cant_v, oneof_v): (
+                    Value,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                    Value,
+                    Value,
+                    Value,
+                )| {
+                    let must = parse_tag_list(&must_v)?;
+                    let cant = parse_tag_list(&cant_v)?;
+                    let oneof = parse_tag_list(&oneof_v)?;
+                    let guids = lock_entities(&ent)?.find_entities(
+                        x.unwrap_or(0.0),
+                        z.unwrap_or(0.0),
+                        radius.unwrap_or(0.0),
+                        &must,
+                        &cant,
+                        &oneof,
+                    );
+                    guids_to_ents_table(lua, &guids)
+                },
+            )?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "CountEntities",
+            lua.create_function(
+                move |_,
+                      (_self, x, _y, z, radius, must_v, cant_v, oneof_v): (
+                    Value,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                    Value,
+                    Value,
+                    Value,
+                )| {
+                    let must = parse_tag_list(&must_v)?;
+                    let cant = parse_tag_list(&cant_v)?;
+                    let oneof = parse_tag_list(&oneof_v)?;
+                    let guids = lock_entities(&ent)?.find_entities(
+                        x.unwrap_or(0.0),
+                        z.unwrap_or(0.0),
+                        radius.unwrap_or(0.0),
+                        &must,
+                        &cant,
+                        &oneof,
+                    );
+                    Ok(guids.len() as i64)
+                },
+            )?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "RegisterFindTags",
+            lua.create_function(
+                move |_, (_self, must_v, cant_v, oneof_v): (Value, Value, Value, Value)| {
+                    let must = parse_tag_list(&must_v)?;
+                    let cant = parse_tag_list(&cant_v)?;
+                    let oneof = parse_tag_list(&oneof_v)?;
+                    let id = lock_entities(&ent)?.register_find_tags(must, cant, oneof);
+                    Ok(id as i64)
+                },
+            )?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "FindEntities_Registered",
+            lua.create_function(
+                move |lua,
+                      (_self, x, _y, z, radius, reg_id): (
+                    Value,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<usize>,
+                )| {
+                    let Some(id) = reg_id else {
+                        return lua.create_table();
+                    };
+                    let guids = {
+                        let mut g = lock_entities(&ent)?;
+                        let Some(tags) = g.get_registered_tags(id).cloned() else {
+                            return lua.create_table();
+                        };
+                        g.find_entities(
+                            x.unwrap_or(0.0),
+                            z.unwrap_or(0.0),
+                            radius.unwrap_or(0.0),
+                            &tags.must_tags,
+                            &tags.cant_tags,
+                            &tags.one_of_tags,
+                        )
+                    };
+                    guids_to_ents_table(lua, &guids)
+                },
+            )?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "FindFirstEntityWithTag",
+            lua.create_function(move |lua, (_self, tag): (Value, String)| {
+                let guid = lock_entities(&ent)?.find_first_entity_with_tag(&tag);
+                let Some(guid) = guid else {
+                    return Ok(Value::Nil);
+                };
+                match lua.globals().get::<Value>("Ents")? {
+                    Value::Table(ents) => ents.raw_get::<Value>(guid as i64),
+                    _ => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "GetNumberOfEntities",
+            lua.create_function(move |_, _self: Value| Ok(lock_entities(&ent)?.live_count() as i64))?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "GetLightAtPoint",
+            lua.create_function(
+                move |_, (_self, x, _y, z): (Value, Option<f32>, Option<f32>, Option<f32>)| {
+                    let light = lock_entities(&ent)?
+                        .get_light_at_point(x.unwrap_or(0.0), z.unwrap_or(0.0));
+                    Ok(light as f64)
+                },
+            )?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "SetAmbientColour",
+            lua.create_function(
+                move |_, (_self, r, g, b): (Value, Option<f32>, Option<f32>, Option<f32>)| {
+                    lock_entities(&ent)?.ambient_light =
+                        [r.unwrap_or(1.0), g.unwrap_or(1.0), b.unwrap_or(1.0)];
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "SetVisualAmbientColour",
+            lua.create_function(
+                move |_, (_self, r, g, b): (Value, Option<f32>, Option<f32>, Option<f32>)| {
+                    lock_entities(&ent)?.ambient_light =
+                        [r.unwrap_or(1.0), g.unwrap_or(1.0), b.unwrap_or(1.0)];
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "GetAmbientColour",
+            lua.create_function(move |_, _self: Value| {
+                let c = lock_entities(&ent)?.ambient_light;
+                Ok((c[0] as f64, c[1] as f64, c[2] as f64))
+            })?,
+        )?;
+    }
+    the_sim.set(
+        "WorldPointInPoly",
+        lua.create_function(|_, (_self, x, z, poly_v): (Value, f64, f64, Option<Table>)| {
+            let Some(poly_tbl) = poly_v else {
+                return Ok(false);
+            };
+            let pts = parse_poly_points(&poly_tbl)?;
+            Ok(point_in_poly_2d(x, z, &pts))
+        })?,
+    )?;
+    {
+        let st = Arc::clone(&state);
+        the_sim.set(
+            "SetActiveAreaCenterpoint",
+            lua.create_function(
+                move |_, (_self, x, y, z): (Value, Option<f32>, Option<f32>, Option<f32>)| {
+                    lock_state(&st)?.active_area_center =
+                        [x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0)];
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // Settings backed by per-world EntityStore::settings.
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "GetSetting",
+            lua.create_function(move |_, (_self, section, key): (Value, String, String)| {
+                Ok(lock_entities(&ent)?.settings.get(&(section, key)).cloned())
+            })?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "GetLocalSetting",
+            lua.create_function(move |_, (_self, section, key): (Value, String, String)| {
+                Ok(lock_entities(&ent)?.settings.get(&(section, key)).cloned())
+            })?,
+        )?;
+    }
+    {
+        let ent = Arc::clone(&entities);
+        the_sim.set(
+            "SetSetting",
+            lua.create_function(
+                move |_, (_self, section, key, val): (Value, String, String, Value)| {
+                    let mut g = lock_entities(&ent)?;
+                    match value_to_setting_string(val)? {
+                        Some(s) => {
+                            g.settings.insert((section, key), s);
+                        }
+                        None => {
+                            g.settings.remove(&(section, key));
+                        }
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // Screen / viewport headless geometry.
+    the_sim.set("GetScreenSize", screen_size.clone())?;
+    the_sim.set("GetWindowSize", screen_size.clone())?;
+    the_sim.set("GetViewportSize", screen_size)?;
+    the_sim.set(
+        "GetScreenPos",
+        lua.create_function(|_, _args: MultiValue| Ok((640.0_f64, 360.0_f64, 0.0_f64)))?,
+    )?;
+    the_sim.set(
+        "ProjectScreenPos",
+        lua.create_function(|_, _args: MultiValue| Ok((0.0_f64, 0.0_f64, 0.0_f64)))?,
+    )?;
+    the_sim.set(
+        "GetPosition",
+        lua.create_function(|_, _args: MultiValue| Ok((640.0_f64, 360.0_f64)))?,
+    )?;
+    the_sim.set("GetEntitiesAtScreenPoint", ret_empty_tbl.clone())?;
+
+    // String encoding / decoding passthrough.
+    the_sim.set("DecodeAndUnzipString", passthrough_str.clone())?;
+    the_sim.set("ZipAndEncodeString", passthrough_str.clone())?;
+    the_sim.set("DecodeKleiData", passthrough_str)?;
 
     // Persistence (strictly in-memory PersistentStore).
     {
@@ -779,14 +1346,8 @@ fn install_the_sim(
             )?,
         )?;
     }
-    the_sim.set(
-        "EnsureShardIndexPathExists",
-        lua.create_function(|_, _args: MultiValue| Ok(true))?,
-    )?;
-    the_sim.set(
-        "CopyLegacySessionToSlot",
-        lua.create_function(|_, _args: MultiValue| Ok(()))?,
-    )?;
+    the_sim.set("EnsureShardIndexPathExists", ret_true.clone())?;
+    the_sim.set("CopyLegacySessionToSlot", noop.clone())?;
     the_sim.set(
         "GetNextCloudSaveSlot",
         lua.create_function(|_, _args: MultiValue| Ok(1i64))?,
@@ -797,10 +1358,12 @@ fn install_the_sim(
         let st = Arc::clone(&state);
         the_sim.set(
             "RegisterPrefab",
-            lua.create_function(move |_, (_self, name, _assets, _deps): (Value, String, Option<Value>, Option<Value>)| {
-                lock_state(&st)?.registered_prefabs.push(name);
-                Ok(())
-            })?,
+            lua.create_function(
+                move |_, (_self, name, _assets, _deps): (Value, String, Option<Value>, Option<Value>)| {
+                    lock_state(&st)?.registered_prefabs.push(name);
+                    Ok(())
+                },
+            )?,
         )?;
     }
     {
@@ -830,85 +1393,92 @@ fn install_the_sim(
             })?,
         )?;
     }
-    the_sim.set(
-        "UnloadPrefabs",
-        lua.create_function(|_, _args: MultiValue| Ok(()))?,
-    )?;
-    the_sim.set(
-        "UnregisterPrefabs",
-        lua.create_function(|_, _args: MultiValue| Ok(()))?,
-    )?;
-    the_sim.set(
-        "UnregisterAllPrefabs",
-        lua.create_function(|_, _args: MultiValue| Ok(()))?,
-    )?;
-    the_sim.set(
-        "UnloadAllPrefabs",
-        lua.create_function(|_, _args: MultiValue| Ok(()))?,
-    )?;
+    the_sim.set("UnloadPrefabs", noop.clone())?;
+    the_sim.set("UnregisterPrefabs", noop.clone())?;
+    the_sim.set("UnregisterAllPrefabs", noop.clone())?;
+    the_sim.set("UnloadAllPrefabs", noop.clone())?;
 
-    // World/entity queries (upgraded to EntityStore in Track B Part 2).
-    the_sim.set(
-        "FindEntities",
-        lua.create_function(|lua, _args: MultiValue| lua.create_table())?,
-    )?;
-    the_sim.set(
-        "GetLightAtPoint",
-        lua.create_function(|_, _args: MultiValue| Ok(1.0_f64))?,
-    )?;
-    {
-        let st = Arc::clone(&state);
-        the_sim.set(
-            "SetActiveAreaCenterpoint",
-            lua.create_function(move |_, (_self, x, y, z): (Value, Option<f32>, Option<f32>, Option<f32>)| {
-                lock_state(&st)?.active_area_center =
-                    [x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0)];
-                Ok(())
-            })?,
-        )?;
-    }
+    // Filesystem / OS / platform queries.
+    the_sim.set("CanWriteConfigurationDirectory", ret_true.clone())?;
+    the_sim.set("CanReadConfigurationDirectory", ret_true.clone())?;
+    the_sim.set("HasValidLogFile", ret_true.clone())?;
+    the_sim.set("HasEnoughFreeDiskSpace", ret_true.clone())?;
+    the_sim.set("CanDownloadWorkshopMods", ret_true.clone())?;
+    the_sim.set("HasPlayerSkeletons", ret_true.clone())?;
+    the_sim.set("GetUserHasLicenseForApp", ret_true.clone())?;
+    the_sim.set("IsAppDataWritable", ret_true.clone())?;
+    the_sim.set("IsDocumentsWritable", ret_true.clone())?;
+    the_sim.set("TryLockModDir", ret_true.clone())?;
+    the_sim.set("VerifyModVersions", ret_true)?;
 
-    // Filesystem / OS checks.
-    for true_fn in [
-        "CanWriteConfigurationDirectory",
-        "CanReadConfigurationDirectory",
-        "HasValidLogFile",
-        "HasEnoughFreeDiskSpace",
-        "CanDownloadWorkshopMods",
-    ] {
-        the_sim.set(true_fn, lua.create_function(|_, _args: MultiValue| Ok(true))?)?;
-    }
-    for false_fn in [
-        "ShouldInitDebugger",
-        "FeedbackEnabled",
-        "IsSteamChinaClient",
-        "ShouldWarnModsLoaded",
-        "AtlasContains",
-        "WorldPointInPoly",
-    ] {
-        the_sim.set(
-            false_fn,
-            lua.create_function(|_, _args: MultiValue| Ok(false))?,
-        )?;
-    }
+    the_sim.set("ShouldInitDebugger", ret_false.clone())?;
+    the_sim.set("FeedbackEnabled", ret_false.clone())?;
+    the_sim.set("IsSteamChinaClient", ret_false.clone())?;
+    the_sim.set("ShouldWarnModsLoaded", ret_false.clone())?;
+    the_sim.set("AtlasContains", ret_false.clone())?;
+    the_sim.set("IsLoggedOn", ret_false.clone())?;
+    the_sim.set("IsNetbookMode", ret_false.clone())?;
+    the_sim.set("GetDigitalControl", ret_false.clone())?;
+    the_sim.set("GetIsSplitScreen", ret_false.clone())?;
+    the_sim.set("IsBorrowed", ret_false.clone())?;
+    the_sim.set("GetCrashReportsEnabled", ret_false.clone())?;
+    the_sim.set("GetDebugPhysicsRenderEnabled", ret_false.clone())?;
+    the_sim.set("GetDebugRenderEnabled", ret_false.clone())?;
+    the_sim.set("GetMouseButtonState", ret_false.clone())?;
+    the_sim.set("IsDemoExpired", ret_false.clone())?;
+    the_sim.set("ShouldPlayIntroMovie", ret_false.clone())?;
+    the_sim.set("HasMOTDImage", ret_false.clone())?;
+    the_sim.set("IsDLCEnabled", ret_false.clone())?;
+    the_sim.set("IsDLCInstalled", ret_false.clone())?;
+    the_sim.set("IsKeyDown", ret_false)?;
+
     the_sim.set(
         "GetNumLaunches",
         lua.create_function(|_, _args: MultiValue| Ok(1i64))?,
     )?;
+    the_sim.set("GetFileModificationTime", ret_zero.clone())?;
+    the_sim.set("GetDataCollectionSetting", ret_zero.clone())?;
+    the_sim.set("ConvertSlotToCloudOrLocal", ret_zero.clone())?;
+    the_sim.set("DuplicateSlot", ret_zero)?;
+    the_sim.set("GetAnalogControl", ret_zero_f)?;
     the_sim.set(
-        "GetFileModificationTime",
-        lua.create_function(|_, _args: MultiValue| Ok(0i64))?,
+        "GetSoundVolume",
+        lua.create_function(|_, _args: MultiValue| Ok(1.0_f64))?,
     )?;
     the_sim.set(
         "GetUsersName",
         lua.create_function(|_, _args: MultiValue| Ok("Dedicated"))?,
     )?;
     the_sim.set(
-        "GetModDirectoryNames",
-        lua.create_function(|lua, _args: MultiValue| lua.create_table())?,
+        "GetBuildDate",
+        lua.create_function(|_, _args: MultiValue| Ok("0"))?,
     )?;
     the_sim.set(
+        "GetWorkshopVersion",
+        lua.create_function(|_, _args: MultiValue| Ok("0"))?,
+    )?;
+    the_sim.set(
+        "GetSteamIDNumber",
+        lua.create_function(|_, _args: MultiValue| Ok("0"))?,
+    )?;
+    the_sim.set("GetClipboardData", ret_empty_str.clone())?;
+    the_sim.set("GetFolderForCloudSaveSlot", ret_empty_str.clone())?;
+    the_sim.set("GetMOTDQueryURL", ret_empty_str.clone())?;
+    the_sim.set("GetSteamBetaBranchName", ret_empty_str.clone())?;
+    the_sim.set("QueryWorkshopModName", ret_empty_str)?;
+    the_sim.set("GetMOTDImage", ret_nil.clone())?;
+    the_sim.set("GetStashedPlayInstance", ret_nil)?;
+    the_sim.set("GetModDirectoryNames", ret_empty_tbl.clone())?;
+    the_sim.set("GetClientModsDownloading", ret_empty_tbl.clone())?;
+    the_sim.set("GetServerModsDownloading", ret_empty_tbl.clone())?;
+    the_sim.set("GetUserPresetFiles", ret_empty_tbl.clone())?;
+    the_sim.set("QueryTopMods", ret_empty_tbl)?;
+    the_sim.set(
         "ApplyLocalWordFilter",
+        lua.create_function(|_, (_self, s): (Value, String)| Ok(s))?,
+    )?;
+    the_sim.set(
+        "ApplyWordFilter",
         lua.create_function(|_, (_self, s): (Value, String)| Ok(s))?,
     )?;
     the_sim.set(
@@ -930,39 +1500,94 @@ fn install_the_sim(
         })?,
     )?;
 
-    // Zero-cost headless no-ops.
-    for noop in [
-        "ProfilerPush",
-        "ProfilerPop",
-        "ClearFileSystemAliases",
-        "OnAssetPathResolve",
-        "AddBatchVerifyFileExists",
-        "UpdateRenderExtents",
-        "ReskinEntity",
-        "ValidateLineNumber",
-        "SendHardwareStats",
-        "SetInstanceParameters",
-        "Reset",
-        "ResetError",
-        "Quit",
-        "LuaPrint",
-        "SetMemoryTracking",
-        "DumpMemoryStats",
-        "SetReverbPreset",
-        "SetNetbookMode",
-        "LoadFont",
-        "SetupFontFallbacks",
-        "AdjustFontAdvance",
-        "UnloadFont",
-        "SetMemInfoTrackingInterval",
-        "SetRenderPassDefaultEffect",
-        "SetErosionTexture",
-        "SetHoloTexture",
-        "RenderOneFrame",
-        "SendJSMessage",
-    ] {
-        the_sim.set(noop, lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
-    }
+    // Remaining headless TheSim no-ops (explicit literals for coverage tracking).
+    the_sim.set("ProfilerPush", noop.clone())?;
+    the_sim.set("ProfilerPop", noop.clone())?;
+    the_sim.set("ClearFileSystemAliases", noop.clone())?;
+    the_sim.set("OnAssetPathResolve", noop.clone())?;
+    the_sim.set("AddBatchVerifyFileExists", noop.clone())?;
+    the_sim.set("UpdateRenderExtents", noop.clone())?;
+    the_sim.set("ReskinEntity", noop.clone())?;
+    the_sim.set("ValidateLineNumber", noop.clone())?;
+    the_sim.set("SendHardwareStats", noop.clone())?;
+    the_sim.set("SetInstanceParameters", noop.clone())?;
+    the_sim.set("Reset", noop.clone())?;
+    the_sim.set("ResetError", noop.clone())?;
+    the_sim.set("Quit", noop.clone())?;
+    the_sim.set("LuaPrint", noop.clone())?;
+    the_sim.set("SetMemoryTracking", noop.clone())?;
+    the_sim.set("DumpMemoryStats", noop.clone())?;
+    the_sim.set("SetReverbPreset", noop.clone())?;
+    the_sim.set("SetNetbookMode", noop.clone())?;
+    the_sim.set("LoadFont", noop.clone())?;
+    the_sim.set("SetupFontFallbacks", noop.clone())?;
+    the_sim.set("AdjustFontAdvance", noop.clone())?;
+    the_sim.set("UnloadFont", noop.clone())?;
+    the_sim.set("SetMemInfoTrackingInterval", noop.clone())?;
+    the_sim.set("SetRenderPassDefaultEffect", noop.clone())?;
+    the_sim.set("SetErosionTexture", noop.clone())?;
+    the_sim.set("SetHoloTexture", noop.clone())?;
+    the_sim.set("RenderOneFrame", noop.clone())?;
+    the_sim.set("SendJSMessage", noop.clone())?;
+    the_sim.set("AddTextureToStreamingGroup", noop.clone())?;
+    the_sim.set("UpdateWorkshopMod", noop.clone())?;
+    the_sim.set("QueryServer", noop.clone())?;
+    the_sim.set("SendProfileStats", noop.clone())?;
+    the_sim.set("UnlockModDir", noop.clone())?;
+    the_sim.set("SetDebugRenderEnabled", noop.clone())?;
+    the_sim.set("StartWorkshopQuery", noop.clone())?;
+    the_sim.set("CleanAllMods", noop.clone())?;
+    the_sim.set("PauseFileExistsAsync", noop.clone())?;
+    the_sim.set("SetHighPassFilter", noop.clone())?;
+    the_sim.set("SetLowPassFilter", noop.clone())?;
+    the_sim.set("SetSoundVolume", noop.clone())?;
+    the_sim.set("SetUIRoot", noop.clone())?;
+    the_sim.set("ClearDSP", noop.clone())?;
+    the_sim.set("GenerateNewWorld", noop.clone())?;
+    the_sim.set("QueryStats", noop.clone())?;
+    the_sim.set("RemapSoundEvent", noop.clone())?;
+    the_sim.set("SetDLCEnabled", noop.clone())?;
+    the_sim.set("SetDebugPhysicsRenderEnabled", noop.clone())?;
+    the_sim.set("SubscribeToMod", noop.clone())?;
+    the_sim.set("ToggleDebugCamera", noop.clone())?;
+    the_sim.set("UpdateDebugTexture", noop.clone())?;
+    the_sim.set("CancelFeedback", noop.clone())?;
+    the_sim.set("CreateFeedback", noop.clone())?;
+    the_sim.set("DownloadMOTDImage", noop.clone())?;
+    the_sim.set("FileBugReport", noop.clone())?;
+    the_sim.set("HandleAllSnowSymbols", noop.clone())?;
+    the_sim.set("LoadKlumpFile", noop.clone())?;
+    the_sim.set("LoadKlumpString", noop.clone())?;
+    the_sim.set("LoadMOTDImage", noop.clone())?;
+    the_sim.set("LogBulkMetric", noop.clone())?;
+    the_sim.set("OpenDocumentsFolder", noop.clone())?;
+    the_sim.set("OpenSaveFolder", noop.clone())?;
+    the_sim.set("PreloadFile", noop.clone())?;
+    the_sim.set("PrintTextureInfo", noop.clone())?;
+    the_sim.set("Profile", noop.clone())?;
+    the_sim.set("PurgeLuaFileCache", noop.clone())?;
+    the_sim.set("QueueDownloadTempMod", noop.clone())?;
+    the_sim.set("RAILGetModDetailPage", noop.clone())?;
+    the_sim.set("Reload", noop.clone())?;
+    the_sim.set("ReportAction", noop.clone())?;
+    the_sim.set("RequestScreenshot", noop.clone())?;
+    the_sim.set("SendCommandToInstance", noop.clone())?;
+    the_sim.set("SendUITrigger", noop.clone())?;
+    the_sim.set("SetCameraDir", noop.clone())?;
+    the_sim.set("SetCameraFOV", noop.clone())?;
+    the_sim.set("SetCameraPos", noop.clone())?;
+    the_sim.set("SetCameraUp", noop.clone())?;
+    the_sim.set("SetCrashReportsEnabled", noop.clone())?;
+    the_sim.set("SetDataCollectionSetting", noop.clone())?;
+    the_sim.set("SetDebugCameraRotation", noop.clone())?;
+    the_sim.set("SetDebugCameraTarget", noop.clone())?;
+    the_sim.set("SetListener", noop.clone())?;
+    the_sim.set("StartDownloadTempMods", noop.clone())?;
+    the_sim.set("StashPlayInstance", noop.clone())?;
+    the_sim.set("ToggleDebugTexture", noop.clone())?;
+    the_sim.set("ToggleFrameProfiler", noop.clone())?;
+    the_sim.set("TogglePerfGraph", noop.clone())?;
+    the_sim.set("UpdateDeviceCaps", noop)?;
 
     the_sim.set(
         "ForceAbort",
@@ -979,29 +1604,110 @@ fn install_the_sim(
 
 fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Result<()> {
     let the_net = lua.create_table()?;
+    let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
+    let ret_true = lua.create_function(|_, _args: MultiValue| Ok(true))?;
+    let ret_false = lua.create_function(|_, _args: MultiValue| Ok(false))?;
+    let ret_zero = lua.create_function(|_, _args: MultiValue| Ok(0i64))?;
+    let ret_empty_str = lua.create_function(|_, _args: MultiValue| Ok(""))?;
+    let ret_empty_tbl = lua.create_function(|lua, _args: MultiValue| lua.create_table())?;
+    let ret_nil = lua.create_function(|_, _args: MultiValue| Ok(Value::Nil))?;
 
-    for true_fn in ["IsDedicated", "GetIsServer", "GetIsHosting", "GetServerIsDedicated", "TryDefaultEncodeUserPath"] {
-        the_net.set(true_fn, lua.create_function(|_, _args: MultiValue| Ok(true))?)?;
-    }
-    for false_fn in [
-        "GetIsClient",
-        "GetServerIsClientHosted",
-        "IsDedicatedOfflineCluster",
-        "GetServerModsEnabled",
-        "IsNetOverlayEnabled",
-        "GetDefaultVoteEnabled",
-    ] {
-        the_net.set(
-            false_fn,
-            lua.create_function(|_, _args: MultiValue| Ok(false))?,
-        )?;
-    }
+    // Explicit boolean role & capability flags.
+    the_net.set("IsDedicated", ret_true.clone())?;
+    the_net.set("GetIsServer", ret_true.clone())?;
+    the_net.set("GetIsHosting", ret_true.clone())?;
+    the_net.set("GetServerIsDedicated", ret_true.clone())?;
+    the_net.set("TryDefaultEncodeUserPath", ret_true.clone())?;
+    the_net.set("GetDefaultEncodeUserPath", ret_true.clone())?;
+    the_net.set("GetIsServerAdmin", ret_true.clone())?;
+    the_net.set("GetIsServerOwner", ret_true.clone())?;
+    the_net.set("GetServerHasPresentAdmin", ret_true.clone())?;
+    the_net.set("StartServer", ret_true.clone())?;
+    the_net.set("SerializeWorldSession", ret_true.clone())?;
+    the_net.set("SerializeUserSession", ret_true.clone())?;
+    the_net.set("DeserializeAllLocalUserSessions", ret_true)?;
 
+    the_net.set("GetIsClient", ret_false.clone())?;
+    the_net.set("GetServerIsClientHosted", ret_false.clone())?;
+    the_net.set("IsDedicatedOfflineCluster", ret_false.clone())?;
+    the_net.set("GetServerModsEnabled", ret_false.clone())?;
+    the_net.set("IsNetOverlayEnabled", ret_false.clone())?;
+    the_net.set("GetDefaultVoteEnabled", ret_false.clone())?;
+    the_net.set("IsOnlineMode", ret_false.clone())?;
+    the_net.set("GetDefaultPvpSetting", ret_false.clone())?;
+    the_net.set("IsNetIDPlatformValid", ret_false.clone())?;
+    the_net.set("IsClanIDValid", ret_false.clone())?;
+    the_net.set("IsSearchingServers", ret_false.clone())?;
+    the_net.set("IsVoiceActive", ret_false.clone())?;
+    the_net.set("CanSendInvitation", ret_false.clone())?;
+    the_net.set("GetChildProcessError", ret_false.clone())?;
+    the_net.set("GetDefaultClanOnly", ret_false.clone())?;
+    the_net.set("GetDefaultClanAdmins", ret_false.clone())?;
+    the_net.set("GetDefaultFriendsOnlyServer", ret_false.clone())?;
+    the_net.set("GetDefaultLANOnlyServer", ret_false.clone())?;
+    the_net.set("GetServerFriendsOnly", ret_false.clone())?;
+    the_net.set("GetServerLANOnly", ret_false.clone())?;
+    the_net.set("GetServerClanOnly", ret_false.clone())?;
+    the_net.set("GetServerHasPassword", ret_false.clone())?;
+    the_net.set("HasPendingConnection", ret_false.clone())?;
+    the_net.set("GetServerListingReadDirty", ret_false.clone())?;
+    the_net.set("GetDeferredServerShutdownRequested", ret_false.clone())?;
+    the_net.set("IsConsecutiveMatchForPlayer", ret_false)?;
+
+    // Stateful shard/server metadata.
     {
         let st = Arc::clone(&state);
         the_net.set(
             "GetIsMasterSimulation",
             lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.is_master()))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetPVPEnabled",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.pvp_enabled))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetServerPVP",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.pvp_enabled))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetServerMaxPlayers",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.max_players as i64))?,
+        )?;
+    }
+    the_net.set(
+        "GetDefaultMaxPlayers",
+        lua.create_function(|_, _args: MultiValue| Ok(6i64))?,
+    )?;
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetServerName",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.world_name.clone()))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetDefaultServerName",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.world_name.clone()))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetServerDescription",
+            lua.create_function(move |_, _self: Value| {
+                Ok(lock_state(&st)?.server_description.clone())
+            })?,
         )?;
     }
     {
@@ -1014,11 +1720,25 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
     {
         let st = Arc::clone(&state);
         the_net.set(
+            "GetDefaultGameMode",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.game_mode.clone()))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
             "SetDefaultGameMode",
             lua.create_function(move |_, (_self, mode): (Value, String)| {
                 lock_state(&st)?.game_mode = mode;
                 Ok(())
             })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetServerPlaystyle",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.playstyle.clone()))?,
         )?;
     }
     {
@@ -1054,6 +1774,16 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
     {
         let st = Arc::clone(&state);
         the_net.set(
+            "SetServerTags",
+            lua.create_function(move |_, (_self, tags): (Value, Option<String>)| {
+                lock_state(&st)?.server_tags = tags.unwrap_or_default();
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
             "GetSessionIdentifier",
             lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.session_id.clone()))?,
         )?;
@@ -1066,6 +1796,13 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
                 lock_state(&st)?.session_id = sid;
                 Ok(())
             })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetAutosaverEnabled",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.autosave_enabled))?,
         )?;
     }
     {
@@ -1125,6 +1862,73 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
     {
         let st = Arc::clone(&state);
         the_net.set(
+            "SetIsWorldSaving",
+            lua.create_function(move |_, (_self, saving): (Value, bool)| {
+                lock_state(&st)?.saving = saving;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "SetIsWorldResetting",
+            lua.create_function(move |_, (_self, resetting): (Value, bool)| {
+                lock_state(&st)?.world_resetting = resetting;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "SetIsMatchStarting",
+            lua.create_function(move |_, (_self, starting): (Value, bool)| {
+                lock_state(&st)?.match_starting = starting;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "SetIsClientInWorld",
+            lua.create_function(move |_, (_self, in_world): (Value, bool)| {
+                lock_state(&st)?.client_in_world = in_world;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "SetAllowNewPlayersToConnect",
+            lua.create_function(move |_, (_self, allow): (Value, bool)| {
+                lock_state(&st)?.allow_new_players = allow;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetCurrentSnapshot",
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.snapshot as i64))?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "SetCurrentSnapshot",
+            lua.create_function(move |_, (_self, snap): (Value, u32)| {
+                lock_state(&st)?.snapshot = snap;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
             "IncrementSnapshot",
             lua.create_function(move |_, _self: Value| {
                 let mut g = lock_state(&st)?;
@@ -1133,6 +1937,8 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
             })?,
         )?;
     }
+
+    // Announcements & chat messages recorded on ServerRuntimeState::announcements.
     {
         let st = Arc::clone(&state);
         the_net.set(
@@ -1143,6 +1949,95 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
             })?,
         )?;
     }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "Say",
+            lua.create_function(move |_, (_self, msg): (Value, String)| {
+                lock_state(&st)?.announcements.push(format!("[Say] {msg}"));
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "AnnounceDeath",
+            lua.create_function(move |_, (_self, msg): (Value, String)| {
+                lock_state(&st)?.announcements.push(format!("[Death] {msg}"));
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "AnnounceResurrect",
+            lua.create_function(move |_, (_self, msg): (Value, String)| {
+                lock_state(&st)?.announcements.push(format!("[Resurrect] {msg}"));
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "AnnounceVoteResult",
+            lua.create_function(move |_, (_self, cmd, result): (Value, Value, Value)| {
+                lock_state(&st)?
+                    .announcements
+                    .push(format!("[Vote] {cmd:?}: {result:?}"));
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "SystemMessage",
+            lua.create_function(move |_, (_self, msg): (Value, String)| {
+                lock_state(&st)?.announcements.push(format!("[System] {msg}"));
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // Connected client table queries.
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetClientTable",
+            lua.create_function(move |lua, _self: Value| {
+                let clients = lock_state(&st)?.connected_clients.clone();
+                let out = lua.create_table_with_capacity(clients.len(), 0)?;
+                for (i, c) in clients.iter().enumerate() {
+                    out.raw_set((i + 1) as i64, client_to_lua_table(lua, c)?)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    {
+        let st = Arc::clone(&state);
+        the_net.set(
+            "GetClientTableForUser",
+            lua.create_function(move |lua, (_self, uid): (Value, String)| {
+                let found = lock_state(&st)?
+                    .connected_clients
+                    .iter()
+                    .find(|c| c.userid == uid)
+                    .cloned();
+                match found {
+                    Some(c) => Ok(Value::Table(client_to_lua_table(lua, &c)?)),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+    }
+    the_net.set(
+        "GetNetIdForUser",
+        lua.create_function(|_, (_self, uid): (Value, Option<String>)| Ok(uid.unwrap_or_default()))?,
+    )?;
 
     // Session file path helpers.
     {
@@ -1160,11 +2055,13 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         let st = Arc::clone(&state);
         the_net.set(
             "GetWorldSessionFileInClusterSlot",
-            lua.create_function(move |_, (_self, slot, shard, sid): (Value, i64, String, Option<String>)| {
-                let g = lock_state(&st)?;
-                let id = sid.unwrap_or_else(|| g.session_id.clone());
-                Ok(format!("cluster_{slot}/{shard}/session/{id}/{:010}", g.snapshot))
-            })?,
+            lua.create_function(
+                move |_, (_self, slot, shard, sid): (Value, i64, String, Option<String>)| {
+                    let g = lock_state(&st)?;
+                    let id = sid.unwrap_or_else(|| g.session_id.clone());
+                    Ok(format!("cluster_{slot}/{shard}/session/{id}/{:010}", g.snapshot))
+                },
+            )?,
         )?;
     }
     the_net.set(
@@ -1175,9 +2072,11 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
     )?;
     the_net.set(
         "GetUserSessionFileInClusterSlot",
-        lua.create_function(|_, (_self, slot, shard, sid, uid): (Value, i64, String, String, String)| {
-            Ok(format!("cluster_{slot}/{shard}/session/{sid}/{uid}"))
-        })?,
+        lua.create_function(
+            |_, (_self, slot, shard, sid, uid): (Value, i64, String, String, String)| {
+                Ok(format!("cluster_{slot}/{shard}/session/{sid}/{uid}"))
+            },
+        )?,
     )?;
     the_net.set(
         "GetPlayerSaveLocationInClusterSlot",
@@ -1185,60 +2084,117 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
             Ok(format!("cluster_{slot}/{shard}/players/{uid}"))
         })?,
     )?;
-    the_net.set(
-        "GetLocalClientUserSessionFile",
-        lua.create_function(|_, _args: MultiValue| Ok(""))?,
-    )?;
-    the_net.set(
-        "GetUserID",
-        lua.create_function(|_, _args: MultiValue| Ok(""))?,
-    )?;
+
+    // Misc scalar/table queries.
+    the_net.set("GetLocalClientUserSessionFile", ret_empty_str.clone())?;
+    the_net.set("GetUserID", ret_empty_str.clone())?;
     the_net.set(
         "GetLocalUserName",
         lua.create_function(|_, _args: MultiValue| Ok("Dedicated"))?,
     )?;
+    the_net.set("GetServerClanID", ret_empty_str.clone())?;
+    the_net.set("GetDefaultClanID", ret_empty_str.clone())?;
+    the_net.set("GetDefaultServerDescription", ret_empty_str.clone())?;
+    the_net.set("GetDefaultServerPassword", ret_empty_str.clone())?;
+    the_net.set("GetServerModsDescription", ret_empty_str.clone())?;
+    the_net.set("GetItemsBranch", ret_empty_str)?;
     the_net.set(
-        "GetClientTableForUser",
-        lua.create_function(|_, _args: MultiValue| Ok(Value::Nil))?,
+        "GetCountryCode",
+        lua.create_function(|_, _args: MultiValue| Ok("US"))?,
     )?;
     the_net.set(
-        "GetServerModNames",
-        lua.create_function(|lua, _args: MultiValue| lua.create_table())?,
+        "GetLanguageCode",
+        lua.create_function(|_, _args: MultiValue| Ok("en"))?,
     )?;
+    the_net.set("GetDefaultServerLanguage", ret_zero.clone())?;
+    the_net.set("GetChildProcessStatus", ret_zero.clone())?;
+    the_net.set("GetCloudServerRequestState", ret_zero.clone())?;
+    the_net.set("GetAveragePing", ret_zero)?;
+    the_net.set(
+        "DiceRoll",
+        lua.create_function(|_, _args: MultiValue| Ok(1i64))?,
+    )?;
+    the_net.set("GetServerModNames", ret_empty_tbl.clone())?;
+    the_net.set("GetPartyTable", ret_empty_tbl.clone())?;
+    the_net.set("GetBlacklist", ret_empty_tbl.clone())?;
+    the_net.set("GetFriendsList", ret_empty_tbl.clone())?;
+    the_net.set("GetServerListings", ret_empty_tbl.clone())?;
+    the_net.set("GetNetUpdates", ret_empty_tbl.clone())?;
+    the_net.set("GetNetworkStatistics", ret_empty_tbl.clone())?;
+    the_net.set("GetPartyChatHistory", ret_empty_tbl.clone())?;
+    the_net.set("ListSnapshots", ret_empty_tbl.clone())?;
+    the_net.set("ListSnapshotsInClusterSlot", ret_empty_tbl)?;
+    the_net.set("GetServerListingFromActualIndex", ret_nil.clone())?;
+    the_net.set("GetClientMetricsForUser", ret_nil)?;
 
-    for noop in [
-        "BeginServerModSetup",
-        "DownloadServerMods",
-        "ServerModSetup",
-        "ServerModCollectionSetup",
-        "TruncateSnapshots",
-        "NotifyLoadingState",
-        "DoneLoadingMap",
-        "SetQuietBackendErrorsReason",
-        "DeserializeUserSession",
-        "DeserializeUserSessionInClusterSlot",
-        "DeleteSession",
-        "DeleteUserSession",
-        "DeleteCluster",
-        "CleanupSessionCache",
-        "SendRPCToServer",
-        "SendRPCToClient",
-        "SendRPCToShard",
-        "CallRPC",
-        "CallClientRPC",
-        "CallShardRPC",
-        "SendModRPCToServer",
-        "SendModRPCToClient",
-        "SendModRPCToShard",
-        "Disconnect",
-        "JoinServerResponse",
-        "StartClient",
-        "SendWorldRollbackRequestToServer",
-        "SendSpawnRequestToServer",
-        "SendResumeRequestToServer",
-    ] {
-        the_net.set(noop, lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
-    }
+    // Remaining explicit TheNet no-ops.
+    the_net.set("BeginServerModSetup", noop.clone())?;
+    the_net.set("DownloadServerMods", noop.clone())?;
+    the_net.set("ServerModSetup", noop.clone())?;
+    the_net.set("ServerModCollectionSetup", noop.clone())?;
+    the_net.set("ServerModsDownloadCompleted", noop.clone())?;
+    the_net.set("TruncateSnapshots", noop.clone())?;
+    the_net.set("TruncateSnapshotsInClusterSlot", noop.clone())?;
+    the_net.set("NotifyLoadingState", noop.clone())?;
+    the_net.set("DoneLoadingMap", noop.clone())?;
+    the_net.set("SetQuietBackendErrorsReason", noop.clone())?;
+    the_net.set("DeserializeUserSession", noop.clone())?;
+    the_net.set("DeserializeUserSessionInClusterSlot", noop.clone())?;
+    the_net.set("DeleteSession", noop.clone())?;
+    the_net.set("DeleteUserSession", noop.clone())?;
+    the_net.set("DeleteCluster", noop.clone())?;
+    the_net.set("CleanupSessionCache", noop.clone())?;
+    the_net.set("SendRPCToServer", noop.clone())?;
+    the_net.set("SendRPCToClient", noop.clone())?;
+    the_net.set("SendRPCToShard", noop.clone())?;
+    the_net.set("CallRPC", noop.clone())?;
+    the_net.set("CallClientRPC", noop.clone())?;
+    the_net.set("CallShardRPC", noop.clone())?;
+    the_net.set("SendModRPCToServer", noop.clone())?;
+    the_net.set("SendModRPCToClient", noop.clone())?;
+    the_net.set("SendModRPCToShard", noop.clone())?;
+    the_net.set("Disconnect", noop.clone())?;
+    the_net.set("JoinServerResponse", noop.clone())?;
+    the_net.set("StartClient", noop.clone())?;
+    the_net.set("SendWorldRollbackRequestToServer", noop.clone())?;
+    the_net.set("SendWorldResetRequestToServer", noop.clone())?;
+    the_net.set("SendWorldSaveRequestToMaster", noop.clone())?;
+    the_net.set("SendLobbyCharacterRequestToServer", noop.clone())?;
+    the_net.set("SendSpawnRequestToServer", noop.clone())?;
+    the_net.set("SendResumeRequestToServer", noop.clone())?;
+    the_net.set("SendRemoteExecute", noop.clone())?;
+    the_net.set("SendSlashCmdToServer", noop.clone())?;
+    the_net.set("ViewNetProfile", noop.clone())?;
+    the_net.set("NotifyAuthenticationFailure", noop.clone())?;
+    the_net.set("StopSearchingServers", noop.clone())?;
+    the_net.set("SearchServers", noop.clone())?;
+    the_net.set("SearchLANServers", noop.clone())?;
+    the_net.set("SetCheckVersionOnQuery", noop.clone())?;
+    the_net.set("ReportListing", noop.clone())?;
+    the_net.set("SetBlacklist", noop.clone())?;
+    the_net.set("SetPlayerMuted", noop.clone())?;
+    the_net.set("DownloadServerDetails", noop.clone())?;
+    the_net.set("LoadPermissionLists", noop.clone())?;
+    the_net.set("StartVote", noop.clone())?;
+    the_net.set("StopVote", noop.clone())?;
+    the_net.set("Vote", noop.clone())?;
+    the_net.set("UpdatePlayingWithFriends", noop.clone())?;
+    the_net.set("Kick", noop.clone())?;
+    the_net.set("Ban", noop.clone())?;
+    the_net.set("BanForTime", noop.clone())?;
+    the_net.set("CancelCloudServerRequest", noop.clone())?;
+    the_net.set("StartCloudServerRequestProcess", noop.clone())?;
+    the_net.set("InviteToParty", noop.clone())?;
+    the_net.set("JoinParty", noop.clone())?;
+    the_net.set("LeaveParty", noop.clone())?;
+    the_net.set("PartyChat", noop.clone())?;
+    the_net.set("SendInvitation", noop.clone())?;
+    the_net.set("StartInvite", noop.clone())?;
+    the_net.set("SetClientCacheSessionIdentifier", noop.clone())?;
+    the_net.set("SetLobbyCharacter", noop.clone())?;
+    the_net.set("SetWorldGenData", noop.clone())?;
+    the_net.set("SpawnSeamlessPlayerReplacement", noop.clone())?;
+    the_net.set("Talker", noop)?;
 
     lua.globals().set("TheNet", the_net)?;
     Ok(())
@@ -1306,6 +2262,9 @@ fn install_the_system_service(
     state: Arc<Mutex<ServerRuntimeState>>,
 ) -> mlua::Result<()> {
     let svc = lua.create_table()?;
+    let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
+    let ret_false = lua.create_function(|_, _args: MultiValue| Ok(false))?;
+
     {
         let st = Arc::clone(&state);
         svc.set(
@@ -1362,80 +2321,193 @@ fn install_the_system_service(
         "GetLastOperation",
         lua.create_function(|_, _self: Value| Ok(0i64))?,
     )?;
-    for false_fn in [
-        "IsDisplaySafeAreaAdjusted",
-        "IsBugReportRunning",
-        "DidBugReportSucceed",
-    ] {
-        svc.set(
-            false_fn,
-            lua.create_function(|_, _args: MultiValue| Ok(false))?,
-        )?;
-    }
+    svc.set("IsDisplaySafeAreaAdjusted", ret_false.clone())?;
+    svc.set("IsBugReportRunning", ret_false.clone())?;
+    svc.set("DidBugReportSucceed", ret_false)?;
     svc.set(
         "GetBugReportUserCode",
         lua.create_function(|_, _self: Value| Ok(""))?,
     )?;
-    for noop in [
-        "StopDedicatedServers",
-        "StartDedicatedServers",
-        "ClearLastOperation",
-        "RetryOperation",
-        "PrepareStorage",
-        "OverwriteStorage",
-        "AdjustDisplaySafeArea",
-        "GotoSkinDLCStorePage",
-    ] {
-        svc.set(noop, lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
-    }
+    svc.set("StopDedicatedServers", noop.clone())?;
+    svc.set("StartDedicatedServers", noop.clone())?;
+    svc.set("ClearLastOperation", noop.clone())?;
+    svc.set("RetryOperation", noop.clone())?;
+    svc.set("PrepareStorage", noop.clone())?;
+    svc.set("OverwriteStorage", noop.clone())?;
+    svc.set("AdjustDisplaySafeArea", noop.clone())?;
+    svc.set("GotoSkinDLCStorePage", noop)?;
     lua.globals().set("TheSystemService", svc)?;
     Ok(())
 }
 
+/// Install all 68 `TheInventory` methods as safe read-only offline stubs.
 fn install_the_inventory(lua: &Lua) -> mlua::Result<()> {
     let inv = lua.create_table()?;
-    for false_fn in [
-        "CheckOwnership",
-        "CheckClientOwnership",
-        "HasSupportForOfflineSkins",
-    ] {
-        inv.set(
-            false_fn,
-            lua.create_function(|_, _args: MultiValue| Ok(false))?,
-        )?;
-    }
+    let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
+    let ret_false = lua.create_function(|_, _args: MultiValue| Ok(false))?;
+    let ret_zero = lua.create_function(|_, _args: MultiValue| Ok(0i64))?;
+    let ret_empty_str = lua.create_function(|_, _args: MultiValue| Ok(""))?;
+    let ret_empty_tbl = lua.create_function(|lua, _args: MultiValue| lua.create_table())?;
+    let ret_nil = lua.create_function(|_, _args: MultiValue| Ok(Value::Nil))?;
+
+    inv.set("CheckOwnership", ret_false.clone())?;
+    inv.set("CheckClientOwnership", ret_false.clone())?;
+    inv.set("HasSupportForOfflineSkins", ret_false.clone())?;
+    inv.set("HasDownloadedInventory", ret_false.clone())?;
+    inv.set("IsDownloadingInventory", ret_false.clone())?;
+    inv.set("IsAchievementUnlocked", ret_false.clone())?;
+    inv.set("ValidateWithSignature", ret_false)?;
     inv.set(
         "CheckOwnershipGetLatest",
         lua.create_function(|_, _args: MultiValue| Ok((false, 0i64)))?,
     )?;
-    inv.set(
-        "SetGenericKVValue",
-        lua.create_function(|_, _args: MultiValue| Ok(()))?,
-    )?;
+
+    inv.set("GetFullInventory", ret_empty_tbl.clone())?;
+    inv.set("GetUnlockableItems", ret_empty_tbl.clone())?;
+    inv.set("GetUnopenedEntitlementItems", ret_empty_tbl.clone())?;
+    inv.set("GetUnopenedItems", ret_empty_tbl.clone())?;
+    inv.set("GetAllUnlockedAchievements", ret_empty_tbl.clone())?;
+    inv.set("GetClientUnlockableItems", ret_empty_tbl.clone())?;
+    inv.set("GetLocalCookBook", ret_empty_tbl.clone())?;
+    inv.set("GetLocalGenericKV", ret_empty_tbl.clone())?;
+    inv.set("GetLocalPlantRegistry", ret_empty_tbl.clone())?;
+    inv.set("GetLocalSkillTree", ret_empty_tbl)?;
+
+    inv.set("GetCurrencyAmount", ret_zero.clone())?;
+    inv.set("GetVirtualIAPCurrencyAmount", ret_zero.clone())?;
+    inv.set("GetOwnedItemCountForCommerce", ret_zero.clone())?;
+    inv.set("GetWXPLevel", ret_zero.clone())?;
+    inv.set("GetWXP", ret_zero.clone())?;
+    inv.set("GetKleiPointsAmount", ret_zero.clone())?;
+    inv.set("GetClientGiftCount", ret_zero)?;
+
+    inv.set("LookupSkinname", ret_empty_str)?;
+    inv.set("GetAutoBoxItem", ret_nil)?;
+
+    inv.set("AddRestrictedBuildFromLua", noop.clone())?;
+    inv.set("AddSkinLinkInput", noop.clone())?;
+    inv.set("AddSkinSetInput", noop.clone())?;
+    inv.set("AddScrapbook0Key", noop.clone())?;
+    inv.set("AddScrapbook1Key", noop.clone())?;
+    inv.set("AddScrapbook2Key", noop.clone())?;
+    inv.set("AddScrapbook3Key", noop.clone())?;
+    inv.set("AddScrapbook4Key", noop.clone())?;
+    inv.set("AddScrapbook5Key", noop.clone())?;
+    inv.set("AddScrapbook6Key", noop.clone())?;
+    inv.set("AddScrapbook7Key", noop.clone())?;
+    inv.set("AddScrapbook8Key", noop.clone())?;
+    inv.set("AddScrapbook9Key", noop.clone())?;
+    inv.set("AddScrapbook10Key", noop.clone())?;
+    inv.set("AddScrapbook11Key", noop.clone())?;
+    inv.set("AddScrapbook12Key", noop.clone())?;
+    inv.set("AddScrapbook13Key", noop.clone())?;
+    inv.set("AddScrapbook14Key", noop.clone())?;
+    inv.set("AddScrapbook15Key", noop.clone())?;
+    inv.set("AddCookBookKey", noop.clone())?;
+    inv.set("AddFreeItemForEveryone", noop.clone())?;
+    inv.set("AddSkinDLCInput", noop.clone())?;
+    inv.set("AddPlantRegistryKey", noop.clone())?;
+    inv.set("AddEmoji", noop.clone())?;
+    inv.set("AddSkillTreeKey", noop.clone())?;
+    inv.set("AddGenericKVKey", noop.clone())?;
+    inv.set("ForceLoadOfflineCache", noop.clone())?;
+    inv.set("SetItemOpened", noop.clone())?;
+    inv.set("SetPlantRegistryValue", noop.clone())?;
+    inv.set("CancelGetAllItems", noop.clone())?;
+    inv.set("SetCookBookValue", noop.clone())?;
+    inv.set("ClearSkinsDataset", noop.clone())?;
+    inv.set("Debug_ForceHeartbeatGift", noop.clone())?;
+    inv.set("Debug_LocalGift", noop.clone())?;
+    inv.set("RefreshDLCSkinOwnership", noop.clone())?;
+    inv.set("SetAchievementTempUnlocked", noop.clone())?;
+    inv.set("SetLocalVanityItems", noop.clone())?;
+    inv.set("SetSkillTreeValue", noop.clone())?;
+    inv.set("SetStorageValueMulti", noop.clone())?;
+    inv.set("SetGenericKVValue", noop.clone())?;
+    inv.set("StartGetAllItems", noop)?;
+
     lua.globals().set("TheInventory", inv)?;
     Ok(())
 }
 
+/// Install all 23 `TheItems` methods as safe read-only stubs.
+fn install_the_items(lua: &Lua) -> mlua::Result<()> {
+    let items = lua.create_table()?;
+    let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
+    let ret_false = lua.create_function(|_, _args: MultiValue| Ok(false))?;
+    let ret_zero = lua.create_function(|_, _args: MultiValue| Ok(0i64))?;
+    let ret_empty_tbl = lua.create_function(|lua, _args: MultiValue| lua.create_table())?;
+
+    items.set("GetIAPDefs", ret_empty_tbl.clone())?;
+    items.set("GetOwnedEntitlements", ret_empty_tbl)?;
+    items.set("GetBarterBuyPrice", ret_zero.clone())?;
+    items.set("GetBarterSellPrice", ret_zero.clone())?;
+    items.set("GetWXPForLevel", ret_zero.clone())?;
+    items.set("GetLevelForWXP", ret_zero.clone())?;
+    items.set("GetEventStatus", ret_zero)?;
+    items.set("IsBarterQueueEnabled", ret_false)?;
+
+    items.set("ReportEventProgress", noop.clone())?;
+    items.set("OpenBox", noop.clone())?;
+    items.set("BarterGainItem", noop.clone())?;
+    items.set("BarterLoseAllDuplicateItems", noop.clone())?;
+    items.set("BarterLoseDuplicateItems", noop.clone())?;
+    items.set("BarterLoseItem", noop.clone())?;
+    items.set("CancelBarterLoseAllDuplicateItems", noop.clone())?;
+    items.set("RedeemCode", noop.clone())?;
+    items.set("ReportCrowGame", noop.clone())?;
+    items.set("ReportCrowKidGame", noop.clone())?;
+    items.set("ReportRedbirdGame", noop.clone())?;
+    items.set("ReportSnowbirdGame", noop.clone())?;
+    items.set("SetupBarterLoseAllDuplicateItems", noop.clone())?;
+    items.set("StartPurchase", noop.clone())?;
+    items.set("SwapItems", noop)?;
+
+    lua.globals().set("TheItems", items)?;
+    Ok(())
+}
+
+/// Install all 29 `TheInputProxy` methods as headless stubs.
 fn install_the_input_proxy(lua: &Lua) -> mlua::Result<()> {
     let ip = lua.create_table()?;
-    ip.set(
-        "GetInputDeviceCount",
-        lua.create_function(|_, _self: Value| Ok(0i64))?,
-    )?;
-    for false_fn in [
-        "IsInputDeviceEnabled",
-        "IsInputDeviceConnected",
-        "IsAnyControllerConnected",
-        "HasChanged",
-    ] {
-        ip.set(
-            false_fn,
-            lua.create_function(|_, _args: MultiValue| Ok(false))?,
-        )?;
-    }
-    for noop in ["EnableInputDevice", "SaveControls", "LoadControls"] {
-        ip.set(noop, lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
-    }
+    let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
+    let ret_false = lua.create_function(|_, _args: MultiValue| Ok(false))?;
+    let ret_zero = lua.create_function(|_, _args: MultiValue| Ok(0i64))?;
+    let ret_empty_str = lua.create_function(|_, _args: MultiValue| Ok(""))?;
+
+    ip.set("GetInputDeviceCount", ret_zero.clone())?;
+    ip.set("GetInputDeviceType", ret_zero.clone())?;
+    ip.set("GetLastActiveControllerIndex", ret_zero)?;
+    ip.set("GetLocalizedControl", ret_empty_str)?;
+
+    ip.set("IsInputDeviceEnabled", ret_false.clone())?;
+    ip.set("IsInputDeviceConnected", ret_false.clone())?;
+    ip.set("IsAnyControllerConnected", ret_false.clone())?;
+    ip.set("IsAnyControllerActive", ret_false.clone())?;
+    ip.set("IsControllerLoggedIn", ret_false.clone())?;
+    ip.set("IsMainUserChanged", ret_false.clone())?;
+    ip.set("HasMappingChanged", ret_false.clone())?;
+    ip.set("HasChanged", ret_false)?;
+
+    ip.set("SetCursorVisible", noop.clone())?;
+    ip.set("EnableInputDevice", noop.clone())?;
+    ip.set("EnableVibration", noop.clone())?;
+    ip.set("FlushInput", noop.clone())?;
+    ip.set("UnMapControl", noop.clone())?;
+    ip.set("CopyControlMapping", noop.clone())?;
+    ip.set("SaveControls", noop.clone())?;
+    ip.set("ApplyControlMapping", noop.clone())?;
+    ip.set("LoadCurrentControlMapping", noop.clone())?;
+    ip.set("LoadDefaultControlMapping", noop.clone())?;
+    ip.set("MapControl", noop.clone())?;
+    ip.set("StartMappingControls", noop.clone())?;
+    ip.set("StopMappingControls", noop.clone())?;
+    ip.set("CloseVirtualKeyboard", noop.clone())?;
+    ip.set("LoadControls", noop.clone())?;
+    ip.set("LogSecondaryUserAsync", noop.clone())?;
+    ip.set("LogUserAsync", noop.clone())?;
+    ip.set("OpenVirtualKeyboard", noop)?;
+
     lua.globals().set("TheInputProxy", ip)?;
     Ok(())
 }
@@ -1443,6 +2515,8 @@ fn install_the_input_proxy(lua: &Lua) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entity_store::LightData;
+    use opendst_world::components::NativeComponentKind;
 
     fn test_config(shard_kind: ShardKind) -> DedicatedServerConfig {
         DedicatedServerConfig {
@@ -1566,5 +2640,183 @@ mod tests {
             .eval::<bool>()
             .unwrap_err();
         assert!(err2.to_string().contains("poisoned"));
+    }
+
+    #[test]
+    fn the_sim_spatial_queries_lighting_poly_and_singletons() {
+        let lua = Lua::new();
+        let cfg = test_config(ShardKind::Master);
+        let entities = Arc::new(Mutex::new(EntityStore::new()));
+        let map = Arc::new(Mutex::new(ServerMap::from_raw(
+            8,
+            8,
+            vec![world_tiles::GRASS; 64],
+        )));
+        let pf = Arc::new(Mutex::new(Pathfinder::new()));
+        let nv = Arc::new(Mutex::new(NetVarStore::new()));
+        let mut runtime_state = ServerRuntimeState::from_config(&cfg);
+        runtime_state.connected_clients.push(ConnectedClient {
+            userid: "KU_TEST1".into(),
+            name: "Wilson".into(),
+            prefab: "wilson".into(),
+            admin: true,
+            performance: 1,
+            colour: [1.0, 0.5, 0.25, 1.0],
+        });
+        let st = Arc::new(Mutex::new(runtime_state));
+        let bridge = SimWorldBridge::new(
+            Arc::clone(&entities),
+            map,
+            pf,
+            nv,
+            Arc::clone(&st),
+            PersistentStore::new(),
+        );
+
+        install_server_env_with_bridge(&lua, &cfg, &bridge).unwrap();
+
+        let (g_near, g_far, g_burnt, g_light) = {
+            let mut es = entities.lock().unwrap();
+            es.ambient_light = [0.1, 0.1, 0.1];
+            let a = es.create_entity().unwrap();
+            let b = es.create_entity().unwrap();
+            let c = es.create_entity().unwrap();
+            let torch = es.create_entity().unwrap();
+            for (g, x, z) in [(a, 1.0, 0.0), (b, 20.0, 0.0), (c, 2.0, 0.0), (torch, 0.0, 0.0)] {
+                es.mark_component(g, NativeComponentKind::Transform);
+                es.set_position(g, x, 0.0, z);
+            }
+            es.add_tag(a, "tree");
+            es.add_tag(a, "choppable");
+            es.add_tag(b, "tree");
+            es.add_tag(c, "tree");
+            es.add_tag(c, "burnt");
+            let mut light = LightData::default();
+            light.enabled = true;
+            light.radius = 6.0;
+            light.intensity = 0.8;
+            light.falloff = 0.5;
+            es.get_mut(torch).unwrap().light = Some(light);
+            es.set_light_active(torch, true);
+            (a, b, c, torch)
+        };
+
+        lua.globals()
+            .set(
+                "Ents",
+                lua.load(&format!(
+                    "return {{ [{g_near}] = {{ GUID = {g_near}, name = 'near' }}, [{g_far}] = {{ GUID = {g_far}, name = 'far' }}, [{g_burnt}] = {{ GUID = {g_burnt}, name = 'burnt' }}, [{g_light}] = {{ GUID = {g_light}, name = 'torch' }} }}"
+                ))
+                .eval::<Table>()
+                .unwrap(),
+            )
+            .unwrap();
+
+        lua.load(&format!(
+            r#"
+            -- FindEntities & CountEntities backed by FlatSpatialGrid
+            local hits = TheSim:FindEntities(0, 0, 0, 5, {{ "tree" }}, {{ "burnt" }}, {{ "choppable" }})
+            assert(#hits == 1 and hits[1].GUID == {g_near}, "expected only near tree")
+            assert(TheSim:CountEntities(0, 0, 0, 5, {{ "tree" }}, {{ "burnt" }}) == 1)
+            assert(TheSim:CountEntities(0, 0, 0, 30, {{ "tree" }}) == 3)
+
+            -- RegisterFindTags + FindEntities_Registered
+            local reg = TheSim:RegisterFindTags({{ "tree" }}, {{ "burnt" }}, nil)
+            assert(reg >= 1)
+            local reg_hits = TheSim:FindEntities_Registered(0, 0, 0, 30, reg)
+            assert(#reg_hits == 2 and reg_hits[1].GUID == {g_near} and reg_hits[2].GUID == {g_far})
+            assert(#TheSim:FindEntities_Registered(0, 0, 0, 30, 999) == 0)
+
+            -- FindFirstEntityWithTag & GetNumberOfEntities
+            assert(TheSim:FindFirstEntityWithTag("burnt").GUID == {g_burnt})
+            assert(TheSim:FindFirstEntityWithTag("missing") == nil)
+            assert(TheSim:GetNumberOfEntities() == 4)
+
+            -- CreateEntity & SpawnPrefab
+            local created = TheSim:CreateEntity()
+            assert(type(created._guid) == "number" and created._guid > 0)
+            assert(TheSim:GetNumberOfEntities() == 5)
+            assert(TheSim:SpawnPrefab("log") == -1)
+            function SpawnPrefabFromSim(name)
+                if name == "log" then return 77 end
+                return nil
+            end
+            assert(TheSim:SpawnPrefab("log") == 77)
+            assert(TheSim:SpawnPrefab("nope") == -1)
+
+            -- Lighting & ambient sync
+            local near_l = TheSim:GetLightAtPoint(0, 0, 0)
+            local far_l = TheSim:GetLightAtPoint(25, 0, 25)
+            assert(near_l > 0.8 and far_l < 0.2, "unexpected light values: " .. near_l .. ", " .. far_l)
+            TheSim:SetAmbientColour(0.25, 0.5, 0.75)
+            local ar, ag, ab = TheSim:GetAmbientColour()
+            assert(math.abs(ar - 0.25) < 1e-4 and math.abs(ag - 0.5) < 1e-4 and math.abs(ab - 0.75) < 1e-4)
+            TheSim:SetVisualAmbientColour(0.4, 0.4, 0.4)
+            local vr = TheSim:GetAmbientColour()
+            assert(math.abs(vr - 0.4) < 1e-4)
+
+            -- Real 2D ray-casting WorldPointInPoly (array pairs and x/y tables)
+            local sq_arr = {{ {{0, 0}}, {{10, 0}}, {{10, 10}}, {{0, 10}} }}
+            assert(TheSim:WorldPointInPoly(5, 5, sq_arr) == true)
+            assert(TheSim:WorldPointInPoly(15, 5, sq_arr) == false)
+            local sq_xy = {{ {{x=0, y=0}}, {{x=10, y=0}}, {{x=10, y=10}}, {{x=0, y=10}} }}
+            assert(TheSim:WorldPointInPoly(2, 8, sq_xy) == true)
+            assert(TheSim:WorldPointInPoly(-1, 2, sq_xy) == false)
+
+            -- Settings, screen geometry, pause/step, passthrough codecs
+            TheSim:SetSetting("misc", "bloom", true)
+            assert(TheSim:GetSetting("misc", "bloom") == "true")
+            assert(TheSim:GetLocalSetting("misc", "bloom") == "true")
+            TheSim:SetSetting("misc", "bloom", nil)
+            assert(TheSim:GetSetting("misc", "bloom") == nil)
+            local sw, sh = TheSim:GetScreenSize()
+            assert(sw == 1280 and sh == 720)
+            local sx, sy, sz = TheSim:GetScreenPos(0, 0, 0)
+            assert(sx == 640 and sy == 360 and sz == 0)
+            assert(TheSim:IsDebugPaused() == false)
+            TheSim:ToggleDebugPause()
+            assert(TheSim:IsDebugPaused() == true)
+            TheSim:Step()
+            assert(TheSim:GetStep() == 1)
+            assert(TheSim:DecodeAndUnzipString("abc") == "abc")
+            assert(TheSim:ZipAndEncodeString("xyz") == "xyz")
+            assert(TheSim:DecodeKleiData("raw") == "raw")
+
+            -- TheNet client table, flags & announcements
+            local clients = TheNet:GetClientTable()
+            assert(#clients == 1 and clients[1].userid == "KU_TEST1" and clients[1].name == "Wilson" and clients[1].admin == true)
+            local one = TheNet:GetClientTableForUser("KU_TEST1")
+            assert(one ~= nil and one.prefab == "wilson")
+            assert(TheNet:GetClientTableForUser("KU_NONE") == nil)
+            assert(TheNet:GetServerMaxPlayers() == 6 and TheNet:GetDefaultMaxPlayers() == 6)
+            assert(TheNet:GetServerName() == "forest")
+            TheNet:SetCurrentSnapshot(9)
+            assert(TheNet:GetCurrentSnapshot() == 9)
+            TheNet:Say("hi")
+            TheNet:AnnounceDeath("RIP")
+            TheNet:AnnounceResurrect("Back")
+            TheNet:AnnounceVoteResult("kick", 1)
+            TheNet:SystemMessage("sys")
+
+            -- TheInventory, TheItems, TheInputProxy, TheConfig, TheRawImgui
+            TheInventory:AddRestrictedBuildFromLua("test_build")
+            TheInventory:AddSkinLinkInput("a", "b")
+            assert(TheInventory:HasDownloadedInventory() == false)
+            assert(type(TheInventory:GetFullInventory()) == "table")
+            assert(type(TheItems:GetIAPDefs()) == "table")
+            assert(TheItems:GetBarterBuyPrice("x") == 0)
+            assert(TheItems:IsBarterQueueEnabled() == false)
+            assert(TheInputProxy:HasMappingChanged() == false)
+            assert(TheConfig:IsEnabled("foo") == false)
+            assert(TheConfig:GetValue("foo") == nil)
+            assert(TheRawImgui:Text("ok") == nil)
+        "#
+        ))
+        .exec()
+        .unwrap();
+
+        let state = st.lock().unwrap();
+        assert_eq!(state.announcements.len(), 5);
+        assert_eq!(state.snapshot, 9);
     }
 }

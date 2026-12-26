@@ -1023,8 +1023,28 @@ mod winmm_sink {
 
     struct RingSlot {
         data: Box<[i16; BUFFER_SAMPLES]>,
-        hdr: Box<WaveHdr>,
+        hdr: std::pin::Pin<Box<std::cell::UnsafeCell<WaveHdr>>>,
         in_flight: bool,
+    }
+
+    impl RingSlot {
+        fn hdr_ptr(&self) -> *mut WaveHdr {
+            self.hdr.get()
+        }
+
+        /// # Safety
+        /// `hdr_ptr` must point to a live, properly aligned `WaveHdr` owned by this `RingSlot`.
+        unsafe fn read_dw_flags(hdr_ptr: *const WaveHdr) -> u32 {
+            std::ptr::addr_of!((*hdr_ptr).dw_flags).read_volatile()
+        }
+
+        /// # Safety
+        /// `hdr_ptr` must point to a live `WaveHdr` that is NOT currently in-flight in the driver.
+        unsafe fn prepare_fields(hdr_ptr: *mut WaveHdr, lp_data: *mut u8, buffer_len: u32) {
+            std::ptr::addr_of_mut!((*hdr_ptr).dw_flags).write_volatile(0);
+            std::ptr::addr_of_mut!((*hdr_ptr).lp_data).write(lp_data);
+            std::ptr::addr_of_mut!((*hdr_ptr).dw_buffer_length).write(buffer_len);
+        }
     }
 
     pub struct AudioOutputSink {
@@ -1063,7 +1083,7 @@ mod winmm_sink {
             let mut slots = Vec::with_capacity(RING_BUFFERS);
             for _ in 0..RING_BUFFERS {
                 let mut data = Box::new([0i16; BUFFER_SAMPLES]);
-                let hdr = Box::new(WaveHdr {
+                let hdr = Box::pin(std::cell::UnsafeCell::new(WaveHdr {
                     lp_data: data.as_mut_ptr().cast::<u8>(),
                     dw_buffer_length: (BUFFER_SAMPLES * 2) as u32,
                     dw_bytes_recorded: 0,
@@ -1072,7 +1092,7 @@ mod winmm_sink {
                     dw_loops: 0,
                     lp_next: ptr::null_mut(),
                     reserved: 0,
-                });
+                }));
                 slots.push(RingSlot {
                     data,
                     hdr,
@@ -1096,33 +1116,37 @@ mod winmm_sink {
             }
             let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
             for slot in &mut self.slots {
+                let hdr_ptr = slot.hdr_ptr();
                 if slot.in_flight {
-                    if (slot.hdr.dw_flags & WHDR_DONE) == 0 {
+                    // SAFETY: `hdr_ptr` is pinned and alive; read `dw_flags` transiently via volatile
+                    // load so the driver's completion write is always observed without forming `&WaveHdr`.
+                    let flags = unsafe { RingSlot::read_dw_flags(hdr_ptr) };
+                    if (flags & WHDR_DONE) == 0 {
                         continue;
                     }
                     // SAFETY: Buffer finished playback (`WHDR_DONE` is set); safe to unprepare.
                     unsafe {
-                        waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
+                        waveOutUnprepareHeader(self.handle, hdr_ptr, hdr_size);
                     }
                     slot.in_flight = false;
                 }
 
                 let stats = fill(&mut slot.data[..]);
-                slot.hdr.dw_flags = 0;
-                slot.hdr.lp_data = slot.data.as_mut_ptr().cast::<u8>();
-                slot.hdr.dw_buffer_length = (BUFFER_SAMPLES * 2) as u32;
+                let lp_data = slot.data.as_mut_ptr().cast::<u8>();
+                let buffer_len = (BUFFER_SAMPLES * 2) as u32;
 
-                // SAFETY: `slot.data` and `slot.hdr` are heap-allocated and stay alive until
-                // `WHDR_DONE` or `waveOutReset` + `waveOutUnprepareHeader` in `close`.
+                // SAFETY: `slot.in_flight` is false, so the driver does not own `hdr_ptr`.
+                // Both `slot.data` and pinned `slot.hdr` stay alive until `WHDR_DONE` or
+                // `waveOutReset` + `waveOutUnprepareHeader` in `close`. No `&mut WaveHdr` is formed.
                 unsafe {
-                    if waveOutPrepareHeader(self.handle, slot.hdr.as_mut(), hdr_size)
-                        != MMSYSERR_NOERROR
-                    {
+                    RingSlot::prepare_fields(hdr_ptr, lp_data, buffer_len);
+                    if waveOutPrepareHeader(self.handle, hdr_ptr, hdr_size) != MMSYSERR_NOERROR {
                         return None;
                     }
-                    if waveOutWrite(self.handle, slot.hdr.as_mut(), hdr_size) != MMSYSERR_NOERROR {
-                        if (slot.hdr.dw_flags & WHDR_PREPARED) != 0 {
-                            waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
+                    if waveOutWrite(self.handle, hdr_ptr, hdr_size) != MMSYSERR_NOERROR {
+                        let flags = RingSlot::read_dw_flags(hdr_ptr);
+                        if (flags & WHDR_PREPARED) != 0 {
+                            waveOutUnprepareHeader(self.handle, hdr_ptr, hdr_size);
                         }
                         return None;
                     }
@@ -1142,8 +1166,10 @@ mod winmm_sink {
             unsafe {
                 waveOutReset(self.handle);
                 for slot in &mut self.slots {
-                    if slot.in_flight || (slot.hdr.dw_flags & WHDR_PREPARED) != 0 {
-                        waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
+                    let hdr_ptr = slot.hdr_ptr();
+                    let flags = RingSlot::read_dw_flags(hdr_ptr);
+                    if slot.in_flight || (flags & WHDR_PREPARED) != 0 {
+                        waveOutUnprepareHeader(self.handle, hdr_ptr, hdr_size);
                         slot.in_flight = false;
                     }
                 }
@@ -1157,6 +1183,37 @@ mod winmm_sink {
     impl Drop for AudioOutputSink {
         fn drop(&mut self) {
             self.close();
+        }
+    }
+
+    #[cfg(test)]
+    mod winmm_tests {
+        use super::*;
+
+        #[test]
+        fn pinned_wavehdr_pointer_stays_stable_and_volatile_flags_roundtrip() {
+            let mut data = Box::new([0i16; BUFFER_SAMPLES]);
+            let hdr = Box::pin(std::cell::UnsafeCell::new(WaveHdr {
+                lp_data: data.as_mut_ptr().cast::<u8>(),
+                dw_buffer_length: (BUFFER_SAMPLES * 2) as u32,
+                dw_bytes_recorded: 0,
+                dw_user: 0,
+                dw_flags: WHDR_DONE,
+                dw_loops: 0,
+                lp_next: ptr::null_mut(),
+                reserved: 0,
+            }));
+            let slot = RingSlot { data, hdr, in_flight: false };
+            let ptr_before = slot.hdr_ptr();
+            let mut slots = Vec::new();
+            slots.push(slot);
+            assert_eq!(slots[0].hdr_ptr(), ptr_before);
+            unsafe {
+                assert_eq!(RingSlot::read_dw_flags(ptr_before), WHDR_DONE);
+                let lp = slots[0].data.as_mut_ptr().cast::<u8>();
+                RingSlot::prepare_fields(ptr_before, lp, 64);
+                assert_eq!(RingSlot::read_dw_flags(ptr_before), 0);
+            }
         }
     }
 }

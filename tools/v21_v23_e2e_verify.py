@@ -674,6 +674,58 @@ def check_phase2_oracle(oracle_dir: Path, play_doc: Dict[str, Any]) -> Dict[str,
     }
 
 
+def _boss_engagement_confirmed(play_doc: Dict[str, Any], bosses: Any) -> Tuple[bool, Dict[str, Any]]:
+    fw_before = _pick_metric(play_doc, "fuelweaver_hp_before")
+    fw_after = _pick_metric(play_doc, "fuelweaver_hp_after")
+    trib_before = _pick_metric(play_doc, "antlion_tribute_before")
+    trib_after = _pick_metric(play_doc, "antlion_tribute_after")
+    active_kind = _pick_metric(play_doc, "active_boss_kind")
+    active_hp = _pick_metric(play_doc, "active_boss_hp")
+    defeated_mask = _pick_metric(play_doc, "bosses_defeated_mask")
+    tick_before = _pick_metric(play_doc, "boss_snapshot_tick_before")
+    tick_after = _pick_metric(play_doc, "boss_snapshot_tick_after")
+
+    details = {
+        "fuelweaver_hp_before": fw_before,
+        "fuelweaver_hp_after": fw_after,
+        "antlion_tribute_before": trib_before,
+        "antlion_tribute_after": trib_after,
+        "active_boss_kind": active_kind,
+        "active_boss_hp": active_hp,
+        "bosses_defeated_mask": defeated_mask,
+        "boss_snapshot_tick_before": tick_before,
+        "boss_snapshot_tick_after": tick_after,
+    }
+    if not _boss_engagement_ok(bosses):
+        return False, details
+    if not (_is_int(active_kind) and _is_finite_number(active_hp) and float(active_hp) >= 0.0 and _is_int(defeated_mask) and int(defeated_mask) >= 0):
+        return False, details
+    if _is_int(tick_before) and _is_int(tick_after) and int(tick_after) <= int(tick_before):
+        return False, details
+
+    fw_delta_ok = (
+        _is_finite_number(fw_before)
+        and _is_finite_number(fw_after)
+        and float(fw_before) > 0.0
+        and float(fw_after) < float(fw_before)
+    )
+    antlion_delta_ok = (
+        (_is_int(trib_before) and _is_int(trib_after) and int(trib_after) < int(trib_before))
+        or (int(active_kind) == 2 and float(active_hp) > 0.0)
+        or ((int(defeated_mask) & (1 << 2)) != 0)
+    )
+    active_boss_ok = int(active_kind) != 255 and float(active_hp) > 0.0
+    mask_ok = int(defeated_mask) > 0
+
+    if isinstance(bosses, list):
+        names = {str(b).lower() for b in bosses}
+        if "stalker_atrium" in names and not fw_delta_ok:
+            return False, details
+        if "antlion" in names and not antlion_delta_ok:
+            return False, details
+    return bool(fw_delta_ok or antlion_delta_ok or active_boss_ok or mask_ok), details
+
+
 def check_v21_v23_gates(play_doc: Dict[str, Any]) -> Dict[str, Any]:
     char_id = _pick_metric(play_doc, "full_character_id")
     cooked = _pick_metric(play_doc, "cooked_dishes_count")
@@ -684,10 +736,11 @@ def check_v21_v23_gates(play_doc: Dict[str, Any]) -> Dict[str, Any]:
     moon = _pick_metric(play_doc, "moon_phase")
     bosses = _pick_metric(play_doc, "bosses_engaged")
     milestones = _pick_metric(play_doc, "milestones_passed")
+    boss_ok, boss_details = _boss_engagement_confirmed(play_doc, bosses)
 
     checks = {
         "extended_character_active": _is_int(char_id) and char_id >= MIN_EXTENDED_CHARACTER_ID,
-        "boss_engagement_recorded": _boss_engagement_ok(bosses),
+        "boss_engagement_recorded": boss_ok,
         "cooked_dishes_count_ge_1": _is_int(cooked) and cooked >= MIN_COOKED_DISHES,
         "ecosystem_beefalo_mounted": beefalo is True,
         "ruins_nightmare_and_altar": (altar is True) and _phase_present(nightmare),
@@ -707,6 +760,7 @@ def check_v21_v23_gates(play_doc: Dict[str, Any]) -> Dict[str, Any]:
             "on_boat": on_boat,
             "moon_phase": moon,
             "bosses_engaged": bosses,
+            "boss_server_deltas": boss_details,
             "milestones_passed": milestones,
         },
     }
@@ -954,7 +1008,7 @@ class V21V23VerifierSelfTests(unittest.TestCase):
                 "if a.play_v21_v23_e2e:\n"
                 "    for n, c in [('01_full_roster_18chars.png',(50,70,130)),('02_extended_bosses_combat.png',(150,50,50)),('03_cooking_81_and_ecosystem.png',(60,150,70)),('04_giant_farming_and_ruins.png',(130,100,40)),('05_ocean_sailing_and_lunar.png',(40,120,170))]:\n"
                 "        wpng(d / n, *c)\n"
-                "    print(json.dumps({'ok': True, 'world_digest': 'cafebabe99', 'full_character_id': 9, 'cooked_dishes_count': 2, 'beefalo_mounted': True, 'nightmare_phase': 'wild', 'ancient_altar_repaired': True, 'on_boat': True, 'moon_phase': 'full', 'bosses_engaged': ['dragonfly', 'alterguardian_phase1'], 'milestones_passed': True}))\n"
+                "    print(json.dumps({'ok': True, 'world_digest': 'cafebabe99', 'full_character_id': 9, 'cooked_dishes_count': 2, 'beefalo_mounted': True, 'nightmare_phase': 'wild', 'ancient_altar_repaired': True, 'on_boat': True, 'moon_phase': 'full', 'bosses_engaged': ['antlion', 'stalker_atrium'], 'fuelweaver_hp_before': 16000.0, 'fuelweaver_hp_after': 15973.0, 'antlion_tribute_before': 1, 'antlion_tribute_after': 0, 'active_boss_kind': 0, 'active_boss_hp': 27500.0, 'active_boss_max_hp': 27500.0, 'active_boss_phase': 0, 'bosses_defeated_mask': 0, 'boss_snapshot_tick_before': 10, 'boss_snapshot_tick_after': 25, 'milestones_passed': True}))\n"
                 "else:\n"
                 "    wpng(d / '06_reconnected_phase2.png', 90, 170, 140)\n"
                 "    print(json.dumps({'ok': True, 'world_digest': 'cafebabe99'}))\n",
@@ -971,10 +1025,11 @@ class V21V23VerifierSelfTests(unittest.TestCase):
             bad = json.loads(json.dumps(bundle))
             bad["playthrough"]["full_character_id"] = 3
             bad["playthrough"]["on_boat"] = False
+            bad["playthrough"]["fuelweaver_hp_after"] = 16000.0
             bad["reconnect"]["world_digest"] = "bad"
             ev = evaluate_e2e_bundle(bad)
             self.assertFalse(ev["ok"])
-            for g in ("extended_character_active", "ocean_boat_boarded", "world_digest_parity"):
+            for g in ("extended_character_active", "boss_engagement_recorded", "ocean_boat_boarded", "world_digest_parity"):
                 self.assertIn(g, ev["failed_gates"])
 
 

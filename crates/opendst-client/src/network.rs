@@ -6738,6 +6738,51 @@ mod v10_regression_tests {
         assert_eq!(names[20], "farmplot");      // recipe 21
         assert_eq!(names[21], "reviver");       // recipe 22
     }
+
+    #[test]
+    fn phase2_boss_engagement_confirmation_requires_server_deltas() {
+        assert!(!fuelweaver_engagement_confirmed(16_000.0, 16_000.0));
+        assert!(!fuelweaver_engagement_confirmed(0.0, -1.0));
+        assert!(fuelweaver_engagement_confirmed(16_000.0, 15_973.0));
+
+        let snap = Phase2WorldSnapshot {
+            server_tick: 120,
+            full_character_id: 12,
+            active_boss_kind: 0,
+            active_boss_hp: 27_500.0,
+            active_boss_max_hp: 27_500.0,
+            active_boss_phase: 0,
+            bosses_defeated_mask: 0,
+            beefalo_mounted: true,
+            beefalo_domestication_permille: 500,
+            cooked_dishes_count: 1,
+            giant_crops_harvested: 0,
+            nightmare_phase: 2,
+            ancient_altar_repaired: true,
+            on_boat: false,
+            boat_hull_hp: 200.0,
+            boat_leaks: 0,
+            moon_phase: 2,
+            enlightenment_pct: 50,
+            fuelweaver_hp: 15_973.0,
+            champion_phase: 0,
+            champion_hp: 10_000.0,
+            deployed_structures_count: 0,
+        };
+        assert!(!antlion_engagement_confirmed(1, 1, 0, &snap));
+        assert!(antlion_engagement_confirmed(1, 0, 0, &snap));
+        let mut antlion_active = snap.clone();
+        antlion_active.active_boss_kind = 2;
+        assert!(antlion_engagement_confirmed(0, 0, 0, &antlion_active));
+    }
+
+    #[test]
+    fn v20_raycast_ground_hits_and_rejects_above_horizon() {
+        let mut cam = DstCamera::new(0.0, 0.0);
+        cam.set_mode_immediate(CameraMode::Base, (0.0, 0.0), 120.0);
+        assert!(screen_to_world_ground(740.0, 390.0, 1280.0, 720.0, &cam).is_some());
+        assert!(screen_to_world_ground(740.0, -5000.0, 1280.0, 720.0, &cam).is_none());
+    }
 }
 
 /// Populate a `UiState` snapshot from replicated `PlayerHudSnapshot` fields.
@@ -7147,7 +7192,7 @@ pub fn run_v20_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Result<se
     camera.target_x = ppx;
     camera.target_z = ppz;
     let ray_xz = screen_to_world_ground(740.0, 390.0, 1280.0, 720.0, &camera)
-        .unwrap_or((ppx + 2.5, ppz + 1.5));
+        .ok_or_else(|| "v2.0 E2E: screen_to_world_ground returned None".to_string())?;
     let dx = (ray_xz.0 - ppx).clamp(-5.0, 5.0);
     let dz = (ray_xz.1 - ppz).clamp(-5.0, 5.0);
     let deploy_x = ppx + if dx.hypot(dz) < 1.2 { 2.5 } else { dx };
@@ -7418,13 +7463,37 @@ pub fn run_v21_v23_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Resul
     )?;
     milestones.push("farming_and_ruins");
 
-    // 5. Walk to Antlion desert spot (18.0, -14.0), give real Rocks tribute (appeases Antlion without suicidal SandSpike trap) & capture
+    // 5. Walk to Antlion desert spot (18.0, -14.0), give real Rocks tribute & confirm via server snapshot delta
     renderer.upload_colour_cube(&day_lut, 1.0);
     let _ = v20_move_towards(&mut client, 18.0, -14.0, 5.2, Duration::from_secs(14))?;
+    let (hud_before_antlion, p2_before_antlion) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    let antlion_tick_before = p2_before_antlion.server_tick;
+    let antlion_tribute_before = v10_item_count(&hud_before_antlion, ItemKind::Rocks as u8)
+        .saturating_add(v10_item_count(&hud_before_antlion, ItemKind::GoldNugget as u8));
+    let antlion_mask_before = p2_before_antlion.bosses_defeated_mask;
     client.send_command(NetCommandKind::UseExtendedPerk { action: 8, param: 0 })?;
-    client.pump_for(Duration::from_millis(240))?;
-    bosses_engaged.push("antlion");
+    let mut antlion_confirmed = false;
+    let antlion_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < antlion_deadline {
+        client.pump()?;
+        if let (Some(hud_now), Some(p2_now)) = (client.last_hud.as_ref(), client.last_phase2.as_ref()) {
+            let trib_now = v10_item_count(hud_now, ItemKind::Rocks as u8)
+                .saturating_add(v10_item_count(hud_now, ItemKind::GoldNugget as u8));
+            if p2_now.server_tick > antlion_tick_before
+                && antlion_engagement_confirmed(antlion_tribute_before, trib_now, antlion_mask_before, p2_now)
+            {
+                antlion_confirmed = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if antlion_confirmed {
+        bosses_engaged.push("antlion");
+    }
     let (hud2, p2_2) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    let antlion_tribute_after = v10_item_count(&hud2, ItemKind::Rocks as u8)
+        .saturating_add(v10_item_count(&hud2, ItemKind::GoldNugget as u8));
     sync_ui_state_from_hud(&mut ui, &hud2, client.last_v10.as_ref());
     let _ = v20_render_capture(
         &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud2, &client.client_replica,
@@ -7438,11 +7507,33 @@ pub fn run_v21_v23_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Resul
     let _ = v20_move_towards(&mut client, 0.0, 0.0, 2.0, Duration::from_secs(14))?;
     milestones.push("extended_bosses_engaged");
 
-    // 6. At (0, 0) boat & Fuelweaver arena, advance MoonPhase (Full=10 -> 2), engage Fuelweaver with real weapon hit, board & sail Boat
+    // 6. At (0, 0) boat & Fuelweaver arena, advance MoonPhase (Full=10 -> 2), engage Fuelweaver & confirm HP drop from server snapshot
     client.send_command(NetCommandKind::LunarEndgameAction { action: 7, param: 10 })?;
     client.pump_for(Duration::from_millis(250))?;
+    let (_, p2_before_fw) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    let fw_tick_before = p2_before_fw.server_tick;
+    let fw_hp_before = p2_before_fw.fuelweaver_hp;
     client.send_command(NetCommandKind::LunarEndgameAction { action: 5, param: 0 })?;
-    bosses_engaged.push("stalker_atrium");
+    let mut fw_after_snapshot = p2_before_fw.clone();
+    let mut fw_confirmed = false;
+    let fw_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < fw_deadline {
+        client.pump()?;
+        if let Some(p2_now) = client.last_phase2.as_ref() {
+            if p2_now.server_tick > fw_tick_before {
+                fw_after_snapshot = p2_now.clone();
+                if fuelweaver_engagement_confirmed(fw_hp_before, p2_now.fuelweaver_hp) {
+                    fw_confirmed = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if fw_confirmed {
+        bosses_engaged.push("stalker_atrium");
+    }
+    let fw_hp_after = fw_after_snapshot.fuelweaver_hp;
     client.send_command(NetCommandKind::OceanBoatAction { action: 0, dir_x_q: 0, dir_z_q: 0, param: 0 })?;
     client.send_command(NetCommandKind::OceanBoatAction { action: 3, dir_x_q: 0, dir_z_q: 0, param: 1 })?;
     client.send_command(NetCommandKind::OceanBoatAction { action: 2, dir_x_q: 4000, dir_z_q: 0, param: 0 })?;
@@ -7484,8 +7575,35 @@ pub fn run_v21_v23_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Resul
         "on_boat": p2_final.on_boat,
         "moon_phase": p2_final.moon_phase,
         "bosses_engaged": bosses_engaged,
+        "fuelweaver_hp_before": fw_hp_before,
+        "fuelweaver_hp_after": fw_hp_after,
+        "antlion_tribute_before": antlion_tribute_before,
+        "antlion_tribute_after": antlion_tribute_after,
+        "active_boss_kind": p2_2.active_boss_kind,
+        "active_boss_hp": p2_2.active_boss_hp,
+        "active_boss_max_hp": p2_2.active_boss_max_hp,
+        "active_boss_phase": p2_2.active_boss_phase,
+        "bosses_defeated_mask": p2_final.bosses_defeated_mask,
+        "boss_snapshot_tick_before": antlion_tick_before,
+        "boss_snapshot_tick_after": fw_after_snapshot.server_tick,
         "milestones_passed": milestones,
     }))
+}
+
+fn antlion_engagement_confirmed(
+    tribute_before: u16,
+    tribute_after: u16,
+    defeated_mask_before: u16,
+    after: &Phase2WorldSnapshot,
+) -> bool {
+    let antlion_bit = 1u16 << 2;
+    tribute_after < tribute_before
+        || (after.active_boss_kind == 2 && after.active_boss_hp > 0.0)
+        || (after.bosses_defeated_mask & antlion_bit) != (defeated_mask_before & antlion_bit)
+}
+
+fn fuelweaver_engagement_confirmed(hp_before: f32, hp_after: f32) -> bool {
+    hp_before.is_finite() && hp_after.is_finite() && hp_before > 0.0 && hp_after < hp_before
 }
 
 pub fn run_v21_v23_reconnect_check(addr: &str, screenshot_out: &Path, muted: bool) -> Result<serde_json::Value, String> {

@@ -264,6 +264,7 @@ pub struct UiState {
     pub available_items: [u16; 80],
     pub highest_tech_tier: u8,
     pub prototyped_recipes: u64,
+    pub status_message: Option<String>,
     pointer_press: Option<PointerPress>,
 }
 
@@ -292,6 +293,7 @@ impl Default for UiState {
             available_items: [0; 80],
             highest_tech_tier: 0,
             prototyped_recipes: 0,
+            status_message: None,
             pointer_press: None,
         }
     }
@@ -437,7 +439,7 @@ impl UiState {
         }
         if let Some(target) = target {
             match target {
-                UiHitTarget::MenuHost if self.screen == ClientScreen::MainMenu => { self.screen = ClientScreen::InGame; actions.push(UiAction::StartHostPlay); }
+                UiHitTarget::MenuHost if self.screen == ClientScreen::MainMenu => { actions.push(UiAction::StartHostPlay); }
                 UiHitTarget::MenuCharacterSelect if self.screen == ClientScreen::MainMenu => self.screen = ClientScreen::CharacterSelect,
                 UiHitTarget::MenuJoin if self.screen == ClientScreen::MainMenu => {
                     if self.join_address.trim().is_empty() { self.join_address_focused = true; }
@@ -447,7 +449,6 @@ impl UiState {
                 UiHitTarget::MenuQuit if self.screen == ClientScreen::MainMenu => actions.push(UiAction::QuitApp),
                 UiHitTarget::Character(index) if self.screen == ClientScreen::CharacterSelect => self.selected_character = index.min(5),
                 UiHitTarget::StartGame if self.screen == ClientScreen::CharacterSelect => {
-                    self.screen = ClientScreen::InGame;
                     actions.push(UiAction::SelectCharacter(self.selected_character));
                 }
                 UiHitTarget::BackToMenu if self.screen == ClientScreen::CharacterSelect => self.screen = ClientScreen::MainMenu,
@@ -490,7 +491,7 @@ impl UiState {
                 self.join_address_focused = false;
                 if self.join_address.trim().is_empty() { Vec::new() } else { vec![UiAction::ConnectServer(self.join_address.trim().to_string())] }
             }
-            UiKey::Enter if self.screen == ClientScreen::CharacterSelect => { self.screen = ClientScreen::InGame; vec![UiAction::SelectCharacter(self.selected_character)] }
+            UiKey::Enter if self.screen == ClientScreen::CharacterSelect => { vec![UiAction::SelectCharacter(self.selected_character)] }
             UiKey::Backspace if self.join_address_focused => { self.join_address.pop(); Vec::new() }
             UiKey::Character(character) if self.join_address_focused && !character.is_control() && self.join_address.len() < 128 => { self.join_address.push(character); Vec::new() }
             UiKey::M if self.screen == ClientScreen::InGame => { self.minimap_open = !self.minimap_open; vec![UiAction::ToggleMinimap] }
@@ -541,7 +542,9 @@ mod tests {
         state.handle_pointer_down(PointerButton::Left, start.0, start.1, &cards);
         let actions = state.handle_pointer_up(PointerButton::Left, start.0, start.1, &cards);
         assert_eq!(actions, vec![UiAction::SelectCharacter(2)]);
-        assert_eq!(state.screen, ClientScreen::InGame);
+        // Screen stays on CharacterSelect until host spawn + network connect succeeds.
+        assert_eq!(state.screen, ClientScreen::CharacterSelect);
+        state.screen = ClientScreen::InGame;
         let pause = layout(&state);
         state.handle_key_down(UiKey::Escape);
         assert_eq!(state.screen, ClientScreen::PauseMenu);
@@ -658,5 +661,32 @@ mod tests {
         state.handle_pointer_down(PointerButton::Left, inventory.0, inventory.1, &ui);
         state.handle_pointer_move(inventory.0 + 5.0, inventory.1, &ui);
         assert_eq!(state.handle_pointer_up(PointerButton::Left, container.0, container.1, &ui), vec![UiAction::TransferContainerSlot { from_inv: 0, slot: 0 }]);
+    }
+
+    #[test]
+    fn menu_host_char_start_and_return_to_menu_transitions() {
+        let mut state = UiState::default();
+        let menu = layout(&state);
+        let host = menu.find_target(UiHitTarget::MenuHost).expect("host button").rect.center();
+        state.handle_pointer_down(PointerButton::Left, host.0, host.1, &menu);
+        assert_eq!(state.handle_pointer_up(PointerButton::Left, host.0, host.1, &menu), vec![UiAction::StartHostPlay]);
+        assert_eq!(state.screen, ClientScreen::MainMenu);
+        state.status_message = Some("HOST CONNECT FAILED: timeout".into());
+        let with_err = layout(&state);
+        assert!(with_err.vertices.len() > menu.vertices.len());
+
+        let cs = menu.find_target(UiHitTarget::MenuCharacterSelect).expect("cs button").rect.center();
+        state.handle_pointer_down(PointerButton::Left, cs.0, cs.1, &menu);
+        state.handle_pointer_up(PointerButton::Left, cs.0, cs.1, &menu);
+        assert_eq!(state.screen, ClientScreen::CharacterSelect);
+        assert_eq!(state.handle_key_down(UiKey::Enter), vec![UiAction::SelectCharacter(0)]);
+        assert_eq!(state.screen, ClientScreen::CharacterSelect);
+
+        state.screen = ClientScreen::PauseMenu;
+        let pause = layout(&state);
+        let main_btn = pause.find_target(UiHitTarget::MainMenu).expect("main menu button").rect.center();
+        state.handle_pointer_down(PointerButton::Left, main_btn.0, main_btn.1, &pause);
+        assert_eq!(state.handle_pointer_up(PointerButton::Left, main_btn.0, main_btn.1, &pause), vec![UiAction::ReturnToMenu]);
+        assert_eq!(state.screen, ClientScreen::MainMenu);
     }
 }

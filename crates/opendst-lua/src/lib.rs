@@ -115,6 +115,7 @@ impl LuaRuntime {
         // `StdLib::ALL_SAFE | StdLib::DEBUG` (without `ffi`).
         let lua =
             unsafe { Lua::unsafe_new_with(StdLib::ALL_SAFE | StdLib::DEBUG, LuaOptions::default()) };
+        restrict_debug_sandbox(&lua)?;
         let loaded_scripts = Arc::new(Mutex::new(Vec::new()));
         let engine_kind = compiled_engine_kind();
 
@@ -234,6 +235,42 @@ impl LuaRuntime {
             loaded_scripts,
         })
     }
+}
+
+fn restrict_debug_sandbox(lua: &Lua) -> Result<(), LuaError> {
+    let globals = lua.globals();
+    let allowed = lua.create_table()?;
+    if let Value::Table(raw_debug) = globals.get::<Value>("debug")? {
+        for name in ["getinfo", "getlocal", "getupvalue", "traceback"] {
+            let f: Value = raw_debug.get(name)?;
+            if !matches!(f, Value::Nil) {
+                allowed.raw_set(name, f)?;
+            }
+        }
+    }
+
+    let restricted = lua.create_table()?;
+    let mt = lua.create_table()?;
+    mt.raw_set("__index", allowed)?;
+    mt.raw_set(
+        "__newindex",
+        lua.create_function(|_, _args: MultiValue| -> mlua::Result<()> {
+            Err(mlua::Error::RuntimeError(
+                "debug library table is read-only".to_string(),
+            ))
+        })?,
+    )?;
+    mt.raw_set("__metatable", false)?;
+    restricted.set_metatable(Some(mt));
+    globals.set("debug", restricted.clone())?;
+
+    if let Value::Table(package) = globals.get::<Value>("package")? {
+        package.set("loadlib", Value::Nil)?;
+        if let Value::Table(loaded) = package.get::<Value>("loaded")? {
+            loaded.set("debug", restricted)?;
+        }
+    }
+    Ok(())
 }
 
 fn compiled_engine_kind() -> LuaEngineKind {
@@ -1034,6 +1071,41 @@ mod tests {
             .eval()
             .expect("kleiloadlua syntax error");
         assert_eq!(syntax_err_type, "string");
+    }
+
+    #[test]
+    fn debug_sandbox_restricts_dangerous_apis_and_package_loadlib() {
+        let rt = LuaRuntime::new(Arc::new(MemoryProvider::new(&[]))).expect("runtime");
+        let ok: bool = rt
+            .lua()
+            .load(
+                r#"
+                assert(type(debug.traceback) == "function")
+                assert(type(debug.getinfo) == "function")
+                assert(type(debug.getlocal) == "function")
+                assert(type(debug.getupvalue) == "function")
+                assert(type(debug.traceback("ok")) == "string")
+                assert(type(debug.getinfo(1)) == "table")
+
+                for _, forbidden in ipairs({
+                    "getregistry", "setmetatable", "setupvalue", "upvaluejoin",
+                    "sethook", "setlocal", "setfenv", "getfenv",
+                    "setuservalue", "getuservalue", "debug"
+                }) do
+                    assert(debug[forbidden] == nil, "debug." .. forbidden .. " must be nil")
+                end
+                assert(package.loadlib == nil, "package.loadlib must be nil")
+                assert(package.loaded.debug == debug, "package.loaded.debug must match sandboxed debug")
+                assert(getmetatable(debug) == false, "debug metatable must be locked")
+
+                local wrote, err = pcall(function() debug.foo = 1 end)
+                assert(not wrote and tostring(err):find("read%-only", 1), "writing debug.foo must fail")
+                return true
+                "#,
+            )
+            .eval()
+            .expect("debug sandbox check");
+        assert!(ok);
     }
 
     #[test]

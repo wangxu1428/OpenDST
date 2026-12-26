@@ -136,7 +136,9 @@ impl VirtualFs {
         let anim_dir = canonical.join("anim");
         if anim_dir.is_dir() {
             for path in walk_files(&anim_dir)? {
-                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    && is_within_root(&canonical, &path)
+                {
                     let rel = path.strip_prefix(&canonical).unwrap_or(&path).to_string_lossy().replace('\\', "/");
                     let slot = self.entries.entry(rel.to_ascii_lowercase()).or_default();
                     slot.insert(0, EntrySource { archive: path, name: String::new() });
@@ -160,19 +162,23 @@ impl VirtualFs {
         // 优先查找最新挂载的 Mod 覆盖层（后挂载优先）
         for mod_root in self.mod_roots.iter().rev() {
             let candidate = mod_root.join(&norm);
-            if candidate.is_file() {
+            if candidate.is_file() && is_within_root(mod_root, &candidate) {
                 return fs::read(candidate).map_err(VfsError::Io);
             }
             if let Some(found) = find_case_insensitive(mod_root, &norm) {
-                if found.is_file() {
+                if found.is_file() && is_within_root(mod_root, &found) {
                     return fs::read(found).map_err(VfsError::Io);
                 }
             }
         }
         let disk = self.install.data_dir.join(&norm);
-        if disk.is_file() { return fs::read(disk).map_err(VfsError::Io); }
+        if disk.is_file() && is_within_root(&self.install.data_dir, &disk) {
+            return fs::read(disk).map_err(VfsError::Io);
+        }
         if let Some(found) = find_case_insensitive(&self.install.data_dir, &norm) {
-            if found.is_file() { return fs::read(found).map_err(VfsError::Io); }
+            if found.is_file() && is_within_root(&self.install.data_dir, &found) {
+                return fs::read(found).map_err(VfsError::Io);
+            }
         }
         let key = norm.to_ascii_lowercase();
         let source = self.entries.get(&key).and_then(|v| v.first())
@@ -240,10 +246,22 @@ impl VirtualFs {
         }
         for (key, sources) in &self.entries {
             for source in sources {
-                if source.name.to_ascii_lowercase().ends_with(".zip") {
-                    let name = Path::new(&source.name).file_stem().and_then(|s| s.to_str())
-                        .or_else(|| Path::new(key).file_stem().and_then(|s| s.to_str()));
-                    if let Some(stem) = name { names.insert(stem.to_owned()); }
+                let is_zip_entry = source.name.to_ascii_lowercase().ends_with(".zip")
+                    || (source.name.is_empty()
+                        && source
+                            .archive
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("zip")));
+                if is_zip_entry {
+                    let name = if source.name.is_empty() {
+                        source.archive.file_stem().and_then(|s| s.to_str())
+                    } else {
+                        Path::new(&source.name).file_stem().and_then(|s| s.to_str())
+                    }
+                    .or_else(|| Path::new(key).file_stem().and_then(|s| s.to_str()));
+                    if let Some(stem) = name {
+                        names.insert(stem.to_owned());
+                    }
                 }
             }
         }
@@ -324,12 +342,28 @@ fn walk_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+fn is_within_root(root: &Path, candidate: &Path) -> bool {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_candidate) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_candidate.starts_with(&canon_root)
+}
+
 fn find_case_insensitive(root: &Path, rel: &str) -> Option<PathBuf> {
-    let mut current = root.to_path_buf();
+    let canon_root = fs::canonicalize(root).ok()?;
+    let mut current = canon_root.clone();
     for part in Path::new(rel).components() {
         let wanted = part.as_os_str().to_string_lossy();
         let found = fs::read_dir(&current).ok()?.filter_map(Result::ok).find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&wanted))?;
         current = found.path();
+        let canon_cur = fs::canonicalize(&current).ok()?;
+        if !canon_cur.starts_with(&canon_root) {
+            return None;
+        }
+        current = canon_cur;
     }
     Some(current)
 }
@@ -530,6 +564,38 @@ mod tests {
         assert_eq!(vfs.read_anim_zip("custom_item").unwrap(), b"mod zip");
         assert_eq!(vfs.read_anim_dynamic_zip("wanda").unwrap(), b"mod wanda");
         assert_eq!(vfs.mounted_mod_roots().len(), 1);
+        let listed = vfs.list_anim_zips();
+        assert!(listed.contains(&"custom_item".to_string()), "mod anim zip missing from list_anim_zips: {listed:?}");
+        assert!(listed.contains(&"wanda".to_string()), "mod dynamic anim zip missing from list_anim_zips: {listed:?}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn blocks_symlink_escape_outside_mod_root() {
+        let root = temp_root("symlink");
+        let secret_dir = root.join("secret");
+        let mod_dir = root.join("mod_evil");
+        fs::create_dir_all(&secret_dir).unwrap();
+        fs::create_dir_all(&mod_dir).unwrap();
+        let secret_file = secret_dir.join("host_secret.txt");
+        fs::write(&secret_file, b"TOP_SECRET").unwrap();
+        make_mock_install(&root, &[], &[]);
+
+        let link_path = mod_dir.join("escape.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret_file, &link_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&secret_file, &link_path).is_ok();
+
+        let mut vfs = VirtualFs::open(DstInstallation::from_root(&root).unwrap()).unwrap();
+        vfs.mount_mod_root(&mod_dir).unwrap();
+        if linked {
+            assert!(matches!(vfs.read_file("escape.txt"), Err(VfsError::NotFound(_))));
+        } else {
+            // Unprivileged Windows without symlink privilege: still verify helper rejects outside canonical path.
+            assert!(!is_within_root(&mod_dir, &secret_file));
+        }
+        assert!(is_within_root(&secret_dir, &secret_file));
         let _ = fs::remove_dir_all(root);
     }
 

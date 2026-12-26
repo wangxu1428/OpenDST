@@ -69,26 +69,53 @@ impl PersistentStore {
         Self::default()
     }
 
-    /// Return the stored value for `name` (falling back to basename if exact key misses).
+    /// Return the stored value for an exact normalized key.
     pub fn get(&self, name: &str) -> Option<String> {
         let key = normalize_save_key(name);
         let guard = self.inner.lock().ok()?;
-        if let Some(val) = guard.entries.get(&key) {
+        guard.entries.get(&key).cloned()
+    }
+
+    /// Return the stored value for `name` scoped strictly under `prefix`
+    /// (exact key match first, then suffix match strictly within `prefix/`).
+    pub fn get_with_suffix_in_prefix(&self, prefix: &str, name: &str) -> Option<String> {
+        let prefix_norm = normalize_save_key(prefix).trim_end_matches('/').to_string();
+        let name_norm = normalize_save_key(name);
+        if prefix_norm.is_empty() || name_norm.is_empty() {
+            return None;
+        }
+        let exact = format!("{prefix_norm}/{name_norm}");
+        let guard = self.inner.lock().ok()?;
+        if let Some(val) = guard.entries.get(&exact) {
             return Some(val.clone());
         }
-        // DST sometimes queries relative paths against session/cluster keys.
-        let suffix = format!("/{key}");
+        let scoped_prefix = format!("{prefix_norm}/");
+        let suffix = format!("/{name_norm}");
         guard
             .entries
             .iter()
-            .find(|(k, _)| k.ends_with(&suffix))
+            .find(|(k, _)| k.starts_with(&scoped_prefix) && k.ends_with(&suffix))
             .map(|(_, v)| v.clone())
     }
 
     /// Return the stored value for a `(slot, shard, name)` cluster-slot lookup.
+    ///
+    /// Never falls back to unscoped keys or other slots/shards.
     pub fn get_in_cluster_slot(&self, slot: i64, shard: &str, name: &str) -> Option<String> {
         let key = format_cluster_slot_key(slot, shard, name);
-        self.get(&key).or_else(|| self.get(name))
+        if let Some(val) = self.get(&key) {
+            return Some(val);
+        }
+        let shard_norm = shard
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_ascii_lowercase();
+        if shard_norm.is_empty() {
+            return None;
+        }
+        let prefix = format!("cluster_{slot}/{shard_norm}");
+        self.get_with_suffix_in_prefix(&prefix, name)
     }
 
     /// Store `data` under `name` strictly in memory.
@@ -222,9 +249,13 @@ impl PersistentStore {
         for meta in ["shardindex", "leveldataoverride.lua", "server.ini", "modoverrides.lua"] {
             let p = shard_dir.join(meta);
             if p.is_file() {
-                if let Ok(content) = fs::read_to_string(&p) {
-                    self.set_in_cluster_slot(slot, shard_dir_name, meta, content, false);
-                }
+                let content = fs::read_to_string(&p).map_err(|e| {
+                    LuaError::Provider(format!(
+                        "failed to read metadata file '{}': {e}",
+                        p.display()
+                    ))
+                })?;
+                self.set_in_cluster_slot(slot, shard_dir_name, meta, content, false);
             }
         }
 
@@ -296,6 +327,15 @@ fn find_latest_session_snapshot(session_root: &Path) -> Result<(String, PathBuf)
             let Ok(num) = fname.parse::<u64>() else {
                 continue;
             };
+            if fname == "0000000000" || num == 0 {
+                continue;
+            }
+            let Ok(meta) = fpath.metadata() else {
+                continue;
+            };
+            if meta.len() == 0 {
+                continue;
+            }
             if best.as_ref().map(|(bn, _, _)| num > *bn).unwrap_or(true) {
                 best = Some((num, session_id.clone(), fpath));
             }
@@ -332,5 +372,58 @@ mod tests {
         assert_eq!(s1.list_files(Some("cluster_1")).len(), 1);
         assert!(s1.erase("world_a.lua"));
         assert!(!s1.exists("world_a.lua"));
+    }
+
+    #[test]
+    fn cluster_slot_lookup_never_leaks_across_slots_or_shards() {
+        let store = PersistentStore::new();
+        store.set("server.ini", "unscoped", false);
+        store.set_in_cluster_slot(1, "Master", "server.ini", "slot1-master", false);
+        store.set_in_cluster_slot(1, "Master", "session/S1/0000000007", "snap7", false);
+
+        assert_eq!(store.get("server.ini").as_deref(), Some("unscoped"));
+        assert_eq!(
+            store.get_in_cluster_slot(1, "Master", "server.ini").as_deref(),
+            Some("slot1-master")
+        );
+        assert_eq!(store.get_in_cluster_slot(2, "Caves", "server.ini"), None);
+        assert_eq!(store.get_in_cluster_slot(1, "Caves", "server.ini"), None);
+        assert_eq!(store.get_in_cluster_slot(2, "Master", "server.ini"), None);
+        assert_eq!(
+            store.get_in_cluster_slot(1, "Master", "0000000007").as_deref(),
+            Some("snap7")
+        );
+        assert_eq!(store.get_in_cluster_slot(2, "Caves", "0000000007"), None);
+        assert_eq!(store.get("0000000007"), None);
+    }
+
+    #[test]
+    fn snapshot_skips_zero_and_empty_and_metadata_propagates_read_error() {
+        let base = std::env::temp_dir().join(format!(
+            "opendst-save-loader-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sess_dir = base.join("Master/save/session/ABC");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::write(sess_dir.join("0000000000"), b"zero-snap").unwrap();
+        fs::write(sess_dir.join("0000000002"), b"").unwrap();
+        fs::write(sess_dir.join("0000000001"), b"return { ok = true }").unwrap();
+
+        let store = PersistentStore::new();
+        let staged = store.stage_steam_cluster_shard(&base, 1, "Master").unwrap();
+        assert!(staged.save_key.ends_with("0000000001"));
+
+        fs::write(base.join("Master/server.ini"), [0xff, 0xfe, 0x80]).unwrap();
+        let err = store.stage_steam_cluster_shard(&base, 1, "Master").unwrap_err();
+        assert!(
+            err.to_string().contains("server.ini"),
+            "expected metadata read error for server.ini, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -4,7 +4,8 @@
 //! (`net_bool` through `net_ushortarray`, including `NetVarKind::SmallByteArray`).
 //! Strictly per-world isolated via `Arc<Mutex<NetVarStore>>` (zero globals).
 
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
 
 use mlua::{Function, Lua, Table, UserData, UserDataMethods, Value};
 use opendst_world::netvars::{NetVarId, NetVarKind, NetVarStore, NetVarValue, SMALL_BYTE_MAX};
@@ -247,47 +248,138 @@ impl UserData for NetVarHandle {
     }
 }
 
+/// Per-Lua-VM buffer of drained-but-undelivered dirty netvar events.
+///
+/// `NetVarStore::mark_dirty` is crate-private in `opendst-world`, so when a Lua
+/// dirty-event callback or hook validation fails mid-flush we keep the
+/// undelivered items here (scoped strictly to the owning `Lua` + `Weak<NetVarStore>`).
+#[derive(Default)]
+struct PendingDirtyQueues {
+    entries: Vec<(Weak<Mutex<NetVarStore>>, VecDeque<(NetVarId, u32, String)>)>,
+}
+
+impl PendingDirtyQueues {
+    fn queue_for_mut(
+        &mut self,
+        store: &Arc<Mutex<NetVarStore>>,
+    ) -> &mut VecDeque<(NetVarId, u32, String)> {
+        self.entries.retain(|(w, q)| w.strong_count() > 0 || !q.is_empty());
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(store)))
+        {
+            return &mut self.entries[pos].1;
+        }
+        self.entries.push((Arc::downgrade(store), VecDeque::new()));
+        let last = self.entries.len() - 1;
+        &mut self.entries[last].1
+    }
+}
+
 /// Dispatch all queued dirty netvar events onto `Ents[guid]:PushEvent(event_name)`.
 ///
 /// Matches `scripts/netvars.lua:L36`: dirty events fire before Lua `Update(dt)`.
 /// Returns the number of events dispatched.
 pub fn flush_dirty_netvars(lua: &Lua, store: &Arc<Mutex<NetVarStore>>) -> mlua::Result<usize> {
-    let events: Vec<(u32, String)> = {
+    if lua.app_data_ref::<PendingDirtyQueues>().is_none() {
+        lua.set_app_data(PendingDirtyQueues::default());
+    }
+
+    let has_work = {
+        let mut queues = lua
+            .app_data_mut::<PendingDirtyQueues>()
+            .ok_or_else(|| mlua::Error::RuntimeError("PendingDirtyQueues unavailable".to_string()))?;
+        let pending = queues.queue_for_mut(store);
         let mut guard = store
             .lock()
             .map_err(|_| mlua::Error::RuntimeError("NetVarStore mutex poisoned".to_string()))?;
-        let ids = guard.drain_dirty_ids();
-        ids.into_iter()
-            .filter_map(|id| {
-                let guid = guard.get_entity_guid(id)?;
-                let event = guard.get_dirty_event(id)?.to_string();
-                Some((guid, event))
-            })
-            .collect()
+        for id in guard.drain_dirty_ids() {
+            if let (Some(guid), Some(event)) = (guard.get_entity_guid(id), guard.get_dirty_event(id))
+            {
+                if !pending.iter().any(|(pid, _, _)| *pid == id) {
+                    pending.push_back((id, guid, event.to_string()));
+                }
+            }
+        }
+        !pending.is_empty()
     };
 
-    if events.is_empty() {
+    if !has_work {
         return Ok(0);
     }
 
-    let ents_opt: Option<Table> = lua.globals().get::<Option<Table>>("Ents").ok().flatten();
-    let push_fn_opt: Option<Function> = lua
-        .globals()
-        .get::<Option<Function>>("PushEntityEvent")
-        .ok()
-        .flatten();
+    let ents_opt: Option<Table> = match lua.globals().get::<Value>("Ents")? {
+        Value::Nil => None,
+        Value::Table(t) => Some(t),
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "global 'Ents' must be a table or nil, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    let push_fn_opt: Option<Function> = match lua.globals().get::<Value>("PushEntityEvent")? {
+        Value::Nil => None,
+        Value::Function(f) => Some(f),
+        other => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "global 'PushEntityEvent' must be a function or nil, got {}",
+                other.type_name()
+            )));
+        }
+    };
 
     let mut dispatched = 0usize;
-    for (guid, event_name) in events {
-        if let Some(ref push_fn) = push_fn_opt {
-            push_fn.call::<()>((guid as i64, event_name))?;
-            dispatched += 1;
-        } else if let Some(ref ents) = ents_opt {
-            if let Ok(Value::Table(inst)) = ents.raw_get::<Value>(guid as i64) {
-                if let Ok(method) = inst.get::<Function>("PushEvent") {
-                    method.call::<()>((inst, event_name))?;
-                    dispatched += 1;
+    loop {
+        let next_item = {
+            let mut queues = lua.app_data_mut::<PendingDirtyQueues>().ok_or_else(|| {
+                mlua::Error::RuntimeError("PendingDirtyQueues unavailable".to_string())
+            })?;
+            queues.queue_for_mut(store).pop_front()
+        };
+        let Some((id, guid, event_name)) = next_item else {
+            break;
+        };
+
+        let result: mlua::Result<bool> = (|| {
+            if let Some(ref push_fn) = push_fn_opt {
+                push_fn.call::<()>((guid as i64, event_name.clone()))?;
+                Ok(true)
+            } else if let Some(ref ents) = ents_opt {
+                match ents.raw_get::<Value>(guid as i64)? {
+                    Value::Nil => Ok(false),
+                    Value::Table(inst) => match inst.get::<Value>("PushEvent")? {
+                        Value::Nil => Ok(false),
+                        Value::Function(method) => {
+                            method.call::<()>((inst, event_name.clone()))?;
+                            Ok(true)
+                        }
+                        other => Err(mlua::Error::RuntimeError(format!(
+                            "Ents[{guid}].PushEvent must be a function or nil, got {}",
+                            other.type_name()
+                        ))),
+                    },
+                    other => Err(mlua::Error::RuntimeError(format!(
+                        "Ents[{guid}] must be a table or nil, got {}",
+                        other.type_name()
+                    ))),
                 }
+            } else {
+                Ok(false)
+            }
+        })();
+
+        match result {
+            Ok(true) => dispatched += 1,
+            Ok(false) => {}
+            Err(err) => {
+                if let Some(mut queues) = lua.app_data_mut::<PendingDirtyQueues>() {
+                    queues
+                        .queue_for_mut(store)
+                        .push_front((id, guid, event_name));
+                }
+                return Err(err);
             }
         }
     }
@@ -432,5 +524,74 @@ mod tests {
         // set(13) reliably fires dirty.
         lua.load("V:set(13)").exec().unwrap();
         assert_eq!(flush_dirty_netvars(&lua, &store).unwrap(), 1);
+    }
+
+    #[test]
+    fn flush_preserves_remaining_dirty_ids_on_callback_error_and_validates_hooks() {
+        let lua = Lua::new();
+        let store = Arc::new(Mutex::new(NetVarStore::new()));
+        install_netvar_constructors(&lua, Arc::clone(&store)).unwrap();
+
+        lua.load(
+            r#"
+            DELIVERED = {}
+            FAIL_ON = "ev2"
+            function PushEntityEvent(guid, ev)
+                if ev == FAIL_ON then
+                    error("boom on " .. ev)
+                end
+                table.insert(DELIVERED, ev)
+            end
+            A = net_byte(1, "a", "ev1")
+            B = net_byte(1, "b", "ev2")
+            C = net_byte(1, "c", "ev3")
+            A:set(1)
+            B:set(2)
+            C:set(3)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        let err = flush_dirty_netvars(&lua, &store).unwrap_err();
+        assert!(err.to_string().contains("boom on ev2"));
+        let delivered_first: Vec<String> = lua.globals().get("DELIVERED").unwrap();
+        assert_eq!(delivered_first, vec!["ev1"]);
+
+        // Clearing the failure should deliver the failed event and remaining dirty IDs.
+        lua.load("FAIL_ON = nil").exec().unwrap();
+        assert_eq!(flush_dirty_netvars(&lua, &store).unwrap(), 2);
+        let delivered_all: Vec<String> = lua.globals().get("DELIVERED").unwrap();
+        assert_eq!(delivered_all, vec!["ev1", "ev2", "ev3"]);
+
+        // Invalid hook types must error instead of being swallowed.
+        lua.load(
+            r#"
+            PushEntityEvent = "not-a-function"
+            A:set(9)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        assert!(flush_dirty_netvars(&lua, &store).is_err());
+
+        lua.load(
+            r#"
+            PushEntityEvent = nil
+            Ents = 123
+        "#,
+        )
+        .exec()
+        .unwrap();
+        assert!(flush_dirty_netvars(&lua, &store).is_err());
+
+        lua.load(
+            r#"
+            Ents = { [1] = { PushEvent = 456 } }
+        "#,
+        )
+        .exec()
+        .unwrap();
+        assert!(flush_dirty_netvars(&lua, &store).is_err());
     }
 }

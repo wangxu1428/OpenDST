@@ -139,6 +139,21 @@ impl MapHandle {
     }
 }
 
+/// Maximum single dimension allowed by `MapHandle:SetSize`.
+const MAX_MAP_DIM: u32 = 4096;
+/// Maximum total tile count allowed by `MapHandle:SetSize`.
+const MAX_MAP_TILES: usize = (MAX_MAP_DIM as usize) * (MAX_MAP_DIM as usize);
+/// Maximum Lua sequence length accepted by `TheSim:LoadPrefabs`.
+const MAX_LUA_SEQ_LEN: usize = 1_000_000;
+
+fn lock_state(
+    state: &Arc<Mutex<ServerRuntimeState>>,
+) -> mlua::Result<std::sync::MutexGuard<'_, ServerRuntimeState>> {
+    state
+        .lock()
+        .map_err(|_| mlua::Error::RuntimeError("server state lock poisoned".to_string()))
+}
+
 impl UserData for MapHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("GetSize", |_, this, ()| {
@@ -148,7 +163,19 @@ impl UserData for MapHandle {
         });
 
         methods.add_method("SetSize", |_, this, (w, h): (u32, u32)| {
-            let len = (w as usize).saturating_mul(h as usize);
+            if w > MAX_MAP_DIM || h > MAX_MAP_DIM {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "MapHandle:SetSize({w}, {h}) exceeds max dimension {MAX_MAP_DIM}"
+                )));
+            }
+            let len = (w as usize)
+                .checked_mul(h as usize)
+                .filter(|&n| n <= MAX_MAP_TILES)
+                .ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!(
+                        "MapHandle:SetSize({w}, {h}) overflows or exceeds max tiles {MAX_MAP_TILES}"
+                    ))
+                })?;
             let mut g = this.lock()?;
             let scale = g.tile_scale();
             *g = ServerMap::from_raw(w, h, vec![world_tiles::INVALID; len]).with_tile_scale(scale);
@@ -595,16 +622,14 @@ fn install_the_sim(
         let st = Arc::clone(&state);
         the_sim.set(
             "GetTick",
-            lua.create_function(move |_, _self: Value| Ok(st.lock().map(|g| g.tick).unwrap_or(0) as i64))?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.tick as i64))?,
         )?;
     }
     {
         let st = Arc::clone(&state);
         the_sim.set(
             "GetStaticTick",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st.lock().map(|g| g.static_tick).unwrap_or(0) as i64)
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.static_tick as i64))?,
         )?;
     }
     the_sim.set(
@@ -615,7 +640,7 @@ fn install_the_sim(
         let st = Arc::clone(&state);
         the_sim.set(
             "GetTime",
-            lua.create_function(move |_, _self: Value| Ok(st.lock().map(|g| g.time_sec).unwrap_or(0.0)))?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.time_sec))?,
         )?;
     }
     the_sim.set(
@@ -627,9 +652,7 @@ fn install_the_sim(
         the_sim.set(
             "SetTimeScale",
             lua.create_function(move |_, (_self, scale): (Value, f32)| {
-                if let Ok(mut g) = st.lock() {
-                    g.time_scale = scale;
-                }
+                lock_state(&st)?.time_scale = scale;
                 Ok(())
             })?,
         )?;
@@ -639,9 +662,8 @@ fn install_the_sim(
         the_sim.set(
             "TogglePause",
             lua.create_function(move |_, _self: Value| {
-                if let Ok(mut g) = st.lock() {
-                    g.paused = !g.paused;
-                }
+                let mut g = lock_state(&st)?;
+                g.paused = !g.paused;
                 Ok(())
             })?,
         )?;
@@ -776,9 +798,7 @@ fn install_the_sim(
         the_sim.set(
             "RegisterPrefab",
             lua.create_function(move |_, (_self, name, _assets, _deps): (Value, String, Option<Value>, Option<Value>)| {
-                if let Ok(mut g) = st.lock() {
-                    g.registered_prefabs.push(name);
-                }
+                lock_state(&st)?.registered_prefabs.push(name);
                 Ok(())
             })?,
         )?;
@@ -788,15 +808,23 @@ fn install_the_sim(
         the_sim.set(
             "LoadPrefabs",
             lua.create_function(move |_, (_self, list): (Value, Option<Table>)| {
-                if let (Some(tbl), Ok(mut g)) = (list, st.lock()) {
+                if let Some(tbl) = list {
                     let len = tbl.raw_len();
+                    if len > MAX_LUA_SEQ_LEN {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "TheSim:LoadPrefabs sequence length {len} exceeds cap {MAX_LUA_SEQ_LEN}"
+                        )));
+                    }
+                    let mut prefabs = Vec::with_capacity(len.min(4096));
                     for i in 1..=len {
-                        if let Ok(Value::String(s)) = tbl.raw_get::<Value>(i as i64) {
-                            if let Ok(sv) = s.to_str() {
-                                g.loaded_prefabs.push(sv.to_string());
-                            }
+                        let item: Value = tbl.raw_get(i as i64)?;
+                        match item {
+                            Value::Nil => break,
+                            Value::String(s) => prefabs.push(s.to_str()?.to_string()),
+                            _ => {}
                         }
                     }
+                    lock_state(&st)?.loaded_prefabs.extend(prefabs);
                 }
                 Ok(())
             })?,
@@ -833,9 +861,8 @@ fn install_the_sim(
         the_sim.set(
             "SetActiveAreaCenterpoint",
             lua.create_function(move |_, (_self, x, y, z): (Value, Option<f32>, Option<f32>, Option<f32>)| {
-                if let Ok(mut g) = st.lock() {
-                    g.active_area_center = [x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0)];
-                }
+                lock_state(&st)?.active_area_center =
+                    [x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0)];
                 Ok(())
             })?,
         )?;
@@ -918,7 +945,6 @@ fn install_the_sim(
         "Reset",
         "ResetError",
         "Quit",
-        "ForceAbort",
         "LuaPrint",
         "SetMemoryTracking",
         "DumpMemoryStats",
@@ -937,6 +963,15 @@ fn install_the_sim(
     ] {
         the_sim.set(noop, lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     }
+
+    the_sim.set(
+        "ForceAbort",
+        lua.create_function(|_, _self: Value| -> mlua::Result<()> {
+            Err(mlua::Error::RuntimeError(
+                "TheSim:ForceAbort called".to_string(),
+            ))
+        })?,
+    )?;
 
     lua.globals().set("TheSim", the_sim)?;
     Ok(())
@@ -966,21 +1001,14 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         let st = Arc::clone(&state);
         the_net.set(
             "GetIsMasterSimulation",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st.lock().map(|g| g.is_master()).unwrap_or(true))
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.is_master()))?,
         )?;
     }
     {
         let st = Arc::clone(&state);
         the_net.set(
             "GetServerGameMode",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st
-                    .lock()
-                    .map(|g| g.game_mode.clone())
-                    .unwrap_or_else(|_| "survival".to_string()))
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.game_mode.clone()))?,
         )?;
     }
     {
@@ -988,9 +1016,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "SetDefaultGameMode",
             lua.create_function(move |_, (_self, mode): (Value, String)| {
-                if let Ok(mut g) = st.lock() {
-                    g.game_mode = mode;
-                }
+                lock_state(&st)?.game_mode = mode;
                 Ok(())
             })?,
         )?;
@@ -1000,9 +1026,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "SetServerPlaystyle",
             lua.create_function(move |_, (_self, style): (Value, String)| {
-                if let Ok(mut g) = st.lock() {
-                    g.playstyle = style;
-                }
+                lock_state(&st)?.playstyle = style;
                 Ok(())
             })?,
         )?;
@@ -1012,9 +1036,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "SetSeason",
             lua.create_function(move |_, (_self, season): (Value, String)| {
-                if let Ok(mut g) = st.lock() {
-                    g.season = season;
-                }
+                lock_state(&st)?.season = season;
                 Ok(())
             })?,
         )?;
@@ -1024,9 +1046,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "SetGameData",
             lua.create_function(move |_, (_self, data): (Value, String)| {
-                if let Ok(mut g) = st.lock() {
-                    g.game_data = data;
-                }
+                lock_state(&st)?.game_data = data;
                 Ok(())
             })?,
         )?;
@@ -1035,12 +1055,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         let st = Arc::clone(&state);
         the_net.set(
             "GetSessionIdentifier",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st
-                    .lock()
-                    .map(|g| g.session_id.clone())
-                    .unwrap_or_else(|_| "opendst".to_string()))
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.session_id.clone()))?,
         )?;
     }
     {
@@ -1048,9 +1063,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "BeginSession",
             lua.create_function(move |_, (_self, sid): (Value, String)| {
-                if let Ok(mut g) = st.lock() {
-                    g.session_id = sid;
-                }
+                lock_state(&st)?.session_id = sid;
                 Ok(())
             })?,
         )?;
@@ -1060,9 +1073,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "IsServerPaused",
             lua.create_function(move |_, (_self, check_sim): (Value, Option<bool>)| {
-                let g = st
-                    .lock()
-                    .map_err(|_| mlua::Error::RuntimeError("state poisoned".into()))?;
+                let g = lock_state(&st)?;
                 Ok(if check_sim.unwrap_or(false) {
                     g.paused
                 } else {
@@ -1076,9 +1087,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "SetServerPaused",
             lua.create_function(move |_, (_self, p): (Value, bool)| {
-                if let Ok(mut g) = st.lock() {
-                    g.paused = p;
-                }
+                lock_state(&st)?.paused = p;
                 Ok(())
             })?,
         )?;
@@ -1088,9 +1097,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "SetAutopaused",
             lua.create_function(move |_, (_self, p): (Value, bool)| {
-                if let Ok(mut g) = st.lock() {
-                    g.autopaused = p;
-                }
+                lock_state(&st)?.autopaused = p;
                 Ok(())
             })?,
         )?;
@@ -1100,9 +1107,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "StartWorldSave",
             lua.create_function(move |_, _self: Value| {
-                if let Ok(mut g) = st.lock() {
-                    g.saving = true;
-                }
+                lock_state(&st)?.saving = true;
                 Ok(())
             })?,
         )?;
@@ -1112,9 +1117,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "EndWorldSave",
             lua.create_function(move |_, _self: Value| {
-                if let Ok(mut g) = st.lock() {
-                    g.saving = false;
-                }
+                lock_state(&st)?.saving = false;
                 Ok(())
             })?,
         )?;
@@ -1124,9 +1127,8 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "IncrementSnapshot",
             lua.create_function(move |_, _self: Value| {
-                if let Ok(mut g) = st.lock() {
-                    g.snapshot = g.snapshot.saturating_add(1);
-                }
+                let mut g = lock_state(&st)?;
+                g.snapshot = g.snapshot.saturating_add(1);
                 Ok(())
             })?,
         )?;
@@ -1136,9 +1138,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "Announce",
             lua.create_function(move |_, (_self, msg): (Value, String)| {
-                if let Ok(mut g) = st.lock() {
-                    g.announcements.push(msg);
-                }
+                lock_state(&st)?.announcements.push(msg);
                 Ok(())
             })?,
         )?;
@@ -1150,9 +1150,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "GetWorldSessionFile",
             lua.create_function(move |_, (_self, sid): (Value, Option<String>)| {
-                let g = st
-                    .lock()
-                    .map_err(|_| mlua::Error::RuntimeError("state poisoned".into()))?;
+                let g = lock_state(&st)?;
                 let id = sid.unwrap_or_else(|| g.session_id.clone());
                 Ok(format!("session/{id}/{:010}", g.snapshot))
             })?,
@@ -1163,9 +1161,7 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
         the_net.set(
             "GetWorldSessionFileInClusterSlot",
             lua.create_function(move |_, (_self, slot, shard, sid): (Value, i64, String, Option<String>)| {
-                let g = st
-                    .lock()
-                    .map_err(|_| mlua::Error::RuntimeError("state poisoned".into()))?;
+                let g = lock_state(&st)?;
                 let id = sid.unwrap_or_else(|| g.session_id.clone());
                 Ok(format!("cluster_{slot}/{shard}/session/{id}/{:010}", g.snapshot))
             })?,
@@ -1255,30 +1251,21 @@ fn install_the_shard(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::
         let st = Arc::clone(&state);
         the_shard.set(
             "GetShardId",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st
-                    .lock()
-                    .map(|g| g.shard_id.clone())
-                    .unwrap_or_else(|_| "1".to_string()))
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.shard_id.clone()))?,
         )?;
     }
     {
         let st = Arc::clone(&state);
         the_shard.set(
             "IsMaster",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st.lock().map(|g| g.is_master()).unwrap_or(true))
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.is_master()))?,
         )?;
     }
     {
         let st = Arc::clone(&state);
         the_shard.set(
             "IsSecondary",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st.lock().map(|g| !g.is_master()).unwrap_or(false))
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(!lock_state(&st)?.is_master()))?,
         )?;
     }
     the_shard.set(
@@ -1290,9 +1277,7 @@ fn install_the_shard(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::
         the_shard.set(
             "SetSecondaryLoading",
             lua.create_function(move |_, (_self, loading): (Value, bool)| {
-                if let Ok(mut g) = st.lock() {
-                    g.secondary_loading = loading;
-                }
+                lock_state(&st)?.secondary_loading = loading;
                 Ok(())
             })?,
         )?;
@@ -1306,9 +1291,7 @@ fn install_the_shard(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::
         the_shard.set(
             "StartMigration",
             lua.create_function(move |_, (_self, guid, target_id): (Value, u32, String)| {
-                if let Ok(mut g) = st.lock() {
-                    g.pending_migrations.push((guid, target_id));
-                }
+                lock_state(&st)?.pending_migrations.push((guid, target_id));
                 Ok(())
             })?,
         )?;
@@ -1328,9 +1311,7 @@ fn install_the_system_service(
         svc.set(
             "SetStalling",
             lua.create_function(move |_, (_self, s): (Value, bool)| {
-                if let Ok(mut g) = st.lock() {
-                    g.stalling = s;
-                }
+                lock_state(&st)?.stalling = s;
                 Ok(())
             })?,
         )?;
@@ -1340,9 +1321,7 @@ fn install_the_system_service(
         svc.set(
             "EnableStorage",
             lua.create_function(move |_, (_self, e): (Value, bool)| {
-                if let Ok(mut g) = st.lock() {
-                    g.storage_enabled = e;
-                }
+                lock_state(&st)?.storage_enabled = e;
                 Ok(())
             })?,
         )?;
@@ -1351,9 +1330,7 @@ fn install_the_system_service(
         let st = Arc::clone(&state);
         svc.set(
             "IsStorageEnabled",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st.lock().map(|g| g.storage_enabled).unwrap_or(true))
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.storage_enabled))?,
         )?;
     }
     {
@@ -1361,9 +1338,7 @@ fn install_the_system_service(
         svc.set(
             "EnableAutosave",
             lua.create_function(move |_, (_self, e): (Value, bool)| {
-                if let Ok(mut g) = st.lock() {
-                    g.autosave_enabled = e;
-                }
+                lock_state(&st)?.autosave_enabled = e;
                 Ok(())
             })?,
         )?;
@@ -1372,9 +1347,7 @@ fn install_the_system_service(
         let st = Arc::clone(&state);
         svc.set(
             "IsAutosaveEnabled",
-            lua.create_function(move |_, _self: Value| {
-                Ok(st.lock().map(|g| g.autosave_enabled).unwrap_or(true))
-            })?,
+            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.autosave_enabled))?,
         )?;
     }
     svc.set(
@@ -1538,5 +1511,60 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn map_set_size_bounds_and_force_abort_and_poisoned_lock_errors() {
+        let lua = Lua::new();
+        let cfg = test_config(ShardKind::Caves);
+        let store = PersistentStore::new();
+        let st = Arc::new(Mutex::new(ServerRuntimeState::from_config(&cfg)));
+        let nv = Arc::new(Mutex::new(NetVarStore::new()));
+        let map = Arc::new(Mutex::new(ServerMap::from_raw(
+            4,
+            4,
+            vec![world_tiles::DIRT; 16],
+        )));
+        let pf = Arc::new(Mutex::new(Pathfinder::new()));
+
+        install_server_env(&lua, &cfg, store, Arc::clone(&st), nv, map, pf).unwrap();
+
+        lua.load(
+            r#"
+            local ok1 = pcall(function() OPENDST_MAP:SetSize(4294967295, 1) end)
+            assert(not ok1, "SetSize(u32::MAX, 1) must fail")
+            local ok2 = pcall(function() OPENDST_MAP:SetSize(10000, 10000) end)
+            assert(not ok2, "SetSize(10000, 10000) must fail")
+            OPENDST_MAP:SetSize(16, 16)
+            local w, h = OPENDST_MAP:GetSize()
+            assert(w == 16 and h == 16)
+
+            local ok3, err3 = pcall(function() TheSim:ForceAbort() end)
+            assert(not ok3 and tostring(err3):find("ForceAbort", 1), "ForceAbort must error")
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        let st_poison = Arc::clone(&st);
+        let _ = std::thread::spawn(move || {
+            let _guard = st_poison.lock().unwrap();
+            panic!("intentional poison for test");
+        })
+        .join();
+
+        let err = lua
+            .load("return TheShard:IsMaster()")
+            .eval::<bool>()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("poisoned"),
+            "expected poisoned lock error, got: {err}"
+        );
+        let err2 = lua
+            .load("return TheNet:GetIsMasterSimulation()")
+            .eval::<bool>()
+            .unwrap_err();
+        assert!(err2.to_string().contains("poisoned"));
     }
 }

@@ -1,4 +1,4 @@
-﻿//! Pure-Rust OpenDST v0.4 simulation layer: deterministic digests, Rayon thread budget,
+//! Pure-Rust OpenDST v0.4 simulation layer: deterministic digests, Rayon thread budget,
 //! authoritative command execution, parallel tick stepping, and multi-shard orchestration.
 
 pub mod ai;
@@ -13,6 +13,8 @@ pub mod data;
 pub mod digest;
 pub mod ecosystem;
 pub mod farming_full;
+pub mod lunar;
+pub mod ocean;
 pub mod ruins;
 pub mod scheduler;
 pub mod shard;

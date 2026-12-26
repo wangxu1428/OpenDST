@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""OpenDST v0.4 N0 isolation, clean-room, binary import, and boot-smoke auditor.
+"""OpenDST isolation, clean-room, binary import, and boot-smoke auditor.
 
-Enforces OpenDST v0.4 §1, §5, §6 (N0) hard gates using Python 3.12 stdlib only:
-  - Gate 1: Cargo.toml & Cargo.lock (and optional `cargo tree`) zero-Lua / zero-workshop.
-  - Gate 2: Source & build-script hygiene (crates/**/*.rs, tools/cargo_run.ps1, tools/*.rs).
-  - Gate 3: License (LicenseRef-Freeware-Non-Commercial, zero permissive-copy text) &
-            Klei binary asset clean-room check.
-  - Gate 4: Pure-Python PE32/PE32+ import table & ELF64 DT_NEEDED/PT_INTERP audit
-            (plus optional read-only rea.cmd check when requested).
-  - Gate 5: Optional headless server `--check-boot --ticks 5` startup smoke.
+Supports two policies via `--policy`:
+  - `v4-hybrid` (default): OpenDST v4.0 hybrid clean-room policy. Allows
+    `mlua`/`luajit`/`lua-src`/`opendst-lua`/`lua51` ONLY in root `Cargo.toml`,
+    `crates/opendst-lua`, `crates/opendst-server`, `crates/opendst-client`, and
+    `crates/opendst-bench` (and `Cargo.lock` entries transitively required by
+    `opendst-lua`). Keeps pure-Rust foundation crates Lua-free, keeps
+    `opendst-server` free of GUI/audio deps (`lewton`/`wgpu`/`winit`/`vorbis`),
+    forbids committed `.lua` and `.dyn` files alongside Klei binary assets,
+    enforces `LicenseRef-Freeware-Non-Commercial` and zero permissive-copy text,
+    forbids dynamic Lua DLL/SO imports, and enforces static Linux `musl` ELF.
+  - `v04-pure-rust`: Preserves OpenDST v0.4 §1, §5, §6 (N0) zero-Lua /
+    zero-workshop hard gates 100% intact for auditing `archive/v3.4-pure-rust`.
 
+Pure Python 3.12 stdlib only.
 License: LicenseRef-Freeware-Non-Commercial
 """
 
@@ -25,10 +30,14 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+POLICIES: Tuple[str, ...] = ("v4-hybrid", "v04-pure-rust")
+DEFAULT_POLICY = "v4-hybrid"
 
 FORBIDDEN_DEP_TOKENS: Tuple[str, ...] = (
     "mlua",
@@ -42,6 +51,70 @@ FORBIDDEN_DEP_TOKENS: Tuple[str, ...] = (
     "lua53",
     "lua54",
     "workshop",
+)
+
+V4_ALLOWED_LUA_DEP_TOKENS: Tuple[str, ...] = (
+    "mlua",
+    "luajit",
+    "lua-src",
+    "opendst-lua",
+    "lua51",
+)
+
+V4_DISALLOWED_LUA_DEP_TOKENS: Tuple[str, ...] = (
+    "rlua",
+    "hlua",
+    "lua52",
+    "lua53",
+    "lua54",
+)
+
+V4_LUA_ALLOWED_TOMLS: Set[str] = {
+    "Cargo.toml",
+    "crates/opendst-lua/Cargo.toml",
+    "crates/opendst-server/Cargo.toml",
+    "crates/opendst-client/Cargo.toml",
+    "crates/opendst-bench/Cargo.toml",
+}
+
+V4_LUA_ALLOWED_LOCK_CONSUMERS: Set[str] = {
+    "opendst-lua",
+    "opendst-server",
+    "opendst-client",
+    "opendst-bench",
+}
+
+V4_PURE_RUST_CRATES: Set[str] = {
+    "opendst-formats",
+    "opendst-world",
+    "opendst-sim",
+    "opendst-persistence",
+    "opendst-net",
+    "opendst-vfs",
+}
+
+V4_GATE2_CORE_CRATES: Tuple[str, ...] = (
+    "opendst-formats",
+    "opendst-world",
+    "opendst-sim",
+    "opendst-persistence",
+    "opendst-net",
+)
+
+V4_GATE2_FORBIDDEN_TOKENS: Tuple[str, ...] = (
+    "mlua",
+    "luajit",
+    "libluajit",
+)
+
+V4_SERVER_FORBIDDEN_DEP_TOKENS: Tuple[str, ...] = (
+    "lewton",
+    "wgpu",
+    "winit",
+)
+
+V4_SERVER_FORBIDDEN_FEATURE_TOKENS: Tuple[str, ...] = (
+    "vorbis",
 )
 
 FORBIDDEN_SOURCE_TOKENS: Tuple[str, ...] = (
@@ -88,6 +161,7 @@ FORBIDDEN_ASSET_EXTS: Set[str] = {
     ".ksh",
     ".zip",
     ".bin",
+    ".dyn",
 }
 
 EXCLUDED_DIRS: Set[str] = {".git", "target", ".cache", "__pycache__", "node_modules"}
@@ -134,13 +208,86 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _match_forbidden_dep(text: str) -> List[str]:
+def _match_tokens(text: str, tokens: Sequence[str]) -> List[str]:
     low = text.lower()
-    hits: List[str] = []
-    for tok in FORBIDDEN_DEP_TOKENS:
-        if tok in low:
-            hits.append(tok)
-    return hits
+    return [tok for tok in tokens if tok in low]
+
+
+def _match_forbidden_dep(text: str) -> List[str]:
+    return _match_tokens(text, FORBIDDEN_DEP_TOKENS)
+
+
+def _scan_cargo_toml_tokens(
+    doc: Dict[str, Any],
+    rel: str,
+    tokens: Sequence[str],
+    findings: List[Dict[str, Any]],
+    kind_prefix: str = "forbidden",
+    check_package_name: bool = True,
+    check_workspace_members: bool = True,
+) -> None:
+    if check_package_name:
+        pkg = doc.get("package")
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+            for tok in _match_tokens(pkg["name"], tokens):
+                findings.append({"kind": f"{kind_prefix}_package_name", "path": rel, "name": pkg["name"], "token": tok})
+
+    if check_workspace_members:
+        ws = doc.get("workspace")
+        if isinstance(ws, dict):
+            for member in ws.get("members", []) if isinstance(ws.get("members"), list) else []:
+                if isinstance(member, str):
+                    for tok in _match_tokens(member, tokens):
+                        findings.append({"kind": f"{kind_prefix}_workspace_member", "path": rel, "member": member, "token": tok})
+
+    features = doc.get("features")
+    if isinstance(features, dict):
+        for fname, fvals in features.items():
+            for tok in _match_tokens(fname, tokens):
+                findings.append({"kind": f"{kind_prefix}_feature_name", "path": rel, "feature": fname, "token": tok})
+            if isinstance(fvals, list):
+                for fv in fvals:
+                    if isinstance(fv, str):
+                        for tok in _match_tokens(fv, tokens):
+                            findings.append({"kind": f"{kind_prefix}_feature_target", "path": rel, "feature": fname, "value": fv, "token": tok})
+
+    for section, dep_tbl in _iter_dep_tables(doc):
+        for dep_key, dep_spec in dep_tbl.items():
+            for tok in _match_tokens(dep_key, tokens):
+                findings.append({"kind": f"{kind_prefix}_dependency", "path": rel, "section": section, "dep": dep_key, "token": tok})
+            if isinstance(dep_spec, dict):
+                pkg_rename = dep_spec.get("package")
+                if isinstance(pkg_rename, str):
+                    for tok in _match_tokens(pkg_rename, tokens):
+                        findings.append({"kind": f"{kind_prefix}_dep_package", "path": rel, "section": section, "dep": dep_key, "package": pkg_rename, "token": tok})
+                dep_path = dep_spec.get("path")
+                if isinstance(dep_path, str):
+                    for tok in _match_tokens(dep_path, tokens):
+                        findings.append({"kind": f"{kind_prefix}_dep_path", "path": rel, "section": section, "dep": dep_key, "dep_path": dep_path, "token": tok})
+                for feat in dep_spec.get("features", []) if isinstance(dep_spec.get("features"), list) else []:
+                    if isinstance(feat, str):
+                        for tok in _match_tokens(feat, tokens):
+                            findings.append({"kind": f"{kind_prefix}_dep_feature", "path": rel, "section": section, "dep": dep_key, "feature": feat, "token": tok})
+
+
+def _lock_dep_name(dep_spec: str) -> str:
+    return dep_spec.split()[0].strip() if dep_spec.strip() else ""
+
+
+def _bfs_reachable(adj: Dict[str, Set[str]], starts: Iterable[str]) -> Set[str]:
+    visited: Set[str] = set()
+    q: deque[str] = deque()
+    for s in starts:
+        if s in adj and s not in visited:
+            visited.add(s)
+            q.append(s)
+    while q:
+        cur = q.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt not in visited:
+                visited.add(nxt)
+                q.append(nxt)
+    return visited
 
 
 def _iter_dep_tables(doc: Dict[str, Any], prefix: str = "") -> Iterable[Tuple[str, Dict[str, Any]]]:
@@ -173,7 +320,11 @@ def _collect_cargo_toml_files(repo: Path) -> List[Path]:
     return files
 
 
-def audit_gate1_cargo(repo: Path, run_cargo_tree: bool = False) -> GateResult:
+def audit_gate1_cargo(
+    repo: Path,
+    run_cargo_tree: bool = False,
+    policy: str = DEFAULT_POLICY,
+) -> GateResult:
     findings: List[Dict[str, Any]] = []
     toml_files = _collect_cargo_toml_files(repo)
     scanned_tomls = [_norm_rel(p, repo) for p in toml_files]
@@ -186,6 +337,10 @@ def audit_gate1_cargo(repo: Path, run_cargo_tree: bool = False) -> GateResult:
             findings=[{"kind": "missing_cargo_toml", "path": "Cargo.toml"}],
         )
 
+    is_v4 = policy == "v4-hybrid"
+    present_pure_crates: List[str] = []
+    has_server_crate = False
+
     for toml_path in toml_files:
         rel = _norm_rel(toml_path, repo)
         try:
@@ -195,93 +350,147 @@ def audit_gate1_cargo(repo: Path, run_cargo_tree: bool = False) -> GateResult:
             continue
 
         pkg = doc.get("package")
-        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
-            for tok in _match_forbidden_dep(pkg["name"]):
-                findings.append({"kind": "forbidden_package_name", "path": rel, "name": pkg["name"], "token": tok})
+        pkg_name = pkg.get("name") if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) else None
+        if pkg_name in V4_PURE_RUST_CRATES:
+            present_pure_crates.append(pkg_name)
+        if pkg_name == "opendst-server" or rel == "crates/opendst-server/Cargo.toml":
+            has_server_crate = True
 
-        ws = doc.get("workspace")
-        if isinstance(ws, dict):
-            for member in ws.get("members", []) if isinstance(ws.get("members"), list) else []:
-                if isinstance(member, str):
-                    for tok in _match_forbidden_dep(member):
-                        findings.append({"kind": "forbidden_workspace_member", "path": rel, "member": member, "token": tok})
-
-        features = doc.get("features")
-        if isinstance(features, dict):
-            for fname, fvals in features.items():
-                for tok in _match_forbidden_dep(fname):
-                    findings.append({"kind": "forbidden_feature_name", "path": rel, "feature": fname, "token": tok})
-                if isinstance(fvals, list):
-                    for fv in fvals:
-                        if isinstance(fv, str):
-                            for tok in _match_forbidden_dep(fv):
-                                findings.append({"kind": "forbidden_feature_target", "path": rel, "feature": fname, "value": fv, "token": tok})
-
-        for section, dep_tbl in _iter_dep_tables(doc):
-            for dep_key, dep_spec in dep_tbl.items():
-                for tok in _match_forbidden_dep(dep_key):
-                    findings.append({"kind": "forbidden_dependency", "path": rel, "section": section, "dep": dep_key, "token": tok})
-                if isinstance(dep_spec, dict):
-                    pkg_rename = dep_spec.get("package")
-                    if isinstance(pkg_rename, str):
-                        for tok in _match_forbidden_dep(pkg_rename):
-                            findings.append({"kind": "forbidden_dep_package", "path": rel, "section": section, "dep": dep_key, "package": pkg_rename, "token": tok})
-                    dep_path = dep_spec.get("path")
-                    if isinstance(dep_path, str):
-                        for tok in _match_forbidden_dep(dep_path):
-                            findings.append({"kind": "forbidden_dep_path", "path": rel, "section": section, "dep": dep_key, "dep_path": dep_path, "token": tok})
-                    for feat in dep_spec.get("features", []) if isinstance(dep_spec.get("features"), list) else []:
-                        if isinstance(feat, str):
-                            for tok in _match_forbidden_dep(feat):
-                                findings.append({"kind": "forbidden_dep_feature", "path": rel, "section": section, "dep": dep_key, "feature": feat, "token": tok})
+        if is_v4:
+            # Disallow non-LuaJIT Lua bindings everywhere.
+            _scan_cargo_toml_tokens(doc, rel, V4_DISALLOWED_LUA_DEP_TOKENS, findings, kind_prefix="forbidden")
+            # Forbid ALL Lua deps outside the 5 allowed Cargo.toml locations.
+            if rel not in V4_LUA_ALLOWED_TOMLS:
+                _scan_cargo_toml_tokens(doc, rel, V4_ALLOWED_LUA_DEP_TOKENS, findings, kind_prefix="forbidden_lua_boundary")
+            # Keep opendst-server strictly headless (no lewton/wgpu/winit/vorbis).
+            if rel == "crates/opendst-server/Cargo.toml" or pkg_name == "opendst-server":
+                _scan_cargo_toml_tokens(
+                    doc,
+                    rel,
+                    V4_SERVER_FORBIDDEN_DEP_TOKENS + V4_SERVER_FORBIDDEN_FEATURE_TOKENS,
+                    findings,
+                    kind_prefix="forbidden_server",
+                    check_package_name=False,
+                    check_workspace_members=False,
+                )
+        else:
+            _scan_cargo_toml_tokens(doc, rel, FORBIDDEN_DEP_TOKENS, findings, kind_prefix="forbidden")
 
     lock_path = repo / "Cargo.lock"
     lock_packages = 0
+    lua_reachable_count = 0
     if lock_path.is_file():
         try:
             lock_doc = tomllib.loads(lock_path.read_text(encoding="utf-8-sig"))
             pkgs = lock_doc.get("package", [])
             if isinstance(pkgs, list):
                 lock_packages = len(pkgs)
-                for p in pkgs:
-                    if not isinstance(p, dict):
-                        continue
-                    name = str(p.get("name", ""))
-                    for tok in _match_forbidden_dep(name):
-                        findings.append({"kind": "forbidden_lock_package", "path": "Cargo.lock", "package": name, "version": p.get("version", ""), "token": tok})
-                    for dep in p.get("dependencies", []) if isinstance(p.get("dependencies"), list) else []:
-                        if isinstance(dep, str):
-                            for tok in _match_forbidden_dep(dep):
+                if is_v4:
+                    pkg_adj: Dict[str, Set[str]] = {}
+                    for p in pkgs:
+                        if not isinstance(p, dict):
+                            continue
+                        name = str(p.get("name", ""))
+                        deps = pkg_adj.setdefault(name, set())
+                        for dep in p.get("dependencies", []) if isinstance(p.get("dependencies"), list) else []:
+                            if isinstance(dep, str):
+                                dname = _lock_dep_name(dep)
+                                if dname:
+                                    deps.add(dname)
+                    lua_reachable = _bfs_reachable(pkg_adj, ("opendst-lua",))
+                    lua_reachable_count = len(lua_reachable)
+
+                    for p in pkgs:
+                        if not isinstance(p, dict):
+                            continue
+                        name = str(p.get("name", ""))
+                        ver = p.get("version", "")
+                        for tok in _match_tokens(name, V4_DISALLOWED_LUA_DEP_TOKENS):
+                            findings.append({"kind": "forbidden_lock_package", "path": "Cargo.lock", "package": name, "version": ver, "token": tok})
+                        lua_name_hits = _match_tokens(name, V4_ALLOWED_LUA_DEP_TOKENS)
+                        if lua_name_hits and name not in lua_reachable:
+                            for tok in lua_name_hits:
+                                findings.append({"kind": "unscoped_lock_lua_package", "path": "Cargo.lock", "package": name, "version": ver, "token": tok})
+                        for dep in p.get("dependencies", []) if isinstance(p.get("dependencies"), list) else []:
+                            if not isinstance(dep, str):
+                                continue
+                            dname = _lock_dep_name(dep)
+                            for tok in _match_tokens(dname, V4_DISALLOWED_LUA_DEP_TOKENS):
                                 findings.append({"kind": "forbidden_lock_dependency", "path": "Cargo.lock", "package": name, "dep": dep, "token": tok})
+                            if name in V4_PURE_RUST_CRATES:
+                                for tok in _match_tokens(dname, V4_ALLOWED_LUA_DEP_TOKENS):
+                                    findings.append({"kind": "pure_rust_lock_lua_dep", "path": "Cargo.lock", "package": name, "dep": dep, "token": tok})
+                            elif name == "opendst-server":
+                                for tok in _match_tokens(dname, V4_SERVER_FORBIDDEN_DEP_TOKENS):
+                                    findings.append({"kind": "forbidden_server_lock_dep", "path": "Cargo.lock", "package": name, "dep": dep, "token": tok})
+                            elif name not in V4_LUA_ALLOWED_LOCK_CONSUMERS and name not in lua_reachable:
+                                for tok in _match_tokens(dname, V4_ALLOWED_LUA_DEP_TOKENS):
+                                    findings.append({"kind": "unscoped_lock_lua_dep", "path": "Cargo.lock", "package": name, "dep": dep, "token": tok})
+
+                    # Transitive guard for pure-Rust foundation crates inside Cargo.lock.
+                    for pure_name in sorted(V4_PURE_RUST_CRATES):
+                        if pure_name in pkg_adj:
+                            reachable = _bfs_reachable(pkg_adj, (pure_name,))
+                            for rpkg in sorted(reachable):
+                                if rpkg == pure_name:
+                                    continue
+                                for tok in _match_tokens(rpkg, V4_ALLOWED_LUA_DEP_TOKENS):
+                                    findings.append({"kind": "pure_rust_transitive_lock_lua", "path": "Cargo.lock", "package": pure_name, "dep": rpkg, "token": tok})
+                else:
+                    for p in pkgs:
+                        if not isinstance(p, dict):
+                            continue
+                        name = str(p.get("name", ""))
+                        for tok in _match_forbidden_dep(name):
+                            findings.append({"kind": "forbidden_lock_package", "path": "Cargo.lock", "package": name, "version": p.get("version", ""), "token": tok})
+                        for dep in p.get("dependencies", []) if isinstance(p.get("dependencies"), list) else []:
+                            if isinstance(dep, str):
+                                for tok in _match_forbidden_dep(dep):
+                                    findings.append({"kind": "forbidden_lock_dependency", "path": "Cargo.lock", "package": name, "dep": dep, "token": tok})
         except Exception as exc:
             findings.append({"kind": "lockfile_parse_error", "path": "Cargo.lock", "error": str(exc)})
     else:
         lock_packages = 0
+
     cargo_tree_info: Dict[str, Any] = {"executed": False}
     if run_cargo_tree:
         cargo_run = repo / "tools" / "cargo_run.ps1"
-        if cargo_run.is_file():
-            cmd = ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(cargo_run), "tree", "--workspace", "--all-features"]
+        base_cmd = (
+            ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(cargo_run)]
+            if cargo_run.is_file()
+            else ["cargo"]
+        )
+        checks: List[Tuple[str, List[str], Sequence[str]]] = []
+        if is_v4:
+            checks.append(("workspace", base_cmd + ["tree", "--workspace", "--all-features"], V4_DISALLOWED_LUA_DEP_TOKENS))
+            for cname in sorted(set(present_pure_crates)):
+                checks.append((cname, base_cmd + ["tree", "-p", cname, "--all-features"], V4_ALLOWED_LUA_DEP_TOKENS + V4_DISALLOWED_LUA_DEP_TOKENS))
+            if has_server_crate:
+                checks.append(("opendst-server", base_cmd + ["tree", "-p", "opendst-server"], V4_SERVER_FORBIDDEN_DEP_TOKENS))
         else:
-            cmd = ["cargo", "tree", "--workspace", "--all-features"]
-        try:
-            proc = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
-            cargo_tree_info = {"executed": True, "returncode": proc.returncode, "cmd": cmd}
-            if proc.returncode != 0:
-                findings.append({"kind": "cargo_tree_failed", "returncode": proc.returncode, "stderr": proc.stderr[-1000:]})
-            else:
-                for line_no, line in enumerate(proc.stdout.splitlines(), 1):
-                    for tok in _match_forbidden_dep(line):
-                        findings.append({"kind": "forbidden_cargo_tree_entry", "line": line_no, "text": line.strip(), "token": tok})
-        except Exception as exc:
-            cargo_tree_info = {"executed": True, "error": str(exc)}
-            findings.append({"kind": "cargo_tree_error", "error": str(exc)})
+            checks.append(("workspace", base_cmd + ["tree", "--workspace", "--all-features"], FORBIDDEN_DEP_TOKENS))
+
+        runs: List[Dict[str, Any]] = []
+        for label, cmd, tokens in checks:
+            try:
+                proc = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+                runs.append({"label": label, "returncode": proc.returncode, "cmd": cmd})
+                if proc.returncode != 0:
+                    findings.append({"kind": "cargo_tree_failed", "target": label, "returncode": proc.returncode, "stderr": proc.stderr[-1000:]})
+                else:
+                    for line_no, line in enumerate(proc.stdout.splitlines(), 1):
+                        for tok in _match_tokens(line, tokens):
+                            findings.append({"kind": "forbidden_cargo_tree_entry", "target": label, "line": line_no, "text": line.strip(), "token": tok})
+            except Exception as exc:
+                runs.append({"label": label, "error": str(exc)})
+                findings.append({"kind": "cargo_tree_error", "target": label, "error": str(exc)})
+        cargo_tree_info = {"executed": True, "runs": runs}
 
     status = "PASS" if not findings else "FAIL"
     summary = (
-        f"Clean ({len(scanned_tomls)} Cargo.toml, {lock_packages} Cargo.lock packages)"
+        f"Clean [{policy}] ({len(scanned_tomls)} Cargo.toml, {lock_packages} Cargo.lock packages)"
         if status == "PASS"
-        else f"{len(findings)} forbidden/error findings across Cargo metadata"
+        else f"{len(findings)} forbidden/error findings across Cargo metadata [{policy}]"
     )
     return GateResult(
         gate="gate1_cargo_lockfile",
@@ -289,31 +498,43 @@ def audit_gate1_cargo(repo: Path, run_cargo_tree: bool = False) -> GateResult:
         summary=summary,
         findings=findings,
         details={
+            "policy": policy,
             "cargo_tomls": scanned_tomls,
             "lockfile_present": lock_path.is_file(),
             "lockfile_packages": lock_packages,
+            "lua_reachable_packages": lua_reachable_count,
             "cargo_tree": cargo_tree_info,
         },
     )
 
 
-def audit_gate2_source_hygiene(repo: Path) -> GateResult:
+def audit_gate2_source_hygiene(repo: Path, policy: str = DEFAULT_POLICY) -> GateResult:
     targets: List[Path] = []
     crates_dir = repo / "crates"
-    if crates_dir.is_dir():
-        for p in sorted(crates_dir.rglob("*.rs")):
-            if not any(part in EXCLUDED_DIRS for part in p.parts):
+    if policy == "v4-hybrid":
+        tokens = V4_GATE2_FORBIDDEN_TOKENS
+        for crate_name in V4_GATE2_CORE_CRATES:
+            cdir = crates_dir / crate_name
+            if cdir.is_dir():
+                for p in sorted(cdir.rglob("*.rs")):
+                    if not any(part in EXCLUDED_DIRS for part in p.parts):
+                        targets.append(p)
+    else:
+        tokens = FORBIDDEN_SOURCE_TOKENS
+        if crates_dir.is_dir():
+            for p in sorted(crates_dir.rglob("*.rs")):
+                if not any(part in EXCLUDED_DIRS for part in p.parts):
+                    targets.append(p)
+        root_build = repo / "build.rs"
+        if root_build.is_file():
+            targets.append(root_build)
+        tools_dir = repo / "tools"
+        if tools_dir.is_dir():
+            cargo_run = tools_dir / "cargo_run.ps1"
+            if cargo_run.is_file():
+                targets.append(cargo_run)
+            for p in sorted(tools_dir.glob("*.rs")):
                 targets.append(p)
-    root_build = repo / "build.rs"
-    if root_build.is_file():
-        targets.append(root_build)
-    tools_dir = repo / "tools"
-    if tools_dir.is_dir():
-        cargo_run = tools_dir / "cargo_run.ps1"
-        if cargo_run.is_file():
-            targets.append(cargo_run)
-        for p in sorted(tools_dir.glob("*.rs")):
-            targets.append(p)
 
     findings: List[Dict[str, Any]] = []
     for path in targets:
@@ -325,7 +546,7 @@ def audit_gate2_source_hygiene(repo: Path) -> GateResult:
             continue
         for line_no, line in enumerate(text.splitlines(), 1):
             low = line.lower()
-            for tok in FORBIDDEN_SOURCE_TOKENS:
+            for tok in tokens:
                 if tok in low:
                     findings.append({
                         "kind": "forbidden_source_token",
@@ -337,16 +558,16 @@ def audit_gate2_source_hygiene(repo: Path) -> GateResult:
 
     status = "PASS" if not findings else "FAIL"
     summary = (
-        f"Clean ({len(targets)} source/build files scanned)"
+        f"Clean [{policy}] ({len(targets)} source/build files scanned)"
         if status == "PASS"
-        else f"{len(findings)} forbidden runtime/build tokens found"
+        else f"{len(findings)} forbidden runtime/build tokens found [{policy}]"
     )
     return GateResult(
         gate="gate2_source_hygiene",
         status=status,
         summary=summary,
         findings=findings,
-        details={"files_scanned": len(targets)},
+        details={"policy": policy, "files_scanned": len(targets)},
     )
 
 
@@ -377,7 +598,7 @@ def _list_repo_files(repo: Path) -> List[Path]:
     return files
 
 
-def audit_gate3_license_cleanroom(repo: Path) -> GateResult:
+def audit_gate3_license_cleanroom(repo: Path, policy: str = DEFAULT_POLICY) -> GateResult:
     findings: List[Dict[str, Any]] = []
     toml_files = _collect_cargo_toml_files(repo)
 
@@ -432,6 +653,9 @@ def audit_gate3_license_cleanroom(repo: Path) -> GateResult:
     for p in repo_files:
         rel = _norm_rel(p, repo)
         ext = p.suffix.lower()
+        if policy == "v4-hybrid" and ext == ".lua":
+            findings.append({"kind": "forbidden_lua_file", "path": rel, "ext": ext, "size": p.stat().st_size})
+            continue
         if ext in FORBIDDEN_ASSET_EXTS:
             findings.append({"kind": "forbidden_asset_file", "path": rel, "ext": ext, "size": p.stat().st_size})
             continue
@@ -460,9 +684,9 @@ def audit_gate3_license_cleanroom(repo: Path) -> GateResult:
 
     status = "PASS" if not findings else "FAIL"
     summary = (
-        f"Clean ({len(toml_files)} Cargo.toml verified, {text_scanned} text files scanned (tracked+untracked), 0 Klei assets)"
+        f"Clean [{policy}] ({len(toml_files)} Cargo.toml verified, {text_scanned} text files scanned (tracked+untracked), 0 Klei assets)"
         if status == "PASS"
-        else f"{len(findings)} license/clean-room violations found"
+        else f"{len(findings)} license/clean-room violations found [{policy}]"
     )
     return GateResult(
         gate="gate3_license_cleanroom",
@@ -470,6 +694,7 @@ def audit_gate3_license_cleanroom(repo: Path) -> GateResult:
         summary=summary,
         findings=findings,
         details={
+            "policy": policy,
             "cargo_tomls_checked": len(toml_files),
             "workspace_license": root_ws_license,
             "files_text_scanned": text_scanned,
@@ -693,6 +918,7 @@ def audit_gate4_binaries(
     win_bins: Sequence[Path] = (),
     use_rea: bool = False,
     allow_dynamic_linux: bool = False,
+    policy: str = DEFAULT_POLICY,
 ) -> GateResult:
     all_linux: List[Path] = []
     if linux_bin is not None:
@@ -769,7 +995,11 @@ def audit_gate4_binaries(
     )
 
 
-def audit_gate5_boot_smoke(win_server: Optional[Path] = None, ticks: int = 5) -> GateResult:
+def audit_gate5_boot_smoke(
+    win_server: Optional[Path] = None,
+    ticks: int = 5,
+    policy: str = DEFAULT_POLICY,
+) -> GateResult:
     if win_server is None:
         return GateResult(
             gate="gate5_headless_boot_smoke",
@@ -858,15 +1088,17 @@ def audit_gate5_boot_smoke(win_server: Optional[Path] = None, ticks: int = 5) ->
         status=status,
         summary="Boot smoke passed with clean JSON and stderr" if status == "PASS" else f"{len(findings)} boot smoke issues",
         findings=findings,
-        details={"cmd": cmd, "returncode": proc.returncode, "boot_json": parsed_json, "stderr": proc.stderr[:500]},
+        details={"policy": policy, "cmd": cmd, "returncode": proc.returncode, "boot_json": parsed_json, "stderr": proc.stderr[:500]},
     )
 
 
 def render_markdown(report: Dict[str, Any]) -> str:
+    policy = report.get("policy", DEFAULT_POLICY)
     lines = [
-        "# OpenDST v0.4 N0 Isolation Audit",
+        f"# OpenDST Isolation Audit ({policy})",
         "",
         f"- **Overall**: `{report['overall']}`",
+        f"- **Policy**: `{policy}`",
         f"- **Repo**: `{report['repo']}`",
         f"- **Timestamp (UTC)**: `{report['timestamp_utc']}`",
         "",
@@ -1017,12 +1249,76 @@ def _write_clean_fixture(root: Path) -> None:
     (root / "README.md").write_text("# Clean Native Fixture\n", encoding="utf-8")
 
 
+def _write_clean_hybrid_fixture(root: Path) -> None:
+    for crate in ("opendst-world", "opendst-vfs", "opendst-lua", "opendst-server"):
+        (root / "crates" / crate / "src").mkdir(parents=True)
+    (root / "tools").mkdir(parents=True)
+    (root / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/opendst-world", "crates/opendst-vfs", "crates/opendst-lua", "crates/opendst-server"]\nresolver = "2"\n\n'
+        f'[workspace.package]\nversion = "0.4.0"\nlicense = "{ALLOWED_LICENSE}"\n\n'
+        '[workspace.dependencies]\nmlua = { version = "0.10", features = ["luajit", "vendored"] }\n',
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-world" / "Cargo.toml").write_text(
+        '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n',
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-world" / "src" / "lib.rs").write_text(
+        "pub fn tick(n: u64) -> u64 { n + 1 }\n",
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-vfs" / "Cargo.toml").write_text(
+        '[package]\nname = "opendst-vfs"\nversion = "0.4.0"\nlicense.workspace = true\n',
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-vfs" / "src" / "lib.rs").write_text(
+        "pub fn mount_scripts_zip() {}\n",
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-lua" / "Cargo.toml").write_text(
+        '[package]\nname = "opendst-lua"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+        '[dependencies]\nmlua = { workspace = true, features = ["luajit"] }\n',
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-lua" / "src" / "lib.rs").write_text(
+        "pub fn boot() { /* mlua luajit bridge */ }\n",
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-server" / "Cargo.toml").write_text(
+        '[package]\nname = "opendst-server"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+        '[dependencies]\nopendst-world = { path = "../opendst-world" }\n'
+        'opendst-vfs = { path = "../opendst-vfs" }\n'
+        'opendst-lua = { path = "../opendst-lua" }\n',
+        encoding="utf-8",
+    )
+    (root / "crates" / "opendst-server" / "src" / "main.rs").write_text(
+        "fn main() {}\n",
+        encoding="utf-8",
+    )
+    (root / "Cargo.lock").write_text(
+        'version = 3\n\n'
+        '[[package]]\nname = "opendst-world"\nversion = "0.4.0"\n\n'
+        '[[package]]\nname = "opendst-vfs"\nversion = "0.4.0"\n\n'
+        '[[package]]\nname = "luajit-src"\nversion = "210.5.0"\n\n'
+        '[[package]]\nname = "mlua-sys"\nversion = "0.6.0"\ndependencies = ["luajit-src"]\n\n'
+        '[[package]]\nname = "mlua"\nversion = "0.10.0"\ndependencies = ["mlua-sys"]\n\n'
+        '[[package]]\nname = "opendst-lua"\nversion = "0.4.0"\ndependencies = ["mlua"]\n\n'
+        '[[package]]\nname = "opendst-server"\nversion = "0.4.0"\ndependencies = ["opendst-world", "opendst-vfs", "opendst-lua"]\n',
+        encoding="utf-8",
+    )
+    (root / "tools" / "cargo_run.ps1").write_text('Write-Output "hybrid build"\n', encoding="utf-8")
+    (root / "README.md").write_text("# Clean Hybrid Fixture\n", encoding="utf-8")
+
+
 def run_self_test() -> int:
-    print("[self-test] Running n0_isolation_audit.py positive & negative regression suite...")
+    print("[self-test] Running n0_isolation_audit.py regression suite (v04-pure-rust + v4-hybrid)...")
     failures: List[str] = []
+    passed = 0
 
     def check(name: str, ok: bool, detail: str = "") -> None:
+        nonlocal passed
         if ok:
+            passed += 1
             print(f"  PASS: {name}")
         else:
             msg = f"  FAIL: {name}" + (f" ({detail})" if detail else "")
@@ -1032,73 +1328,67 @@ def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="n0_audit_test_") as td:
         base = Path(td)
 
-        # Clean positive case (including clean static ELF64 & clean PE32+)
+        # ---- v04-pure-rust suite (must stay 100% intact) ----
         clean = base / "clean"
         _write_clean_fixture(clean)
         clean_elf = base / "clean_server.elf"
         clean_elf.write_bytes(_build_synthetic_elf64([], pt_interp=None))
         clean_pe = base / "clean_server.exe"
         clean_pe.write_bytes(_build_synthetic_pe32plus(["KERNEL32.dll", "WS2_32.dll"]))
-        g1 = audit_gate1_cargo(clean)
-        g2 = audit_gate2_source_hygiene(clean)
-        g3 = audit_gate3_license_cleanroom(clean)
-        g4 = audit_gate4_binaries(linux_bin=clean_elf, win_bins=[clean_pe])
-        check("clean_gate1_pass", g1.status == "PASS", g1.summary)
-        check("clean_gate2_pass", g2.status == "PASS", g2.summary)
-        check("clean_gate3_pass", g3.status == "PASS", g3.summary)
-        check("clean_gate4_pass", g4.status == "PASS", g4.summary)
+        g1 = audit_gate1_cargo(clean, policy="v04-pure-rust")
+        g2 = audit_gate2_source_hygiene(clean, policy="v04-pure-rust")
+        g3 = audit_gate3_license_cleanroom(clean, policy="v04-pure-rust")
+        g4 = audit_gate4_binaries(linux_bin=clean_elf, win_bins=[clean_pe], policy="v04-pure-rust")
+        check("v04_clean_gate1_pass", g1.status == "PASS", g1.summary)
+        check("v04_clean_gate2_pass", g2.status == "PASS", g2.summary)
+        check("v04_clean_gate3_pass", g3.status == "PASS", g3.summary)
+        check("v04_clean_gate4_pass", g4.status == "PASS", g4.summary)
 
-        # Negative (a): mlua in Cargo.lock
         neg_a = base / "neg_mlua_lock"
         _write_clean_fixture(neg_a)
         (neg_a / "Cargo.lock").write_text(
             'version = 3\n\n[[package]]\nname = "mlua"\nversion = "0.9.9"\n',
             encoding="utf-8",
         )
-        r = audit_gate1_cargo(neg_a)
-        check("neg_a_mlua_in_lock_fails", r.status == "FAIL" and any(f.get("token") == "mlua" for f in r.findings), r.summary)
+        r = audit_gate1_cargo(neg_a, policy="v04-pure-rust")
+        check("v04_neg_a_mlua_in_lock_fails", r.status == "FAIL" and any(f.get("token") == "mlua" for f in r.findings), r.summary)
 
-        # Negative (b): DirtyHookTracker in .rs file
         neg_b = base / "neg_dirty_hook"
         _write_clean_fixture(neg_b)
         (neg_b / "crates" / "opendst-world" / "src" / "lib.rs").write_text(
             "pub struct DirtyHookTracker;\n",
             encoding="utf-8",
         )
-        r = audit_gate2_source_hygiene(neg_b)
-        check("neg_b_dirty_hook_fails", r.status == "FAIL" and any(f.get("token") == "dirtyhooktracker" for f in r.findings), r.summary)
+        r = audit_gate2_source_hygiene(neg_b, policy="v04-pure-rust")
+        check("v04_neg_b_dirty_hook_fails", r.status == "FAIL" and any(f.get("token") == "dirtyhooktracker" for f in r.findings), r.summary)
 
-        # Negative (b2): lowercase modinfo/workshop token in .rs file
         neg_b2 = base / "neg_modinfo_lower"
         _write_clean_fixture(neg_b2)
         (neg_b2 / "crates" / "opendst-world" / "src" / "lib.rs").write_text(
-            "pub const FILE: &str = \"modinfo.lua\";\n",
+            'pub const FILE: &str = "modinfo.lua";\n',
             encoding="utf-8",
         )
-        r = audit_gate2_source_hygiene(neg_b2)
-        check("neg_b2_modinfo_case_insensitive_fails", r.status == "FAIL" and any(f.get("token") == "modinfo" for f in r.findings), r.summary)
+        r = audit_gate2_source_hygiene(neg_b2, policy="v04-pure-rust")
+        check("v04_neg_b2_modinfo_case_insensitive_fails", r.status == "FAIL" and any(f.get("token") == "modinfo" for f in r.findings), r.summary)
 
-        # Negative (a2): lua54 in Cargo.lock
         neg_a2 = base / "neg_lua54_lock"
         _write_clean_fixture(neg_a2)
         (neg_a2 / "Cargo.lock").write_text(
             'version = 3\n\n[[package]]\nname = "lua54-sys"\nversion = "0.1.0"\n',
             encoding="utf-8",
         )
-        r = audit_gate1_cargo(neg_a2)
-        check("neg_a2_lua54_in_lock_fails", r.status == "FAIL" and any(f.get("token") == "lua54" for f in r.findings), r.summary)
+        r = audit_gate1_cargo(neg_a2, policy="v04-pure-rust")
+        check("v04_neg_a2_lua54_in_lock_fails", r.status == "FAIL" and any(f.get("token") == "lua54" for f in r.findings), r.summary)
 
-        # Negative (c): forbidden permissive license text
         neg_c = base / "neg_mit"
         _write_clean_fixture(neg_c)
         (neg_c / "README.md").write_text(
             "This file uses the " + "MIT" + " " + "License" + ".\n" + "Permission is hereby granted, " + "free of charge.\n",
             encoding="utf-8",
         )
-        r = audit_gate3_license_cleanroom(neg_c)
-        check("neg_c_mit_text_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_mit_license_text" for f in r.findings), r.summary)
+        r = audit_gate3_license_cleanroom(neg_c, policy="v04-pure-rust")
+        check("v04_neg_c_mit_text_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_mit_license_text" for f in r.findings), r.summary)
 
-        # Negative (c2): UNTRACKED .rs file in a real git repo containing MIT text
         neg_c2 = base / "neg_mit_untracked"
         _write_clean_fixture(neg_c2)
         subprocess.run(["git", "init", "-q"], cwd=str(neg_c2), check=False)
@@ -1107,59 +1397,175 @@ def run_self_test() -> int:
             "// " + "MIT" + " " + "License\n",
             encoding="utf-8",
         )
-        r = audit_gate3_license_cleanroom(neg_c2)
+        r = audit_gate3_license_cleanroom(neg_c2, policy="v04-pure-rust")
         check(
-            "neg_c2_untracked_mit_fails",
+            "v04_neg_c2_untracked_mit_fails",
             r.status == "FAIL" and any(f.get("kind") == "forbidden_mit_license_text" and f.get("path", "").endswith("untracked.rs") for f in r.findings),
             r.summary,
         )
 
-        # Negative (d): fake .tex asset
         neg_d = base / "neg_tex"
         _write_clean_fixture(neg_d)
         (neg_d / "assets").mkdir()
         (neg_d / "assets" / "wilson.tex").write_bytes(b"KTEXfake")
-        r = audit_gate3_license_cleanroom(neg_d)
-        check("neg_d_tex_asset_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_asset_file" for f in r.findings), r.summary)
+        r = audit_gate3_license_cleanroom(neg_d, policy="v04-pure-rust")
+        check("v04_neg_d_tex_asset_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_asset_file" for f in r.findings), r.summary)
 
-        # Negative (e): fake ELF with liblua5.1.so in DT_NEEDED
         bad_elf_lua = base / "bad_lua.elf"
         bad_elf_lua.write_bytes(_build_synthetic_elf64(["libc.so.6", "liblua5.1.so"], pt_interp="/lib64/ld-linux-x86-64.so.2"))
-        r = audit_gate4_binaries(linux_bin=bad_elf_lua)
-        check("neg_e_elf_liblua_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_elf_lua_lib" for f in r.findings), r.summary)
+        r = audit_gate4_binaries(linux_bin=bad_elf_lua, policy="v04-pure-rust")
+        check("v04_neg_e_elf_liblua_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_elf_lua_lib" for f in r.findings), r.summary)
 
-        # Negative (f): fake ELF with libvulkan.so.1 in DT_NEEDED
         bad_elf_gpu = base / "bad_gpu.elf"
         bad_elf_gpu.write_bytes(_build_synthetic_elf64(["libc.so.6", "libvulkan.so.1"], pt_interp="/lib64/ld-linux-x86-64.so.2"))
-        r = audit_gate4_binaries(linux_bin=bad_elf_gpu)
-        check("neg_f_elf_vulkan_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_elf_gui_lib" for f in r.findings), r.summary)
+        r = audit_gate4_binaries(linux_bin=bad_elf_gpu, policy="v04-pure-rust")
+        check("v04_neg_f_elf_vulkan_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_elf_gui_lib" for f in r.findings), r.summary)
 
-        # Negative (f2): dynamic ELF64 fails when allow_dynamic_linux=False (default)
         dyn_clean_elf = base / "dyn_clean.elf"
         dyn_clean_elf.write_bytes(_build_synthetic_elf64(["libc.so.6"], pt_interp="/lib64/ld-linux-x86-64.so.2"))
-        r = audit_gate4_binaries(linux_bins=[dyn_clean_elf])
-        check("neg_f2_dynamic_elf_rejected", r.status == "FAIL" and any(f.get("kind") == "non_static_linux_elf" for f in r.findings), r.summary)
+        r = audit_gate4_binaries(linux_bins=[dyn_clean_elf], policy="v04-pure-rust")
+        check("v04_neg_f2_dynamic_elf_rejected", r.status == "FAIL" and any(f.get("kind") == "non_static_linux_elf" for f in r.findings), r.summary)
 
-        # Negative (g): fake PE32+ with lua51.dll
         bad_pe = base / "bad_lua.exe"
         bad_pe.write_bytes(_build_synthetic_pe32plus(["KERNEL32.dll", "lua51.dll"]))
-        r = audit_gate4_binaries(win_bins=[bad_pe])
-        check("neg_g_pe_lua51_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_pe_import" for f in r.findings), r.summary)
+        r = audit_gate4_binaries(win_bins=[bad_pe], policy="v04-pure-rust")
+        check("v04_neg_g_pe_lua51_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_pe_import" for f in r.findings), r.summary)
 
-        # Negative (h): missing license field in crate Cargo.toml
         neg_h = base / "neg_no_license"
         _write_clean_fixture(neg_h)
         (neg_h / "crates" / "opendst-world" / "Cargo.toml").write_text(
             '[package]\nname = "opendst-world"\nversion = "0.4.0"\n',
             encoding="utf-8",
         )
-        r = audit_gate3_license_cleanroom(neg_h)
-        check("neg_h_missing_license_fails", r.status == "FAIL" and any(f.get("kind") == "missing_license" for f in r.findings), r.summary)
+        r = audit_gate3_license_cleanroom(neg_h, policy="v04-pure-rust")
+        check("v04_neg_h_missing_license_fails", r.status == "FAIL" and any(f.get("kind") == "missing_license" for f in r.findings), r.summary)
+
+        # ---- v4-hybrid suite ----
+        hyb = base / "hyb_clean"
+        _write_clean_hybrid_fixture(hyb)
+        hg1 = audit_gate1_cargo(hyb, policy="v4-hybrid")
+        hg2 = audit_gate2_source_hygiene(hyb, policy="v4-hybrid")
+        hg3 = audit_gate3_license_cleanroom(hyb, policy="v4-hybrid")
+        hg4 = audit_gate4_binaries(linux_bin=clean_elf, win_bins=[clean_pe], policy="v4-hybrid")
+        check("v4_clean_gate1_pass", hg1.status == "PASS", hg1.summary)
+        check("v4_clean_gate2_pass", hg2.status == "PASS", hg2.summary)
+        check("v4_clean_gate3_pass", hg3.status == "PASS", hg3.summary)
+        check("v4_clean_gate4_pass", hg4.status == "PASS", hg4.summary)
+
+        # Lua dep leaked into opendst-world (Cargo.toml + Cargo.lock)
+        hyb_leak = base / "hyb_world_lua"
+        _write_clean_hybrid_fixture(hyb_leak)
+        (hyb_leak / "crates" / "opendst-world" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nmlua = { workspace = true }\n',
+            encoding="utf-8",
+        )
+        r = audit_gate1_cargo(hyb_leak, policy="v4-hybrid")
+        check("v4_neg_lua_in_world_toml_fails", r.status == "FAIL" and any(f.get("token") == "mlua" and "opendst-world" in f.get("path", "") for f in r.findings), r.summary)
+
+        # Lua dep leaked into opendst-vfs
+        hyb_vfs = base / "hyb_vfs_lua"
+        _write_clean_hybrid_fixture(hyb_vfs)
+        (hyb_vfs / "crates" / "opendst-vfs" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-vfs"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nopendst-lua = { path = "../opendst-lua" }\n',
+            encoding="utf-8",
+        )
+        r = audit_gate1_cargo(hyb_vfs, policy="v4-hybrid")
+        check("v4_neg_lua_in_vfs_toml_fails", r.status == "FAIL" and any(f.get("token") == "opendst-lua" for f in r.findings), r.summary)
+
+        # Lua dep leaked into opendst-world in Cargo.lock
+        hyb_lock = base / "hyb_lock_world"
+        _write_clean_hybrid_fixture(hyb_lock)
+        lock_txt = (hyb_lock / "Cargo.lock").read_text(encoding="utf-8")
+        (hyb_lock / "Cargo.lock").write_text(
+            lock_txt.replace(
+                'name = "opendst-world"\nversion = "0.4.0"\n',
+                'name = "opendst-world"\nversion = "0.4.0"\ndependencies = ["mlua"]\n',
+            ),
+            encoding="utf-8",
+        )
+        r = audit_gate1_cargo(hyb_lock, policy="v4-hybrid")
+        check("v4_neg_lua_in_world_lock_fails", r.status == "FAIL" and any(f.get("kind") == "pure_rust_lock_lua_dep" for f in r.findings), r.summary)
+
+        # Unscoped Lua package in Cargo.lock without opendst-lua
+        hyb_unscoped = base / "hyb_lock_unscoped"
+        _write_clean_fixture(hyb_unscoped)
+        (hyb_unscoped / "Cargo.lock").write_text(
+            'version = 3\n\n[[package]]\nname = "mlua"\nversion = "0.10.0"\n',
+            encoding="utf-8",
+        )
+        r = audit_gate1_cargo(hyb_unscoped, policy="v4-hybrid")
+        check("v4_neg_unscoped_lock_mlua_fails", r.status == "FAIL" and any(f.get("kind") == "unscoped_lock_lua_package" for f in r.findings), r.summary)
+
+        # lewton in opendst-server
+        hyb_lewton = base / "hyb_server_lewton"
+        _write_clean_hybrid_fixture(hyb_lewton)
+        (hyb_lewton / "crates" / "opendst-server" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-server"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nlewton = "0.10"\n',
+            encoding="utf-8",
+        )
+        r = audit_gate1_cargo(hyb_lewton, policy="v4-hybrid")
+        check("v4_neg_lewton_in_server_fails", r.status == "FAIL" and any(f.get("token") == "lewton" for f in r.findings), r.summary)
+
+        # vorbis feature in opendst-server
+        hyb_vorbis = base / "hyb_server_vorbis"
+        _write_clean_hybrid_fixture(hyb_vorbis)
+        (hyb_vorbis / "crates" / "opendst-server" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-server"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nopendst-formats = { path = "../opendst-formats", features = ["vorbis"] }\n',
+            encoding="utf-8",
+        )
+        r = audit_gate1_cargo(hyb_vorbis, policy="v4-hybrid")
+        check("v4_neg_vorbis_in_server_fails", r.status == "FAIL" and any(f.get("token") == "vorbis" for f in r.findings), r.summary)
+
+        # mlua token inside pure-Rust core crate source
+        hyb_src = base / "hyb_world_src"
+        _write_clean_hybrid_fixture(hyb_src)
+        (hyb_src / "crates" / "opendst-world" / "src" / "lib.rs").write_text(
+            "use mlua::Lua;\npub fn tick(n: u64) -> u64 { n + 1 }\n",
+            encoding="utf-8",
+        )
+        r = audit_gate2_source_hygiene(hyb_src, policy="v4-hybrid")
+        check("v4_neg_mlua_in_world_src_fails", r.status == "FAIL" and any(f.get("token") == "mlua" for f in r.findings), r.summary)
+
+        # .dyn Klei asset in repo
+        hyb_dyn = base / "hyb_dyn"
+        _write_clean_hybrid_fixture(hyb_dyn)
+        (hyb_dyn / "assets").mkdir()
+        (hyb_dyn / "assets" / "wilson.dyn").write_bytes(b"DYNfake")
+        r = audit_gate3_license_cleanroom(hyb_dyn, policy="v4-hybrid")
+        check("v4_neg_dyn_asset_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_asset_file" and f.get("ext") == ".dyn" for f in r.findings), r.summary)
+
+        # Committed .lua file in repo
+        hyb_lua = base / "hyb_lua_file"
+        _write_clean_hybrid_fixture(hyb_lua)
+        (hyb_lua / "scripts").mkdir()
+        (hyb_lua / "scripts" / "main.lua").write_text("print('leaked')\n", encoding="utf-8")
+        r = audit_gate3_license_cleanroom(hyb_lua, policy="v4-hybrid")
+        check("v4_neg_lua_file_in_repo_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_lua_file" for f in r.findings), r.summary)
+
+        # MIT text under v4-hybrid
+        hyb_mit = base / "hyb_mit"
+        _write_clean_hybrid_fixture(hyb_mit)
+        (hyb_mit / "README.md").write_text(
+            "Licensed under the " + "MIT" + " " + "License" + ".\n",
+            encoding="utf-8",
+        )
+        r = audit_gate3_license_cleanroom(hyb_mit, policy="v4-hybrid")
+        check("v4_neg_mit_text_fails", r.status == "FAIL" and any(f.get("kind") == "forbidden_mit_license_text" for f in r.findings), r.summary)
+
+        # Dynamic Lua DLL in PE + dynamic ELF under v4-hybrid
+        r_pe = audit_gate4_binaries(win_bins=[bad_pe], policy="v4-hybrid")
+        check("v4_neg_pe_lua51_fails", r_pe.status == "FAIL" and any(f.get("kind") == "forbidden_pe_import" for f in r_pe.findings), r_pe.summary)
+        r_elf = audit_gate4_binaries(linux_bin=bad_elf_gpu, policy="v4-hybrid")
+        check("v4_neg_elf_dynamic_gpu_fails", r_elf.status == "FAIL" and any(f.get("kind") == "non_static_linux_elf" for f in r_elf.findings), r_elf.summary)
 
     if failures:
         print(f"[self-test] FAILED ({len(failures)} failures)")
         return 1
-    print("[self-test] ALL CHECKS PASSED (16/16)")
+    print(f"[self-test] ALL CHECKS PASSED ({passed}/{passed})")
     return 0
 
 
@@ -1176,8 +1582,9 @@ def _flatten_paths(values: Optional[Sequence[str]]) -> List[Path]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="OpenDST v0.4 N0 isolation and clean-room auditor")
+    parser = argparse.ArgumentParser(description="OpenDST isolation and clean-room auditor")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root to audit")
+    parser.add_argument("--policy", choices=POLICIES, default=DEFAULT_POLICY, help="Audit policy (default: v4-hybrid)")
     parser.add_argument("--out-json", type=Path, default=None, help="Write structured JSON report to path")
     parser.add_argument("--out-md", type=Path, default=None, help="Write Markdown report to path")
     parser.add_argument("--linux-bin", nargs="*", default=None, help="Linux ELF64 binary/binaries (space or comma separated)")
@@ -1187,7 +1594,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--boot-ticks", type=int, default=5, help="Tick count for Gate 5 boot smoke (default: 5)")
     parser.add_argument("--allow-dynamic-linux", action="store_true", help="Allow dynamically linked Linux ELF64 (default requires static musl)")
     parser.add_argument("--allow-skipped", action="store_true", help="Allow SKIPPED gates to report overall PASS (default reports INCOMPLETE, exit 2)")
-    parser.add_argument("--run-cargo-tree", action="store_true", help="Run cargo tree --workspace --all-features for Gate 1")
+    parser.add_argument("--run-cargo-tree", action="store_true", help="Run cargo tree checks for Gate 1")
     parser.add_argument("--use-rea", action="store_true", help="Run optional D:\\agy-plugins\\rea\\rea.cmd check on binaries")
     parser.add_argument("--self-test", action="store_true", help="Run positive and negative regression self-tests")
     args = parser.parse_args(argv)
@@ -1196,19 +1603,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_self_test()
 
     repo = args.repo.resolve()
+    policy = args.policy
     win_bins = _flatten_paths(args.win_bins)
     linux_bins = _flatten_paths(args.linux_bin) + _flatten_paths(args.linux_bins)
     gates = [
-        audit_gate1_cargo(repo, run_cargo_tree=args.run_cargo_tree),
-        audit_gate2_source_hygiene(repo),
-        audit_gate3_license_cleanroom(repo),
+        audit_gate1_cargo(repo, run_cargo_tree=args.run_cargo_tree, policy=policy),
+        audit_gate2_source_hygiene(repo, policy=policy),
+        audit_gate3_license_cleanroom(repo, policy=policy),
         audit_gate4_binaries(
             linux_bins=linux_bins,
             win_bins=win_bins,
             use_rea=args.use_rea,
             allow_dynamic_linux=args.allow_dynamic_linux,
+            policy=policy,
         ),
-        audit_gate5_boot_smoke(win_server=args.win_server, ticks=args.boot_ticks),
+        audit_gate5_boot_smoke(win_server=args.win_server, ticks=args.boot_ticks, policy=policy),
     ]
     if any(g.status == "FAIL" for g in gates):
         overall = "FAIL"
@@ -1221,6 +1630,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         exit_code = 0
     report: Dict[str, Any] = {
         "tool": "n0_isolation_audit.py",
+        "policy": policy,
         "overall": overall,
         "repo": str(repo),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -1234,7 +1644,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.out_md.parent.mkdir(parents=True, exist_ok=True)
         args.out_md.write_text(render_markdown(report), encoding="utf-8")
 
-    print(f"N0 Isolation Audit: {overall} ({repo})")
+    print(f"N0 Isolation Audit [{policy}]: {overall} ({repo})")
     for g in gates:
         print(f"  [{g.status}] {g.gate}: {g.summary}")
     return exit_code

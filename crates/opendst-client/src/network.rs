@@ -6867,9 +6867,9 @@ fn v20_gather_resource(
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((dist, tx, tz)) = nearest {
-            if dist <= 2.3 {
+            if dist <= 1.6 {
                 client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
-                if last_act.elapsed() >= Duration::from_millis(220) {
+                if last_act.elapsed() >= Duration::from_millis(200) {
                     client.send_command(NetCommandKind::SmartAction)?;
                     last_act = Instant::now();
                 }
@@ -6946,17 +6946,17 @@ fn phase2_character_name(id: u8) -> &'static str {
         4 => "WX-78",
         5 => "Wickerbottom",
         6 => "Woodie",
-        7 => "Wigfrid",
-        8 => "Webber",
-        9 => "Maxwell",
-        10 => "Winona",
-        11 => "Warly",
-        12 => "Wortox",
-        13 => "Wormwood",
-        14 => "Wurt",
-        15 => "Walter",
-        16 => "Wanda",
-        17 => "Wes",
+        7 => "Wes",
+        8 => "Maxwell",
+        9 => "Wigfrid",
+        10 => "Webber",
+        11 => "Winona",
+        12 => "Warly",
+        13 => "Wortox",
+        14 => "Wormwood",
+        15 => "Wurt",
+        16 => "Walter",
+        17 => "Wanda",
         _ => "Unknown",
     }
 }
@@ -7119,9 +7119,9 @@ pub fn run_v20_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Result<se
     ui.screen = ClientScreen::InGame;
     ui.craft_tab = CraftTab::Structures;
     scene.set_active_character(init_p2.full_character_id, 1);
-    let _ = v20_gather_resource(&mut client, 5, ItemKind::Flint as u8, 1, Duration::from_secs(4))?;
-    let _ = v20_gather_resource(&mut client, 3, ItemKind::Twigs as u8, 1, Duration::from_secs(4))?;
-    let _ = v20_gather_resource(&mut client, 4, ItemKind::CutGrass as u8, 3, Duration::from_secs(6))?;
+    let _ = v20_gather_resource(&mut client, ItemKind::Flint.prefab_id(), ItemKind::Flint as u8, 1, Duration::from_secs(6))?;
+    let _ = v20_gather_resource(&mut client, ItemKind::Twigs.prefab_id(), ItemKind::Twigs as u8, 1, Duration::from_secs(6))?;
+    let _ = v20_gather_resource(&mut client, ItemKind::CutGrass.prefab_id(), ItemKind::CutGrass as u8, 3, Duration::from_secs(8))?;
     let hud_after_gather = client.last_hud.clone().unwrap_or(init_hud.clone());
     sync_ui_state_from_hud(&mut ui, &hud_after_gather, client.last_v10.as_ref());
     let (sl3, sw3) = v20_render_capture(
@@ -7136,12 +7136,12 @@ pub fn run_v20_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Result<se
     // 4. Real mouse raycast -> placement ghost -> live UDP DeployStructureAt + FSB5 Foley audio mix
     if v10_item_count(&hud_after_gather, ItemKind::Axe as u8) == 0 && hud_after_gather.hands_item != ItemKind::Axe as u8 {
         let _ = client.send_command(NetCommandKind::CraftRecipe { recipe_id: 1 });
-        client.pump_for(Duration::from_millis(220))?;
+        client.pump_for(Duration::from_millis(260))?;
     }
     let _ = v20_equip_item(&mut client, ItemKind::Axe as u8)?;
     let _ = v20_gather_logs(&mut client, 2, Duration::from_secs(10))?;
-    let _ = v20_gather_resource(&mut client, 4, ItemKind::CutGrass as u8, 3, Duration::from_secs(6))?;
-    client.pump_for(Duration::from_millis(120))?;
+    let _ = v20_gather_resource(&mut client, ItemKind::CutGrass.prefab_id(), ItemKind::CutGrass as u8, 3, Duration::from_secs(8))?;
+    client.pump_for(Duration::from_millis(160))?;
     let pre_deploy_hud = client.last_hud.clone().unwrap_or(hud_after_gather);
     let (ppx, ppz) = QuantizedEntityNetState::to_world_pos(pre_deploy_hud.player_x_q16, pre_deploy_hud.player_z_q16);
     camera.target_x = ppx;
@@ -7160,7 +7160,14 @@ pub fn run_v20_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Result<se
         reason: None,
     });
     let _ = client.send_command(NetCommandKind::DeployStructureAt { recipe_id: 2, x: deploy_x, z: deploy_z });
-    client.pump_for(Duration::from_millis(450))?;
+    let deploy_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deploy_deadline {
+        client.pump()?;
+        if client.last_phase2.as_ref().is_some_and(|p| p.deployed_structures_count >= 1) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     audio.play_foley(FoleyKind::Chop, (deploy_x, deploy_z), (ppx, ppz), 0.9);
     audio.play_foley(FoleyKind::Craft, (deploy_x, deploy_z), (ppx, ppz), 0.9);
     audio.play_foley(FoleyKind::CampfireIgnite, (deploy_x, deploy_z), (ppx, ppz), 0.8);
@@ -7304,12 +7311,13 @@ pub fn run_v21_v23_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Resul
     let mut milestones: Vec<&'static str> = Vec::new();
     let mut bosses_engaged: Vec<&'static str> = Vec::new();
 
-    // 1. Extended 18-character roster (Wigfrid=7 -> Wanda=16 -> Warly=11) + immediate alive spawn actions at (0,0)
-    for char_id in [7u8, 16u8, 11u8] {
+    // 1. Extended 18-character roster (Wigfrid=9 -> Wanda=17 -> Warly=12) using authentic FullRosterId indices
+    for char_id in [9u8, 17u8, 12u8] {
         client.send_command(NetCommandKind::SelectFullCharacter { character_id: char_id })?;
         client.pump_for(Duration::from_millis(120))?;
     }
     let (hud1, p2_1) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    scene.set_active_character(p2_1.full_character_id, 1);
     sync_ui_state_from_hud(&mut ui, &hud1, client.last_v10.as_ref());
     let _ = v20_render_capture(
         &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud1, &client.client_replica,
@@ -7321,44 +7329,18 @@ pub fn run_v21_v23_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Resul
     )?;
     milestones.push("full_roster_18");
 
-    // Trigger immediate alive actions right at (0, 0): boat board/sail, ruins nightmare Wild, moon phase 10, Fuelweaver strike
-    client.send_command(NetCommandKind::FarmingRuinsAction { action: 4, x_q: 0, z_q: 0, param: 0 })?;
-    client.send_command(NetCommandKind::FarmingRuinsAction { action: 8, x_q: 0, z_q: 0, param: 2 })?;
-    client.send_command(NetCommandKind::OceanBoatAction { action: 0, dir_x_q: 0, dir_z_q: 0, param: 0 })?;
-    client.send_command(NetCommandKind::OceanBoatAction { action: 3, dir_x_q: 0, dir_z_q: 0, param: 1 })?;
-    client.send_command(NetCommandKind::OceanBoatAction { action: 2, dir_x_q: 12000, dir_z_q: 0, param: 0 })?;
-    client.send_command(NetCommandKind::LunarEndgameAction { action: 7, param: 10 })?;
-    client.send_command(NetCommandKind::LunarEndgameAction { action: 5, param: 0 })?;
-    client.pump_for(Duration::from_millis(320))?;
-    bosses_engaged.push("stalker_atrium");
-    let (hud5_early, p2_5_early) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
-    let lunar_lut = cubes.snap_to(TimeOfDay::Night, 0, false, 0.9).clone();
-    renderer.upload_colour_cube(&lunar_lut, 1.0);
-    sync_ui_state_from_hud(&mut ui, &hud5_early, client.last_v10.as_ref());
-    let _ = v20_render_capture(
-        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud5_early, &client.client_replica,
-        TimeOfDay::Night, 3.0, &[], &[
-            format!("OCEAN BOAT: {} | HULL: {:.0} | LEAKS: {}", p2_5_early.on_boat, p2_5_early.boat_hull_hp, p2_5_early.boat_leaks),
-            format!("MOON PHASE: {} | ENLIGHTEN: {}% | FW HP: {:.0} | CHAMP P{}", p2_5_early.moon_phase, p2_5_early.enlightenment_pct, p2_5_early.fuelweaver_hp, p2_5_early.champion_phase),
-        ],
-        "V23_OCEAN_LUNAR", &screenshots_dir.join("05_ocean_sailing_and_lunar.png"),
-    )?;
-    let ruins_lut = cubes.snap_to(TimeOfDay::Dusk, 0, true, 0.4).clone();
-    renderer.upload_colour_cube(&ruins_lut, 1.0);
-    let _ = v20_render_capture(
-        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud5_early, &client.client_replica,
-        TimeOfDay::Dusk, 2.5, &[], &[
-            format!("14-CROP GIANT FARMING | HARVESTED: {}", p2_5_early.giant_crops_harvested),
-            format!("RUINS NIGHTMARE: {} | ALTAR REPAIRED: {}", phase2_nightmare_label(p2_5_early.nightmare_phase).to_uppercase(), p2_5_early.ancient_altar_repaired),
-        ],
-        "V22_FARM_RUINS", &screenshots_dir.join("04_giant_farming_and_ruins.png"),
-    )?;
-    milestones.push("farming_and_ruins");
-    milestones.push("ocean_lunar_saved");
+    // 2. Gather real clearing resources (zero cheats!) for Axe, 81-recipe cooking, Beefalo saddle, altar repair & Antlion tribute
+    let _ = v20_gather_resource(&mut client, ItemKind::Flint.prefab_id(), ItemKind::Flint as u8, 1, Duration::from_secs(6))?;
+    let _ = v20_gather_resource(&mut client, ItemKind::Twigs.prefab_id(), ItemKind::Twigs as u8, 4, Duration::from_secs(8))?;
+    let _ = v20_gather_resource(&mut client, ItemKind::Berries.prefab_id(), ItemKind::Berries as u8, 4, Duration::from_secs(8))?;
+    let _ = v20_gather_resource(&mut client, ItemKind::BeefaloWool.prefab_id(), ItemKind::BeefaloWool as u8, 1, Duration::from_secs(8))?;
+    let _ = v20_gather_resource(&mut client, ItemKind::Rocks.prefab_id(), ItemKind::Rocks as u8, 7, Duration::from_secs(10))?;
+    client.send_command(NetCommandKind::CraftRecipe { recipe_id: 1 })?;
+    client.pump_for(Duration::from_millis(240))?;
+    let _ = v20_equip_item(&mut client, ItemKind::Axe as u8)?;
 
-    // 2. Gather 4 berries fast (Warly portable crockpot!) + feed/brush Beefalo
-    renderer.upload_colour_cube(&day_lut, 1.0);
-    let _ = v20_gather_resource(&mut client, 6, ItemKind::Berries as u8, 4, Duration::from_secs(10))?;
+    // 3. Cook real dish with Warly at clearing Cookpot (3.2, 2.6) + tame/saddle/mount Beefalo at (8.0, 0.0)
+    let _ = v20_move_towards(&mut client, 3.2, 2.6, 2.5, Duration::from_secs(8))?;
     let berry_idx = opendst_sim::cooking_full::INGREDIENTS
         .iter()
         .position(|i| i.name == "berries")
@@ -7370,27 +7352,77 @@ pub fn run_v21_v23_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Resul
         ing3: berry_idx,
         portable: true,
     })?;
-    client.pump_for(Duration::from_millis(250))?;
-    let _ = v20_move_towards(&mut client, 8.0, 0.0, 2.5, Duration::from_secs(8))?;
-    client.send_command(NetCommandKind::EcosystemAction { action: 0, target_id: 1, param: 0 })?;
-    client.send_command(NetCommandKind::EcosystemAction { action: 1, target_id: 1, param: 0 })?;
-    client.pump_for(Duration::from_millis(260))?;
+    let cook_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cook_deadline {
+        client.pump()?;
+        if client.last_phase2.as_ref().is_some_and(|p| p.cooked_dishes_count >= 1) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = v20_move_towards(&mut client, 8.0, 0.0, 2.2, Duration::from_secs(10))?;
+    for _ in 0..2 {
+        client.send_command(NetCommandKind::EcosystemAction { action: 0, target_id: 1, param: 0 })?;
+        client.pump_for(Duration::from_millis(90))?;
+    }
+    for _ in 0..2 {
+        client.send_command(NetCommandKind::EcosystemAction { action: 1, target_id: 1, param: 0 })?;
+        client.pump_for(Duration::from_millis(90))?;
+    }
+    client.send_command(NetCommandKind::EcosystemAction { action: 2, target_id: 1, param: 0 })?;
+    client.pump_for(Duration::from_millis(120))?;
+    client.send_command(NetCommandKind::EcosystemAction { action: 3, target_id: 1, param: 0 })?;
+    let mount_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < mount_deadline {
+        client.pump()?;
+        if client.last_phase2.as_ref().is_some_and(|p| p.beefalo_mounted) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     let (hud3, p2_3) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
     sync_ui_state_from_hud(&mut ui, &hud3, client.last_v10.as_ref());
     let _ = v20_render_capture(
         &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud3, &client.client_replica,
         TimeOfDay::Day, 2.0, &[], &[
             format!("81-RECIPE CROCKPOT DISHES: {} | BEEFALO DOM: {}PM", p2_3.cooked_dishes_count, p2_3.beefalo_domestication_permille),
-            format!("BEEFALO MOUNTED: {} | WARLY PORTABLE POT", p2_3.beefalo_mounted),
+            format!("BEEFALO MOUNTED: {} | WARLY (#{})", p2_3.beefalo_mounted, p2_3.full_character_id),
         ],
         "V22_COOK_ECO", &screenshots_dir.join("03_cooking_81_and_ecosystem.png"),
     )?;
     milestones.push("cooking_and_ecosystem");
 
-    // 3. Move to Antlion at (0, 26) and engage extended boss
-    let _ = v20_move_towards(&mut client, 0.0, 22.0, 2.5, Duration::from_secs(8))?;
-    client.send_command(NetCommandKind::UseExtendedPerk { action: 7, param: 255 })?;
-    client.pump_for(Duration::from_millis(300))?;
+    // 4. Giant farming tend + Ruins NightmarePhase Wild + repair AncientAltar consuming 6 real Rocks
+    client.send_command(NetCommandKind::FarmingRuinsAction { action: 4, x_q: 0, z_q: 0, param: 0 })?;
+    client.send_command(NetCommandKind::FarmingRuinsAction { action: 8, x_q: 0, z_q: 0, param: 2 })?;
+    client.send_command(NetCommandKind::FarmingRuinsAction { action: 6, x_q: 0, z_q: 0, param: 0 })?;
+    let altar_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < altar_deadline {
+        client.pump()?;
+        if client.last_phase2.as_ref().is_some_and(|p| p.ancient_altar_repaired) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let (hud4, p2_4) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    let ruins_lut = cubes.snap_to(TimeOfDay::Dusk, 0, true, 0.4).clone();
+    renderer.upload_colour_cube(&ruins_lut, 1.0);
+    sync_ui_state_from_hud(&mut ui, &hud4, client.last_v10.as_ref());
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud4, &client.client_replica,
+        TimeOfDay::Dusk, 2.5, &[], &[
+            format!("14-CROP GIANT FARMING | HARVESTED: {}", p2_4.giant_crops_harvested),
+            format!("RUINS NIGHTMARE: {} | ALTAR REPAIRED: {}", phase2_nightmare_label(p2_4.nightmare_phase).to_uppercase(), p2_4.ancient_altar_repaired),
+        ],
+        "V22_FARM_RUINS", &screenshots_dir.join("04_giant_farming_and_ruins.png"),
+    )?;
+    milestones.push("farming_and_ruins");
+
+    // 5. Walk to Antlion desert spot (18.0, -14.0), give real Rocks tribute (appeases Antlion without suicidal SandSpike trap) & capture
+    renderer.upload_colour_cube(&day_lut, 1.0);
+    let _ = v20_move_towards(&mut client, 18.0, -14.0, 5.2, Duration::from_secs(14))?;
+    client.send_command(NetCommandKind::UseExtendedPerk { action: 8, param: 0 })?;
+    client.pump_for(Duration::from_millis(240))?;
     bosses_engaged.push("antlion");
     let (hud2, p2_2) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
     sync_ui_state_from_hud(&mut ui, &hud2, client.last_v10.as_ref());
@@ -7402,10 +7434,42 @@ pub fn run_v21_v23_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Resul
         ],
         "V21_BOSSES", &screenshots_dir.join("02_extended_bosses_combat.png"),
     )?;
+    // Return to (0, 0) boat & Fuelweaver arena (no SandCastleWall slow!)
+    let _ = v20_move_towards(&mut client, 0.0, 0.0, 2.0, Duration::from_secs(14))?;
     milestones.push("extended_bosses_engaged");
 
+    // 6. At (0, 0) boat & Fuelweaver arena, advance MoonPhase (Full=10 -> 2), engage Fuelweaver with real weapon hit, board & sail Boat
+    client.send_command(NetCommandKind::LunarEndgameAction { action: 7, param: 10 })?;
+    client.pump_for(Duration::from_millis(250))?;
+    client.send_command(NetCommandKind::LunarEndgameAction { action: 5, param: 0 })?;
+    bosses_engaged.push("stalker_atrium");
+    client.send_command(NetCommandKind::OceanBoatAction { action: 0, dir_x_q: 0, dir_z_q: 0, param: 0 })?;
+    client.send_command(NetCommandKind::OceanBoatAction { action: 3, dir_x_q: 0, dir_z_q: 0, param: 1 })?;
+    client.send_command(NetCommandKind::OceanBoatAction { action: 2, dir_x_q: 4000, dir_z_q: 0, param: 0 })?;
+    let boat_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < boat_deadline {
+        client.pump()?;
+        if client.last_phase2.as_ref().is_some_and(|p| p.on_boat) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let (hud5, p2_5) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    let lunar_lut = cubes.snap_to(TimeOfDay::Night, 0, false, 0.9).clone();
+    renderer.upload_colour_cube(&lunar_lut, 1.0);
+    sync_ui_state_from_hud(&mut ui, &hud5, client.last_v10.as_ref());
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud5, &client.client_replica,
+        TimeOfDay::Night, 3.0, &[], &[
+            format!("OCEAN BOAT: {} | HULL: {:.0} | LEAKS: {}", p2_5.on_boat, p2_5.boat_hull_hp, p2_5.boat_leaks),
+            format!("MOON PHASE: {} | ENLIGHTEN: {}% | FW HP: {:.0} | CHAMP P{}", p2_5.moon_phase, p2_5.enlightenment_pct, p2_5.fuelweaver_hp, p2_5.champion_phase),
+        ],
+        "V23_OCEAN_LUNAR", &screenshots_dir.join("05_ocean_sailing_and_lunar.png"),
+    )?;
+    milestones.push("ocean_lunar_saved");
+
     let (save_ack, _, _) = wait_for_save_ack(&mut client, Duration::from_secs(10))?;
-    let p2_final = p2_2;
+    let p2_final = client.last_phase2.clone().unwrap_or(p2_5);
     let _ = client.disconnect();
 
     Ok(serde_json::json!({

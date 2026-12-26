@@ -1649,7 +1649,12 @@ impl ExtendedBossManager {
 
             if let Some(target) = nearest {
                 let d = distance(boss.x, boss.z, target.x, target.z);
-                if d <= tuning::DRAGONFLY_RESET_DIST as f32 {
+                let max_d = if boss.target_player_id.is_some() {
+                    tuning::DRAGONFLY_RESET_DIST as f32
+                } else {
+                    tuning::DRAGONFLY_AGGRO_DIST as f32
+                };
+                if d <= max_d {
                     boss.target_player_id = Some(target.player_id);
                     let speed = if df.enraged {
                         tuning::DRAGONFLY_FIRE_SPEED as f32
@@ -1765,6 +1770,15 @@ impl ExtendedBossManager {
 
             if let Some(target) = nearest {
                 let d = distance(boss.x, boss.z, target.x, target.z);
+                let max_d = if boss.target_player_id.is_some() {
+                    32.0
+                } else {
+                    boss.kind.aggro_dist()
+                };
+                if d > max_d {
+                    boss.target_player_id = None;
+                    return;
+                }
                 boss.target_player_id = Some(target.player_id);
                 if !mg.egg_laid && boss.hp <= boss.max_hp * 0.85 {
                     mg.egg_laid = true;
@@ -1971,6 +1985,15 @@ impl ExtendedBossManager {
 
             if let Some(target) = find_nearest_target(boss.x, boss.z, targets) {
                 let d = distance(boss.x, boss.z, target.x, target.z);
+                let max_d = if boss.target_player_id.is_some() {
+                    tuning::BEEQUEEN_DEAGGRO_DIST as f32
+                } else {
+                    tuning::BEEQUEEN_AGGRO_DIST as f32
+                };
+                if d > max_d {
+                    boss.target_player_id = None;
+                    return;
+                }
                 boss.target_player_id = Some(target.player_id);
                 if bq.honey_trail_timer_s <= 0.0 {
                     bq.honey_trail_timer_s = engine_defaults::BEEQUEEN_HONEY_TRAIL_INTERVAL_S;
@@ -2321,7 +2344,12 @@ impl ExtendedBossManager {
 
             if let Some(target) = nearest {
                 let d = distance(boss.x, boss.z, target.x, target.z);
-                if d <= tuning::KLAUS_DEAGGRO_DIST as f32 {
+                let max_d = if boss.target_player_id.is_some() {
+                    tuning::KLAUS_DEAGGRO_DIST as f32
+                } else {
+                    tuning::KLAUS_AGGRO_DIST as f32
+                };
+                if d <= max_d {
                     boss.target_player_id = Some(target.player_id);
                     if kl.command_cooldown_s <= 0.0 && !living_deer.is_empty() {
                         kl.command_cooldown_s = tuning::KLAUS_COMMAND_CD as f32;

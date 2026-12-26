@@ -8,6 +8,8 @@ pub mod bosses;
 pub mod caves;
 pub mod characters;
 pub mod climate;
+pub mod cooking_full;
+pub mod ecosystem;
 pub mod scheduler;
 pub mod shard;
 pub mod sim;

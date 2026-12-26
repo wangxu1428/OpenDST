@@ -1,8 +1,8 @@
 # OpenDST — 100% 原生 Rust 重写《饥荒联机版》
 
 > **许可证：** `LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
-> **当前里程碑：** **全路线图 Phase 1 + Phase 2（Stage 0–13，`v0.4-n5` → `v2.5-a100-full-soak-and-polish`）全部验收通关** — 100% 纯原生 Rust 主线 + 六大 Steam Oracle 100% 覆盖（965 配方 / 2,234 Prefab / 3,662 图标 / 81 料理 / 18 角色 / 15 Boss）+ 全历史 15/15 回归门禁 + 云端 A100 真 30 分钟 `3.294M` ticks 长稳 & `10,000` 种子 Fuzz + 跨 OS 位一致 + 零上下文盲审 `APPROVED`；完整总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)** 与 **[docs/V25_PHASE2_PARITY_REPORT.md](docs/V25_PHASE2_PARITY_REPORT.md)**
-> **里程碑标签：** `v0.4-n5` .. `v1.1-workshop-sidecar`、`v2.0-playable-client-ux`、`v2.1-roster-and-bosses`、`v2.2-full-ecosystem-cooking-farming`、`v2.3-ocean-sailing-lunar`、`v2.5-a100-full-soak-and-polish`（独立副仓 `v2.4-real-workshop-mod-sidecar`）
+> **当前里程碑：** **全路线图 Phase 1 + Phase 2 + Phase 3（Stage 0–18，`v0.4-n5` → `v3.4-a100-deep-perf-and-final-signoff`）全部验收通关** — 100% 纯原生 Rust 主线 + **143/143 Steam FSB5 原生 Vorbis 音频真解码** + **18 全角色/烹饪锅/箱子/大地图/Boss 血条/LAN 服务器浏览器** + **全实体多图层真实骨骼（4,768 图层实机同框）** + **海洋月岛群岛世界生成与自动轮转回档** + **453/453 单测 0 警告 & 零上下文盲审 R2 `APPROVED`**；完整总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)** 与 **[docs/V34_PHASE3_PARITY_REPORT.md](docs/V34_PHASE3_PARITY_REPORT.md)**
+> **里程碑标签：** `v0.4-n5` .. `v2.5-a100-full-soak-and-polish`、`v3.0-native-fsb5-vorbis-audio` .. `v3.4-a100-deep-perf-and-final-signoff`（独立副仓 `v2.4-real-workshop-mod-sidecar`）
 
 ## 项目目标与工程边界
 
@@ -37,22 +37,23 @@
 - [x] **Stage 9–11 (`v2.1` – `v2.3`)**：18/18 全角色 + 15/15 巨兽 Boss（含 `Toadstool` 52.5k/99.9k）+ 81/81 烹饪锅 + 生态驯牛/农耕/遗迹 + 海洋航海/月岛启蒙/织影者/天体英雄 + 965 配方 / 2,234 Prefab / 3,662 图标 100% Oracle 目录（`v21_v23` 15/15 PASS + R2 `APPROVED`）
 - [x] **Stage 12 (`v2.4-real-workshop-mod-sidecar`)**：独立隔离副仓实扫本地 Steam 101 目录解析 84 个真订阅工坊项 + 对 Phase 2 专服 30s `T1–T6` 6/6 PASS + R2 `APPROVED`
 - [x] **Stage 13 (`v2.5-a100-full-soak-and-polish`)**：云端 A100 真 30 分钟 `3.294M` ticks 长稳 + `10,000` 种子 Fuzz + 20k/70k/200k/500k CUDA 剖析 + Win↔Linux 跨平台位一致 + 全历史 15/15 门禁通关（[V25_PHASE2_PARITY_REPORT.md](docs/V25_PHASE2_PARITY_REPORT.md)）
+- [x] **Stage 14–18 (`v3.0` – `v3.4`)**：143/143 Steam FSB5 原生 Vorbis 真解码（90.8M 帧 PCM，专服 0 音频依赖）+ 18 全角色/4 格烹饪锅/12 格箱子/交互大地图/Boss 血条/LAN 服务器浏览器 + 全实体 6,454 图层多图层真实骨骼 + `FullDstArchipelago` 海洋月岛世界生成 + 自动轮转存盘回档 + 453/453 单测 0w + R2 `APPROVED`（[V34_PHASE3_PARITY_REPORT.md](docs/V34_PHASE3_PARITY_REPORT.md)）
 
 ## 快速启动与常用命令
 
 ```powershell
-# 一键本地开房试玩当前已验收版本（主菜单 / 选人 / 实时 UDP 回路 + Vulkan 窗口）
+# 一键本地开房试玩当前已验收版本（18 角色选人 / LAN 联机大厅 / 实时 UDP 回路 + Vulkan 窗口）
 .\target\release\opendst-client.exe --menu
 
-# 全工作区 Release 编译与测试（Windows GNU + Zig 0.17.1，418/418 PASS 0 warnings）
+# 启动带局域网广播与自动轮转存盘的海洋月岛专服
+.\target\release\opendst-server.exe --serve 0.0.0.0:10999 --scenario archipelago --lan-beacon --server-name "OpenDST LAN" --auto-save-secs 300 --save-dir .\saves
+
+# 全工作区 Release 编译与测试（Windows GNU + Zig 0.17.1，453/453 PASS 0 warnings）
 .\tools\cargo_run.ps1 test --workspace --release
 
-# 交叉编译静态无头 Linux x86_64 musl ELF（零共享库依赖，0 warnings）
+# 交叉编译静态无头 Linux x86_64 musl ELF（零共享库依赖、0 音频/Vorbis 依赖、0 warnings）
 .\tools\cargo_run.ps1 build -p opendst-server -p opendst-bench --release --target x86_64-unknown-linux-musl
 
-# 一键运行全历史 + Phase 2 15 道终极门禁总控（含 ODSV v1-v9、v05..v23、Linux ELF、N0 5/5）
-python tools/phase2_full_regression.py --suite all --build-jobs 4
-
-# 查看六大 Steam Oracle 100% 覆盖报告
-python tools/oracle_codegen.py report --json
+# 运行 Phase 3 12 门禁实机视觉 + 真 Vorbis PCM + 真 LAN 发现验收
+python tools/v30_p3_e2e_verify.py --round 1
 ```

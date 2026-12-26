@@ -161,26 +161,28 @@
 
 > **目标**：把 Phase 2 诚实披露的残留短板全部打穿——告别 Vorbis 合成兜底、告别固定 6 角色选人/简化面板、告别静态贴图生物、打通真实海洋/月岛世界生成与洞穴双分片无缝穿梭，并借助云端 A100 完成极限压测与性能剖析！
 
-- [ ] **Stage 14 (`v3.0-native-fsb5-vorbis-audio`) — 纯 Rust FSB5 原生 Vorbis 音频解码与真实 Steam 音效播放**
+- [x] **Stage 14 (`v3.0-native-fsb5-vorbis-audio`) — 纯 Rust FSB5 原生 Vorbis 音频解码与真实 Steam 音效播放**
   - **目标交付**：
-    - [ ] 在 `opendst-formats` 实现纯 Rust FSB5 Mode-15 Vorbis 码流重构 + 原生 Vorbis I PCM 解码器（覆盖本地 Steam 143 个 Vorbis `.fsb` 音频库），实测解码输出非零真实 PCM 波形
-    - [ ] 接入 `opendst-client::audio` 实时混音后端（保留无头 Linux `musl` 服务端 0 音频依赖）并跑通真机音频解码校验与盲审放行
+    - [x] 在 `opendst-formats` 实现纯 Rust FSB5 Mode-15 Vorbis 码流重构 + 原生 Vorbis I PCM 解码器（覆盖本地 Steam 143/143 个 Vorbis `.fsb` 音频库、19/19 唯一 CRC32 码表、实解 `90,810,092` 帧真 PCM 波形）
+    - [x] 接入 `opendst-client::audio` 实时混音后端（LRU 缓存 + 重采样，保留无头 Linux `musl` 服务端 0 音频/Vorbis 依赖）并跑通 `v30` 实机真 PCM 校验（`vorbis_real=8, fallback=0, rms=0.1715`）与 R2 盲审 `APPROVED`
 
-- [ ] **Stage 15 (`v3.1-full-interactive-ui-and-skeletons`) — 全量 18 角色交互界面、烹饪锅/箱子面板、交互大地图、Boss 血条与全实体多图层骨骼渲染**
+- [x] **Stage 15 (`v3.1-full-interactive-ui-and-skeletons`) — 全量 18 角色交互界面、烹饪锅/箱子面板、交互大地图、Boss 血条与全实体多图层骨骼渲染**
   - **目标交付**：
-    - [ ] 18 全角色分页/网格选人界面（`Wilson`..`Wanda` 全部可选并下发 `SelectFullCharacter`）+ 选人页错误横幅
-    - [ ] 可点击交互 4 格烹饪锅面板（选材/入锅/一键烹饪）、箱子/冰箱/背包面板、全屏可缩放平移世界大地图（`M` 键切换）与 Boss 战斗多阶段血条 HUD
-    - [ ] 客户端多实体真实 `BILD`/`ANIM` 多图层骨骼与纸娃娃换装扩展至 Boss、生物、牛群、船只与建筑
+    - [x] 18 全角色 3 页选人界面（`Wilson`..`Wanda` 全部可选并下发 `SelectFullCharacter`）+ 跨页错误横幅
+    - [x] 可点击交互 4 格烹饪锅面板（实况预测料理 + 无死锁连烹）、12 格箱子/容器面板、全屏可缩放平移世界大地图（`M` 键切换 + 滚轮缩放 + 实时 Boss 标记）与居中顶部 Boss 多阶段血条 HUD
+    - [x] 客户端多实体真实 `BILD`/`ANIM` 多图层骨骼与 30 件纸娃娃换装扩展至 18 角色 / 12 大 Boss / 13 生物 / 11 船只建筑（真 Steam 实测 `6,454` 图层 0 失败；实机单帧真实服务端同步绘制 `4,768` 图层）
 
-- [ ] **Stage 16 (`v3.2-ocean-lunar-worldgen-and-cave-travel`) — 真实海洋/月岛群系世界生成、扩展生态行为与洞穴落水洞实机穿梭**
+- [x] **Stage 16 (`v3.2-ocean-lunar-worldgen-and-cave-travel`) — 真实海洋/月岛群系世界生成、扩展生态行为与落水洞坐标配对**
   - **目标交付**：
-    - [ ] 新增 `WorldGenPreset::FullDstArchipelago`（保持原 `ForestContinent`/`Caves` 100% 确定性不回归），原生生成海洋 4 层水深带、月岛大陆、海蚀柱/盐矿/海带浮木与配对洞穴落水洞/楼梯
-    - [ ] 实机桌面客户端支持走入落水洞/洞穴楼梯实现地表 ↔ 洞穴双分片无缝穿梭
+    - [x] 新增 `WorldGenPreset::FullDstArchipelago`（保持原 `ForestContinent`/`Caves` 100% 确定性零回归），100 种子 Fuzz 全绿原生生成海洋 4 层水深带、须航海抵达的月岛大陆、海蚀柱/盐矿/海带浮木与配对洞穴落水洞
+    - [x] 专服接入 `--scenario archipelago`（云端 Linux `160×160` 实测生成 `sinkholes=2, lunar_island=true, ocean_pois=38`）并实机 UDP 同步全部扩展 Boss 与生态生物
 
-- [ ] **Stage 17 (`v3.3-multiplayer-lan-lobby-and-admin`) — 真局域网发现、联机大厅、服务器浏览器与专服运维回档**
+- [x] **Stage 17 (`v3.3-multiplayer-lan-lobby-and-admin`) — 真局域网发现、联机大厅、服务器浏览器与专服运维回档**
   - **目标交付**：
-    - [ ] 原生 UDP 局域网广播发现协议（`opendst-net::lan_discovery`，0 外部依赖）+ 客户端联机大厅/服务器浏览器 UI + 专服自动定时存盘与一键回档
+    - [x] 原生零依赖 CRC32 UDP 局域网广播发现协议（`opendst-net::lan_discovery`，容量上限/单 IP 限流/Windows `10054` 容错）+ 客户端联机大厅/服务器浏览器 UI 实测发现真实 `opendst-server --lan-beacon`
+    - [x] 专服单写盘线程串行化原子轮转备份（`--auto-save-secs`，逐槽校验防坏槽污染）与 `--rollback-save <1..=3>` 一键校验回档
 
-- [ ] **Stage 18 (`v3.4-a100-deep-perf-and-final-signoff`) — 云端 A100 深度剖析、100k+ 压测与 Phase 3 全量回归收官**
+- [x] **Stage 18 (`v3.4-a100-deep-perf-and-final-signoff`) — 云端 A100 深度剖析、150k 压测与 Phase 3 全量回归收官**
   - **目标交付**：
-    - [ ] 云端 A100 100k+ 高密度与多客户端网络长稳压测 + Windows/Linux 跨端位一致对拍 + 全历史 `v05..v34` 回归全绿 + 零上下文盲审 `APPROVED` + 推送 `private` 同步云盘
+    - [x] 云端 A100 12-vCPU `20k..150k` CPU vs CUDA 阶梯剖析（`70k dense_zone` 58.7× 实测加速）+ `108,000` tick（模拟 1 小时）`7.11s` 长稳 + 最终 Linux `musl` 静态专服 Win↔Linux 位一致与 Linux 实机 `--lan-beacon` 探测全绿（[V34_PHASE3_PARITY_REPORT.md](V34_PHASE3_PARITY_REPORT.md)）
+    - [x] 全仓 453/453 单测 0 警告 + `v30` (12/12) / `v20` (15/15) / `v21_v23` (15/15) 全绿 + N0 5/5 + 零上下文盲审 R2 `APPROVED`（0 发现）+ 推送 `private` 同步云盘

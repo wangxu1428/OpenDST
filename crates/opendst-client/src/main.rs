@@ -13,17 +13,21 @@ use opendst_client::input::{screen_to_world_ground, MouseInputController, MoveWa
 use opendst_client::minimap::MinimapFogOfWar;
 use opendst_client::network::{
     build_v07_minimap_overlay, build_v10_minimap_overlay, gameplay_hud, gameplay_hud_v07,
-    gameplay_hud_v08, gameplay_hud_v09, gameplay_hud_v10, phase_time, spawn_host_server,
-    sync_ui_state_from_hud, NetworkClient,
+    gameplay_hud_v08, gameplay_hud_v09, gameplay_hud_v10, item_code_to_cooking_index, phase_time,
+    spawn_host_server, sync_boss_hud_from_phase2, sync_ui_state_from_hud, sync_world_map_markers,
+    NetworkClient,
 };
 use opendst_client::renderer::WgpuRenderer;
 use opendst_client::scene::WorldScene;
 use opendst_client::timing::{percentile_summary, PresentationClock, WORLD_SIM_HZ};
 use opendst_client::types::{CameraMode, HudStats, TimeOfDay};
 use opendst_client::ui_layout::{build_ui_layout, UiLayout};
-use opendst_client::ui_state::{ClientScreen, PointerButton, UiAction, UiKey, UiState};
+use opendst_client::ui_state::{
+    ClientScreen, DiscoveredServerEntry, ExtendedUiAction, PointerButton, UiAction, UiKey, UiState,
+};
 use opendst_client::weather_fx::{WeatherEnv, WeatherFxSystem};
 use opendst_formats::save::parse_dst_save_bytes;
+use opendst_net::lan_discovery::{LanServerBrowser, LAN_DISCOVERY_DEFAULT_PORT};
 use opendst_vfs::{discover_local_saves, DstInstallation, SaveClusterInfo, VirtualFs};
 use opendst_world::ServerMap;
 use winit::application::ApplicationHandler;
@@ -187,6 +191,15 @@ struct Args {
     /// Verify restored v2.1-v2.3 Phase 2 ODSV v9 digest parity after cold restart
     #[arg(long)]
     play_v21_v23_reconnect_check: bool,
+    /// Run the Phase 3 (`v3.0-v3.3`) live E2E driver (18-char, LAN, Crockpot, Map, Boss HUD, Vorbis)
+    #[arg(long)]
+    play_v30_e2e: bool,
+    /// Verify cold-restarted Phase 3 (`v3.0-v3.3`) digest match & real Steam FSB5 Vorbis PCM
+    #[arg(long)]
+    play_v30_reconnect_check: bool,
+    /// Optional expected hex digest checked by `--play-v30-reconnect-check`
+    #[arg(long)]
+    expected_digest: Option<String>,
     /// Output directory for E2E PNG captures
     #[arg(long, alias = "screenshot-dir")]
     screenshots_dir: Option<PathBuf>,
@@ -653,6 +666,8 @@ struct InteractiveApp {
     mouse_ctrl: MouseInputController,
     audio: AudioEngine,
     last_v10_audio_emitted: u32,
+    lan_browser: Option<LanServerBrowser>,
+    last_lan_poll: Instant,
     use_v20_ui: bool,
     _host_server: Option<JoinHandle<()>>,
     window: Option<Arc<Window>>,
@@ -736,6 +751,145 @@ impl InteractiveApp {
         }
     }
 
+    fn connect_to_server(&mut self, addr: &str) {
+        let trimmed = addr.trim();
+        match NetworkClient::connect(trimmed, "opendst-client", Duration::from_secs(12)) {
+            Ok(cli) => {
+                self.prepare_connected_scene(self.ui.selected_character);
+                self.network = Some(cli);
+                self.ui.status_message = None;
+                self.ui.screen = ClientScreen::InGame;
+                self.audio.play_ui_click();
+            }
+            Err(e) => {
+                eprintln!("[OpenDST] connect {trimmed} failed: {e}");
+                self.ui.status_message = Some(format!("CONNECT FAILED: {e}"));
+            }
+        }
+    }
+
+    fn sync_discovered_servers_from_browser(&mut self) {
+        let Some(browser) = self.lan_browser.as_mut() else {
+            return;
+        };
+        let _ = browser.poll();
+        let entries: Vec<DiscoveredServerEntry> = browser
+            .servers()
+            .into_iter()
+            .map(|srv| DiscoveredServerEntry {
+                name: srv.info.server_name,
+                addr: srv.game_addr.to_string(),
+                scenario: srv.info.scenario_name,
+                players: srv.info.players_online.min(u8::MAX as u16) as u8,
+                max_players: srv.info.max_players.min(u8::MAX as u16) as u8,
+                day: srv.info.world_day,
+                ping_ms: srv.ping_ms.round().clamp(0.0, u16::MAX as f32) as u16,
+            })
+            .collect();
+        self.ui.discovered_servers = entries;
+        if self.ui.discovered_servers.is_empty() {
+            self.ui.selected_server = None;
+        } else if self
+            .ui
+            .selected_server
+            .is_none_or(|idx| idx >= self.ui.discovered_servers.len())
+        {
+            self.ui.selected_server = Some(0);
+        }
+    }
+
+    fn refresh_lan_servers(&mut self) {
+        if self.lan_browser.is_none() {
+            match LanServerBrowser::bind("0.0.0.0:0") {
+                Ok(browser) => self.lan_browser = Some(browser),
+                Err(e) => {
+                    eprintln!("[OpenDST] LanServerBrowser bind failed: {e}");
+                    self.ui.status_message = Some(format!("LAN SCAN FAILED: {e}"));
+                    return;
+                }
+            }
+        }
+        if let Some(browser) = self.lan_browser.as_mut() {
+            let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], LAN_DISCOVERY_DEFAULT_PORT));
+            let _ = browser.send_probe_to(loopback);
+            let _ = browser.send_broadcast_probe(LAN_DISCOVERY_DEFAULT_PORT);
+        }
+        self.last_lan_poll = Instant::now();
+        self.sync_discovered_servers_from_browser();
+    }
+
+    fn dispatch_extended_ui_actions(&mut self) {
+        for ext in self.ui.take_extended_actions() {
+            match ext {
+                ExtendedUiAction::SelectFullCharacter(id) => {
+                    let cid = id.min(17);
+                    self.ui.selected_character = cid;
+                    if self.network.is_none() {
+                        self.start_host_and_connect(cid);
+                    } else {
+                        self.scene.set_active_character(cid, 1);
+                        if let Some(net) = &mut self.network {
+                            let _ = net.send_command(
+                                opendst_net::NetCommandKind::SelectFullCharacter {
+                                    character_id: cid,
+                                },
+                            );
+                        }
+                        self.ui.status_message = None;
+                        self.ui.screen = ClientScreen::InGame;
+                        self.audio.play_ui_click();
+                    }
+                }
+                ExtendedUiAction::CookCrockpot(slots) => {
+                    match (
+                        item_code_to_cooking_index(slots[0]),
+                        item_code_to_cooking_index(slots[1]),
+                        item_code_to_cooking_index(slots[2]),
+                        item_code_to_cooking_index(slots[3]),
+                    ) {
+                        (Some(ing0), Some(ing1), Some(ing2), Some(ing3)) => {
+                            if let Some(net) = &mut self.network {
+                                let _ = net.send_command(opendst_net::NetCommandKind::CookFullPot {
+                                    ing0,
+                                    ing1,
+                                    ing2,
+                                    ing3,
+                                    portable: self.ui.selected_character == 12,
+                                });
+                            }
+                            let px = self.current_player_xz();
+                            self.audio.play_foley(FoleyKind::CookFinish, px, px, 0.9);
+                        }
+                        _ => {
+                            self.ui.crockpot.cooking = false;
+                            self.ui.status_message =
+                                Some("INVALID CROCKPOT INGREDIENTS".to_string());
+                        }
+                    }
+                }
+                ExtendedUiAction::TransferContainerSlot {
+                    slot,
+                    from_container,
+                } => {
+                    if let Some(net) = &mut self.network {
+                        let _ = net.send_command(opendst_net::NetCommandKind::ContainerTransfer {
+                            container_id: 0,
+                            slot: slot.min(u8::MAX as usize) as u8,
+                            to_container: !from_container,
+                        });
+                    }
+                    self.audio.play_ui_click();
+                }
+                ExtendedUiAction::RefreshLanServers => {
+                    self.refresh_lan_servers();
+                }
+                ExtendedUiAction::ConnectServer(addr) => {
+                    self.connect_to_server(&addr);
+                }
+            }
+        }
+    }
+
     fn dispatch_ui_actions(&mut self, actions: Vec<UiAction>, event_loop: &ActiveEventLoop) {
         for action in actions {
             match action {
@@ -748,19 +902,7 @@ impl InteractiveApp {
                     }
                 }
                 UiAction::ConnectServer(addr) => {
-                    match NetworkClient::connect(addr.trim(), "opendst-client", Duration::from_secs(12)) {
-                        Ok(cli) => {
-                            self.prepare_connected_scene(self.ui.selected_character);
-                            self.network = Some(cli);
-                            self.ui.status_message = None;
-                            self.ui.screen = ClientScreen::InGame;
-                            self.audio.play_ui_click();
-                        }
-                        Err(e) => {
-                            eprintln!("[OpenDST] connect {addr} failed: {e}");
-                            self.ui.status_message = Some(format!("CONNECT FAILED: {e}"));
-                        }
-                    }
+                    self.connect_to_server(&addr);
                 }
                 UiAction::SelectCharacter(cid) => {
                     self.ui.selected_character = cid;
@@ -827,6 +969,10 @@ impl InteractiveApp {
                     self.ui.placement_ghost = None;
                     self.ui.active_drag = None;
                     self.ui.open_container = None;
+                    self.ui.crockpot.open = false;
+                    self.ui.container.open = false;
+                    self.ui.world_map.open = false;
+                    self.ui.active_boss = None;
                     self.ui.status_message = None;
                     self.last_v10_audio_emitted = 0;
                     self.ui.screen = ClientScreen::MainMenu;
@@ -850,6 +996,7 @@ impl InteractiveApp {
                 | UiAction::TakeContainerSlot { .. } => {}
             }
         }
+        self.dispatch_extended_ui_actions();
     }
 }
 
@@ -930,7 +1077,9 @@ impl ApplicationHandler for InteractiveApp {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) * 0.05,
                 };
-                if y > 0.0 {
+                if self.ui.screen == ClientScreen::InGame && self.ui.world_map.open {
+                    self.ui.handle_scroll(y);
+                } else if y > 0.0 {
                     self.camera.zoom_by(0.86);
                 } else if y < 0.0 {
                     self.camera.zoom_by(1.16);
@@ -1020,7 +1169,12 @@ impl ApplicationHandler for InteractiveApp {
                             }
                         }
                         KeyCode::KeyM if pressed => {
-                            if self.v07_minimap.is_some() {
+                            if self.use_v20_ui && self.ui.screen == ClientScreen::InGame {
+                                self.ui.toggle_world_map();
+                                if self.v07_minimap.is_some() {
+                                    self.show_minimap = self.ui.world_map.open;
+                                }
+                            } else if self.v07_minimap.is_some() {
                                 self.show_minimap = !self.show_minimap;
                                 self.ui.minimap_open = self.show_minimap;
                             } else {
@@ -1052,6 +1206,12 @@ impl ApplicationHandler for InteractiveApp {
                 self.last_frame = now;
                 if !self.paused {
                     self.sim_clock.advance_wall_time(wall_dt);
+                }
+                if self.ui.screen == ClientScreen::ServerBrowser
+                    && self.last_lan_poll.elapsed() >= Duration::from_millis(250)
+                {
+                    self.sync_discovered_servers_from_browser();
+                    self.last_lan_poll = Instant::now();
                 }
 
                 if let Some(network) = &mut self.network {
@@ -1125,6 +1285,13 @@ impl ApplicationHandler for InteractiveApp {
                         }
                         self.scene.set_player_equipment(hud.hands_item, hud.body_item, 0);
                         sync_ui_state_from_hud(&mut self.ui, hud, network.last_v10.as_ref());
+                        sync_boss_hud_from_phase2(&mut self.ui, network.last_phase2.as_ref());
+                        sync_world_map_markers(
+                            &mut self.ui,
+                            hud,
+                            network.last_phase2.as_ref(),
+                            &network.client_replica,
+                        );
                         self.scene.sync_from_net_entities(&network.client_replica);
                     }
                 } else {
@@ -1343,7 +1510,9 @@ fn main() {
         + usize::from(args.play_v20_e2e)
         + usize::from(args.play_v20_reconnect_check)
         + usize::from(args.play_v21_v23_e2e)
-        + usize::from(args.play_v21_v23_reconnect_check);
+        + usize::from(args.play_v21_v23_reconnect_check)
+        + usize::from(args.play_v30_e2e)
+        + usize::from(args.play_v30_reconnect_check);
     if driver_count > 1 {
         eprintln!("[OpenDST] choose only one E2E driver mode");
         std::process::exit(2);
@@ -1359,7 +1528,8 @@ fn main() {
         || args.play_v09_shard_e2e
         || args.play_v10_e2e
         || args.play_v20_e2e
-        || args.play_v21_v23_e2e)
+        || args.play_v21_v23_e2e
+        || args.play_v30_e2e)
         && args.screenshots_dir.is_none()
     {
         eprintln!("[OpenDST] E2E playthrough mode requires --screenshots-dir <PATH>");
@@ -1389,11 +1559,13 @@ fn main() {
         eprintln!("[OpenDST] --play-v10-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
         std::process::exit(2);
     }
-    if (args.play_v20_reconnect_check || args.play_v21_v23_reconnect_check)
+    if (args.play_v20_reconnect_check
+        || args.play_v21_v23_reconnect_check
+        || args.play_v30_reconnect_check)
         && args.screenshots_dir.is_none()
         && args.screenshot_out.is_none()
     {
-        eprintln!("[OpenDST] v2.0/v2.1-v2.3 reconnect check requires --screenshot-dir <PATH> or --screenshot-out <PATH>");
+        eprintln!("[OpenDST] v2.0/v2.1-v2.3/v3.0 reconnect check requires --screenshot-dir <PATH> or --screenshot-out <PATH>");
         std::process::exit(2);
     }
     if args.host_play && args.connect.is_some() {
@@ -1634,6 +1806,39 @@ fn main() {
         }
         return;
     }
+    if args.play_v30_e2e {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v30_e2e(address, args.screenshots_dir.as_deref().unwrap(), args.mute) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] v3.0 E2E failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v30_reconnect_check {
+        let address = args.connect.as_deref().unwrap_or_default();
+        let shot_path = args.screenshot_out.clone().unwrap_or_else(|| {
+            args.screenshots_dir
+                .as_ref()
+                .expect("checked above")
+                .join("06_vorbis_audio_reconnected.png")
+        });
+        match opendst_client::network::run_v30_reconnect_check(
+            address,
+            &shot_path,
+            args.mute,
+            args.expected_digest.as_deref(),
+        ) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] v3.0 reconnect check failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
 
     let legacy_render = args.screenshot.is_some() || args.bench_frames.is_some();
     let networked_window = !legacy_render && (args.host_play || args.connect.is_some());
@@ -1780,6 +1985,8 @@ fn main() {
         mouse_ctrl: MouseInputController::new(),
         audio,
         last_v10_audio_emitted: 0,
+        lan_browser: None,
+        last_lan_poll: Instant::now() - Duration::from_secs(1),
         use_v20_ui,
         _host_server: host_server,
         window: None,

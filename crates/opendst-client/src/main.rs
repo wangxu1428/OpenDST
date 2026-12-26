@@ -679,7 +679,7 @@ fn run_verify_240hz(args: &Args) -> Result<(), String> {
 
         let hud_i = HudStats {
             fps: if wall_ms > 0.0 { (1000.0 / wall_ms) as f32 } else { 0.0 },
-            p1_low_fps: tracker.effective_fps() as f32,
+            p1_low_fps: 0.0,
             frame_ms: wall_ms as f32,
             visible_entities: pkt.visible_entities,
             total_entities: pkt.total_entities,
@@ -714,6 +714,13 @@ fn run_verify_240hz(args: &Args) -> Result<(), String> {
         gpu_times_ms.extend(renderer.read_benchmark_gpu_times_ms(gpu_batch_count)?);
     }
 
+    let frame_pct = tracker.percentiles();
+    last_hud.p1_low_fps = if frame_pct.p99.is_finite() && frame_pct.p99 > 0.0 {
+        (1000.0 / frame_pct.p99) as f32
+    } else {
+        0.0
+    };
+
     // Capture a real 1280x720 night-lighting frame right after the timed loop so readback never skews pacing.
     let (png_rgba, _dc, _tris) = renderer.render_headless_rgba(&last_frame_pkt, &last_hud)?;
     let pixel_count = (width * height) as usize;
@@ -743,10 +750,10 @@ fn run_verify_240hz(args: &Args) -> Result<(), String> {
         save_rgba_png(png_rgba, width, height, out_png)?;
     }
 
-    let frame_pct = tracker.percentiles();
     let gpu_pct = percentile_summary(&gpu_times_ms);
     let ticks_produced = consumer.current_tick();
-    let subframe_ok = distinct_positions.len() as u64 > ticks_produced * 3;
+    let subframe_ok =
+        ticks_produced >= TOTAL_TICKS && distinct_positions.len() as u64 > ticks_produced * 3;
     let effective_fps = tracker.effective_fps();
 
     let report = serde_json::json!({
@@ -792,6 +799,11 @@ fn run_verify_240hz(args: &Args) -> Result<(), String> {
     }
     println!("{serialized}");
 
+    if ticks_produced < TOTAL_TICKS {
+        return Err(format!(
+            "verify-240hz timed out before completing all ticks: produced={ticks_produced} < required={TOTAL_TICKS}"
+        ));
+    }
     if !subframe_ok {
         return Err(format!(
             "sub-frame interpolation failed: distinct_positions={} <= ticks*3={}",

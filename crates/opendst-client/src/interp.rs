@@ -289,7 +289,13 @@ impl SnapshotConsumer {
 
 /// Computes the signed shortest angular difference from `from` to `to` in `[-PI, PI]`.
 pub fn shortest_angle_delta(from: f32, to: f32) -> f32 {
+    if !from.is_finite() || !to.is_finite() {
+        return 0.0;
+    }
     let mut delta = (to - from) % TAU;
+    if !delta.is_finite() {
+        return 0.0;
+    }
     if delta > PI {
         delta -= TAU;
     } else if delta < -PI {
@@ -300,7 +306,43 @@ pub fn shortest_angle_delta(from: f32, to: f32) -> f32 {
 
 /// Shortest-arc angular linear interpolation across the `-PI/+PI` wrap seam.
 pub fn lerp_angle(from: f32, to: f32, alpha: f32) -> f32 {
+    if !from.is_finite() || !to.is_finite() || !alpha.is_finite() {
+        return if to.is_finite() {
+            to
+        } else if from.is_finite() {
+            from
+        } else {
+            0.0
+        };
+    }
     from + shortest_angle_delta(from, to) * alpha
+}
+
+#[inline]
+fn is_finite3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline]
+fn snap_finite_pos(curr: [f32; 3], prev: [f32; 3]) -> [f32; 3] {
+    if is_finite3(curr) {
+        curr
+    } else if is_finite3(prev) {
+        prev
+    } else {
+        [0.0; 3]
+    }
+}
+
+#[inline]
+fn finite_or(curr: f32, prev: f32, fallback: f32) -> f32 {
+    if curr.is_finite() {
+        curr
+    } else if prev.is_finite() {
+        prev
+    } else {
+        fallback
+    }
 }
 
 fn merge_interpolate_entities(
@@ -335,16 +377,22 @@ fn merge_interpolate_entities(
             let dy = ce.pos[1] - pe.pos[1];
             let dz = ce.pos[2] - pe.pos[2];
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            let (pos, facing_rad, scale, snapped) = if dist_sq > TELEPORT_SNAP_DIST_SQ {
-                (ce.pos, ce.facing_rad, ce.scale, true)
-            } else {
-                (
-                    [pe.pos[0] + dx * alpha, pe.pos[1] + dy * alpha, pe.pos[2] + dz * alpha],
-                    lerp_angle(pe.facing_rad, ce.facing_rad, alpha),
-                    lerp1(pe.scale, ce.scale, alpha),
-                    false,
-                )
-            };
+            let (pos, facing_rad, scale, snapped) =
+                if !dist_sq.is_finite() || dist_sq > TELEPORT_SNAP_DIST_SQ {
+                    (
+                        snap_finite_pos(ce.pos, pe.pos),
+                        finite_or(ce.facing_rad, pe.facing_rad, 0.0),
+                        finite_or(ce.scale, pe.scale, 1.0),
+                        true,
+                    )
+                } else {
+                    (
+                        [pe.pos[0] + dx * alpha, pe.pos[1] + dy * alpha, pe.pos[2] + dz * alpha],
+                        lerp_angle(pe.facing_rad, ce.facing_rad, alpha),
+                        lerp1(pe.scale, ce.scale, alpha),
+                        false,
+                    )
+                };
             out.push(InterpolatedEntity {
                 entity_id: ce.entity_id,
                 prefab_id: ce.prefab_id,
@@ -395,8 +443,8 @@ fn merge_interpolate_lights(
             let dy = cl.pos[1] - pl.pos[1];
             let dz = cl.pos[2] - pl.pos[2];
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            let pos = if dist_sq > TELEPORT_SNAP_DIST_SQ {
-                cl.pos
+            let pos = if !dist_sq.is_finite() || dist_sq > TELEPORT_SNAP_DIST_SQ {
+                snap_finite_pos(cl.pos, pl.pos)
             } else {
                 [pl.pos[0] + dx * alpha, pl.pos[1] + dy * alpha, pl.pos[2] + dz * alpha]
             };
@@ -641,5 +689,64 @@ mod tests {
         producer.join().expect("producer thread panicked");
         assert!(samples_checked >= 10, "expected >= 10 sampled frames, got {samples_checked}");
         assert_eq!(last_tick, total_ticks);
+    }
+
+    #[test]
+    fn non_finite_inputs_snap_to_finite_coordinates_and_angles() {
+        assert_eq!(shortest_angle_delta(f32::NAN, 1.0), 0.0);
+        assert_eq!(shortest_angle_delta(1.0, f32::INFINITY), 0.0);
+        assert_eq!(shortest_angle_delta(f32::MIN, f32::MAX), 0.0);
+        assert!(lerp_angle(f32::NAN, 1.25, 0.5).is_finite());
+        assert!((lerp_angle(f32::NAN, 1.25, 0.5) - 1.25).abs() < 1e-6);
+        assert!((lerp_angle(0.75, f32::INFINITY, 0.5) - 0.75).abs() < 1e-6);
+        assert_eq!(lerp_angle(f32::NAN, f32::NEG_INFINITY, 0.5), 0.0);
+
+        let (mut tx, mut rx) = RenderSnapshotChannel::split();
+        tx.publish(RenderSnapshot {
+            sim_tick: 1,
+            entities: vec![
+                make_entity(1, f32::NAN, 0.0, f32::NAN),
+                make_entity(2, 3.0, 4.0, 0.5),
+                make_entity(3, f32::INFINITY, 0.0, f32::INFINITY),
+            ],
+            lights: vec![
+                DynamicLightSpec::campfire(1, [f32::NAN, 1.5, 0.0]),
+                DynamicLightSpec::campfire(2, [2.0, 1.5, -1.0]),
+                DynamicLightSpec::campfire(3, [f32::NEG_INFINITY, 1.5, 0.0]),
+            ],
+            ..Default::default()
+        });
+        rx.poll_latest();
+        tx.publish(RenderSnapshot {
+            sim_tick: 2,
+            entities: vec![
+                make_entity(1, 5.0, 2.0, 1.0),
+                make_entity(2, f32::INFINITY, 0.0, f32::NAN),
+                make_entity(3, f32::NAN, 0.0, f32::NEG_INFINITY),
+            ],
+            lights: vec![
+                DynamicLightSpec::campfire(1, [6.0, 1.5, 1.0]),
+                DynamicLightSpec::campfire(2, [f32::NAN, 1.5, 0.0]),
+                DynamicLightSpec::campfire(3, [f32::INFINITY, 1.5, 0.0]),
+            ],
+            ..Default::default()
+        });
+        rx.poll_latest();
+
+        let f = rx.sample(0.5, 1.0 / 240.0);
+        assert!(f.entities[0].snapped);
+        assert_eq!(f.entities[0].pos, [5.0, 0.0, 2.0]);
+        assert!(f.entities[1].snapped);
+        assert_eq!(f.entities[1].pos, [3.0, 0.0, 4.0]);
+        assert!(f.entities[2].snapped);
+        assert_eq!(f.entities[2].pos, [0.0, 0.0, 0.0]);
+        for ent in &f.entities {
+            assert!(ent.pos.iter().all(|v| v.is_finite()));
+            assert!(ent.facing_rad.is_finite());
+            assert!(ent.scale.is_finite());
+        }
+        assert_eq!(f.lights[0].pos, [6.0, 1.5, 1.0]);
+        assert_eq!(f.lights[1].pos, [2.0, 1.5, -1.0]);
+        assert_eq!(f.lights[2].pos, [0.0, 0.0, 0.0]);
     }
 }

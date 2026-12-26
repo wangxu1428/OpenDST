@@ -6,7 +6,7 @@
 
 use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
@@ -35,7 +35,41 @@ const ALLOWED_FLAGS_MASK: u8 = FLAG_CAVES_LINKED | FLAG_HAS_PASSWORD;
 const LAN_MAX_TRACKED_IPS: usize = 256;
 const LAN_MAX_PENDING_PROBES: usize = 64;
 const LAN_MAX_POLL_DATAGRAMS: usize = 64;
+pub const LAN_MAX_DISCOVERED_SERVERS: usize = 256;
+pub const LAN_MAX_SERVERS_PER_IP: usize = 8;
 const WSAEMSGSIZE: i32 = 10_040;
+const WSAECONNRESET: i32 = 10_054;
+const WSAEADDRNOTAVAIL: i32 = 10_049;
+const WSAENETUNREACH: i32 = 10_051;
+const WSAEHOSTUNREACH: i32 = 10_065;
+const LINUX_EADDRNOTAVAIL: i32 = 99;
+const LINUX_ENETUNREACH: i32 = 101;
+const LINUX_EHOSTUNREACH: i32 = 113;
+
+/// Return `true` for transient/recoverable UDP errors (`WouldBlock`, `Interrupted`,
+/// `ConnectionReset`, and Windows ICMP port-unreachable `WSAECONNRESET = 10054`).
+pub fn is_recoverable_udp_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ConnectionReset
+    ) || err.raw_os_error() == Some(WSAECONNRESET)
+}
+
+fn is_non_fatal_send_err(err: &std::io::Error) -> bool {
+    is_recoverable_udp_err(err)
+        || err.kind() == ErrorKind::AddrNotAvailable
+        || matches!(
+            err.raw_os_error(),
+            Some(
+                WSAEADDRNOTAVAIL
+                    | WSAENETUNREACH
+                    | WSAEHOSTUNREACH
+                    | LINUX_EADDRNOTAVAIL
+                    | LINUX_ENETUNREACH
+                    | LINUX_EHOSTUNREACH
+            )
+        )
+}
 
 #[derive(Debug, Error)]
 pub enum LanDiscoveryError {
@@ -322,6 +356,7 @@ pub struct LanResponderStats {
     pub oversized_dropped: u64,
     pub version_mismatch_dropped: u64,
     pub rate_limited_dropped: u64,
+    pub send_errors: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -429,15 +464,23 @@ impl LanBeaconResponder {
                         Ok(bytes) => bytes,
                         Err(e) => return Err(e),
                     };
-                    self.socket.send_to(&encoded, src)?;
-                    self.stats.replies_sent = self.stats.replies_sent.saturating_add(1);
-                    sent += 1;
+                    match self.socket.send_to(&encoded, src) {
+                        Ok(_) => {
+                            self.stats.replies_sent = self.stats.replies_sent.saturating_add(1);
+                            sent += 1;
+                        }
+                        Err(e) if is_non_fatal_send_err(&e) => {
+                            self.stats.send_errors = self.stats.send_errors.saturating_add(1);
+                            continue;
+                        }
+                        Err(e) => return Err(LanDiscoveryError::Io(e)),
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => {
                     self.stats.oversized_dropped = self.stats.oversized_dropped.saturating_add(1);
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if is_recoverable_udp_err(&e) => continue,
                 Err(e) => return Err(LanDiscoveryError::Io(e)),
             }
         }
@@ -571,6 +614,7 @@ pub struct LanBrowserStats {
     pub malformed_dropped: u64,
     pub oversized_dropped: u64,
     pub expired_pruned: u64,
+    pub dropped_capacity_packets: u64,
 }
 
 /// Non-blocking UDP client browser that probes LAN servers, measures RTT, deduplicates, and expires entries.
@@ -581,6 +625,7 @@ pub struct LanServerBrowser {
     nonce_seed: u64,
     pending_probes: HashMap<u64, Instant>,
     servers: HashMap<SocketAddr, DiscoveredLanServer>,
+    probe_matched_servers: HashSet<SocketAddr>,
     stats: LanBrowserStats,
 }
 
@@ -599,6 +644,7 @@ impl LanServerBrowser {
             nonce_seed: splitmix64(addr_hash ^ (std::process::id() as u64)),
             pending_probes: HashMap::with_capacity(16),
             servers: HashMap::new(),
+            probe_matched_servers: HashSet::new(),
             stats: LanBrowserStats::default(),
         })
     }
@@ -684,17 +730,18 @@ impl LanServerBrowser {
                     };
                     self.stats.announces_received = self.stats.announces_received.saturating_add(1);
                     let game_addr = SocketAddr::new(src.ip(), announce.game_port);
-                    let measured_rtt = self
-                        .pending_probes
-                        .get(&announce.nonce)
-                        .map(|sent_at| now.duration_since(*sent_at).as_secs_f32() * 1000.0);
+                    let measured_rtt = (announce.nonce != 0)
+                        .then(|| self.pending_probes.get(&announce.nonce))
+                        .flatten()
+                        .map(|sent_at| now.duration_since(*sent_at).as_secs_f32() * 1000.0)
+                        .filter(|rtt| rtt.is_finite());
+                    let matched_probe = measured_rtt.is_some();
                     let ping_ms = match (measured_rtt, self.servers.get(&game_addr)) {
-                        (Some(rtt), _) if rtt.is_finite() => rtt.max(0.0),
+                        (Some(rtt), _) => rtt.max(0.0),
                         (None, Some(prev)) => prev.ping_ms,
                         _ => 0.0,
                     };
-                    self.servers.insert(
-                        game_addr,
+                    if self.insert_discovered_server(
                         DiscoveredLanServer {
                             source_addr: src,
                             game_addr,
@@ -702,20 +749,90 @@ impl LanServerBrowser {
                             ping_ms,
                             last_seen: now,
                         },
-                    );
-                    accepted += 1;
+                        matched_probe,
+                    ) {
+                        accepted += 1;
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.raw_os_error() == Some(WSAEMSGSIZE) => {
                     self.stats.oversized_dropped = self.stats.oversized_dropped.saturating_add(1);
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if is_recoverable_udp_err(&e) => continue,
                 Err(e) => return Err(LanDiscoveryError::Io(e)),
             }
         }
 
         self.prune_expired(now);
         Ok(accepted)
+    }
+
+    fn pick_eviction_victim(
+        &self,
+        filter_ip: Option<IpAddr>,
+        incoming_matched_probe: bool,
+    ) -> Option<SocketAddr> {
+        let candidate = |require_unsolicited: bool| {
+            self.servers
+                .iter()
+                .filter(|(addr, _)| filter_ip.map_or(true, |ip| addr.ip() == ip))
+                .filter(|(addr, _)| {
+                    !require_unsolicited || !self.probe_matched_servers.contains(*addr)
+                })
+                .min_by(|(a_addr, a), (b_addr, b)| {
+                    a.last_seen
+                        .cmp(&b.last_seen)
+                        .then_with(|| a_addr.cmp(b_addr))
+                })
+                .map(|(addr, _)| *addr)
+        };
+        // Never evict a freshly probe-matched entry for an unsolicited flood packet.
+        if let Some(unsolicited_victim) = candidate(true) {
+            Some(unsolicited_victim)
+        } else if incoming_matched_probe {
+            candidate(false)
+        } else {
+            None
+        }
+    }
+
+    fn insert_discovered_server(
+        &mut self,
+        entry: DiscoveredLanServer,
+        matched_probe: bool,
+    ) -> bool {
+        let game_addr = entry.game_addr;
+        if !self.servers.contains_key(&game_addr) {
+            let ip = game_addr.ip();
+            let per_ip_count = self.servers.keys().filter(|addr| addr.ip() == ip).count();
+            if per_ip_count >= LAN_MAX_SERVERS_PER_IP {
+                let Some(victim) = self.pick_eviction_victim(Some(ip), matched_probe) else {
+                    self.stats.dropped_capacity_packets =
+                        self.stats.dropped_capacity_packets.saturating_add(1);
+                    return false;
+                };
+                self.servers.remove(&victim);
+                self.probe_matched_servers.remove(&victim);
+                self.stats.dropped_capacity_packets =
+                    self.stats.dropped_capacity_packets.saturating_add(1);
+            }
+            if self.servers.len() >= LAN_MAX_DISCOVERED_SERVERS {
+                let Some(victim) = self.pick_eviction_victim(None, matched_probe) else {
+                    self.stats.dropped_capacity_packets =
+                        self.stats.dropped_capacity_packets.saturating_add(1);
+                    return false;
+                };
+                self.servers.remove(&victim);
+                self.probe_matched_servers.remove(&victim);
+                self.stats.dropped_capacity_packets =
+                    self.stats.dropped_capacity_packets.saturating_add(1);
+            }
+        }
+        self.servers.insert(game_addr, entry);
+        if matched_probe {
+            self.probe_matched_servers.insert(game_addr);
+        }
+        true
     }
 
     /// Remove server entries and pending probes older than the configured TTL.
@@ -726,6 +843,9 @@ impl LanServerBrowser {
         let before = self.servers.len();
         self.servers
             .retain(|_, entry| now.duration_since(entry.last_seen) < ttl);
+        let alive = &self.servers;
+        self.probe_matched_servers
+            .retain(|addr| alive.contains_key(addr));
         let pruned = before.saturating_sub(self.servers.len());
         self.stats.expired_pruned = self.stats.expired_pruned.saturating_add(pruned as u64);
         pruned
@@ -1131,5 +1251,120 @@ mod tests {
         assert_eq!(browser.prune_expired(t0 + Duration::from_secs(3)), 1);
         assert!(browser.servers().is_empty());
         assert_eq!(browser.stats().expired_pruned, 1);
+    }
+
+    #[test]
+    fn browser_caps_per_ip_and_total_and_protects_probe_matches() {
+        let mut browser = LanServerBrowser::bind("127.0.0.1:0").unwrap();
+        let browser_addr = browser.local_addr().unwrap();
+        let flooder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let t0 = Instant::now();
+
+        // Record one legitimate probe-matched entry on 127.0.0.1:11001.
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let nonce = browser.send_probe_to_at(sink.local_addr().unwrap(), t0).unwrap();
+        let mut legitimate = sample_info();
+        legitimate.game_port = 11_001;
+        let legit_bytes = legitimate.to_announce(nonce).encode().unwrap();
+        flooder.send_to(&legit_bytes, browser_addr).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while browser.poll_at(t0 + Duration::from_millis(5)).unwrap() == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let legit_addr: SocketAddr = "127.0.0.1:11001".parse().unwrap();
+        assert!(browser.servers().iter().any(|s| s.game_addr == legit_addr));
+
+        // Flood 500 distinct ports from 127.0.0.1 with unsolicited announcements.
+        for batch_start in (0u16..500).step_by(32) {
+            let batch_end = (batch_start + 32).min(500);
+            for offset in batch_start..batch_end {
+                let mut info = sample_info();
+                info.game_port = 20_000 + offset;
+                let pkt = info.to_announce(0).encode().unwrap();
+                flooder.send_to(&pkt, browser_addr).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            let _ = browser
+                .poll_at(t0 + Duration::from_millis(10 + u64::from(batch_start)))
+                .unwrap();
+            assert!(browser.servers().len() <= LAN_MAX_SERVERS_PER_IP);
+            assert!(browser.servers().len() <= LAN_MAX_DISCOVERED_SERVERS);
+        }
+        // Final drain in case any trailing datagrams arrived after the last poll.
+        for _ in 0..4 {
+            let _ = browser.poll_at(t0 + Duration::from_millis(600)).unwrap();
+        }
+        let servers = browser.servers();
+        assert!(servers.len() <= LAN_MAX_SERVERS_PER_IP);
+        assert!(servers.len() <= LAN_MAX_DISCOVERED_SERVERS);
+        assert!(browser.stats().dropped_capacity_packets > 0);
+        assert!(
+            servers.iter().any(|s| s.game_addr == legit_addr),
+            "unsolicited flood must never evict a probe-matched entry"
+        );
+
+        // Also enforce global LAN_MAX_DISCOVERED_SERVERS across many distinct IPs.
+        for ip_idx in 1u8..=40 {
+            for port_idx in 0u16..LAN_MAX_SERVERS_PER_IP as u16 {
+                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, ip_idx)), 12_000 + port_idx);
+                let mut info = sample_info();
+                info.game_port = addr.port();
+                let entry = DiscoveredLanServer {
+                    source_addr: addr,
+                    game_addr: addr,
+                    info: info.to_announce(0),
+                    ping_ms: 0.0,
+                    last_seen: t0 + Duration::from_millis(700 + u64::from(ip_idx)),
+                };
+                browser.insert_discovered_server(entry, false);
+            }
+        }
+        assert_eq!(browser.servers().len(), LAN_MAX_DISCOVERED_SERVERS);
+        assert!(
+            browser.servers().iter().any(|s| s.game_addr == legit_addr),
+            "global unsolicited pressure must preserve probe-matched entry"
+        );
+    }
+
+    #[test]
+    fn recoverable_udp_errors_cover_reset_wouldblock_and_windows_10054() {
+        assert!(is_recoverable_udp_err(&std::io::Error::from(
+            ErrorKind::ConnectionReset
+        )));
+        assert!(is_recoverable_udp_err(&std::io::Error::from(
+            ErrorKind::WouldBlock
+        )));
+        assert!(is_recoverable_udp_err(&std::io::Error::from(
+            ErrorKind::Interrupted
+        )));
+        assert!(is_recoverable_udp_err(&std::io::Error::from_raw_os_error(
+            WSAECONNRESET
+        )));
+        assert!(!is_recoverable_udp_err(&std::io::Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!is_recoverable_udp_err(&std::io::Error::from(
+            ErrorKind::AddrInUse
+        )));
+
+        assert!(is_non_fatal_send_err(&std::io::Error::from(
+            ErrorKind::AddrNotAvailable
+        )));
+        assert!(is_non_fatal_send_err(&std::io::Error::from_raw_os_error(
+            WSAECONNRESET
+        )));
+        assert!(is_non_fatal_send_err(&std::io::Error::from_raw_os_error(
+            WSAENETUNREACH
+        )));
+        assert!(is_non_fatal_send_err(&std::io::Error::from_raw_os_error(
+            WSAEHOSTUNREACH
+        )));
+        assert!(is_non_fatal_send_err(&std::io::Error::from_raw_os_error(
+            LINUX_ENETUNREACH
+        )));
+        assert!(is_non_fatal_send_err(&std::io::Error::from_raw_os_error(
+            LINUX_EHOSTUNREACH
+        )));
     }
 }

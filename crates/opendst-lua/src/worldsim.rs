@@ -549,7 +549,7 @@ impl UserData for WorldSimHandle {
 
         // 19. GetPointsForSite(site_id) -> (xs, ys, types)
         methods.add_method_mut("GetPointsForSite", |lua, this, site_id: String| {
-            let pts = this.lock_state()?.get_points_for_site(&site_id);
+            let pts = this.lock_state_mut()?.get_points_for_site(&site_id);
             Ok((
                 vec_i32_to_lua_table(lua, &pts.xs)?,
                 vec_i32_to_lua_table(lua, &pts.ys)?,
@@ -575,7 +575,7 @@ impl UserData for WorldSimHandle {
 
         // 21. GetSaveString() -> string [aliased via sim in dumper.lua]
         methods.add_method_mut("GetSaveString", |_, this, ()| {
-            Ok(this.lock_state()?.get_save_string())
+            Ok(this.lock_state_mut()?.get_save_string())
         });
 
         // 22. GetSite(site_id) -> (x, y)
@@ -620,7 +620,7 @@ impl UserData for WorldSimHandle {
         // 29. GetWormholes(node1_id, node2_id) -> (x1, y1, x2, y2) | (nil, nil, nil, nil)
         methods.add_method_mut(
             "GetWormholes",
-            |_, this, (n1, n2): (String, String)| match this.lock_state()?.get_wormholes(&n1, &n2) {
+            |_, this, (n1, n2): (String, String)| match this.lock_state_mut()?.get_wormholes(&n1, &n2) {
                 Some((x1, y1, x2, y2)) => Ok((Some(x1), Some(y1), Some(x2), Some(y2))),
                 None => Ok((None, None, None, None)),
             },
@@ -1246,5 +1246,35 @@ mod tests {
             node_err.to_string().contains("exceeds cap"),
             "expected CreateNodeIdTileMap exceeds cap error, got: {node_err}"
         );
+    }
+
+    #[test]
+    fn mutating_get_methods_bump_state_generation() {
+        let lua = Lua::new();
+        let ws = install_worldsim_with_echo(&lua, 9, false).expect("install WorldSim");
+        let gen = ws.state_generation();
+
+        lua.load("WorldSim:SetWorldSize(16, 16); WorldSim:InitSaveString(); WorldSim:AppendSaveString('abc')")
+            .exec()
+            .expect("setup WorldSim");
+
+        let g0 = gen.load(Ordering::SeqCst);
+        lua.load("local _ = WorldSim:GetPointsForSite('missing')")
+            .exec()
+            .expect("GetPointsForSite");
+        let g1 = gen.load(Ordering::SeqCst);
+        assert!(g1 > g0, "GetPointsForSite must bump state_generation");
+
+        lua.load("local s = WorldSim:GetSaveString(); assert(s == 'abc')")
+            .exec()
+            .expect("GetSaveString");
+        let g2 = gen.load(Ordering::SeqCst);
+        assert!(g2 > g1, "GetSaveString must bump state_generation");
+
+        lua.load("local _ = WorldSim:GetWormholes('a', 'b')")
+            .exec()
+            .expect("GetWormholes");
+        let g3 = gen.load(Ordering::SeqCst);
+        assert!(g3 > g2, "GetWormholes must bump state_generation");
     }
 }

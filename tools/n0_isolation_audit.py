@@ -594,7 +594,10 @@ def audit_gate1_cargo(
                                     req_feats = entry["req_feats"]
                                     for tp in entry["targets"]:
                                         if tp in ws_features:
-                                            tfeats = active_feats.setdefault(tp, set())
+                                            if tp not in active_feats:
+                                                active_feats[tp] = set()
+                                                changed = True
+                                            tfeats = active_feats[tp]
                                             if use_default and "default" not in tfeats:
                                                 tfeats.add("default")
                                                 changed = True
@@ -1875,6 +1878,51 @@ def run_self_test() -> int:
             "v4_neg_server_non_default_feature_vorbis_fails",
             r_srv_feat.status == "FAIL" and any(f.get("kind") == "server_transitive_lock_forbidden_dep" and f.get("token") == "lewton" for f in r_srv_feat.findings),
             r_srv_feat.summary,
+        )
+
+        # Bypass (d): multi-hop default-features = false edge activating transitive vorbis/lewton
+        hyb_def_false = base / "hyb_default_features_false_multihop"
+        _write_clean_hybrid_fixture(hyb_def_false)
+        (hyb_def_false / "crates" / "opendst-formats" / "src").mkdir(parents=True)
+        (hyb_def_false / "crates" / "opendst-formats" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-formats"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[features]\ndefault = []\nvorbis = ["dep:lewton"]\n\n'
+            '[dependencies]\nlewton = { version = "0.10", optional = true }\n',
+            encoding="utf-8",
+        )
+        (hyb_def_false / "crates" / "opendst-formats" / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        (hyb_def_false / "crates" / "opendst-world" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-world"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nopendst-formats = { path = "../opendst-formats", features = ["vorbis"] }\n',
+            encoding="utf-8",
+        )
+        (hyb_def_false / "crates" / "opendst-vfs" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-vfs"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nopendst-world = { path = "../opendst-world", default-features = false }\n',
+            encoding="utf-8",
+        )
+        (hyb_def_false / "crates" / "opendst-server" / "Cargo.toml").write_text(
+            '[package]\nname = "opendst-server"\nversion = "0.4.0"\nlicense.workspace = true\n\n'
+            '[dependencies]\nopendst-vfs = { path = "../opendst-vfs", default-features = false }\n'
+            'opendst-lua = { path = "../opendst-lua", default-features = false }\n',
+            encoding="utf-8",
+        )
+        lock_def_false = (
+            'version = 3\n\n'
+            '[[package]]\nname = "opendst-server"\nversion = "0.4.0"\ndependencies = ["opendst-vfs", "opendst-lua"]\n\n'
+            '[[package]]\nname = "opendst-vfs"\nversion = "0.4.0"\ndependencies = ["opendst-world"]\n\n'
+            '[[package]]\nname = "opendst-world"\nversion = "0.4.0"\ndependencies = ["opendst-formats"]\n\n'
+            '[[package]]\nname = "opendst-formats"\nversion = "0.4.0"\ndependencies = ["lewton"]\n\n'
+            '[[package]]\nname = "lewton"\nversion = "0.10.2"\n\n'
+            '[[package]]\nname = "opendst-lua"\nversion = "0.4.0"\ndependencies = ["mlua"]\n\n'
+            '[[package]]\nname = "mlua"\nversion = "0.10.5"\n'
+        )
+        (hyb_def_false / "Cargo.lock").write_text(lock_def_false, encoding="utf-8")
+        r_def_false = audit_gate1_cargo(hyb_def_false, policy="v4-hybrid")
+        check(
+            "v4_neg_default_features_false_multihop_vorbis_fails",
+            r_def_false.status == "FAIL" and any(f.get("kind") == "server_transitive_lock_forbidden_dep" and f.get("token") == "lewton" for f in r_def_false.findings),
+            r_def_false.summary,
         )
 
         # mlua token inside pure-Rust core crate source

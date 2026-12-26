@@ -142,6 +142,44 @@ pub mod tuning {
     pub const KLAUS_HIT_RECOVERY: f64 = 1.0;
     pub const KLAUS_NAUGHTY_MIN_SPAWNS: usize = 2;
     pub const KLAUS_NAUGHTY_MAX_SPAWNS: usize = 6;
+
+    // 7. Toadstool (`toadstool`) & Misery Toadstool (`toadstool_dark`)
+    pub const TOADSTOOL_HEALTH: f64 = 52500.0;
+    pub const TOADSTOOL_DARK_HEALTH: f64 = 99999.0;
+    pub const TOADSTOOL_DAMAGE_LVL: [f64; 4] = [100.0, 120.0, 150.0, 250.0];
+    pub const TOADSTOOL_DARK_DAMAGE_LVL: [f64; 4] = [150.0, 175.0, 225.0, 300.0];
+    pub const TOADSTOOL_ABSORPTION_LVL: [f64; 4] = [0.0, 0.2, 0.4, 0.8];
+    pub const TOADSTOOL_DARK_ABSORPTION_LVL: [f64; 4] = [0.0, 0.25, 0.5, 0.99];
+    pub const TOADSTOOL_ATTACK_PERIOD_LVL: [f64; 4] = [3.5, 3.0, 2.5, 2.0];
+    pub const TOADSTOOL_SPEED_LVL: [f64; 4] = [0.6, 0.8, 1.2, 3.2];
+    pub const TOADSTOOL_ATTACK_RANGE: f64 = 7.0;
+    pub const TOADSTOOL_AGGRO_DIST: f64 = 15.0;
+    pub const TOADSTOOL_DEAGGRO_DIST: f64 = 25.0;
+    pub const TOADSTOOL_EPICSCARE_RANGE: f64 = 10.0;
+    pub const TOADSTOOL_HIT_RECOVERY_LVL: [f64; 4] = [1.0, 1.5, 2.0, 3.0];
+    pub const TOADSTOOL_MUSHROOMBOMB_CD: f64 = 5.0;
+    pub const TOADSTOOL_MUSHROOMBOMB_MIN_RANGE: f64 = 4.0;
+    pub const TOADSTOOL_MUSHROOMBOMB_MAX_RANGE: f64 = 8.75;
+    pub const TOADSTOOL_MUSHROOMBOMB_RADIUS: f64 = 3.5;
+    pub const TOADSTOOL_MUSHROOMBOMB_COUNT_PHASE: [usize; 3] = [4, 5, 6];
+    pub const TOADSTOOL_MUSHROOMSPROUT_CD: f64 = 45.0;
+    pub const TOADSTOOL_MUSHROOMSPROUT_CHOPS: u8 = 10;
+    pub const TOADSTOOL_DARK_MUSHROOMSPROUT_CHOPS: u8 = 14;
+    pub const TOADSTOOL_MUSHROOMSPROUT_DURATION: f64 = 15.0;
+    pub const TOADSTOOL_MUSHROOMSPROUT_MIN_RANGE: f64 = 6.0;
+    pub const TOADSTOOL_MUSHROOMSPROUT_MAX_RANGE: f64 = 10.0;
+    pub const TOADSTOOL_MUSHROOMSPROUT_NUM: usize = 8;
+    pub const TOADSTOOL_POUND_CD: f64 = 20.0;
+    pub const TOADSTOOL_SPOREBOMB_ATTACK_RANGE: f64 = 10.0;
+    pub const TOADSTOOL_SPOREBOMB_HIT_RANGE: f64 = 14.0;
+    pub const TOADSTOOL_SPOREBOMB_CD_PHASE: [f64; 3] = [14.0, 10.0, 10.0];
+    pub const TOADSTOOL_SPOREBOMB_TIMER: f64 = 3.5;
+    pub const TOADSTOOL_SPORECLOUD_DAMAGE: f64 = 20.0;
+    pub const TOADSTOOL_SPORECLOUD_LIFETIME: f64 = 60.0;
+    pub const TOADSTOOL_SPORECLOUD_RADIUS: f64 = 3.5;
+    pub const TOADSTOOL_SPORECLOUD_TICK: f64 = 1.0;
+    pub const TOADSTOOL_SPORECLOUD_ROT: f64 = 0.07;
+    pub const TOADSTOOL_RESPAWN_TIME: f64 = 9600.0;
 }
 
 /// Non-oracle stategraph / add parameters separated cleanly from `tuning`.
@@ -209,6 +247,10 @@ pub mod engine_defaults {
     pub const KLAUS_CHOMP_DAMAGE_MULT: f32 = 1.5;
     pub const KLAUS_UNCHAIN_DURATION_S: f32 = 1.5;
     pub const KLAUS_KRAMPUS_SACK_CHANCE: f64 = 0.10;
+    pub const TOADSTOOL_POUND_WINDUP_S: f32 = 0.75;
+    pub const TOADSTOOL_MUSHROOMBOMB_WINDUP_S: f32 = 1.2;
+    pub const TOADSTOOL_MUSHROOMBOMB_DAMAGE: f32 = 100.0;
+    pub const TOADSTOOL_POUND_PANIC_S: f32 = 1.5;
 }
 
 /// Oracle row matching top-level numeric fields of `bosses_full.json`.
@@ -224,7 +266,7 @@ pub struct BossOracleSpec {
     pub aggro_dist: Option<f64>,
 }
 
-const ORACLE_SPECS: [BossOracleSpec; 7] = [
+const ORACLE_SPECS: [BossOracleSpec; 8] = [
     BossOracleSpec {
         id: "dragonfly",
         health: tuning::DRAGONFLY_HEALTH,
@@ -295,14 +337,24 @@ const ORACLE_SPECS: [BossOracleSpec; 7] = [
         attack_range: Some(tuning::KLAUS_ATTACK_RANGE),
         aggro_dist: Some(tuning::KLAUS_AGGRO_DIST),
     },
+    BossOracleSpec {
+        id: "toadstool",
+        health: tuning::TOADSTOOL_HEALTH,
+        damage: Some(tuning::TOADSTOOL_DAMAGE_LVL[0]),
+        attack_period: tuning::TOADSTOOL_ATTACK_PERIOD_LVL[0],
+        walk_speed: Some(tuning::TOADSTOOL_SPEED_LVL[0]),
+        run_speed: Some(tuning::TOADSTOOL_SPEED_LVL[0]),
+        attack_range: Some(tuning::TOADSTOOL_ATTACK_RANGE),
+        aggro_dist: Some(tuning::TOADSTOOL_AGGRO_DIST),
+    },
 ];
 
-/// Returns all 7 oracle specs covered by `bosses_ext`.
+/// Returns all 8 oracle specs covered by `bosses_ext`.
 pub fn oracle_specs() -> &'static [BossOracleSpec] {
     &ORACLE_SPECS
 }
 
-/// The 6 major extended DST seasonal & cave bosses.
+/// The 7 major extended DST seasonal & cave bosses (discriminants `0..=5` stay stable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ExtendedBossKind {
@@ -312,16 +364,18 @@ pub enum ExtendedBossKind {
     BeeQueen = 3,
     AncientGuardian = 4,
     Klaus = 5,
+    Toadstool = 6,
 }
 
 impl ExtendedBossKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Dragonfly,
         Self::MooseGoose,
         Self::Antlion,
         Self::BeeQueen,
         Self::AncientGuardian,
         Self::Klaus,
+        Self::Toadstool,
     ];
 
     pub const fn oracle_id(self) -> &'static str {
@@ -332,6 +386,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => "beequeen",
             Self::AncientGuardian => "minotaur",
             Self::Klaus => "klaus",
+            Self::Toadstool => "toadstool",
         }
     }
 
@@ -343,6 +398,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => tuning::BEEQUEEN_HEALTH as f32,
             Self::AncientGuardian => tuning::MINOTAUR_HEALTH as f32,
             Self::Klaus => tuning::KLAUS_HEALTH as f32,
+            Self::Toadstool => tuning::TOADSTOOL_HEALTH as f32,
         }
     }
 
@@ -354,6 +410,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => tuning::BEEQUEEN_DAMAGE as f32,
             Self::AncientGuardian => tuning::MINOTAUR_DAMAGE as f32,
             Self::Klaus => tuning::KLAUS_DAMAGE as f32,
+            Self::Toadstool => tuning::TOADSTOOL_DAMAGE_LVL[0] as f32,
         }
     }
 
@@ -365,6 +422,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => tuning::BEEQUEEN_ATTACK_PERIOD as f32,
             Self::AncientGuardian => tuning::MINOTAUR_ATTACK_PERIOD as f32,
             Self::Klaus => tuning::KLAUS_ATTACK_PERIOD as f32,
+            Self::Toadstool => tuning::TOADSTOOL_ATTACK_PERIOD_LVL[0] as f32,
         }
     }
 
@@ -376,6 +434,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => tuning::BEEQUEEN_SPEED as f32,
             Self::AncientGuardian => tuning::MINOTAUR_WALK_SPEED as f32,
             Self::Klaus => tuning::KLAUS_SPEED as f32,
+            Self::Toadstool => tuning::TOADSTOOL_SPEED_LVL[0] as f32,
         }
     }
 
@@ -387,6 +446,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => tuning::BEEQUEEN_SPEED as f32,
             Self::AncientGuardian => tuning::MINOTAUR_RUN_SPEED as f32,
             Self::Klaus => tuning::KLAUS_SPEED as f32,
+            Self::Toadstool => tuning::TOADSTOOL_SPEED_LVL[0] as f32,
         }
     }
 
@@ -398,6 +458,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => tuning::BEEQUEEN_ATTACK_RANGE as f32,
             Self::AncientGuardian => 4.0,
             Self::Klaus => tuning::KLAUS_ATTACK_RANGE as f32,
+            Self::Toadstool => tuning::TOADSTOOL_ATTACK_RANGE as f32,
         }
     }
 
@@ -409,6 +470,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => tuning::BEEQUEEN_AGGRO_DIST as f32,
             Self::AncientGuardian => tuning::MINOTAUR_TARGET_DIST as f32,
             Self::Klaus => tuning::KLAUS_AGGRO_DIST as f32,
+            Self::Toadstool => tuning::TOADSTOOL_AGGRO_DIST as f32,
         }
     }
 
@@ -420,6 +482,7 @@ impl ExtendedBossKind {
             Self::BeeQueen => None,
             Self::AncientGuardian => None,
             Self::Klaus => Some(SeasonKind::Winter),
+            Self::Toadstool => None,
         }
     }
 }
@@ -449,6 +512,7 @@ pub enum BossMinionKind {
     GrumbleBee = 2,
     RedGemDeer = 3,
     BlueGemDeer = 4,
+    Sporecap = 5,
 }
 
 impl BossMinionKind {
@@ -459,6 +523,7 @@ impl BossMinionKind {
             Self::GrumbleBee => "beeguard",
             Self::RedGemDeer => "deer_red",
             Self::BlueGemDeer => "deer_blue",
+            Self::Sporecap => "mushroomsprout",
         }
     }
 
@@ -468,6 +533,7 @@ impl BossMinionKind {
             Self::Mossling => tuning::MOSSLING_HEALTH as f32,
             Self::GrumbleBee => engine_defaults::GRUMBLE_BEE_HEALTH,
             Self::RedGemDeer | Self::BlueGemDeer => engine_defaults::GEM_DEER_HEALTH,
+            Self::Sporecap => tuning::TOADSTOOL_MUSHROOMSPROUT_CHOPS as f32,
         }
     }
 
@@ -477,6 +543,7 @@ impl BossMinionKind {
             Self::Mossling => tuning::MOSSLING_DAMAGE as f32,
             Self::GrumbleBee => engine_defaults::GRUMBLE_BEE_DAMAGE,
             Self::RedGemDeer | Self::BlueGemDeer => engine_defaults::GEM_DEER_DAMAGE,
+            Self::Sporecap => 0.0,
         }
     }
 
@@ -486,6 +553,7 @@ impl BossMinionKind {
             Self::Mossling => tuning::MOSSLING_WALK_SPEED as f32,
             Self::GrumbleBee => engine_defaults::GRUMBLE_BEE_SPEED,
             Self::RedGemDeer | Self::BlueGemDeer => 5.0,
+            Self::Sporecap => 0.0,
         }
     }
 }
@@ -530,6 +598,9 @@ pub enum TelegraphKind {
     ShadowTentacle,
     ChompLunge { dir_x: f32, dir_z: f32 },
     GemSpellCircle { element: GemElement },
+    MushroomBomb,
+    SporeBomb,
+    ToadstoolPound,
 }
 
 /// Pending telegraphed boss attack waiting to detonate.
@@ -559,6 +630,7 @@ pub enum HazardZoneKind {
     ShadowTentacleField = 5,
     IceSpellCircle = 6,
     FireSpellCircle = 7,
+    SporeCloud = 8,
 }
 
 /// Active ground hazard zone emitted by bosses or minions.
@@ -611,6 +683,9 @@ pub enum BossAudioEvent {
     KlausCastIce = 18,
     KlausCastFire = 19,
     BossDefeated = 20,
+    ToadstoolRoar = 21,
+    ToadstoolPound = 22,
+    ToadstoolSporeCloud = 23,
 }
 
 /// Status effect flags accumulated for a player during a tick.
@@ -862,6 +937,27 @@ pub struct KlausData {
     pub gem_deer_killed: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ToadstoolPhase {
+    Normal = 0,
+    PoundWindup = 1,
+    Dead = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToadstoolData {
+    pub phase: ToadstoolPhase,
+    pub combat_phase: u8,
+    pub is_dark: bool,
+    pub level: u8,
+    pub mushroombomb_cooldown_s: f32,
+    pub mushroomsprout_cooldown_s: f32,
+    pub sporebomb_cooldown_s: f32,
+    pub pound_cooldown_s: f32,
+    pub pound_windup_s: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BossSpecificState {
     Dragonfly(DragonflyData),
@@ -870,6 +966,7 @@ pub enum BossSpecificState {
     BeeQueen(BeeQueenData),
     AncientGuardian(AncientGuardianData),
     Klaus(KlausData),
+    Toadstool(ToadstoolData),
 }
 
 /// Complete instance state for one extended boss.
@@ -1027,6 +1124,17 @@ impl ExtendedBossManager {
                 chomp_dir_z: 0.0,
                 gem_deer_killed: 0,
             }),
+            ExtendedBossKind::Toadstool => BossSpecificState::Toadstool(ToadstoolData {
+                phase: ToadstoolPhase::Normal,
+                combat_phase: 1,
+                is_dark: false,
+                level: 0,
+                mushroombomb_cooldown_s: tuning::TOADSTOOL_MUSHROOMBOMB_CD as f32,
+                mushroomsprout_cooldown_s: 1.0,
+                sporebomb_cooldown_s: tuning::TOADSTOOL_SPOREBOMB_CD_PHASE[0] as f32 * 0.5,
+                pound_cooldown_s: tuning::TOADSTOOL_POUND_CD as f32 * 0.5,
+                pound_windup_s: 0.0,
+            }),
         };
 
         self.bosses.insert(
@@ -1051,6 +1159,34 @@ impl ExtendedBossManager {
         }
 
         id
+    }
+
+    /// Spawns the Misery Toadstool (`toadstool_dark`, 99,999 HP) variant.
+    pub fn spawn_toadstool_dark(&mut self, x: f32, z: f32) -> u32 {
+        let id = self.spawn_boss(ExtendedBossKind::Toadstool, x, z);
+        if let Some(boss) = self.bosses.get_mut(&id) {
+            boss.hp = tuning::TOADSTOOL_DARK_HEALTH as f32;
+            boss.max_hp = tuning::TOADSTOOL_DARK_HEALTH as f32;
+            if let BossSpecificState::Toadstool(ref mut td) = boss.state {
+                td.is_dark = true;
+            }
+        }
+        id
+    }
+
+    fn refresh_toadstool_level(&mut self, boss_id: u32) {
+        let sporecap_count = self
+            .minions
+            .values()
+            .filter(|m| {
+                m.owner_boss_id == boss_id && m.kind == BossMinionKind::Sporecap && m.alive
+            })
+            .count();
+        if let Some(boss) = self.bosses.get_mut(&boss_id) {
+            if let BossSpecificState::Toadstool(ref mut td) = boss.state {
+                td.level = toadstool_level_for_sporecaps(sporecap_count);
+            }
+        }
     }
 
     pub fn add_pillar(&mut self, x: f32, z: f32, radius: f32) -> u32 {
@@ -1200,6 +1336,7 @@ impl ExtendedBossManager {
         let mut death_kind = None;
         let mut death_pos = (0.0f32, 0.0f32);
         let mut death_klaus_enraged = false;
+        let mut death_toadstool_dark = false;
 
         {
             let Some(boss) = self.bosses.get_mut(&boss_id) else {
@@ -1255,6 +1392,15 @@ impl ExtendedBossManager {
                         effective_damage *= engine_defaults::MINOTAUR_STUN_DAMAGE_MULT;
                     }
                 }
+                BossSpecificState::Toadstool(td) => {
+                    let lvl = (td.level as usize).min(3);
+                    let absorption = if td.is_dark {
+                        tuning::TOADSTOOL_DARK_ABSORPTION_LVL[lvl]
+                    } else {
+                        tuning::TOADSTOOL_ABSORPTION_LVL[lvl]
+                    } as f32;
+                    effective_damage *= (1.0 - absorption).clamp(0.0, 1.0);
+                }
                 _ => {}
             }
 
@@ -1283,6 +1429,9 @@ impl ExtendedBossManager {
                     out.audio_events.push(BossAudioEvent::KlausUnchain);
                     return out;
                 }
+                BossSpecificState::Toadstool(td) if boss.hp > 0.0 => {
+                    td.combat_phase = toadstool_phase(boss.hp, boss.max_hp);
+                }
                 _ => {}
             }
 
@@ -1305,6 +1454,10 @@ impl ExtendedBossManager {
                         kl.action = KlausAction::Dead;
                         death_klaus_enraged = kl.enraged;
                     }
+                    BossSpecificState::Toadstool(td) => {
+                        td.phase = ToadstoolPhase::Dead;
+                        death_toadstool_dark = td.is_dark;
+                    }
                 }
                 out.audio_events.push(BossAudioEvent::BossDefeated);
             }
@@ -1320,7 +1473,14 @@ impl ExtendedBossManager {
 
         if died {
             if let Some(kind) = death_kind {
-                self.push_boss_death_loot(kind, death_pos.0, death_pos.1, death_klaus_enraged, &mut out);
+                self.push_boss_death_loot(
+                    kind,
+                    death_pos.0,
+                    death_pos.1,
+                    death_klaus_enraged,
+                    death_toadstool_dark,
+                    &mut out,
+                );
             }
         }
         out
@@ -1417,6 +1577,9 @@ impl ExtendedBossManager {
                     out.push_loot("stinger", 1, m.x, m.z);
                 }
             }
+            BossMinionKind::Sporecap => {
+                self.refresh_toadstool_level(owner_id);
+            }
         }
         out
     }
@@ -1427,6 +1590,7 @@ impl ExtendedBossManager {
         x: f32,
         z: f32,
         klaus_enraged: bool,
+        toadstool_dark: bool,
         out: &mut BossCombatOutcome,
     ) {
         match kind {
@@ -1477,6 +1641,14 @@ impl ExtendedBossManager {
                 out.push_loot("bluegem", 2, x, z);
                 out.push_loot("goldnugget", 4, x, z);
                 out.push_loot("charcoal", 2, x, z);
+            }
+            ExtendedBossKind::Toadstool => {
+                out.push_loot("shroom_skin", if toadstool_dark { 2 } else { 1 }, x, z);
+                out.push_loot("meat", 6, x, z);
+                out.push_loot("red_cap", if toadstool_dark { 3 } else { 2 }, x, z);
+                out.push_loot("blue_cap", if toadstool_dark { 3 } else { 2 }, x, z);
+                out.push_loot("green_cap", if toadstool_dark { 3 } else { 2 }, x, z);
+                out.push_loot("blueprint", 1, x, z);
             }
         }
     }
@@ -1575,6 +1747,200 @@ impl ExtendedBossManager {
             ExtendedBossKind::BeeQueen => self.step_beequeen(boss_id, dt, targets, out),
             ExtendedBossKind::AncientGuardian => self.step_minotaur(boss_id, dt, targets, out),
             ExtendedBossKind::Klaus => self.step_klaus(boss_id, dt, targets, out),
+            ExtendedBossKind::Toadstool => self.step_toadstool(boss_id, dt, targets, out),
+        }
+    }
+
+    fn step_toadstool(
+        &mut self,
+        boss_id: u32,
+        dt: f32,
+        targets: &[BossTargetInput],
+        out: &mut BossCombatOutcome,
+    ) {
+        let mut spawn_sporecaps: Vec<(f32, f32, bool)> = Vec::new();
+        let mut queue_bombs: Vec<(f32, f32, f32)> = Vec::new();
+        let mut queue_sporebomb: Option<(f32, f32)> = None;
+        let mut queue_pound: Option<(f32, f32, f32)> = None;
+        let (bx, bz) = {
+            let boss = self.bosses.get(&boss_id).expect("boss exists");
+            (boss.x, boss.z)
+        };
+        let active_sporecaps = self
+            .minions
+            .values()
+            .filter(|m| {
+                m.owner_boss_id == boss_id && m.kind == BossMinionKind::Sporecap && m.alive
+            })
+            .count();
+        let nearest = find_nearest_target(bx, bz, targets);
+
+        {
+            let boss = self.bosses.get_mut(&boss_id).expect("boss exists");
+            boss.attack_cooldown_s = (boss.attack_cooldown_s - dt).max(0.0);
+            let BossSpecificState::Toadstool(ref mut td) = boss.state else {
+                return;
+            };
+            td.level = toadstool_level_for_sporecaps(active_sporecaps);
+            td.combat_phase = toadstool_phase(boss.hp, boss.max_hp);
+            td.mushroombomb_cooldown_s = (td.mushroombomb_cooldown_s - dt).max(0.0);
+            td.mushroomsprout_cooldown_s = (td.mushroomsprout_cooldown_s - dt).max(0.0);
+            td.sporebomb_cooldown_s = (td.sporebomb_cooldown_s - dt).max(0.0);
+            td.pound_cooldown_s = (td.pound_cooldown_s - dt).max(0.0);
+
+            let lvl = (td.level as usize).min(3);
+            let damage = if td.is_dark {
+                tuning::TOADSTOOL_DARK_DAMAGE_LVL[lvl]
+            } else {
+                tuning::TOADSTOOL_DAMAGE_LVL[lvl]
+            } as f32;
+
+            if td.phase == ToadstoolPhase::PoundWindup {
+                td.pound_windup_s = (td.pound_windup_s - dt).max(0.0);
+                if td.pound_windup_s <= 0.0 {
+                    td.phase = ToadstoolPhase::Normal;
+                    td.pound_cooldown_s = tuning::TOADSTOOL_POUND_CD as f32;
+                    out.audio_events.push(BossAudioEvent::ToadstoolPound);
+                    for t in targets {
+                        if t.alive
+                            && distance(boss.x, boss.z, t.x, t.z)
+                                <= tuning::TOADSTOOL_EPICSCARE_RANGE as f32
+                        {
+                            out.add_hit(t, damage);
+                            out.status_mut(t.player_id).panic_s = out
+                                .status_mut(t.player_id)
+                                .panic_s
+                                .max(engine_defaults::TOADSTOOL_POUND_PANIC_S);
+                        }
+                    }
+                }
+                return;
+            }
+
+            let Some(target) = nearest else {
+                boss.target_player_id = None;
+                return;
+            };
+            let d = distance(boss.x, boss.z, target.x, target.z);
+            let max_d = if boss.target_player_id.is_some() {
+                tuning::TOADSTOOL_DEAGGRO_DIST as f32
+            } else {
+                boss.kind.aggro_dist()
+            };
+            if d > max_d {
+                boss.target_player_id = None;
+                return;
+            }
+            if boss.target_player_id.is_none() {
+                out.audio_events.push(BossAudioEvent::ToadstoolRoar);
+            }
+            boss.target_player_id = Some(target.player_id);
+
+            let phase_idx = (td.combat_phase.clamp(1, 3) - 1) as usize;
+            if td.mushroomsprout_cooldown_s <= 0.0
+                && active_sporecaps < tuning::TOADSTOOL_MUSHROOMSPROUT_NUM
+            {
+                td.mushroomsprout_cooldown_s = tuning::TOADSTOOL_MUSHROOMSPROUT_CD as f32;
+                let missing = tuning::TOADSTOOL_MUSHROOMSPROUT_NUM - active_sporecaps;
+                let min_r = tuning::TOADSTOOL_MUSHROOMSPROUT_MIN_RANGE as f32;
+                let max_r = tuning::TOADSTOOL_MUSHROOMSPROUT_MAX_RANGE as f32;
+                let radius = (min_r + max_r) * 0.5;
+                for i in 0..missing {
+                    let angle = (i as f32 / missing.max(1) as f32) * std::f32::consts::TAU;
+                    spawn_sporecaps.push((
+                        boss.x + angle.cos() * radius,
+                        boss.z + angle.sin() * radius,
+                        td.is_dark,
+                    ));
+                }
+            }
+
+            if td.mushroombomb_cooldown_s <= 0.0 {
+                td.mushroombomb_cooldown_s = tuning::TOADSTOOL_MUSHROOMBOMB_CD as f32;
+                let count = tuning::TOADSTOOL_MUSHROOMBOMB_COUNT_PHASE[phase_idx];
+                let min_r = tuning::TOADSTOOL_MUSHROOMBOMB_MIN_RANGE as f32;
+                let max_r = tuning::TOADSTOOL_MUSHROOMBOMB_MAX_RANGE as f32;
+                let radius = (min_r + max_r) * 0.5;
+                for i in 0..count {
+                    let angle = ((i as f32) + 0.5) / count.max(1) as f32 * std::f32::consts::TAU;
+                    queue_bombs.push((
+                        boss.x + angle.cos() * radius,
+                        boss.z + angle.sin() * radius,
+                        engine_defaults::TOADSTOOL_MUSHROOMBOMB_DAMAGE,
+                    ));
+                }
+            }
+
+            if td.sporebomb_cooldown_s <= 0.0
+                && d <= tuning::TOADSTOOL_SPOREBOMB_ATTACK_RANGE as f32
+            {
+                td.sporebomb_cooldown_s = tuning::TOADSTOOL_SPOREBOMB_CD_PHASE[phase_idx] as f32;
+                queue_sporebomb = Some((target.x, target.z));
+            }
+
+            if td.pound_cooldown_s <= 0.0 && d <= tuning::TOADSTOOL_EPICSCARE_RANGE as f32 {
+                td.phase = ToadstoolPhase::PoundWindup;
+                td.pound_windup_s = engine_defaults::TOADSTOOL_POUND_WINDUP_S;
+                queue_pound = Some((boss.x, boss.z, damage));
+            } else if d > tuning::TOADSTOOL_ATTACK_RANGE as f32 {
+                let speed = tuning::TOADSTOOL_SPEED_LVL[lvl] as f32;
+                let (nx, nz) = move_towards(boss.x, boss.z, target.x, target.z, speed * dt);
+                boss.x = nx;
+                boss.z = nz;
+            } else if boss.attack_cooldown_s <= 0.0 {
+                boss.attack_cooldown_s = tuning::TOADSTOOL_ATTACK_PERIOD_LVL[lvl] as f32;
+                out.add_hit(target, damage);
+            }
+        }
+
+        if !spawn_sporecaps.is_empty() {
+            for (sx, sz, is_dark) in spawn_sporecaps {
+                let mid = self.spawn_minion(boss_id, BossMinionKind::Sporecap, sx, sz);
+                if is_dark {
+                    if let Some(m) = self.minions.get_mut(&mid) {
+                        let chops = tuning::TOADSTOOL_DARK_MUSHROOMSPROUT_CHOPS as f32;
+                        m.hp = chops;
+                        m.max_hp = chops;
+                    }
+                }
+            }
+            self.refresh_toadstool_level(boss_id);
+        }
+        for (tx, tz, dmg) in queue_bombs {
+            self.queue_telegraph(
+                boss_id,
+                ExtendedBossKind::Toadstool,
+                TelegraphKind::MushroomBomb,
+                tx,
+                tz,
+                tuning::TOADSTOOL_MUSHROOMBOMB_RADIUS as f32,
+                engine_defaults::TOADSTOOL_MUSHROOMBOMB_WINDUP_S,
+                dmg,
+            );
+        }
+        if let Some((sx, sz)) = queue_sporebomb {
+            self.queue_telegraph(
+                boss_id,
+                ExtendedBossKind::Toadstool,
+                TelegraphKind::SporeBomb,
+                sx,
+                sz,
+                tuning::TOADSTOOL_SPORECLOUD_RADIUS as f32,
+                tuning::TOADSTOOL_SPOREBOMB_TIMER as f32,
+                0.0,
+            );
+        }
+        if let Some((px, pz, dmg)) = queue_pound {
+            self.queue_telegraph(
+                boss_id,
+                ExtendedBossKind::Toadstool,
+                TelegraphKind::ToadstoolPound,
+                px,
+                pz,
+                tuning::TOADSTOOL_EPICSCARE_RANGE as f32,
+                engine_defaults::TOADSTOOL_POUND_WINDUP_S,
+                dmg,
+            );
         }
     }
 
@@ -2432,7 +2798,7 @@ impl ExtendedBossManager {
             let Some(m) = self.minions.get_mut(&mid) else {
                 continue;
             };
-            if !m.alive {
+            if !m.alive || m.kind == BossMinionKind::Sporecap {
                 continue;
             }
             m.attack_cooldown_s = (m.attack_cooldown_s - dt).max(0.0);
@@ -2461,6 +2827,7 @@ impl ExtendedBossManager {
                     BossMinionKind::Mossling => tuning::MOSSLING_ATTACK_PERIOD as f32,
                     BossMinionKind::GrumbleBee => engine_defaults::GRUMBLE_BEE_ATTACK_PERIOD,
                     BossMinionKind::RedGemDeer | BossMinionKind::BlueGemDeer => 3.0,
+                    BossMinionKind::Sporecap => 0.0,
                 };
                 out.add_hit(target, dmg);
             }
@@ -2570,11 +2937,33 @@ impl ExtendedBossManager {
                         if element == GemElement::Fire { 20.0 } else { 10.0 },
                     );
                 }
+                TelegraphKind::MushroomBomb => {
+                    for t in targets {
+                        if t.alive && distance(tg.x, tg.z, t.x, t.z) <= tg.radius {
+                            out.add_hit(t, tg.damage);
+                        }
+                    }
+                }
+                TelegraphKind::SporeBomb => {
+                    self.push_hazard(
+                        tg.boss_id,
+                        tg.boss_kind,
+                        HazardZoneKind::SporeCloud,
+                        tg.x,
+                        tg.z,
+                        tuning::TOADSTOOL_SPORECLOUD_RADIUS as f32,
+                        tuning::TOADSTOOL_SPORECLOUD_LIFETIME as f32,
+                        0.0,
+                        tuning::TOADSTOOL_SPORECLOUD_DAMAGE as f32,
+                    );
+                    out.audio_events.push(BossAudioEvent::ToadstoolSporeCloud);
+                }
                 TelegraphKind::DisarmHonk
                 | TelegraphKind::SandWallRing
                 | TelegraphKind::FocusScreech
                 | TelegraphKind::BullCharge { .. }
-                | TelegraphKind::ChompLunge { .. } => {}
+                | TelegraphKind::ChompLunge { .. }
+                | TelegraphKind::ToadstoolPound => {}
             }
         }
     }
@@ -2690,6 +3079,16 @@ impl ExtendedBossManager {
                     h.write_f32(k.chomp_cooldown_s);
                     h.write_u8(k.gem_deer_killed);
                 }
+                BossSpecificState::Toadstool(t) => {
+                    h.write_u8(t.phase as u8);
+                    h.write_u8(t.combat_phase);
+                    h.write_u8(u8::from(t.is_dark));
+                    h.write_u8(t.level);
+                    h.write_f32(t.mushroombomb_cooldown_s);
+                    h.write_f32(t.mushroomsprout_cooldown_s);
+                    h.write_f32(t.sporebomb_cooldown_s);
+                    h.write_f32(t.pound_cooldown_s);
+                }
             }
         }
         h.write_u32(self.minions.len() as u32);
@@ -2747,6 +3146,29 @@ fn beequeen_phase(hp: f32, max_hp: f32) -> u8 {
         3
     } else {
         4
+    }
+}
+
+fn toadstool_phase(hp: f32, max_hp: f32) -> u8 {
+    let ratio = hp / max_hp.max(1.0);
+    if ratio > 0.70 {
+        1
+    } else if ratio > 0.40 {
+        2
+    } else {
+        3
+    }
+}
+
+fn toadstool_level_for_sporecaps(count: usize) -> u8 {
+    if count >= 5 {
+        3
+    } else if count >= 3 {
+        2
+    } else if count >= 1 {
+        1
+    } else {
+        0
     }
 }
 
@@ -2852,6 +3274,7 @@ mod tests {
         assert_eq!(ExtendedBossKind::BeeQueen.max_health(), 22500.0);
         assert_eq!(ExtendedBossKind::AncientGuardian.max_health(), 10000.0);
         assert_eq!(ExtendedBossKind::Klaus.max_health(), 10000.0);
+        assert_eq!(ExtendedBossKind::Toadstool.max_health(), 52500.0);
 
         let Ok(raw) = std::fs::read_to_string(path) else {
             return;
@@ -3197,6 +3620,77 @@ mod tests {
         assert!(kill_out.loot_drops.iter().any(|l| l.prefab == "klaussackkey"));
         assert!(kill_out.loot_drops.iter().any(|l| l.prefab == "waxpaper"));
         assert!(kill_out.loot_drops.iter().any(|l| l.prefab == "krampus_sack"));
+    }
+
+    #[test]
+    fn toadstool_sporecaps_pound_sporecloud_dark_variant_and_nan_guard() {
+        let mut mgr = ExtendedBossManager::new(777);
+        let id = mgr.spawn_boss(ExtendedBossKind::Toadstool, 0.0, 0.0);
+        assert_eq!(mgr.bosses[&id].hp, 52500.0);
+        assert_eq!(mgr.bosses[&id].kind as u8, 6);
+
+        // NaN / negative dt must be ignored safely.
+        let digest_before = mgr.state_digest();
+        let _ = mgr.step(f32::NAN, &[]);
+        let _ = mgr.step(-1.0, &[]);
+        assert_eq!(mgr.state_digest(), digest_before);
+
+        // Far player outside aggro_dist (15.0) must not trigger roar, sporecaps, or hits.
+        let far = [player(1, 30.0, 0.0, false)];
+        let far_out = mgr.step(2.0, &far);
+        assert!(far_out.audio_events.is_empty());
+        assert!(mgr.minions.is_empty());
+
+        // Close player triggers roar, Sporecap sprout, MushroomBomb, Pound, and SporeCloud.
+        let close = [player(1, 6.0, 0.0, false)];
+        let mut saw_roar = false;
+        let mut saw_pound = false;
+        let mut saw_cloud = false;
+        for _ in 0..50 {
+            let out = mgr.step(0.25, &close);
+            saw_roar |= out.audio_events.contains(&BossAudioEvent::ToadstoolRoar);
+            saw_pound |= out.audio_events.contains(&BossAudioEvent::ToadstoolPound);
+            saw_cloud |= out
+                .audio_events
+                .contains(&BossAudioEvent::ToadstoolSporeCloud);
+        }
+        assert!(saw_roar && saw_pound && saw_cloud);
+        assert!(mgr
+            .hazard_zones
+            .iter()
+            .any(|h| h.kind == HazardZoneKind::SporeCloud && h.dps == 20.0));
+
+        // 8 active Sporecaps => level 3 => 80% absorption on normal Toadstool.
+        let hp_before = mgr.bosses[&id].hp;
+        mgr.damage_boss(id, 1000.0, false);
+        assert!((hp_before - mgr.bosses[&id].hp - 200.0).abs() < 1e-2);
+
+        // Killing all Sporecaps drops absorption back to 0%.
+        let cap_ids: Vec<u32> = mgr
+            .minions
+            .iter()
+            .filter(|(_, m)| m.kind == BossMinionKind::Sporecap)
+            .map(|(mid, _)| *mid)
+            .collect();
+        assert_eq!(cap_ids.len(), 8);
+        for mid in cap_ids {
+            mgr.damage_minion(mid, 20.0);
+        }
+        let hp_after_caps = mgr.bosses[&id].hp;
+        mgr.damage_boss(id, 1000.0, false);
+        assert!((hp_after_caps - mgr.bosses[&id].hp - 1000.0).abs() < 1e-2);
+
+        // Lethal hit drops shroom_skin and mushroom caps.
+        let kill_out = mgr.damage_boss(id, 60000.0, false);
+        assert!(!mgr.bosses[&id].alive);
+        assert!(kill_out.loot_drops.iter().any(|l| l.prefab == "shroom_skin" && l.count == 1));
+        assert!(kill_out.loot_drops.iter().any(|l| l.prefab == "red_cap"));
+
+        // Misery Toadstool (`toadstool_dark`) has 99,999 HP and drops 2 shroom_skin.
+        let dark_id = mgr.spawn_toadstool_dark(10.0, 10.0);
+        assert_eq!(mgr.bosses[&dark_id].hp, 99999.0);
+        let dark_kill = mgr.damage_boss(dark_id, 120000.0, false);
+        assert!(dark_kill.loot_drops.iter().any(|l| l.prefab == "shroom_skin" && l.count == 2));
     }
 
     #[test]

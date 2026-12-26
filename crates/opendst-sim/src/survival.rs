@@ -6424,7 +6424,7 @@ impl Day1World {
             .extended_bosses
             .bosses
             .values()
-            .find(|b| b.alive);
+            .find(|b| b.alive && b.kind != crate::bosses_ext::ExtendedBossKind::Toadstool);
         let (active_boss_kind, active_boss_hp, active_boss_max_hp, active_boss_phase) =
             match active_boss {
                 Some(b) => {
@@ -6435,6 +6435,7 @@ impl Day1World {
                         crate::bosses_ext::BossSpecificState::BeeQueen(d) => d.phase,
                         crate::bosses_ext::BossSpecificState::AncientGuardian(d) => d.combat_phase,
                         crate::bosses_ext::BossSpecificState::Klaus(d) => d.phase,
+                        crate::bosses_ext::BossSpecificState::Toadstool(d) => d.combat_phase,
                     };
                     (b.kind as u8, b.hp.clamp(0.0, 1_000_000.0), b.max_hp.clamp(0.0, 1_000_000.0), phase.min(15))
                 }

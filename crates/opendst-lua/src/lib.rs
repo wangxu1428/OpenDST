@@ -47,6 +47,8 @@ compile_error!("opendst-lua requires either the `luajit` or `lua51` feature to b
 /// Errors produced by the OpenDST Lua runtime and script providers.
 #[derive(Debug, Error)]
 pub enum LuaError {
+    #[error("script not found: {0}")]
+    NotFound(String),
     #[error("script provider error: {0}")]
     Provider(String),
     #[error("lua error: {0}")]
@@ -81,13 +83,17 @@ pub trait ScriptProvider: Send + Sync {
 
 impl ScriptProvider for opendst_vfs::VirtualFs {
     fn read_script(&self, path: &str) -> Result<String, LuaError> {
-        opendst_vfs::VirtualFs::read_script(self, path)
-            .map_err(|e| LuaError::Provider(e.to_string()))
+        opendst_vfs::VirtualFs::read_script(self, path).map_err(|e| match e {
+            opendst_vfs::VfsError::NotFound(p) => LuaError::NotFound(p),
+            other => LuaError::Provider(other.to_string()),
+        })
     }
 
     fn read_script_bytes(&self, path: &str) -> Result<Vec<u8>, LuaError> {
-        opendst_vfs::VirtualFs::read_script_bytes(self, path)
-            .map_err(|e| LuaError::Provider(e.to_string()))
+        opendst_vfs::VirtualFs::read_script_bytes(self, path).map_err(|e| match e {
+            opendst_vfs::VfsError::NotFound(p) => LuaError::NotFound(p),
+            other => LuaError::Provider(other.to_string()),
+        })
     }
 
     fn file_exists(&self, path: &str) -> bool {
@@ -303,11 +309,9 @@ fn restrict_debug_sandbox(lua: &Lua) -> Result<(), LuaError> {
                     }
                     let mt_val = raw_gmt.call::<Value>(val)?;
                     if let Value::Table(ref raw_mt) = mt_val {
-                        if matches!(
-                            raw_mt.raw_get::<Value>("__metatable")?,
-                            Value::Boolean(false)
-                        ) {
-                            return Ok(Value::Boolean(false));
+                        let protected = raw_mt.raw_get::<Value>("__metatable")?;
+                        if !matches!(protected, Value::Nil) {
+                            return Ok(protected);
                         }
                     }
                     Ok(mt_val)
@@ -566,6 +570,7 @@ struct ScopeFrame {
     id: usize,
     depth: usize,
     kind: ScopeKind,
+    start_tok: usize,
     base_brace: usize,
     base_paren: usize,
     base_bracket: usize,
@@ -599,10 +604,12 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
         id: 0,
         depth: 0,
         kind: ScopeKind::Root,
+        start_tok: 0,
         base_brace: 0,
         base_paren: 0,
         base_bracket: 0,
     }];
+    let mut scope_spans: HashMap<usize, (usize, usize)> = HashMap::new();
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -741,6 +748,7 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                             id,
                             depth,
                             kind: ScopeKind::Func,
+                            start_tok: idx,
                             base_brace: brace_depth,
                             base_paren: paren_depth,
                             base_bracket: bracket_depth,
@@ -752,7 +760,9 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                     b"if" => {}
                     b"elseif" => {
                         if matches!(stack.last().map(|f| f.kind), Some(ScopeKind::If)) {
-                            stack.pop();
+                            if let Some(popped) = stack.pop() {
+                                scope_spans.insert(popped.id, (popped.start_tok, idx));
+                            }
                         }
                     }
                     b"then" => {
@@ -763,6 +773,7 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                             id,
                             depth,
                             kind: ScopeKind::If,
+                            start_tok: idx,
                             base_brace: brace_depth,
                             base_paren: paren_depth,
                             base_bracket: bracket_depth,
@@ -776,6 +787,7 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                             id,
                             depth,
                             kind: ScopeKind::For { awaiting_do: true },
+                            start_tok: idx,
                             base_brace: brace_depth,
                             base_paren: paren_depth,
                             base_bracket: bracket_depth,
@@ -790,6 +802,7 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                             id,
                             depth,
                             kind: ScopeKind::While { awaiting_do: true },
+                            start_tok: idx,
                             base_brace: brace_depth,
                             base_paren: paren_depth,
                             base_bracket: bracket_depth,
@@ -812,6 +825,7 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                                         id,
                                         depth,
                                         kind: ScopeKind::Do,
+                                        start_tok: idx,
                                         base_brace: brace_depth,
                                         base_paren: paren_depth,
                                         base_bracket: bracket_depth,
@@ -828,6 +842,7 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                             id,
                             depth,
                             kind: ScopeKind::Repeat,
+                            start_tok: idx,
                             base_brace: brace_depth,
                             base_paren: paren_depth,
                             base_bracket: bracket_depth,
@@ -835,12 +850,16 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                     }
                     b"until" => {
                         if matches!(stack.last().map(|f| f.kind), Some(ScopeKind::Repeat)) {
-                            stack.pop();
+                            if let Some(popped) = stack.pop() {
+                                scope_spans.insert(popped.id, (popped.start_tok, idx + 1));
+                            }
                         }
                     }
                     b"end" => {
                         if stack.len() > 1 {
-                            stack.pop();
+                            if let Some(popped) = stack.pop() {
+                                scope_spans.insert(popped.id, (popped.start_tok, idx + 1));
+                            }
                         }
                     }
                     b"local" => {
@@ -898,6 +917,10 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
         idx += 1;
     }
 
+    while let Some(frame) = stack.pop() {
+        scope_spans.entry(frame.id).or_insert((frame.start_tok, toks.len()));
+    }
+
     // Also forbid any identifier that sits immediately before `=` inside a table literal
     // (already handled above) and choose exact target scope.
     let (target_scope_id, insert_offset) = if target_depth == 0 {
@@ -916,6 +939,85 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
     } else {
         return None;
     };
+
+    let (span_start, span_end) = *scope_spans.get(&target_scope_id)?;
+
+    // Exclude any candidate referenced outside `target_scope_id` (e.g. outer global
+    // `local OUTER = CONST_00` when boxing depth-1 `Class(function(...) ... end)`).
+    if target_depth > 0 {
+        let candidate_names: HashSet<&[u8]> = decls
+            .iter()
+            .filter(|d| d.scope_id == target_scope_id && d.scope_depth == target_depth)
+            .map(|d| d.name)
+            .collect();
+        for (ti, tok) in toks.iter().enumerate() {
+            if ti < span_start || ti >= span_end {
+                if let LexTokKind::Word(w) = tok.kind {
+                    if candidate_names.contains(w) && !is_field_access(ti) {
+                        forbidden.insert(w);
+                    }
+                }
+            }
+        }
+    }
+
+    // Exclude any candidate with a self-referential RHS initializer
+    // (`local CONST_00 = CONST_00 or 10`).
+    for d in &decls {
+        if d.scope_id != target_scope_id || d.scope_depth != target_depth {
+            continue;
+        }
+        let mut k = d.name_tok_idx + 2; // first token after `=`
+        let mut rhs_brace = 0usize;
+        let mut rhs_paren = 0usize;
+        let mut rhs_bracket = 0usize;
+        while k < span_end {
+            match toks[k].kind {
+                LexTokKind::Punct(b'{') => rhs_brace += 1,
+                LexTokKind::Punct(b'}') => rhs_brace = rhs_brace.saturating_sub(1),
+                LexTokKind::Punct(b'(') => rhs_paren += 1,
+                LexTokKind::Punct(b')') => rhs_paren = rhs_paren.saturating_sub(1),
+                LexTokKind::Punct(b'[') => rhs_bracket += 1,
+                LexTokKind::Punct(b']') => rhs_bracket = rhs_bracket.saturating_sub(1),
+                LexTokKind::Punct(b';') if rhs_brace == 0 && rhs_paren == 0 && rhs_bracket == 0 => {
+                    break;
+                }
+                LexTokKind::Word(w) if !is_field_access(k) => {
+                    let at_rhs_top = rhs_brace == 0 && rhs_paren == 0 && rhs_bracket == 0;
+                    if at_rhs_top
+                        && matches!(
+                            w,
+                            b"local"
+                                | b"return"
+                                | b"if"
+                                | b"elseif"
+                                | b"else"
+                                | b"for"
+                                | b"while"
+                                | b"repeat"
+                                | b"until"
+                                | b"end"
+                                | b"function"
+                        )
+                    {
+                        break;
+                    }
+                    if at_rhs_top
+                        && k + 1 < span_end
+                        && matches!(toks[k + 1].kind, LexTokKind::Eq)
+                    {
+                        break;
+                    }
+                    if w == d.name {
+                        forbidden.insert(d.name);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
 
     let boxed: HashSet<&[u8]> = decls
         .iter()
@@ -947,8 +1049,9 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
         }
     }
 
-    // Rewrite standalone references (never after `.` / `:`, never table keys, never decl tokens).
-    for (ti, tok) in toks.iter().enumerate() {
+    // Rewrite standalone references strictly within `[span_start, span_end)`
+    // (never after `.` / `:`, never table keys, never decl tokens, never outside scope).
+    for (ti, tok) in toks.iter().enumerate().take(span_end).skip(span_start) {
         if decl_local_indices.contains(&ti) || decl_name_indices.contains(&ti) {
             continue;
         }
@@ -1214,12 +1317,11 @@ fn install_engine_globals(
             "requireeventfile",
             lua.create_function(move |lua, path: String| -> mlua::Result<Value> {
                 let norm = normalize_script_path(&path);
-                if !prov.file_exists(&norm) {
-                    return Ok(Value::Table(lua.create_table()?));
-                }
-                let bytes = prov
-                    .read_script_bytes(&norm)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let bytes = match prov.read_script_bytes(&norm) {
+                    Ok(b) => b,
+                    Err(LuaError::NotFound(_)) => return Ok(Value::Table(lua.create_table()?)),
+                    Err(err) => return Err(mlua::Error::RuntimeError(err.to_string())),
+                };
                 let clean = strip_utf8_bom_bytes(&bytes);
                 let chunk_name = format!("@{norm}");
                 let func = load_lua_bytes_with_upval_compat(lua, clean, &chunk_name)?;
@@ -1353,18 +1455,14 @@ fn install_engine_globals(
                     return Ok(Value::Nil);
                 }
                 let canonical = normalize_script_path(&raw);
-                let (resolved_path, src) = if prov.file_exists(&canonical) {
-                    match prov.read_script_bytes(&canonical) {
-                        Ok(b) => (canonical, b),
-                        Err(e) => return Ok(Value::String(lua.create_string(e.to_string())?)),
-                    }
-                } else if prov.file_exists(&raw) {
-                    match prov.read_script_bytes(&raw) {
+                let (resolved_path, src) = match prov.read_script_bytes(&canonical) {
+                    Ok(b) => (canonical, b),
+                    Err(LuaError::NotFound(_)) => match prov.read_script_bytes(&raw) {
                         Ok(b) => (raw, b),
+                        Err(LuaError::NotFound(_)) => return Ok(Value::Nil),
                         Err(e) => return Ok(Value::String(lua.create_string(e.to_string())?)),
-                    }
-                } else {
-                    return Ok(Value::Nil);
+                    },
+                    Err(e) => return Ok(Value::String(lua.create_string(e.to_string())?)),
                 };
                 let clean = strip_utf8_bom_bytes(&src);
                 let chunk_name = format!("@{resolved_path}");
@@ -1643,7 +1741,7 @@ mod tests {
             self.files
                 .get(&key)
                 .cloned()
-                .ok_or_else(|| LuaError::Provider(format!("missing script: {path}")))
+                .ok_or_else(|| LuaError::NotFound(format!("missing script: {path}")))
         }
     }
 
@@ -1902,6 +2000,12 @@ mod tests {
                 -- Locked table (__metatable = false) must return false.
                 local locked = setmetatable({}, { __metatable = false, secret = 1 })
                 assert(debug.getmetatable(locked) == false)
+                -- Non-false __metatable string and sentinel table must return the sentinel, never the raw metatable.
+                local locked_str = setmetatable({}, { __metatable = "locked", secret = 2 })
+                assert(debug.getmetatable(locked_str) == "locked")
+                local sentinel = { public = true }
+                local locked_tbl = setmetatable({}, { __metatable = sentinel, secret = 3 })
+                assert(debug.getmetatable(locked_tbl) == sentinel)
                 -- Locked debug table must return false.
                 assert(debug.getmetatable(debug) == false)
                 -- Unlocked table must still expose its metatable (required by dumper.lua:200).
@@ -2002,6 +2106,32 @@ mod tests {
         let cls_sum: i64 = inner.call(()).expect("call inner closure");
         assert_eq!(cls_sum, (1..=65).sum::<i64>());
 
+        // Depth-1 wrapper where an outer global reference uses the same name as a
+        // depth-1 constant AND a depth-1 local uses a self-referential initializer.
+        let mut cls_edge = String::from("CVAL_00 = 1000\nCVAL_01 = 10\nreturn function(self)\n");
+        for i in 0..65 {
+            if i == 1 {
+                cls_edge.push_str("    local CVAL_01 = CVAL_01 or 2\n");
+            } else {
+                cls_edge.push_str(&format!("    local CVAL_{i:02} = {}\n", i + 1));
+            }
+        }
+        cls_edge.push_str("    return function()\n        return 0");
+        for i in 0..65 {
+            cls_edge.push_str(&format!(" + CVAL_{i:02}"));
+        }
+        cls_edge.push_str("\n    end\nend, CVAL_00\n");
+        let cls_edge_fn =
+            load_lua_bytes_with_upval_compat(lua, cls_edge.as_bytes(), "@test_cls_edge.lua")
+                .expect("compile depth-1 class with outer ref and self-ref initializer");
+        let (outer_e, outer_cval00): (Function, i64) =
+            cls_edge_fn.call(()).expect("load edge class factory");
+        let inner_e: Function = outer_e.call(Value::Nil).expect("call edge class ctor");
+        let edge_sum: i64 = inner_e.call(()).expect("call edge inner closure");
+        assert_eq!(outer_cval00, 1000, "outer CVAL_00 must stay untouched");
+        // CVAL_01 resolves to outer global 10 (instead of nil -> 2), delta +8.
+        assert_eq!(edge_sum, (1..=65).sum::<i64>() + 8);
+
         // Original compile error must be preserved when rewrite cannot fix an invalid chunk.
         let bad_err =
             load_lua_bytes_with_upval_compat(lua, b"local a = (", "@bad.lua").unwrap_err();
@@ -2026,20 +2156,19 @@ mod tests {
 
     #[test]
     fn requireeventfile_propagates_read_errors_and_raw_latin1_bytes() {
-        struct ErroringProvider;
-        impl ScriptProvider for ErroringProvider {
+        // Provider relying on DEFAULT `file_exists` and returning typed `LuaError::NotFound`
+        // vs IO failure (`LuaError::Provider`).
+        struct DefaultExistsProvider;
+        impl ScriptProvider for DefaultExistsProvider {
             fn read_script(&self, path: &str) -> Result<String, LuaError> {
                 if path.contains("broken_event") {
                     Err(LuaError::Provider("simulated IO failure".to_string()))
                 } else {
-                    Err(LuaError::Provider("missing".to_string()))
+                    Err(LuaError::NotFound(path.to_string()))
                 }
             }
-            fn file_exists(&self, path: &str) -> bool {
-                path.contains("broken_event")
-            }
         }
-        let rt = LuaRuntime::new(Arc::new(ErroringProvider)).unwrap();
+        let rt = LuaRuntime::new(Arc::new(DefaultExistsProvider)).unwrap();
         let empty_ok: bool = rt
             .lua()
             .load("local t = requireeventfile('absent/mod'); return type(t) == 'table' and next(t) == nil")
@@ -2054,6 +2183,21 @@ mod tests {
         assert!(
             err.to_string().contains("simulated IO failure"),
             "expected propagated error, got: {err}"
+        );
+        let klei_nil: bool = rt
+            .lua()
+            .load("return kleiloadlua('absent/mod') == nil")
+            .eval()
+            .unwrap();
+        assert!(klei_nil);
+        let klei_err: String = rt
+            .lua()
+            .load("return kleiloadlua('broken_event/mod')")
+            .eval()
+            .unwrap();
+        assert!(
+            klei_err.contains("simulated IO failure"),
+            "expected kleiloadlua IO error string, got: {klei_err}"
         );
 
         // Verify Latin-1 byte 0xA9 loads as single byte 0xA9 (not UTF-8 0xC2 0xA9)

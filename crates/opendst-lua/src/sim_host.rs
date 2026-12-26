@@ -631,33 +631,12 @@ fn install_sandbox_safe_catch_infinite_loops(lua: &Lua) -> mlua::Result<()> {
                     let (k, v) = pair?;
                     string_backup.push((k, v));
                 }
-                for (k, _) in &string_backup {
-                    tbl.raw_set(k.clone(), Value::Nil)?;
-                }
             }
 
-            // Disable LuaJIT trace compilation during the untrusted sandboxed call
-            // so `LUA_MASKCOUNT` (`every_nth_instruction`) is guaranteed to fire even
-            // on tight empty loops (`while true do end`).
             let jit_tbl: Option<Table> = match lua.globals().raw_get::<Value>("jit")? {
                 Value::Table(t) => Some(t),
                 _ => None,
             };
-            let jit_was_on = if let Some(ref jt) = jit_tbl {
-                match jt.raw_get::<Value>("status")? {
-                    Value::Function(status_fn) => status_fn.call::<bool>(()).unwrap_or(false),
-                    _ => false,
-                }
-            } else {
-                false
-            };
-            if jit_was_on {
-                if let Some(ref jt) = jit_tbl {
-                    if let Value::Function(off_fn) = jt.raw_get::<Value>("off")? {
-                        let _ = off_fn.call::<()>(());
-                    }
-                }
-            }
 
             struct SandboxGuard<'a> {
                 lua: &'a Lua,
@@ -684,25 +663,58 @@ fn install_sandbox_safe_catch_infinite_loops(lua: &Lua) -> mlua::Result<()> {
                 }
             }
 
-            lua.set_hook(
-                mlua::HookTriggers::new().every_nth_instruction(limit),
-                |_, _| Err(mlua::Error::RuntimeError("infinite loop detected".to_string())),
-            );
-            let _guard = SandboxGuard {
+            // Construct the guard immediately after collecting `string_backup` so any `?`
+            // error during clearing `_G.string` or toggling LuaJIT still restores cleanly.
+            let mut guard = SandboxGuard {
                 lua,
                 string_tbl,
                 string_backup,
                 jit_tbl,
-                jit_was_on,
+                jit_was_on: false,
             };
 
+            if let Some(ref tbl) = guard.string_tbl {
+                for (k, _) in &guard.string_backup {
+                    tbl.raw_set(k.clone(), Value::Nil)?;
+                }
+            }
+
+            // Disable LuaJIT trace compilation during the untrusted sandboxed call
+            // so `LUA_MASKCOUNT` (`every_nth_instruction`) is guaranteed to fire even
+            // on tight empty loops (`while true do end`).
+            let jit_status_on = if let Some(ref jt) = guard.jit_tbl {
+                match jt.raw_get::<Value>("status")? {
+                    Value::Function(status_fn) => status_fn.call::<bool>(()).unwrap_or(false),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if jit_status_on {
+                guard.jit_was_on = true;
+                if let Some(ref jt) = guard.jit_tbl {
+                    if let Value::Function(off_fn) = jt.raw_get::<Value>("off")? {
+                        let _ = off_fn.call::<()>(());
+                    }
+                }
+            }
+
+            lua.set_hook(
+                mlua::HookTriggers::new().every_nth_instruction(limit),
+                |_, _| Err(mlua::Error::RuntimeError("infinite loop detected".to_string())),
+            );
+
             let res = chunk.call::<Value>(());
+            // Restore `_G.string`, JIT state, and remove the hook BEFORE invoking
+            // `error_handler` so it can safely use `string.*` without hook limits.
+            drop(guard);
+
             match res {
                 Ok(val) => Ok((true, val)),
                 Err(err) => {
                     let err_str = Value::String(lua.create_string(err.to_string())?);
                     let handled = if let Some(eh) = error_handler {
-                        eh.call::<Value>(err_str.clone()).unwrap_or(err_str)
+                        eh.call::<Value>(err_str)?
                     } else {
                         err_str
                     };
@@ -905,11 +917,14 @@ mod tests {
         let lua = runtime.lua();
         install_sandbox_safe_catch_infinite_loops(lua).expect("install sandbox fn");
 
-        let (ok_loop, err_loop, ok_str, err_str, after_ok, debug_hook_nil): (
+        let (ok_loop, err_loop, ok_str, err_str, ok_eh, formatted_eh, eh_propagated, after_ok, debug_hook_nil): (
             bool,
             String,
             bool,
             String,
+            bool,
+            String,
+            bool,
             String,
             bool,
         ) = lua
@@ -919,7 +934,18 @@ mod tests {
                 local ok2, e2 = RunInSandboxSafeCatchInfiniteLoops("return ('a'):rep(5)", nil, 500)
                 local ok3, v3 = RunInSandboxSafeCatchInfiniteLoops("return { a = 42 }", nil, 500)
                 assert(ok3 == true and v3.a == 42)
-                return ok1, tostring(e1), ok2, tostring(e2), string.rep("x", 3), debug.sethook == nil
+                -- error_handler must run AFTER `_G.string` is restored (string.format works).
+                local ok4, e4 = RunInSandboxSafeCatchInfiniteLoops("return (nil).boom", function(msg)
+                    return string.format("HANDLED:%s", msg)
+                end, 500)
+                -- Errors raised by error_handler must propagate instead of being swallowed.
+                local eh_ok, eh_err = pcall(function()
+                    return RunInSandboxSafeCatchInfiniteLoops("return (nil).boom", function()
+                        error("eh_exploded")
+                    end, 500)
+                end)
+                local propagated = (eh_ok == false) and (string.find(tostring(eh_err), "eh_exploded", 1, true) ~= nil)
+                return ok1, tostring(e1), ok2, tostring(e2), ok4, tostring(e4), propagated, string.rep("x", 3), debug.sethook == nil
                 "#,
             )
             .eval()
@@ -928,6 +954,9 @@ mod tests {
         assert!(err_loop.contains("infinite loop detected"), "got: {err_loop}");
         assert!(!ok_str);
         assert!(err_str.contains("rep") || err_str.contains("nil"), "got: {err_str}");
+        assert!(!ok_eh);
+        assert!(formatted_eh.starts_with("HANDLED:") && formatted_eh.contains("index"), "got: {formatted_eh}");
+        assert!(eh_propagated, "expected error_handler error to propagate");
         assert_eq!(after_ok, "xxx");
         assert!(debug_hook_nil);
     }

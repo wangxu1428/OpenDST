@@ -59,14 +59,34 @@ pub enum LuaError {
 pub trait ScriptProvider: Send + Sync {
     fn read_script(&self, path: &str) -> Result<String, LuaError>;
 
+    /// Reads raw script bytes (stripping a UTF-8 BOM and rejecting `\x1b` compiled
+    /// Lua bytecode) so non-UTF-8 bytes (`0x80..=0xFF`) are never inflated to UTF-8.
+    fn read_script_bytes(&self, path: &str) -> Result<Vec<u8>, LuaError> {
+        let mut bytes = self.read_script(path)?.into_bytes();
+        if bytes.starts_with(b"\xef\xbb\xbf") {
+            bytes.drain(..3);
+        }
+        if bytes.first() == Some(&0x1b) {
+            return Err(LuaError::Provider(format!(
+                "compiled Lua bytecode is prohibited: {path}"
+            )));
+        }
+        Ok(bytes)
+    }
+
     fn file_exists(&self, path: &str) -> bool {
-        self.read_script(path).is_ok()
+        self.read_script_bytes(path).is_ok()
     }
 }
 
 impl ScriptProvider for opendst_vfs::VirtualFs {
     fn read_script(&self, path: &str) -> Result<String, LuaError> {
         opendst_vfs::VirtualFs::read_script(self, path)
+            .map_err(|e| LuaError::Provider(e.to_string()))
+    }
+
+    fn read_script_bytes(&self, path: &str) -> Result<Vec<u8>, LuaError> {
+        opendst_vfs::VirtualFs::read_script_bytes(self, path)
             .map_err(|e| LuaError::Provider(e.to_string()))
     }
 
@@ -171,10 +191,10 @@ impl LuaRuntime {
     /// Loads and executes a single script path through this runtime's [`ScriptProvider`].
     pub fn exec_script(&self, path: &str) -> Result<Value, LuaError> {
         let canonical = normalize_script_path(path);
-        let source = self.provider.read_script(&canonical)?;
-        let clean = strip_utf8_bom(&source);
+        let source = self.provider.read_script_bytes(&canonical)?;
+        let clean = strip_utf8_bom_bytes(&source);
         let chunk_name = format!("@{canonical}");
-        let func = load_lua_chunk_with_upval_compat(&self.lua, clean, &chunk_name)?;
+        let func = load_lua_bytes_with_upval_compat(&self.lua, clean, &chunk_name)?;
         let result: Value = func.call(())?;
         record_loaded(&self.loaded_scripts, &canonical);
 
@@ -267,19 +287,30 @@ fn restrict_debug_sandbox(lua: &Lua) -> Result<(), LuaError> {
 
     let restricted = lua.create_table()?;
     // Expose read-only `debug.getmetatable` (needed by official `scripts/dumper.lua:200`),
-    // while shielding the locked `debug` table's own metatable.
+    // while shielding userdata and any table whose raw metatable locks `__metatable = false`.
     if let Value::Table(raw_debug) = globals.get::<Value>("debug")? {
         if let Value::Function(raw_gmt) = raw_debug.get::<Value>("getmetatable")? {
             let restricted_ref = restricted.clone();
             allowed.raw_set(
                 "getmetatable",
                 lua.create_function(move |_, val: Value| -> mlua::Result<Value> {
-                    if let Value::Table(ref t) = val {
-                        if t == &restricted_ref {
+                    match val {
+                        Value::UserData(_) => return Ok(Value::Boolean(false)),
+                        Value::Table(ref t) if t == &restricted_ref => {
+                            return Ok(Value::Boolean(false));
+                        }
+                        _ => {}
+                    }
+                    let mt_val = raw_gmt.call::<Value>(val)?;
+                    if let Value::Table(ref raw_mt) = mt_val {
+                        if matches!(
+                            raw_mt.raw_get::<Value>("__metatable")?,
+                            Value::Boolean(false)
+                        ) {
                             return Ok(Value::Boolean(false));
                         }
                     }
-                    raw_gmt.call::<Value>(val)
+                    Ok(mt_val)
                 })?,
             )?;
         }
@@ -318,25 +349,35 @@ fn compiled_engine_kind() -> LuaEngineKind {
     }
 }
 
-fn strip_utf8_bom(src: &str) -> &str {
-    src.strip_prefix('\u{feff}').unwrap_or(src)
+fn strip_utf8_bom_bytes(src: &[u8]) -> &[u8] {
+    src.strip_prefix(b"\xef\xbb\xbf").unwrap_or(src)
 }
 
-/// Compiles a Lua chunk, transparently boxing read-only `ALL_CAPS` locals into
-/// a single local table ONLY when stock LuaJIT/Lua 5.1 rejects the chunk with
-/// `"more than 60 upvalues"` (Klei DST ships a raised `MAXUPVALUES` limit).
-/// Preserves exact line numbers and leaves all other chunks untouched.
-fn load_lua_chunk_with_upval_compat(
+/// Compiles raw Lua script bytes (preserving Latin-1 bytes verbatim and rejecting
+/// `\x1b` compiled bytecode), transparently boxing verified read-only `ALL_CAPS`
+/// locals into a single local table ONLY when stock LuaJIT/Lua 5.1 rejects the
+/// chunk with `"more than 60 upvalues"`. Returns the original error if fallback
+/// rewriting is unsafe or still fails to compile.
+fn load_lua_bytes_with_upval_compat(
     lua: &Lua,
-    src: &str,
+    src: &[u8],
     chunk_name: &str,
 ) -> mlua::Result<Function> {
+    if src.first() == Some(&0x1b) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "compiled Lua bytecode is prohibited: {chunk_name}"
+        )));
+    }
     match lua.load(src).set_name(chunk_name).into_function() {
         Ok(f) => Ok(f),
         Err(err) => {
             if err.to_string().contains("more than 60 upvalues") {
-                if let Some(rewritten) = compact_upper_const_upvalues(src) {
-                    return lua.load(&rewritten).set_name(chunk_name).into_function();
+                for target_depth in [0usize, 1usize] {
+                    if let Some(rewritten) = compact_upper_const_upvalues_bytes(src, target_depth) {
+                        if let Ok(func) = lua.load(&rewritten).set_name(chunk_name).into_function() {
+                            return Ok(func);
+                        }
+                    }
                 }
             }
             Err(err)
@@ -344,95 +385,91 @@ fn load_lua_chunk_with_upval_compat(
     }
 }
 
-fn is_upper_const_ident(ident: &str) -> bool {
+fn is_upper_const_ident(ident: &[u8]) -> bool {
     ident.len() >= 4
-        && ident.as_bytes()[0].is_ascii_uppercase()
+        && ident[0].is_ascii_uppercase()
         && ident
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn compact_upper_const_upvalues(src: &str) -> Option<String> {
-    use std::collections::{HashMap, HashSet};
-
-    // 1. Collect candidate `local UPPER_CONST =` declarations and verify each
-    //    appears at most once as a declaration and is never reassigned.
-    let mut decl_counts: HashMap<String, usize> = HashMap::new();
-    let mut non_local_assigns: HashSet<String> = HashSet::new();
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("--") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("local ") {
-            let rest = rest.trim_start();
-            let ident_end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            let ident = &rest[..ident_end];
-            let after = rest[ident_end..].trim_start();
-            if is_upper_const_ident(ident)
-                && after.starts_with('=')
-                && !after.starts_with("==")
-            {
-                *decl_counts.entry(ident.to_string()).or_insert(0) += 1;
-            }
-        } else {
-            let ident_end = trimmed
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(trimmed.len());
-            let ident = &trimmed[..ident_end];
-            let after = trimmed[ident_end..].trim_start();
-            if is_upper_const_ident(ident)
-                && after.starts_with('=')
-                && !after.starts_with("==")
-            {
-                non_local_assigns.insert(ident.to_string());
-            }
-        }
-    }
-
-    let boxed: HashSet<String> = decl_counts
-        .into_iter()
-        .filter(|(name, count)| *count == 1 && !non_local_assigns.contains(name))
-        .map(|(name, _)| name)
-        .collect();
-    if boxed.is_empty() {
+/// Matches a Lua long bracket opener `[=* [` starting at `pos`.
+/// Returns `Some(eq_count)` where `eq_count` is the number of `=` signs.
+fn match_long_bracket_open(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos >= bytes.len() || bytes[pos] != b'[' {
         return None;
     }
+    let mut j = pos + 1;
+    while j < bytes.len() && bytes[j] == b'=' {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'[' {
+        Some(j - pos - 1)
+    } else {
+        None
+    }
+}
 
-    // 2. Single-pass Lua lexer rewriting comments/strings verbatim and
-    //    converting matching `local NAME =` / standalone `NAME` to `__odst_c.NAME`.
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len() + 256);
-    out.push_str("local __odst_c = {} ");
+/// Advances past a Lua long bracket body starting at the opening `[` at `pos`
+/// with `eq_count` `=` signs. Returns byte offset immediately after closing `]=*]`.
+fn skip_long_bracket(bytes: &[u8], pos: usize, eq_count: usize) -> usize {
+    let mut i = pos + 2 + eq_count;
+    while i < bytes.len() {
+        if bytes[i] == b']' {
+            let mut j = i + 1;
+            let mut eqs = 0usize;
+            while j < bytes.len() && bytes[j] == b'=' && eqs < eq_count {
+                j += 1;
+                eqs += 1;
+            }
+            if eqs == eq_count && j < bytes.len() && bytes[j] == b']' {
+                return j + 1;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexTokKind<'a> {
+    Word(&'a [u8]),
+    Eq,
+    EqEq,
+    Punct(u8),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LexTok<'a> {
+    kind: LexTokKind<'a>,
+    start: usize,
+    end: usize,
+}
+
+fn lex_lua_tokens(bytes: &[u8]) -> Vec<LexTok<'_>> {
+    let mut toks = Vec::new();
     let mut i = 0usize;
-    let mut prev_non_ws: u8 = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        // Comments: `--[[ ... ]]` or `-- ... \n`
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments: `--[=* [...]=*]` or `--...\n`
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            let start = i;
-            i += 2;
-            if i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b']' && bytes[i + 1] == b']') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
+            if let Some(eqs) = match_long_bracket_open(bytes, i + 2) {
+                i = skip_long_bracket(bytes, i + 2, eqs);
             } else {
+                i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
             }
-            out.push_str(&src[start..i]);
             continue;
         }
-        // Quoted strings: `"..."` or `'...'`
+        // Quoted strings
         if b == b'"' || b == b'\'' {
             let quote = b;
-            let start = i;
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
@@ -445,20 +482,11 @@ fn compact_upper_const_upvalues(src: &str) -> Option<String> {
                 }
                 i += 1;
             }
-            out.push_str(&src[start..i]);
-            prev_non_ws = quote;
             continue;
         }
-        // Long strings: `[[ ... ]]`
-        if b == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b']' && bytes[i + 1] == b']') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push_str(&src[start..i]);
-            prev_non_ws = b']';
+        // Long strings: `[=* [...]=*]`
+        if let Some(eqs) = match_long_bracket_open(bytes, i) {
+            i = skip_long_bracket(bytes, i, eqs);
             continue;
         }
         // Identifiers / keywords
@@ -468,49 +496,483 @@ fn compact_upper_const_upvalues(src: &str) -> Option<String> {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let word = &src[start..i];
-            if word == "local" && prev_non_ws != b'.' && prev_non_ws != b':' {
-                let mut j = i;
-                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                    j += 1;
-                }
-                let id_start = j;
-                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                    j += 1;
-                }
-                let next_word = &src[id_start..j];
-                let mut k = j;
-                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                    k += 1;
-                }
-                let is_eq = k < bytes.len()
-                    && bytes[k] == b'='
-                    && !(k + 1 < bytes.len() && bytes[k + 1] == b'=');
-                if boxed.contains(next_word) && is_eq {
-                    out.push_str("__odst_c.");
-                    out.push_str(next_word);
-                    i = j;
-                    prev_non_ws = next_word.as_bytes()[next_word.len() - 1];
-                    continue;
-                }
-            }
-            if prev_non_ws != b'.' && prev_non_ws != b':' && boxed.contains(word) {
-                out.push_str("__odst_c.");
-                out.push_str(word);
-            } else {
-                out.push_str(word);
-            }
-            prev_non_ws = word.as_bytes()[word.len() - 1];
+            toks.push(LexTok {
+                kind: LexTokKind::Word(&bytes[start..i]),
+                start,
+                end: i,
+            });
             continue;
         }
-        let ch = src[i..].chars().next()?;
-        out.push(ch);
-        if !b.is_ascii_whitespace() {
-            prev_non_ws = b;
+        // Skip numbers (including leading-dot floats like `.1`, `.9`, so `.` is
+        // never mistaken for a field-access operator before the next keyword).
+        if b.is_ascii_digit()
+            || (b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            continue;
         }
-        i += ch.len_utf8();
+        // Comparison operators vs single `=`
+        if (b == b'=' || b == b'~' || b == b'<' || b == b'>')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'='
+        {
+            toks.push(LexTok {
+                kind: LexTokKind::EqEq,
+                start: i,
+                end: i + 2,
+            });
+            i += 2;
+            continue;
+        }
+        if b == b'=' {
+            toks.push(LexTok {
+                kind: LexTokKind::Eq,
+                start: i,
+                end: i + 1,
+            });
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'.' | b':' | b',' | b';' | b'(' | b')' | b'{' | b'}' | b'[' | b']') {
+            toks.push(LexTok {
+                kind: LexTokKind::Punct(b),
+                start: i,
+                end: i + 1,
+            });
+        }
+        i += 1;
+    }
+    toks
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Root,
+    Func,
+    If,
+    Do,
+    For { awaiting_do: bool },
+    While { awaiting_do: bool },
+    Repeat,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScopeFrame {
+    id: usize,
+    depth: usize,
+    kind: ScopeKind,
+    base_brace: usize,
+    base_paren: usize,
+    base_bracket: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ConstDecl<'a> {
+    name: &'a [u8],
+    scope_id: usize,
+    scope_depth: usize,
+    local_tok_idx: usize,
+    name_tok_idx: usize,
+}
+
+/// Boxes verified read-only `ALL_CAPS` `local NAME = ...` declarations sitting
+/// directly in chunk scope (`target_depth == 0`) or, when a DST module wraps
+/// its body in a single outer `Class(function(...) ... end)` (`target_depth == 1`),
+/// directly inside that single outer function body. Never rewrites comments,
+/// strings (incl. arbitrary `[=*[...]=*]`), table keys, params, `for` vars,
+/// multi-assignments, nested locals, or reassigned names.
+fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option<Vec<u8>> {
+    use std::collections::{HashMap, HashSet};
+
+    let toks = lex_lua_tokens(src);
+    if toks.is_empty() {
+        return None;
     }
 
+    let mut next_scope_id = 1usize;
+    let mut stack = vec![ScopeFrame {
+        id: 0,
+        depth: 0,
+        kind: ScopeKind::Root,
+        base_brace: 0,
+        base_paren: 0,
+        base_bracket: 0,
+    }];
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    let mut decls: Vec<ConstDecl<'_>> = Vec::new();
+    let mut decl_counts: HashMap<&[u8], usize> = HashMap::new();
+    let mut forbidden: HashSet<&[u8]> = HashSet::new();
+    // Map scope_id -> byte offset right after `function(...)` closing `)`.
+    let mut func_body_insert: HashMap<usize, usize> = HashMap::new();
+    let mut scope_has_depth1_func_count = 0usize;
+    let mut awaiting_func_params = false;
+    let mut awaiting_func_id: Option<usize> = None;
+    let mut func_paren_depth = 0usize;
+    let mut awaiting_for_vars = false;
+
+    let prev_punct = |idx: usize| -> Option<u8> {
+        if idx == 0 {
+            None
+        } else if let LexTokKind::Punct(c) = toks[idx - 1].kind {
+            Some(c)
+        } else {
+            None
+        }
+    };
+    let is_field_access = |idx: usize| -> bool { matches!(prev_punct(idx), Some(b'.' | b':')) };
+
+    let mut idx = 0usize;
+    while idx < toks.len() {
+        let tok = toks[idx];
+        // Handle `function [name](params...)` header parameter list collection.
+        if awaiting_func_params {
+            match tok.kind {
+                LexTokKind::Punct(b'(') => {
+                    func_paren_depth += 1;
+                    paren_depth += 1;
+                    idx += 1;
+                    continue;
+                }
+                LexTokKind::Punct(b')') if func_paren_depth > 0 => {
+                    func_paren_depth -= 1;
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if func_paren_depth == 0 {
+                        awaiting_func_params = false;
+                        if let Some(fid) = awaiting_func_id.take() {
+                            func_body_insert.insert(fid, tok.end);
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+                LexTokKind::Word(w) if func_paren_depth == 1 => {
+                    forbidden.insert(w);
+                    idx += 1;
+                    continue;
+                }
+                LexTokKind::Punct(b'.') | LexTokKind::Punct(b':') | LexTokKind::Punct(b',') | LexTokKind::Word(_) => {
+                    idx += 1;
+                    continue;
+                }
+                _ => {
+                    awaiting_func_params = false;
+                    awaiting_func_id = None;
+                }
+            }
+        }
+
+        match tok.kind {
+            LexTokKind::Punct(b'{') => brace_depth += 1,
+            LexTokKind::Punct(b'}') => brace_depth = brace_depth.saturating_sub(1),
+            LexTokKind::Punct(b'(') => paren_depth += 1,
+            LexTokKind::Punct(b')') => paren_depth = paren_depth.saturating_sub(1),
+            LexTokKind::Punct(b'[') => bracket_depth += 1,
+            LexTokKind::Punct(b']') => bracket_depth = bracket_depth.saturating_sub(1),
+            LexTokKind::Eq => {
+        // Check table-literal keys (`brace_depth > top.base_brace`) vs LHS assignments.
+        let top_brace = stack.last().map(|f| f.base_brace).unwrap_or(0);
+        if brace_depth > top_brace {
+                    if idx > 0 {
+                        if let LexTokKind::Word(w) = toks[idx - 1].kind {
+                            forbidden.insert(w);
+                        }
+                    }
+                } else {
+                    // Check whether this `=` belongs to a clean single `local NAME =`.
+                    let is_clean_single_local = idx >= 2
+                        && matches!(toks[idx - 2].kind, LexTokKind::Word(b"local"))
+                        && !is_field_access(idx - 2)
+                        && matches!(toks[idx - 1].kind, LexTokKind::Word(w) if is_upper_const_ident(w));
+                    if !is_clean_single_local {
+                        let mut k = idx;
+                        let mut expect_ident = true;
+                        while k > 0 {
+                            k -= 1;
+                            match toks[k].kind {
+                                LexTokKind::Word(b"local")
+                                | LexTokKind::Word(b"for")
+                                | LexTokKind::Word(b"then")
+                                | LexTokKind::Word(b"do")
+                                | LexTokKind::Word(b"else")
+                                | LexTokKind::Word(b"repeat")
+                                | LexTokKind::Punct(b';') => break,
+                                LexTokKind::Punct(b',') => expect_ident = true,
+                                LexTokKind::Word(w) if expect_ident && !is_field_access(k) => {
+                                    forbidden.insert(w);
+                                    expect_ident = false;
+                                }
+                                _ => {
+                                    if matches!(toks[k].kind, LexTokKind::Word(_)) {
+                                        expect_ident = false;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            LexTokKind::Word(w) if !is_field_access(idx) => {
+                if awaiting_for_vars {
+                    if w == b"do" || w == b"in" {
+                        awaiting_for_vars = false;
+                    } else {
+                        forbidden.insert(w);
+                    }
+                }
+                match w {
+                    b"function" => {
+                        let depth = stack.len();
+                        if depth == 1 {
+                            scope_has_depth1_func_count += 1;
+                        }
+                        let id = next_scope_id;
+                        next_scope_id += 1;
+                        stack.push(ScopeFrame {
+                            id,
+                            depth,
+                            kind: ScopeKind::Func,
+                            base_brace: brace_depth,
+                            base_paren: paren_depth,
+                            base_bracket: bracket_depth,
+                        });
+                        awaiting_func_params = true;
+                        awaiting_func_id = Some(id);
+                        func_paren_depth = 0;
+                    }
+                    b"if" => {}
+                    b"elseif" => {
+                        if matches!(stack.last().map(|f| f.kind), Some(ScopeKind::If)) {
+                            stack.pop();
+                        }
+                    }
+                    b"then" => {
+                        let depth = stack.len();
+                        let id = next_scope_id;
+                        next_scope_id += 1;
+                        stack.push(ScopeFrame {
+                            id,
+                            depth,
+                            kind: ScopeKind::If,
+                            base_brace: brace_depth,
+                            base_paren: paren_depth,
+                            base_bracket: bracket_depth,
+                        });
+                    }
+                    b"for" => {
+                        let depth = stack.len();
+                        let id = next_scope_id;
+                        next_scope_id += 1;
+                        stack.push(ScopeFrame {
+                            id,
+                            depth,
+                            kind: ScopeKind::For { awaiting_do: true },
+                            base_brace: brace_depth,
+                            base_paren: paren_depth,
+                            base_bracket: bracket_depth,
+                        });
+                        awaiting_for_vars = true;
+                    }
+                    b"while" => {
+                        let depth = stack.len();
+                        let id = next_scope_id;
+                        next_scope_id += 1;
+                        stack.push(ScopeFrame {
+                            id,
+                            depth,
+                            kind: ScopeKind::While { awaiting_do: true },
+                            base_brace: brace_depth,
+                            base_paren: paren_depth,
+                            base_bracket: bracket_depth,
+                        });
+                    }
+                    b"do" => {
+                        if let Some(top) = stack.last_mut() {
+                            match top.kind {
+                                ScopeKind::For { awaiting_do } if awaiting_do => {
+                                    top.kind = ScopeKind::For { awaiting_do: false };
+                                }
+                                ScopeKind::While { awaiting_do } if awaiting_do => {
+                                    top.kind = ScopeKind::While { awaiting_do: false };
+                                }
+                                _ => {
+                                    let depth = stack.len();
+                                    let id = next_scope_id;
+                                    next_scope_id += 1;
+                                    stack.push(ScopeFrame {
+                                        id,
+                                        depth,
+                                        kind: ScopeKind::Do,
+                                        base_brace: brace_depth,
+                                        base_paren: paren_depth,
+                                        base_bracket: bracket_depth,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    b"repeat" => {
+                        let depth = stack.len();
+                        let id = next_scope_id;
+                        next_scope_id += 1;
+                        stack.push(ScopeFrame {
+                            id,
+                            depth,
+                            kind: ScopeKind::Repeat,
+                            base_brace: brace_depth,
+                            base_paren: paren_depth,
+                            base_bracket: bracket_depth,
+                        });
+                    }
+                    b"until" => {
+                        if matches!(stack.last().map(|f| f.kind), Some(ScopeKind::Repeat)) {
+                            stack.pop();
+                        }
+                    }
+                    b"end" => {
+                        if stack.len() > 1 {
+                            stack.pop();
+                        }
+                    }
+                    b"local" => {
+                        // Track `local` declarations for boxing vs shadowing/multi-local rejection.
+                        if idx + 1 < toks.len() {
+                            match toks[idx + 1].kind {
+                                LexTokKind::Word(b"function") => {
+                                    if idx + 2 < toks.len() {
+                                        if let LexTokKind::Word(fn_name) = toks[idx + 2].kind {
+                                            forbidden.insert(fn_name);
+                                        }
+                                    }
+                                }
+                                LexTokKind::Word(name) => {
+                                    let single_assign = idx + 2 < toks.len()
+                                        && matches!(toks[idx + 2].kind, LexTokKind::Eq);
+                                    let frame = *stack.last().unwrap();
+                                    if single_assign
+                                        && brace_depth == frame.base_brace
+                                        && paren_depth == frame.base_paren
+                                        && bracket_depth == frame.base_bracket
+                                        && is_upper_const_ident(name)
+                                    {
+                                        *decl_counts.entry(name).or_insert(0) += 1;
+                                        decls.push(ConstDecl {
+                                            name,
+                                            scope_id: frame.id,
+                                            scope_depth: frame.depth,
+                                            local_tok_idx: idx,
+                                            name_tok_idx: idx + 1,
+                                        });
+                                    } else {
+                                        // Multi-local declaration or nested/non-const local: forbid all names.
+                                        forbidden.insert(name);
+                                        let mut k = idx + 2;
+                                        while k + 1 < toks.len()
+                                            && matches!(toks[k].kind, LexTokKind::Punct(b','))
+                                        {
+                                            if let LexTokKind::Word(extra) = toks[k + 1].kind {
+                                                forbidden.insert(extra);
+                                            }
+                                            k += 2;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    // Also forbid any identifier that sits immediately before `=` inside a table literal
+    // (already handled above) and choose exact target scope.
+    let (target_scope_id, insert_offset) = if target_depth == 0 {
+        (0usize, 0usize)
+    } else if target_depth == 1 && scope_has_depth1_func_count == 1 {
+        let mut chosen = None;
+        for d in &decls {
+            if d.scope_depth == 1 {
+                if let Some(&off) = func_body_insert.get(&d.scope_id) {
+                    chosen = Some((d.scope_id, off));
+                    break;
+                }
+            }
+        }
+        chosen?
+    } else {
+        return None;
+    };
+
+    let boxed: HashSet<&[u8]> = decls
+        .iter()
+        .filter(|d| {
+            d.scope_id == target_scope_id
+                && d.scope_depth == target_depth
+                && decl_counts.get(d.name).copied() == Some(1)
+                && !forbidden.contains(d.name)
+        })
+        .map(|d| d.name)
+        .collect();
+    if boxed.is_empty() {
+        return None;
+    }
+
+    // Collect exact byte edits `(start, end, replacement)`.
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    edits.push((insert_offset, insert_offset, b"local __odst_c = {} ".to_vec()));
+
+    let mut decl_local_indices: HashSet<usize> = HashSet::new();
+    let mut decl_name_indices: HashSet<usize> = HashSet::new();
+    for d in &decls {
+        if d.scope_id == target_scope_id && boxed.contains(d.name) {
+            decl_local_indices.insert(d.local_tok_idx);
+            decl_name_indices.insert(d.name_tok_idx);
+            let mut rep = b"__odst_c.".to_vec();
+            rep.extend_from_slice(d.name);
+            edits.push((toks[d.local_tok_idx].start, toks[d.name_tok_idx].end, rep));
+        }
+    }
+
+    // Rewrite standalone references (never after `.` / `:`, never table keys, never decl tokens).
+    for (ti, tok) in toks.iter().enumerate() {
+        if decl_local_indices.contains(&ti) || decl_name_indices.contains(&ti) {
+            continue;
+        }
+        if let LexTokKind::Word(w) = tok.kind {
+            if boxed.contains(w) && !is_field_access(ti) {
+                let mut rep = b"__odst_c.".to_vec();
+                rep.extend_from_slice(w);
+                edits.push((tok.start, tok.end, rep));
+            }
+        }
+    }
+
+    edits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::with_capacity(src.len() + edits.len() * 10);
+    let mut cursor = 0usize;
+    for (start, end, rep) in edits {
+        if start < cursor {
+            return None;
+        }
+        out.extend_from_slice(&src[cursor..start]);
+        out.extend_from_slice(&rep);
+        cursor = end;
+    }
+    out.extend_from_slice(&src[cursor..]);
     Some(out)
 }
 
@@ -745,24 +1207,27 @@ fn install_engine_globals(
     )?;
     // Event server module loader (`scripts/entityscript.lua:80`).
     // Official Forge/Gorge `*_event_server` modules are omitted from `scripts.zip`;
-    // return an empty table when absent so `event_server_data` callers keep working.
+    // return an empty table ONLY when absent, propagating real read/compile errors.
     {
         let prov = Arc::clone(&provider);
         globals.set(
             "requireeventfile",
             lua.create_function(move |lua, path: String| -> mlua::Result<Value> {
                 let norm = normalize_script_path(&path);
-                if let Ok(src) = prov.read_script(&norm) {
-                    let clean = strip_utf8_bom(&src);
-                    let val: Value = lua
-                        .load(clean)
-                        .set_name(format!("@{norm}"))
-                        .eval()?;
-                    if !matches!(val, Value::Nil) {
-                        return Ok(val);
-                    }
+                if !prov.file_exists(&norm) {
+                    return Ok(Value::Table(lua.create_table()?));
                 }
-                Ok(Value::Table(lua.create_table()?))
+                let bytes = prov
+                    .read_script_bytes(&norm)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let clean = strip_utf8_bom_bytes(&bytes);
+                let chunk_name = format!("@{norm}");
+                let func = load_lua_bytes_with_upval_compat(lua, clean, &chunk_name)?;
+                let val: Value = func.call(())?;
+                if matches!(val, Value::Nil) {
+                    return Ok(Value::Table(lua.create_table()?));
+                }
+                Ok(val)
             })?,
         )?;
     }
@@ -888,16 +1353,22 @@ fn install_engine_globals(
                     return Ok(Value::Nil);
                 }
                 let canonical = normalize_script_path(&raw);
-                let (resolved_path, src) = match prov.read_script(&canonical) {
-                    Ok(src) => (canonical, src),
-                    Err(_) => match prov.read_script(&raw) {
-                        Ok(src) => (raw, src),
-                        Err(_) => return Ok(Value::Nil),
-                    },
+                let (resolved_path, src) = if prov.file_exists(&canonical) {
+                    match prov.read_script_bytes(&canonical) {
+                        Ok(b) => (canonical, b),
+                        Err(e) => return Ok(Value::String(lua.create_string(e.to_string())?)),
+                    }
+                } else if prov.file_exists(&raw) {
+                    match prov.read_script_bytes(&raw) {
+                        Ok(b) => (raw, b),
+                        Err(e) => return Ok(Value::String(lua.create_string(e.to_string())?)),
+                    }
+                } else {
+                    return Ok(Value::Nil);
                 };
-                let clean = strip_utf8_bom(&src);
+                let clean = strip_utf8_bom_bytes(&src);
                 let chunk_name = format!("@{resolved_path}");
-                match load_lua_chunk_with_upval_compat(lua, clean, &chunk_name) {
+                match load_lua_bytes_with_upval_compat(lua, clean, &chunk_name) {
                     Ok(func) => {
                         record_loaded(&loaded, &resolved_path);
                         Ok(Value::Function(func))
@@ -917,11 +1388,11 @@ fn install_engine_globals(
         let loaders = lua.create_table()?;
         let vfs_loader: Function = lua.create_function(move |lua, module: String| {
             let canonical = normalize_module_name(&module);
-            match prov.read_script(&canonical) {
+            match prov.read_script_bytes(&canonical) {
                 Ok(src) => {
-                    let clean = strip_utf8_bom(&src);
+                    let clean = strip_utf8_bom_bytes(&src);
                     let chunk_name = format!("@{canonical}");
-                    let func = load_lua_chunk_with_upval_compat(lua, clean, &chunk_name)?;
+                    let func = load_lua_bytes_with_upval_compat(lua, clean, &chunk_name)?;
                     record_loaded(&loaded, &canonical);
                     Ok(Value::Function(func))
                 }
@@ -1409,5 +1880,224 @@ mod tests {
             );
             assert!(summary.gc64, "expected gc64 == true in luajit x64 mode");
         }
+    }
+
+    #[test]
+    fn debug_getmetatable_shields_userdata_and_locked_tables() {
+        struct DummyUd;
+        impl mlua::UserData for DummyUd {}
+        let rt = LuaRuntime::new(Arc::new(MemoryProvider::new(&[]))).unwrap();
+        let lua = rt.lua();
+        lua.globals()
+            .set(
+                "TEST_UD",
+                lua.create_userdata(DummyUd).expect("create userdata"),
+            )
+            .unwrap();
+        let ok: bool = lua
+            .load(
+                r#"
+                -- Userdata must always return false.
+                assert(debug.getmetatable(TEST_UD) == false)
+                -- Locked table (__metatable = false) must return false.
+                local locked = setmetatable({}, { __metatable = false, secret = 1 })
+                assert(debug.getmetatable(locked) == false)
+                -- Locked debug table must return false.
+                assert(debug.getmetatable(debug) == false)
+                -- Unlocked table must still expose its metatable (required by dumper.lua:200).
+                local mt = { tag = "ok" }
+                local unlocked = setmetatable({}, mt)
+                assert(debug.getmetatable(unlocked) == mt)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn upvalue_compactor_handles_long_brackets_scopes_and_rejects_unsafe_rewrites() {
+        let rt = LuaRuntime::new(Arc::new(MemoryProvider::new(&[]))).unwrap();
+        let lua = rt.lua();
+
+        // Build a chunk with 65 read-only top-level ALL_CAPS constants plus
+        // tricky constructs: `[=[...]=]`, `--[=[...]=]`, `{ KEY = 1 }`,
+        // `function f(CONST_01)`, `for CONST_02 = 1, 3 do`, nested local shadowing,
+        // and multi-assignment `a, CONST_03 = 1, 2`.
+        let mut src = String::new();
+        for i in 0..65 {
+            src.push_str(&format!("local CONST_{i:02} = {}\n", i + 1));
+        }
+        src.push_str(
+            r#"
+            local LONG_STR = [=[CONST_00 CONST_01 [[nested]]]=]
+            --[=[ CONST_00 CONST_02 comment ]=]
+            local TBL = { CONST_04 = 99 }
+            local function takes_param(CONST_01)
+                return CONST_01
+            end
+            local function shadows_nested()
+                local CONST_05 = 777
+                return CONST_05
+            end
+            local function loop_var()
+                local acc = 0
+                for CONST_02 = 1, 3 do
+                    acc = acc + CONST_02
+                end
+                return acc
+            end
+            local x, CONST_03 = 10, 20
+            local function sum_all()
+                return 0
+            "#,
+        );
+        for i in 0..65 {
+            src.push_str(&format!(" + CONST_{i:02}"));
+        }
+        src.push_str(
+            r#"
+            end
+            return sum_all(), LONG_STR, TBL.CONST_04, takes_param(5), shadows_nested(), loop_var(), CONST_03, x
+            "#,
+        );
+        let func = load_lua_bytes_with_upval_compat(lua, src.as_bytes(), "@test_upval.lua")
+            .expect("compile >60 upvalue chunk safely");
+        let (sum, long_str, tbl_v, param_v, shadow_v, loop_v, multi_v, x_v): (
+            i64,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = func.call(()).expect("execute >60 upvalue chunk");
+        // `local x, CONST_03 = 10, 20` shadows `CONST_03` (value 4 -> 20, delta +16),
+        // proving multi-assigned locals remain unboxed and preserve Lua semantics.
+        assert_eq!(sum, (1..=65).sum::<i64>() - 4 + 20);
+        assert_eq!(long_str, "CONST_00 CONST_01 [[nested]]");
+        assert_eq!(tbl_v, 99);
+        assert_eq!(param_v, 5);
+        assert_eq!(shadow_v, 777);
+        assert_eq!(loop_v, 6);
+        assert_eq!(multi_v, 20);
+        assert_eq!(x_v, 10);
+
+        // Class(function(self, inst) ... end) wrapper scope (depth 1, like weather.lua).
+        let mut cls_src = String::from("return function(self)\n");
+        for i in 0..65 {
+            cls_src.push_str(&format!("    local CVAL_{i:02} = {}\n", i + 1));
+        }
+        cls_src.push_str("    return function()\n        return 0");
+        for i in 0..65 {
+            cls_src.push_str(&format!(" + CVAL_{i:02}"));
+        }
+        cls_src.push_str("\n    end\nend\n");
+        let cls_fn = load_lua_bytes_with_upval_compat(lua, cls_src.as_bytes(), "@test_cls.lua")
+            .expect("compile depth-1 class >60 upvalue chunk");
+        let outer: Function = cls_fn.call(()).expect("load class factory");
+        let inner: Function = outer.call(Value::Nil).expect("call class ctor");
+        let cls_sum: i64 = inner.call(()).expect("call inner closure");
+        assert_eq!(cls_sum, (1..=65).sum::<i64>());
+
+        // Original compile error must be preserved when rewrite cannot fix an invalid chunk.
+        let bad_err =
+            load_lua_bytes_with_upval_compat(lua, b"local a = (", "@bad.lua").unwrap_err();
+        assert!(bad_err.to_string().contains("bad.lua"));
+
+        // Verify unmodified official Steam `scripts/components/weather.lua` (if installed)
+        // compiles cleanly via the hardened depth-1 Class constructor scope compactor.
+        if let Ok(install) = opendst_vfs::DstInstallation::discover() {
+            if let Ok(vfs) = opendst_vfs::VirtualFs::open(install) {
+                let bytes = vfs
+                    .read_script_bytes("scripts/components/weather.lua")
+                    .expect("read official weather.lua bytes");
+                let _wf = load_lua_bytes_with_upval_compat(
+                    lua,
+                    &bytes,
+                    "@scripts/components/weather.lua",
+                )
+                .expect("official weather.lua must compile under hardened upvalue compactor");
+            }
+        }
+    }
+
+    #[test]
+    fn requireeventfile_propagates_read_errors_and_raw_latin1_bytes() {
+        struct ErroringProvider;
+        impl ScriptProvider for ErroringProvider {
+            fn read_script(&self, path: &str) -> Result<String, LuaError> {
+                if path.contains("broken_event") {
+                    Err(LuaError::Provider("simulated IO failure".to_string()))
+                } else {
+                    Err(LuaError::Provider("missing".to_string()))
+                }
+            }
+            fn file_exists(&self, path: &str) -> bool {
+                path.contains("broken_event")
+            }
+        }
+        let rt = LuaRuntime::new(Arc::new(ErroringProvider)).unwrap();
+        let empty_ok: bool = rt
+            .lua()
+            .load("local t = requireeventfile('absent/mod'); return type(t) == 'table' and next(t) == nil")
+            .eval()
+            .unwrap();
+        assert!(empty_ok);
+        let err = rt
+            .lua()
+            .load("return requireeventfile('broken_event/mod')")
+            .exec()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("simulated IO failure"),
+            "expected propagated error, got: {err}"
+        );
+
+        // Verify Latin-1 byte 0xA9 loads as single byte 0xA9 (not UTF-8 0xC2 0xA9)
+        // and `\x1bLuaQ` bytecode is rejected.
+        struct ByteProvider;
+        impl ScriptProvider for ByteProvider {
+            fn read_script(&self, _path: &str) -> Result<String, LuaError> {
+                Err(LuaError::Provider("use bytes".to_string()))
+            }
+            fn read_script_bytes(&self, path: &str) -> Result<Vec<u8>, LuaError> {
+                if path.contains("latin1") {
+                    Ok(b"local s = \"\xa9\"; return #s, string.byte(s, 1)".to_vec())
+                } else {
+                    Ok(b"\x1bLuaQ\x00\x01".to_vec())
+                }
+            }
+            fn file_exists(&self, _path: &str) -> bool {
+                true
+            }
+        }
+        let rt_bytes = LuaRuntime::new(Arc::new(ByteProvider)).unwrap();
+        let (len, byte1): (i64, i64) = rt_bytes
+            .lua()
+            .load("return dofile('scripts/latin1.lua')")
+            .eval()
+            .or_else(|_| -> mlua::Result<(i64, i64)> {
+                let v = rt_bytes
+                    .exec_script("scripts/latin1.lua")
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                let _ = v;
+                let func = load_lua_bytes_with_upval_compat(
+                    rt_bytes.lua(),
+                    &rt_bytes.provider.read_script_bytes("scripts/latin1.lua").unwrap(),
+                    "@scripts/latin1.lua",
+                )?;
+                func.call(())
+            })
+            .unwrap();
+        assert_eq!((len, byte1), (1, 0xa9));
+
+        let bc_err = rt_bytes.exec_script("scripts/bc.lua").unwrap_err();
+        assert!(
+            bc_err.to_string().contains("bytecode"),
+            "expected bytecode rejection, got: {bc_err}"
+        );
     }
 }

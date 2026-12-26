@@ -200,7 +200,7 @@ impl VirtualFs {
 
     pub fn exists(&self, rel_path: &str) -> bool {
         let norm = normalize(rel_path);
-        if !is_safe_relative(&norm) {
+        if norm.is_empty() || !is_safe_relative(&norm) {
             return false;
         }
         for mod_root in self.mod_roots.iter().rev() {
@@ -208,8 +208,10 @@ impl VirtualFs {
             if candidate.is_file() && is_within_root(mod_root, &candidate) {
                 return true;
             }
-            if find_case_insensitive(mod_root, &norm).is_some() {
-                return true;
+            if let Some(found) = find_case_insensitive(mod_root, &norm) {
+                if found.is_file() && is_within_root(mod_root, &found) {
+                    return true;
+                }
             }
         }
         let key = norm.to_ascii_lowercase();
@@ -224,16 +226,39 @@ impl VirtualFs {
         if self.entries.keys().any(|k| k.ends_with(&suffix)) {
             return true;
         }
-        find_case_insensitive(&self.install.data_dir, &norm).is_some()
+        if let Some(found) = find_case_insensitive(&self.install.data_dir, &norm) {
+            return found.is_file() && is_within_root(&self.install.data_dir, &found);
+        }
+        false
+    }
+
+    /// Reads raw script bytes without inflating Latin-1 bytes (`0x80..=0xFF`) into
+    /// multi-byte UTF-8. Strips a leading UTF-8 BOM if present and explicitly rejects
+    /// compiled Lua bytecode (`\x1b`).
+    pub fn read_script_bytes(&self, script_rel: &str) -> Result<Vec<u8>, VfsError> {
+        let mut path = normalize(script_rel);
+        if !path.to_ascii_lowercase().starts_with("scripts/") {
+            path = format!("scripts/{path}");
+        }
+        if Path::new(&path).extension().is_none() {
+            path.push_str(".lua");
+        }
+        let mut bytes = self.read_file(&path)?;
+        if bytes.starts_with(b"\xef\xbb\xbf") {
+            bytes.drain(..3);
+        }
+        if bytes.first() == Some(&0x1b) {
+            return Err(VfsError::Zip(format!(
+                "compiled Lua bytecode is prohibited: {path}"
+            )));
+        }
+        Ok(bytes)
     }
 
     pub fn read_script(&self, script_rel: &str) -> Result<String, VfsError> {
-        let mut path = normalize(script_rel);
-        if !path.to_ascii_lowercase().starts_with("scripts/") { path = format!("scripts/{path}"); }
-        if Path::new(&path).extension().is_none() { path.push_str(".lua"); }
-        let bytes = self.read_file(&path)?;
+        let bytes = self.read_script_bytes(script_rel)?;
         String::from_utf8(bytes)
-            .or_else(|e| Ok(e.into_bytes().into_iter().map(char::from).collect()))
+            .or_else(|e| Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
     pub fn list_scripts(&self) -> Vec<String> {
@@ -702,5 +727,50 @@ mod tests {
             saves.len(),
             saves.iter().filter(|s| s.master_save.is_some()).count()
         );
+    }
+
+    #[test]
+    fn vfs_exists_and_read_script_bytes_safety_and_raw_latin1() {
+        let tmp = std::env::temp_dir().join(format!(
+            "opendst_vfs_r1_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let scripts_dir = tmp.join("data/scripts");
+        let bundles_dir = tmp.join("data/databundles");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&bundles_dir).unwrap();
+        // Valid 22-byte empty Zip archive (EOCD) so VirtualFs::open accepts the temp root.
+        let mut empty_zip = Vec::from(b"PK\x05\x06".as_slice());
+        empty_zip.extend_from_slice(&[0u8; 18]);
+        fs::write(bundles_dir.join("scripts.zip"), &empty_zip).unwrap();
+
+        let latin1_script = b"\xef\xbb\xbflocal s = \"\xa9\"\nreturn string.byte(s)\n";
+        fs::write(scripts_dir.join("latin1.lua"), latin1_script).unwrap();
+        fs::write(scripts_dir.join("bad.lua"), b"\x1bLuaQ\x00\x01").unwrap();
+
+        let install = DstInstallation::from_root(&tmp).unwrap();
+        let vfs = VirtualFs::open(install).unwrap();
+
+        // `exists("")` and directory path `exists("scripts")` must return false.
+        assert!(!vfs.exists(""));
+        assert!(!vfs.exists("scripts"));
+        assert!(!vfs.exists("SCRIPTS"));
+        assert!(vfs.exists("scripts/latin1.lua"));
+        assert!(vfs.exists("SCRIPTS/LATIN1.LUA"));
+
+        // `read_script_bytes` strips UTF-8 BOM and preserves raw byte 0xA9 (never C2 A9).
+        let raw = vfs.read_script_bytes("latin1.lua").unwrap();
+        assert_eq!(raw, b"local s = \"\xa9\"\nreturn string.byte(s)\n");
+        assert!(raw.contains(&0xa9) && !raw.windows(2).any(|w| w == [0xc2, 0xa9]));
+
+        // Compiled Lua bytecode must be explicitly rejected.
+        let bc_err = vfs.read_script_bytes("bad.lua").unwrap_err();
+        assert!(
+            bc_err.to_string().contains("bytecode"),
+            "unexpected bytecode error: {bc_err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

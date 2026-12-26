@@ -1,8 +1,8 @@
 # OpenDST — 100% 原生 Rust 重写《饥荒联机版》
 
 > **许可证：** `LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
-> **当前里程碑：** **Stage 2 (`v0.6-combat-ai-tech`) 已验收通过** — 数据驱动表（68/68 官方常量）、战斗/护甲、确定性生物 AI、科学机器与烹饪锅实机闭环全绿交付；完整阶段打勾总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)**
-> **历史归档：** `archive/v0.2-prototype`（v0.2 原型）、`archive/v0.3-m1-lua`（v0.3 M1 LuaJIT 双轨基线）、`v0.4-n5`（纯 Rust 引擎基线）、`v0.5-slice`（Day-1 生存纵切）、`v0.6-combat-ai-tech`（战斗/AI/科技/烹饪锅）
+> **当前里程碑：** **Stage 3 (`v0.7-worldgen-seasons`) 已验收通过** — 7 群系原生大陆（76/76 官方地皮 + 实时迷雾小地图）、四季独立温湿（167 项官方常量）、容器与农田实机闭环全绿交付；完整阶段打勾总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)**
+> **历史归档：** `archive/v0.2-prototype`（v0.2 原型）、`archive/v0.3-m1-lua`（v0.3 M1 LuaJIT 双轨基线）、`v0.4-n5`（纯 Rust 引擎基线）、`v0.5-slice`（Day-1 生存纵切）、`v0.6-combat-ai-tech`（战斗/AI/科技/烹饪锅）、`v0.7-worldgen-seasons`（世界生成/四季温湿/容器农耕）
 
 ## 项目目标与工程边界
 
@@ -28,7 +28,7 @@
 - [x] **Stage 0 (`v0.4-n5`)**：9-Crate 零 Lua 引擎工程基线 N0–N5（[Full_Handover.md](docs/Full_Handover.md)）
 - [x] **Stage 1 (`v0.5-slice`)**：Day-1 实时 UDP 生存可玩纵切 + 22/22 官方数值对齐 + 双轮零上下文盲审（[V05_REPORT.md](docs/V05_REPORT.md)）
 - [x] **Stage 2 (`v0.6-combat-ai-tech`)**：数据驱动表（68/68 官方常量）+ 战斗/武器护甲 + 生物 AI/StateGraph + 科学机器 + 烹饪锅 + 双轮零上下文盲审（[V06_REPORT.md](docs/V06_REPORT.md)）
-- [ ] **Stage 3 (`v0.7-worldgen-seasons`)**：多生态群系原生世界生成 + 四季气候/体温潮湿 + 容器农耕
+- [x] **Stage 3 (`v0.7-worldgen-seasons`)**：7 群系原生世界生成（76/76 地皮 + 实时迷雾小地图）+ 四季独立温湿（167 项官方常量）+ 容器农耕 + 双轮盲审（[V07_REPORT.md](docs/V07_REPORT.md)）
 - [ ] **Stage 4 (`v0.8-bosses-raids-multiplayer`)**：周期猎犬潮 + 巨鹿/熊獾 Boss + 多客户端联机协作
 - [ ] **Stage 5 (`v0.9-caves-shards-scale`)**：地表↔洞穴双分片实机迁移 + 全生产路径容量性能再审计
 - [ ] **Stage 6 (`v1.0-vanilla-parity-release`)**：多角色特性、核心玩法收官与 15 大子系统一致性总审
@@ -49,6 +49,6 @@
 # 运行五门禁零 Lua / 零工坊隔离审计
 python tools/n0_isolation_audit.py --repo . --run-cargo-tree --win-bins target/release/opendst-server.exe,target/release/opendst-client.exe,target/release/opendst-bench.exe --linux-bin target/x86_64-unknown-linux-musl/release/opendst-server,target/x86_64-unknown-linux-musl/release/opendst-bench --win-server target/release/opendst-server.exe
 
-# 运行 v0.6 实机 UDP + Vulkan 端到端采矿/科技/战斗/烹饪锅与冷重启验证
-python tools/v06_e2e_verify.py --repo . --round 2
+# 运行 v0.7 实机 UDP + Vulkan 端到端多群系/四季/容器农耕与冷重启验证
+python tools/v07_e2e_verify.py --repo . --round 2
 ```

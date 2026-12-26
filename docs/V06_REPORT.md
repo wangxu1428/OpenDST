@@ -1,6 +1,6 @@
 # OpenDST v0.6 Combat, AI, Tech & Cooking E2E Report
 
-> **Round 2 | 2026-12-25 21:46** | Verdict: **PASS**
+> **Round 4 | 2026-12-26 01:42** | Verdict: **PASS**
 
 ## 1. Check Matrix
 
@@ -32,11 +32,11 @@
 ## 3. Live Playthrough & Cold-Restart Parity
 
 - **Charlie hits**: `0` | **SaveAck**: `True`
-- **Pre-save world digest**: `a2be03bcceb7e9ae5cc4855f477f0b88`
-- **Post-reconnect world digest**: `a2be03bcceb7e9ae5cc4855f477f0b88` (`match=True`)
+- **Pre-save world digest**: `5534fb3378f4592eb469b044849cd8b5`
+- **Post-reconnect world digest**: `5534fb3378f4592eb469b044849cd8b5` (`match=True`)
 - **State fields match**: `True`
 - **Screenshots**: `6/6` valid, `6` distinct SHA-256
-- **Preview**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v06_preview.png` (`1833258` / `2097152` bytes, method=`pillow_grid_3x2`)
+- **Preview**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v06_preview.png` (`1833280` / `2097152` bytes, method=`pillow_grid_3x2`)
 
 ## 4. Oracle 68-Key TUNING Cross-Check
 
@@ -131,18 +131,3 @@
 | `worldgen_full` | Full vanilla task/room/setpiece/river/ocean worldgen | 未测 |
 | `alchemy_magic_and_advanced_tech` | Alchemy Engine, Shadow Manipulator, Ancient Pseudoscience, Blueprints | 未测 |
 | `full_creature_roster_and_skins` | Complete DST creature roster, boss brains, skins & cosmetics | 未测 |
-
-## 6. Cross-OS Linux Static ELF & Dual Blind-Review Ledger
-
-- **Workspace Release Tests**: `149/149 PASS`, `0` warnings (`tools/cargo_run.ps1 test --workspace --release`).
-- **N0 Isolation Audit**: `5/5 PASS` (`10` Cargo.toml, `301` Cargo.lock packages, `3` Win PE + `2` Linux static `musl` ELF clean, zero Lua/LuaJIT/Workshop/MIT/Klei).
-- **v0.5 Regression**: `tools/v05_e2e_verify.py --round 5` — `8/8 PASS`.
-- **Cloud Linux Static `musl` ELF Verification (A100-SXM4-80GB / 12 vCPU Linux 6.6)**:
-  - Binary: `opendst-server` (`ELF 64-bit LSB pie executable, static-pie linked`, `ldd: statically linked`, zero Lua symbols).
-  - `--check-boot --ticks 30`: exit `0`, digest `afff81fd56c7365483e0c09e376ad23b`.
-  - `--soak-ticks 300 --worlds 2 --seed 1337`: exit `0`, `miss_pct=0.0000`, `slowest=master(0.234ms)`, digest `3330b27a07b173ac741e47fe98f9110c`.
-  - `--net-verify --mode host_play_loopback`: exit `0`, `p99=23.0us`, `dup=0`, `reconnect_converged=true`, digest `7d0248357840bc05e8ffd3ee4de6d2a4`.
-  - `--net-verify --mode dedicated_server`: exit `0`, `p99=18.0us`, `dup=0`, `reconnect_converged=true`, digest `7d0248357840bc05e8ffd3ee4de6d2a4`.
-- **Main-Agent Visual Inspection**: Direct high-resolution inspection of `docs/screenshots/opendst_v06_preview.png` (`1,833,258` bytes) confirmed crisp 6-frame Vulkan progression (`01_spawn_clearing` -> `02_mine_and_science` -> `03_armed_combat` -> `04_spider_slain_loot` -> `05_cookpot_meatballs` -> `06_reconnected_v06`), accurate HUD state (`TECH:SCI-1`/`TECH:NONE`, `ARMOR: WOOD 80% (299)`, `KILLS:1`, `COOKPOT READY: MTB`), zero visual corruption.
-- **Zero-Context Blind Review R1 (Dual Neon XHigh + Helium XHigh)**: Identified 7 P1 + 5 P2/P3 defects; all 12 fixed with regression unit tests.
-- **Zero-Context Blind Review R2 (Neon XHigh)**: **VERDICT: APPROVED (0 P0/P1 BLOCKERs)**. Tracked P2 carry-over for Stage 3 cleanup: `Pigman` `brain.aggro` isolation when switching from a killed hostile mob back to an unprovoked player (`crates/opendst-sim/src/survival.rs:L1340-L1346`).

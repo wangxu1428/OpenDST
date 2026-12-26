@@ -202,7 +202,7 @@ impl ServerWelcome {
     }
 }
 
-const PLAYER_HUD_SNAPSHOT_SIZE: usize = 133;
+const PLAYER_HUD_SNAPSHOT_SIZE: usize = 153;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerHudSnapshot {
@@ -238,6 +238,21 @@ pub struct PlayerHudSnapshot {
     pub cookpot_result: u8,
     pub kills: u16,
     pub world_digest: [u8; 16],
+    // Stage 3 (v0.7) fields:
+    pub season: u8,
+    pub season_day: u16,
+    pub ambient_temp_c_x10: i16,
+    pub player_temp_c_x10: i16,
+    pub wetness_u8: u8,
+    pub rain_rate_u8: u8,
+    pub current_tile_id: u16,
+    pub head_item: u8,
+    pub head_uses: u16,
+    pub backpack_item_count: u8,
+    pub chest_item_count: u8,
+    pub farm_stage: u8,
+    pub farm_growth_u8: u8,
+    pub biomes_visited_mask: u16,
 }
 
 impl PlayerHudSnapshot {
@@ -278,6 +293,20 @@ impl PlayerHudSnapshot {
         out.push(self.cookpot_result);
         out.extend_from_slice(&self.kills.to_le_bytes());
         out.extend_from_slice(&self.world_digest);
+        out.push(self.season);
+        out.extend_from_slice(&self.season_day.to_le_bytes());
+        out.extend_from_slice(&self.ambient_temp_c_x10.to_le_bytes());
+        out.extend_from_slice(&self.player_temp_c_x10.to_le_bytes());
+        out.push(self.wetness_u8);
+        out.push(self.rain_rate_u8);
+        out.extend_from_slice(&self.current_tile_id.to_le_bytes());
+        out.push(self.head_item);
+        out.extend_from_slice(&self.head_uses.to_le_bytes());
+        out.push(self.backpack_item_count);
+        out.push(self.chest_item_count);
+        out.push(self.farm_stage);
+        out.push(self.farm_growth_u8);
+        out.extend_from_slice(&self.biomes_visited_mask.to_le_bytes());
         out
     }
 
@@ -315,6 +344,34 @@ impl PlayerHudSnapshot {
         if data[40] > 2 || data[43..46].iter().any(|flag| *flag > 1) {
             return Err(NetError::BadPayload(
                 "invalid PlayerHudSnapshot phase or flags".into(),
+            ));
+        }
+
+        let season = data[133];
+        let season_day = u16::from_le_bytes([data[134], data[135]]);
+        let ambient_temp_c_x10 = i16::from_le_bytes([data[136], data[137]]);
+        let player_temp_c_x10 = i16::from_le_bytes([data[138], data[139]]);
+        let wetness_u8 = data[140];
+        let rain_rate_u8 = data[141];
+        let current_tile_id = u16::from_le_bytes([data[142], data[143]]);
+        let head_item = data[144];
+        let head_uses = u16::from_le_bytes([data[145], data[146]]);
+        let backpack_item_count = data[147];
+        let chest_item_count = data[148];
+        let farm_stage = data[149];
+        let farm_growth_u8 = data[150];
+        let biomes_visited_mask = u16::from_le_bytes([data[151], data[152]]);
+
+        if season > 3
+            || season_day == 0
+            || wetness_u8 > 100
+            || farm_stage > 4
+            || farm_growth_u8 > 100
+            || !(-500..=1500).contains(&ambient_temp_c_x10)
+            || !(-500..=1500).contains(&player_temp_c_x10)
+        {
+            return Err(NetError::BadPayload(
+                "out-of-range PlayerHudSnapshot v0.7 field".into(),
             ));
         }
 
@@ -363,6 +420,20 @@ impl PlayerHudSnapshot {
             cookpot_result: data[114],
             kills: u16::from_le_bytes([data[115], data[116]]),
             world_digest,
+            season,
+            season_day,
+            ambient_temp_c_x10,
+            player_temp_c_x10,
+            wetness_u8,
+            rain_rate_u8,
+            current_tile_id,
+            head_item,
+            head_uses,
+            backpack_item_count,
+            chest_item_count,
+            farm_stage,
+            farm_growth_u8,
+            biomes_visited_mask,
         })
     }
 }

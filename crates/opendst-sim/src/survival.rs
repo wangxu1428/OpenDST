@@ -108,6 +108,18 @@ macro_rules! numeric_enum {
     };
 }
 
+numeric_enum!(SurvivalScenario {
+    Day1Survival = 0,
+    V06Survival = 1,
+    V07World = 2,
+});
+
+impl Default for SurvivalScenario {
+    fn default() -> Self {
+        Self::Day1Survival
+    }
+}
+
 numeric_enum!(ItemKind {
     None = 0,
     Twigs = 1,
@@ -142,6 +154,21 @@ numeric_enum!(ItemKind {
     MonsterLasagna = 30,
     WetGoop = 31,
     SpoiledFood = 32,
+    WinterHat = 33,
+    BeefaloHat = 34,
+    EarmuffsHat = 35,
+    StrawHat = 36,
+    Umbrella = 37,
+    RainHat = 38,
+    RainCoat = 39,
+    HeatRock = 40,
+    Backpack = 41,
+    Seeds = 42,
+    Poop = 43,
+    Carrot = 44,
+    CarrotCooked = 45,
+    BeefaloWool = 46,
+    PigSkin = 47,
 });
 
 impl Default for ItemKind {
@@ -151,16 +178,72 @@ impl Default for ItemKind {
 }
 
 impl ItemKind {
+    pub const fn from_u8(code: u8) -> Self {
+        match code {
+            1 => Self::Twigs,
+            2 => Self::CutGrass,
+            3 => Self::Flint,
+            4 => Self::Log,
+            5 => Self::Berries,
+            6 => Self::Pinecone,
+            7 => Self::Axe,
+            8 => Self::Rocks,
+            9 => Self::GoldNugget,
+            10 => Self::Pickaxe,
+            11 => Self::Torch,
+            12 => Self::Rope,
+            13 => Self::Boards,
+            14 => Self::CutStone,
+            15 => Self::Spear,
+            16 => Self::ArmorWood,
+            17 => Self::ArmorGrass,
+            18 => Self::Meat,
+            19 => Self::CookedMeat,
+            20 => Self::MonsterMeat,
+            21 => Self::CookedMonsterMeat,
+            22 => Self::BerriesCooked,
+            23 => Self::Silk,
+            24 => Self::SpiderGland,
+            25 => Self::Charcoal,
+            26 => Self::Meatballs,
+            27 => Self::MeatyStew,
+            28 => Self::Ratatouille,
+            29 => Self::FistfulOfJam,
+            30 => Self::MonsterLasagna,
+            31 => Self::WetGoop,
+            32 => Self::SpoiledFood,
+            33 => Self::WinterHat,
+            34 => Self::BeefaloHat,
+            35 => Self::EarmuffsHat,
+            36 => Self::StrawHat,
+            37 => Self::Umbrella,
+            38 => Self::RainHat,
+            39 => Self::RainCoat,
+            40 => Self::HeatRock,
+            41 => Self::Backpack,
+            42 => Self::Seeds,
+            43 => Self::Poop,
+            44 => Self::Carrot,
+            45 => Self::CarrotCooked,
+            46 => Self::BeefaloWool,
+            47 => Self::PigSkin,
+            _ => Self::None,
+        }
+    }
+
     pub const fn max_stack(&self) -> u16 {
         match self {
             Self::Twigs | Self::CutGrass | Self::Flint | Self::Berries | Self::Pinecone
             | Self::Rocks | Self::GoldNugget | Self::Rope | Self::CutStone | Self::Meat
             | Self::CookedMeat | Self::MonsterMeat | Self::CookedMonsterMeat
             | Self::BerriesCooked | Self::Silk | Self::SpiderGland | Self::Charcoal
-            | Self::SpoiledFood => 40,
-            Self::Log | Self::Boards => 20,
+            | Self::SpoiledFood | Self::Seeds | Self::Carrot | Self::CarrotCooked
+            | Self::BeefaloWool | Self::PigSkin => 40,
+            Self::Log | Self::Boards | Self::Poop => 20,
             Self::Axe | Self::Pickaxe | Self::Torch | Self::Spear | Self::ArmorWood
-            | Self::ArmorGrass => 1,
+            | Self::ArmorGrass | Self::WinterHat | Self::BeefaloHat | Self::EarmuffsHat
+            | Self::StrawHat | Self::Umbrella | Self::RainHat | Self::RainCoat
+            | Self::HeatRock | Self::Backpack => 1,
             Self::Meatballs | Self::MeatyStew | Self::Ratatouille | Self::FistfulOfJam
             | Self::MonsterLasagna | Self::WetGoop => 20,
             Self::None => 0,
@@ -202,6 +285,21 @@ impl ItemKind {
             Self::MonsterLasagna => 36,
             Self::WetGoop => 37,
             Self::SpoiledFood => 38,
+            Self::WinterHat => 48,
+            Self::BeefaloHat => 49,
+            Self::EarmuffsHat => 50,
+            Self::StrawHat => 51,
+            Self::Umbrella => 52,
+            Self::RainHat => 53,
+            Self::RainCoat => 54,
+            Self::HeatRock => 55,
+            Self::Backpack => 56,
+            Self::Seeds => 57,
+            Self::Poop => 58,
+            Self::Carrot => 59,
+            Self::CarrotCooked => 60,
+            Self::BeefaloWool => 61,
+            Self::PigSkin => 62,
         }
     }
 
@@ -240,6 +338,34 @@ impl ItemKind {
             Self::MonsterLasagna => "monsterlasagna",
             Self::WetGoop => "wetgoop",
             Self::SpoiledFood => "spoiled_food",
+            Self::WinterHat => "winterhat",
+            Self::BeefaloHat => "beefalohat",
+            Self::EarmuffsHat => "earmuffshat",
+            Self::StrawHat => "strawhat",
+            Self::Umbrella => "umbrella",
+            Self::RainHat => "rainhat",
+            Self::RainCoat => "raincoat",
+            Self::HeatRock => "heatrock",
+            Self::Backpack => "backpack",
+            Self::Seeds => "seeds",
+            Self::Poop => "poop",
+            Self::Carrot => "carrot",
+            Self::CarrotCooked => "carrot_cooked",
+            Self::BeefaloWool => "beefalowool",
+            Self::PigSkin => "pigskin",
+        }
+    }
+
+    pub const fn to_climate_gear(self) -> crate::climate::ClimateGearKind {
+        match self {
+            Self::WinterHat => crate::climate::ClimateGearKind::WinterHat,
+            Self::BeefaloHat => crate::climate::ClimateGearKind::BeefaloHat,
+            Self::EarmuffsHat => crate::climate::ClimateGearKind::EarmuffsHat,
+            Self::StrawHat => crate::climate::ClimateGearKind::StrawHat,
+            Self::Umbrella => crate::climate::ClimateGearKind::Umbrella,
+            Self::RainHat => crate::climate::ClimateGearKind::RainHat,
+            Self::RainCoat => crate::climate::ClimateGearKind::RainCoat,
+            _ => crate::climate::ClimateGearKind::None,
         }
     }
 }
@@ -258,6 +384,14 @@ numeric_enum!(CraftRecipe {
     Spear = 11,
     ArmorWood = 12,
     Cookpot = 13,
+    Backpack = 14,
+    WinterHat = 15,
+    BeefaloHat = 16,
+    Umbrella = 17,
+    HeatRock = 18,
+    TreasureChest = 19,
+    IceBox = 20,
+    FarmPlot = 21,
 });
 
 impl CraftRecipe {
@@ -266,7 +400,9 @@ impl CraftRecipe {
             Self::Axe | Self::Campfire | Self::Pickaxe | Self::Torch | Self::ArmorGrass
             | Self::ResearchLab | Self::Firepit => crate::data::TechTier::None,
             Self::Rope | Self::Boards | Self::CutStone | Self::Spear | Self::ArmorWood
-            | Self::Cookpot => crate::data::TechTier::ScienceOne,
+            | Self::Cookpot | Self::Backpack | Self::WinterHat | Self::BeefaloHat
+            | Self::Umbrella | Self::HeatRock | Self::TreasureChest | Self::IceBox
+            | Self::FarmPlot => crate::data::TechTier::ScienceOne,
         }
     }
 }
@@ -283,6 +419,8 @@ numeric_enum!(PromptKind {
     MineRock = 8,
     NeedPickaxeForRock = 9,
     HarvestCookpot = 10,
+    OpenContainer = 11,
+    InteractFarmPlot = 12,
 });
 numeric_enum!(EntityAnimState {
     Idle = 0,
@@ -371,6 +509,14 @@ impl Default for InventorySlot {
     }
 }
 
+fn default_player_temp() -> f32 {
+    crate::climate::tuning::STARTING_TEMP as f32
+}
+
+fn default_tile_grass() -> u16 {
+    opendst_world::worldsim::world_tiles::GRASS
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayerSurvivalState {
     pub entity_id: u32,
@@ -406,6 +552,28 @@ pub struct PlayerSurvivalState {
     pub kills: u16,
     #[serde(default)]
     pub prototyped_mask: u16,
+    #[serde(default = "default_player_temp")]
+    pub temperature_c: f32,
+    #[serde(default)]
+    pub wetness: f32,
+    #[serde(default)]
+    pub temp_state: crate::climate::EntityTemperature,
+    #[serde(default)]
+    pub wetness_state: crate::climate::WetnessState,
+    #[serde(default)]
+    pub heat_rock: Option<crate::climate::HeatRockState>,
+    #[serde(default)]
+    pub head_item: ItemKind,
+    #[serde(default)]
+    pub head_uses: u16,
+    #[serde(default)]
+    pub backpack_slots: Vec<InventorySlot>,
+    #[serde(default)]
+    pub biomes_visited_mask: u16,
+    #[serde(default = "default_tile_grass")]
+    pub current_tile_id: u16,
+    #[serde(default)]
+    pub prototyped_mask_v07: u32,
 }
 
 impl PlayerSurvivalState {
@@ -440,6 +608,17 @@ impl PlayerSurvivalState {
             charlie_hits: 0,
             kills: 0,
             prototyped_mask: 0,
+            temperature_c: default_player_temp(),
+            wetness: 0.0,
+            temp_state: crate::climate::EntityTemperature::new(),
+            wetness_state: crate::climate::WetnessState::new(),
+            heat_rock: None,
+            head_item: ItemKind::None,
+            head_uses: 0,
+            backpack_slots: Vec::new(),
+            biomes_visited_mask: 1,
+            current_tile_id: default_tile_grass(),
+            prototyped_mask_v07: 0,
         }
     }
 }
@@ -466,6 +645,9 @@ pub enum SurvivalEntityKind {
     Spider { brain: crate::ai::MobBrain },
     Pigman { brain: crate::ai::MobBrain },
     Hound { brain: crate::ai::MobBrain },
+    TreasureChest { container_id: u32 },
+    IceBox { container_id: u32 },
+    FarmPlot { plot_id: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -486,6 +668,238 @@ pub enum SurvivalCommand {
     AttackNearest { player_slot: u32 },
     AttackEntity { player_slot: u32, entity_id: u32 },
     CookpotInsert { player_slot: u32, slot: u8 },
+    ContainerTransfer { player_slot: u32, container_id: u32, slot: u8, to_container: bool },
+    FarmInteract { player_slot: u32, plot_id: u32, action: u8, item_slot: u8 },
+    ScenarioAdvanceClimate { player_slot: u32, season: u8, season_day: u16, rain_rate_u8: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V07HudFields {
+    pub season: u8,
+    pub season_day: u16,
+    pub ambient_temp_c_x10: i16,
+    pub player_temp_c_x10: i16,
+    pub wetness_u8: u8,
+    pub rain_rate_u8: u8,
+    pub current_tile_id: u16,
+    pub head_item: u8,
+    pub head_uses: u16,
+    pub backpack_item_count: u8,
+    pub chest_item_count: u8,
+    pub farm_stage: u8,
+    pub farm_growth_u8: u8,
+    pub biomes_visited_mask: u16,
+}
+
+impl Default for V07HudFields {
+    fn default() -> Self {
+        Self {
+            season: 0,
+            season_day: 1,
+            ambient_temp_c_x10: 200,
+            player_temp_c_x10: 350,
+            wetness_u8: 0,
+            rain_rate_u8: 0,
+            current_tile_id: 0,
+            head_item: 0,
+            head_uses: 0,
+            backpack_item_count: 0,
+            chest_item_count: 0,
+            farm_stage: 0,
+            farm_growth_u8: 0,
+            biomes_visited_mask: 0,
+        }
+    }
+}
+
+mod rle_tiles {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(tiles: &Vec<u16>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut runs: Vec<(u16, u32)> = Vec::new();
+        for &tile in tiles {
+            if let Some(last) = runs.last_mut() {
+                if last.0 == tile && last.1 < u32::MAX {
+                    last.1 += 1;
+                    continue;
+                }
+            }
+            runs.push((tile, 1));
+        }
+        runs.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let runs: Vec<(u16, u32)> = Vec::deserialize(deserializer)?;
+        let mut total: usize = 0;
+        for &(_, count) in &runs {
+            total = total
+                .checked_add(count as usize)
+                .ok_or_else(|| serde::de::Error::custom("tile RLE overflow"))?;
+            if total > 1_048_576 {
+                return Err(serde::de::Error::custom("tile RLE exceeds maximum map size"));
+            }
+        }
+        let mut tiles = Vec::with_capacity(total);
+        for (tile, count) in runs {
+            tiles.resize(tiles.len() + count as usize, tile);
+        }
+        Ok(tiles)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct V07WorldData {
+    pub worldgen_seed: u64,
+    pub map_width: u32,
+    pub map_height: u32,
+    pub tile_scale: f32,
+    pub map_digest_128: u128,
+    #[serde(with = "rle_tiles")]
+    pub tiles: Vec<u16>,
+    pub climate: crate::climate::ClimateWorldState,
+    pub ambient_temp_c: f32,
+    pub spawn_x: f32,
+    pub spawn_z: f32,
+    pub next_container_id: u32,
+    pub next_plot_id: u32,
+}
+
+impl V07WorldData {
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.map_width == 0 || self.map_height == 0 {
+            return Err(format!(
+                "v07 map dimensions must be non-zero (got {}x{})",
+                self.map_width, self.map_height
+            ));
+        }
+        let expected_tiles = usize::try_from(self.map_width)
+            .ok()
+            .and_then(|w| usize::try_from(self.map_height).ok().and_then(|h| w.checked_mul(h)));
+        if expected_tiles != Some(self.tiles.len()) {
+            return Err(format!(
+                "v07 tile count {} does not match {}x{}",
+                self.tiles.len(),
+                self.map_width,
+                self.map_height
+            ));
+        }
+        if !self.tile_scale.is_finite() || self.tile_scale <= 0.0 {
+            return Err(format!(
+                "v07 tile_scale must be finite and > 0.0 (got {})",
+                self.tile_scale
+            ));
+        }
+        if !self.ambient_temp_c.is_finite()
+            || !self.spawn_x.is_finite()
+            || !self.spawn_z.is_finite()
+        {
+            return Err("v07 ambient_temp_c/spawn coordinates must be finite".into());
+        }
+        Ok(())
+    }
+
+    pub fn world_to_tile(&self, x: f32, z: f32) -> Option<(u32, u32)> {
+        if self.map_width == 0
+            || self.map_height == 0
+            || !x.is_finite()
+            || !z.is_finite()
+            || !self.tile_scale.is_finite()
+            || self.tile_scale <= 0.0
+        {
+            return None;
+        }
+        let centre_x = (self.map_width as f32 - 1.0) * 0.5;
+        let centre_z = (self.map_height as f32 - 1.0) * 0.5;
+        let tx = (x / self.tile_scale + centre_x).round();
+        let ty = (z / self.tile_scale + centre_z).round();
+        if tx < 0.0 || ty < 0.0 || tx >= self.map_width as f32 || ty >= self.map_height as f32 {
+            return None;
+        }
+        Some((tx as u32, ty as u32))
+    }
+
+    pub fn tile_at_world(&self, x: f32, z: f32) -> u16 {
+        let Some((tx, ty)) = self.world_to_tile(x, z) else {
+            return opendst_world::worldsim::world_tiles::INVALID;
+        };
+        let idx = ty as usize * self.map_width as usize + tx as usize;
+        self.tiles
+            .get(idx)
+            .copied()
+            .unwrap_or(opendst_world::worldsim::world_tiles::INVALID)
+    }
+
+    pub fn set_tile_at_world(&mut self, x: f32, z: f32, tile_id: u16) {
+        if let Some((tx, ty)) = self.world_to_tile(x, z) {
+            let idx = ty as usize * self.map_width as usize + tx as usize;
+            if let Some(slot) = self.tiles.get_mut(idx) {
+                *slot = tile_id;
+            }
+        }
+    }
+
+    pub fn is_walkable(&self, x: f32, z: f32) -> bool {
+        let tile = self.tile_at_world(x, z);
+        opendst_world::worldsim::is_land_tile(tile)
+    }
+
+    pub fn digest_into(&self, hasher: &mut crate::DigestHasher) {
+        hasher.write_u64(self.worldgen_seed);
+        hasher.write_u32(self.map_width);
+        hasher.write_u32(self.map_height);
+        hasher.write_f32(self.tile_scale);
+        hasher.write_u64(self.map_digest_128 as u64);
+        hasher.write_u64((self.map_digest_128 >> 64) as u64);
+        hasher.write_u32(self.tiles.len() as u32);
+        let mut run_tile = 0u16;
+        let mut run_len = 0u32;
+        for &tile in &self.tiles {
+            if run_len > 0 && tile == run_tile {
+                run_len += 1;
+            } else {
+                if run_len > 0 {
+                    hasher.write_u16(run_tile);
+                    hasher.write_u32(run_len);
+                }
+                run_tile = tile;
+                run_len = 1;
+            }
+        }
+        if run_len > 0 {
+            hasher.write_u16(run_tile);
+            hasher.write_u32(run_len);
+        }
+        let climate_digest = self.climate.climate_digest();
+        hasher.write_u64(climate_digest.lo);
+        hasher.write_u64(climate_digest.hi);
+        hasher.write_f32(self.ambient_temp_c);
+        hasher.write_f32(self.spawn_x);
+        hasher.write_f32(self.spawn_z);
+        hasher.write_u32(self.next_container_id);
+        hasher.write_u32(self.next_plot_id);
+    }
+}
+
+pub fn biome_bit_for_tile(tile_id: u16) -> u16 {
+    use opendst_world::worldsim::world_tiles as wt;
+    match tile_id {
+        wt::GRASS => 1 << 0,
+        wt::FOREST => 1 << 1,
+        wt::SAVANNA => 1 << 2,
+        wt::ROCKY => 1 << 3,
+        wt::MARSH => 1 << 4,
+        wt::DECIDUOUS => 1 << 5,
+        wt::DIRT => 1 << 6,
+        wt::PEBBLEBEACH | wt::METEOR | wt::SHELLBEACH | wt::WEB => 1 << 7,
+        _ => 0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -509,6 +923,10 @@ pub struct Day1World {
     pub entities: Vec<SurvivalEntity>,
     pub next_entity_id: u32,
     rng_state: u64,
+    #[serde(default)]
+    pub scenario: SurvivalScenario,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v07: Option<V07WorldData>,
 }
 
 impl Day1World {
@@ -522,6 +940,8 @@ impl Day1World {
             entities: Vec::with_capacity(180),
             next_entity_id: 1,
             rng_state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
+            scenario: SurvivalScenario::Day1Survival,
+            v07: None,
         };
         let mut placed = Vec::new();
         for _ in 0..10 { world.spawn_near(&mut placed, 5.0, 32.0, |id, x, z| SurvivalEntity { id, x, z, kind: SurvivalEntityKind::Sapling { regrow_secs: 0.0 }, alive: true }); }
@@ -553,6 +973,7 @@ impl Day1World {
     /// Builds the deterministic v0.6 clearing with mining, crafting materials, and safe mob homes.
     pub fn new_v06_clearing(seed: u64) -> Self {
         let mut world = Self::new_day1_clearing(seed);
+        world.scenario = SurvivalScenario::V06Survival;
         for (x, z, gold) in [
             (7.0, 5.0, true),
             (-8.0, 6.0, false),
@@ -674,6 +1095,192 @@ impl Day1World {
         world
     }
 
+    /// Builds the deterministic Stage 3 (`v07_world`) 128x128 multi-biome continent with
+    /// all 7 biomes, 5 ocean rings, cobblestone road topology, four-season climate,
+    /// containers, farming, and a safe Grasslands starter clearing.
+    pub fn new_v07_world(seed: u64) -> Self {
+        use opendst_world::worldgen::{generate_world, WorldGenConfig};
+        use opendst_world::worldsim::world_tiles as wt;
+
+        let config = WorldGenConfig::forest(seed, 128, 128);
+        let generated = generate_world(&config);
+        let (sx, sz) = generated.spawn;
+        let (map_width, map_height) = generated.map.get_size();
+        let tile_scale = generated.map.tile_scale();
+        let half_bound = ((map_width.max(map_height) as f32) * tile_scale) * 0.5 - 2.0;
+
+        let mut climate = crate::climate::ClimateWorldState::new(seed);
+        let ambient_temp_c = climate.clock.ambient_temp_c(climate.weather.rain_rate);
+
+        let chest_pos = (sx - 3.0, sz + 3.0);
+        let plot_pos = (sx + 3.0, sz + 3.0);
+        climate.containers.push(crate::climate::ContainerState::new(
+            1,
+            crate::climate::ContainerKind::TreasureChest,
+            chest_pos.0,
+            chest_pos.1,
+        ));
+        climate.farm_plots.push(crate::climate::FarmPlotState::new(
+            1,
+            plot_pos.0,
+            plot_pos.1,
+        ));
+
+        let mut v07_data = V07WorldData {
+            worldgen_seed: seed,
+            map_width,
+            map_height,
+            tile_scale,
+            map_digest_128: generated.digest_128,
+            tiles: generated.map.tiles().to_vec(),
+            climate,
+            ambient_temp_c,
+            spawn_x: sx,
+            spawn_z: sz,
+            next_container_id: 2,
+            next_plot_id: 2,
+        };
+        v07_data.set_tile_at_world(plot_pos.0, plot_pos.1, wt::FARMING_SOIL);
+
+        let mut player = PlayerSurvivalState::new(0);
+        player.x = sx;
+        player.z = sz;
+        let spawn_tile = v07_data.tile_at_world(sx, sz);
+        player.current_tile_id = spawn_tile;
+        player.biomes_visited_mask = biome_bit_for_tile(spawn_tile).max(1);
+        player.temperature_c = v07_data.climate.player_temp.current_c;
+        player.wetness = v07_data.climate.player_wetness.moisture;
+        player.temp_state = v07_data.climate.player_temp.clone();
+        player.wetness_state = v07_data.climate.player_wetness;
+
+        let mut world = Self {
+            seed,
+            tick: 0,
+            clock: WorldClock::default(),
+            half_bound,
+            players: vec![player],
+            entities: Vec::with_capacity(256),
+            next_entity_id: 1,
+            rng_state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
+            scenario: SurvivalScenario::V07World,
+            v07: Some(v07_data),
+        };
+
+        // Starter safe Grasslands clearing structures.
+        let lab_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: lab_id,
+            x: sx + 3.0,
+            z: sz - 2.5,
+            kind: SurvivalEntityKind::ResearchLab,
+            alive: true,
+        });
+        let firepit_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: firepit_id,
+            x: sx - 3.0,
+            z: sz - 2.5,
+            kind: SurvivalEntityKind::Firepit {
+                fuel: crate::data::tuning::FIREPIT_FUEL_START,
+                max_fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
+            },
+            alive: true,
+        });
+        let chest_ent_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: chest_ent_id,
+            x: chest_pos.0,
+            z: chest_pos.1,
+            kind: SurvivalEntityKind::TreasureChest { container_id: 1 },
+            alive: true,
+        });
+        let plot_ent_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: plot_ent_id,
+            x: plot_pos.0,
+            z: plot_pos.1,
+            kind: SurvivalEntityKind::FarmPlot { plot_id: 1 },
+            alive: true,
+        });
+
+        // Starter clearing materials for crafting Backpack, WinterHat, BeefaloHat, Umbrella,
+        // HeatRock, TreasureChest, IceBox, Firepit refueling, and FarmPlot planting/fertilizing.
+        let starter_drops: [(f32, f32, ItemKind, u16); 15] = [
+            (sx + 1.5, sz + 0.5, ItemKind::CutGrass, 10),
+            (sx + 1.5, sz - 0.8, ItemKind::Twigs, 12),
+            (sx - 1.5, sz + 0.5, ItemKind::BeefaloWool, 8),
+            (sx - 1.5, sz - 0.8, ItemKind::Silk, 8),
+            (sx + 0.0, sz + 1.8, ItemKind::PigSkin, 2),
+            (sx + 2.2, sz + 1.8, ItemKind::Seeds, 4),
+            (sx + 2.6, sz + 0.8, ItemKind::Poop, 4),
+            (sx - 2.2, sz + 1.6, ItemKind::Log, 10),
+            (sx - 2.6, sz - 0.2, ItemKind::Rocks, 12),
+            (sx + 0.0, sz - 2.0, ItemKind::Flint, 4),
+            (sx - 1.2, sz + 2.6, ItemKind::Boards, 4),
+            (sx + 1.2, sz + 2.6, ItemKind::GoldNugget, 4),
+            (sx - 0.5, sz - 2.8, ItemKind::CutStone, 4),
+            (sx + 1.8, sz - 2.6, ItemKind::Berries, 4),
+            (sx + 3.6, sz + 1.2, ItemKind::Carrot, 2),
+        ];
+        for (x, z, item, count) in starter_drops {
+            world.spawn_ground(x, z, item, count, 0);
+        }
+
+        // Convert worldgen landmarks into deterministic simulation entities while honoring
+        // the safe starter clearing and >= 12u hostile exclusion zone.
+        let mut landmark_entities = 0usize;
+        for landmark in &generated.landmarks {
+            if landmark_entities >= 420 {
+                break;
+            }
+            let d2 = distance_sq(landmark.x, landmark.z, sx, sz);
+            if d2 < 5.5 * 5.5 {
+                continue;
+            }
+            let is_hostile = landmark.prefab == "spiderden";
+            if is_hostile && d2 < 12.0 * 12.0 {
+                continue;
+            }
+            let kind = match landmark.prefab.as_str() {
+                "evergreen" | "deciduoustree" => SurvivalEntityKind::Evergreen {
+                    chops_left: tuning::EVERGREEN_CHOPS_NORMAL,
+                    max_chops: tuning::EVERGREEN_CHOPS_NORMAL,
+                },
+                "sapling" => SurvivalEntityKind::Sapling { regrow_secs: 0.0 },
+                "grass" | "reeds" => SurvivalEntityKind::Grass { regrow_secs: 0.0 },
+                "berrybush" => SurvivalEntityKind::BerryBush { regrow_secs: 0.0 },
+                "rock1" | "rock2" | "rock_flintless" => SurvivalEntityKind::Rock {
+                    rocks_left: crate::data::tuning::ROCKS_MINE as u8,
+                    flint_left: 1,
+                    gold_left: u8::from(landmark.prefab == "rock2"),
+                },
+                "flint" => SurvivalEntityKind::GroundItem {
+                    item: ItemKind::Flint,
+                    count: 1,
+                    uses: 0,
+                },
+                "carrot_planted" => SurvivalEntityKind::GroundItem {
+                    item: ItemKind::Carrot,
+                    count: 1,
+                    uses: 0,
+                },
+                "spiderden" => SurvivalEntityKind::SpiderDen,
+                "pighouse" => SurvivalEntityKind::PigHouse,
+                _ => continue,
+            };
+            let id = world.allocate_entity_id();
+            world.entities.push(SurvivalEntity {
+                id,
+                x: landmark.x,
+                z: landmark.z,
+                kind,
+                alive: true,
+            });
+            landmark_entities += 1;
+        }
+        world
+    }
+
     fn spawn_near<F>(&mut self, placed: &mut Vec<(f32, f32)>, min_radius: f32, max_radius: f32, make: F)
     where F: Fn(u32, f32, f32) -> SurvivalEntity {
         for _ in 0..20_000 {
@@ -717,10 +1324,117 @@ impl Day1World {
         if let Some(index) = self.players.iter().position(|player| player.player_slot == player_slot) {
             return &mut self.players[index];
         }
-        self.players.push(PlayerSurvivalState::new(player_slot));
+        let mut player = PlayerSurvivalState::new(player_slot);
+        if let Some(v07) = &self.v07 {
+            let offset = if player_slot == 0 { 0.0 } else { (player_slot as f32) * 1.25 };
+            let (px, pz) = if v07.is_walkable(v07.spawn_x + offset, v07.spawn_z) {
+                (v07.spawn_x + offset, v07.spawn_z)
+            } else {
+                (v07.spawn_x, v07.spawn_z)
+            };
+            player.x = px;
+            player.z = pz;
+            let tile = v07.tile_at_world(px, pz);
+            player.current_tile_id = tile;
+            player.biomes_visited_mask = biome_bit_for_tile(tile).max(1);
+        }
+        self.players.push(player);
         self.players.sort_by_key(|player| player.player_slot);
         let index = self.players.iter().position(|player| player.player_slot == player_slot).expect("inserted player");
         &mut self.players[index]
+    }
+
+    pub fn current_phase(&self) -> DayPhase {
+        if let Some(v07) = &self.v07 {
+            v07.climate.clock.phase()
+        } else {
+            self.clock.phase()
+        }
+    }
+
+    pub fn current_phase_progress(&self) -> f32 {
+        if let Some(v07) = &self.v07 {
+            v07.climate.clock.phase_progress()
+        } else {
+            self.clock.phase_progress()
+        }
+    }
+
+    pub fn v07_hud_fields(&self, player_slot: u32) -> V07HudFields {
+        let Some(player) = self.players.iter().find(|p| p.player_slot == player_slot) else {
+            return V07HudFields::default();
+        };
+        let backpack_item_count: u8 = player
+            .backpack_slots
+            .iter()
+            .filter(|s| s.item != ItemKind::None && s.count > 0)
+            .map(|s| u32::from(s.count))
+            .sum::<u32>()
+            .min(u32::from(u8::MAX)) as u8;
+        if let Some(v07) = &self.v07 {
+            let chest_item_count: u8 = v07
+                .climate
+                .containers
+                .iter()
+                .map(|c| c.total_items())
+                .sum::<u32>()
+                .min(u32::from(u8::MAX)) as u8;
+            let (farm_stage, farm_growth_u8) = v07
+                .climate
+                .farm_plots
+                .iter()
+                .min_by(|a, b| {
+                    distance_sq(player.x, player.z, a.x, a.z)
+                        .total_cmp(&distance_sq(player.x, player.z, b.x, b.z))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|plot| {
+                    (
+                        plot.stage as u8,
+                        (plot.growth_pct.clamp(0.0, 1.0) * 100.0).round() as u8,
+                    )
+                })
+                .unwrap_or((0, 0));
+            V07HudFields {
+                season: v07.climate.clock.season as u8,
+                season_day: v07.climate.clock.season_day.max(1),
+                ambient_temp_c_x10: (v07.ambient_temp_c * 10.0)
+                    .round()
+                    .clamp(-500.0, 1500.0) as i16,
+                player_temp_c_x10: (player.temperature_c * 10.0)
+                    .round()
+                    .clamp(-500.0, 1500.0) as i16,
+                wetness_u8: player.wetness.round().clamp(0.0, 100.0) as u8,
+                rain_rate_u8: (v07.climate.weather.rain_rate.clamp(0.0, 1.0) * 255.0).round() as u8,
+                current_tile_id: player.current_tile_id,
+                head_item: player.head_item as u8,
+                head_uses: player.head_uses,
+                backpack_item_count,
+                chest_item_count,
+                farm_stage,
+                farm_growth_u8,
+                biomes_visited_mask: player.biomes_visited_mask,
+            }
+        } else {
+            V07HudFields {
+                season: 0,
+                season_day: self.clock.day.clamp(1, u32::from(u16::MAX)) as u16,
+                ambient_temp_c_x10: 200,
+                player_temp_c_x10: (player.temperature_c * 10.0)
+                    .round()
+                    .clamp(-500.0, 1500.0) as i16,
+                wetness_u8: player.wetness.round().clamp(0.0, 100.0) as u8,
+                rain_rate_u8: 0,
+                current_tile_id: player.current_tile_id,
+                head_item: player.head_item as u8,
+                head_uses: player.head_uses,
+                backpack_item_count,
+                chest_item_count: 0,
+                farm_stage: 0,
+                farm_growth_u8: 0,
+                biomes_visited_mask: player.biomes_visited_mask,
+            }
+        }
     }
 
     pub fn step_tick(&mut self, dt: f32, time_scale: f32, commands: &[SurvivalCommand]) {
@@ -760,16 +1474,50 @@ impl Day1World {
                 SurvivalCommand::CookpotInsert { slot: inventory_slot, .. } => {
                     self.cookpot_insert(slot, *inventory_slot)
                 }
+                SurvivalCommand::ContainerTransfer { container_id, slot: transfer_slot, to_container, .. } => {
+                    self.container_transfer(slot, *container_id, *transfer_slot, *to_container)
+                }
+                SurvivalCommand::FarmInteract { plot_id, action, item_slot, .. } => {
+                    self.farm_interact(slot, *plot_id, *action, *item_slot)
+                }
+                SurvivalCommand::ScenarioAdvanceClimate { season, season_day, rain_rate_u8, .. } => {
+                    self.scenario_advance_climate(*season, *season_day, *rain_rate_u8)
+                }
             }
         }
 
+        let bound = if self.v07.is_some() { self.half_bound } else { 118.0 };
         for player in &mut self.players {
             if !player.alive { continue; }
-            let next_x = (player.x + player.move_x * tuning::WILSON_RUN_SPEED * safe_dt).clamp(-118.0, 118.0);
-            let next_z = (player.z + player.move_z * tuning::WILSON_RUN_SPEED * safe_dt).clamp(-118.0, 118.0);
-            if next_x.is_finite() && next_z.is_finite() {
-                player.x = next_x;
-                player.z = next_z;
+            let speed_mult = if let Some(v07) = &self.v07 {
+                if v07.tile_at_world(player.x, player.z) == opendst_world::worldsim::world_tiles::ROAD {
+                    1.3
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let step_speed = tuning::WILSON_RUN_SPEED * speed_mult;
+            let cand_x = (player.x + player.move_x * step_speed * safe_dt).clamp(-bound, bound);
+            let cand_z = (player.z + player.move_z * step_speed * safe_dt).clamp(-bound, bound);
+            if cand_x.is_finite() && cand_z.is_finite() {
+                if let Some(v07) = &self.v07 {
+                    if v07.is_walkable(cand_x, cand_z) {
+                        player.x = cand_x;
+                        player.z = cand_z;
+                    } else if v07.is_walkable(cand_x, player.z) {
+                        player.x = cand_x;
+                    } else if v07.is_walkable(player.x, cand_z) {
+                        player.z = cand_z;
+                    }
+                    let tile = v07.tile_at_world(player.x, player.z);
+                    player.current_tile_id = tile;
+                    player.biomes_visited_mask |= biome_bit_for_tile(tile);
+                } else {
+                    player.x = cand_x;
+                    player.z = cand_z;
+                }
             }
             if player.move_x.abs() >= player.move_z.abs() && player.move_x != 0.0 {
                 player.facing = if player.move_x > 0.0 { 0 } else { 1 };
@@ -782,16 +1530,64 @@ impl Day1World {
                 else { EntityAnimState::Idle };
         }
 
-        self.clock.advance(effective_dt);
+        let (campfire_rain_mult, firepit_rain_mult, torch_rain_mult, regrowth_mult, base_perish_mult, world_heat_sources, env_report) =
+            if self.v07.is_some() {
+                let mut heat_sources = Vec::new();
+                for entity in &self.entities {
+                    if !entity.alive { continue; }
+                    match entity.kind {
+                        SurvivalEntityKind::Campfire { fuel, .. } if fuel > 0.0 => {
+                            heat_sources.push(crate::climate::HeatSource::campfire(entity.x, entity.z));
+                        }
+                        SurvivalEntityKind::Firepit { fuel, .. } if fuel > 0.0 => {
+                            heat_sources.push(crate::climate::HeatSource::firepit(entity.x, entity.z));
+                        }
+                        _ => {}
+                    }
+                }
+                for player in &self.players {
+                    if player.alive && player.hands.item == ItemKind::Torch && player.hands.uses > 0 {
+                        heat_sources.push(crate::climate::HeatSource::torch(player.x, player.z));
+                    }
+                }
+                let lightning_anchor = self
+                    .players
+                    .iter()
+                    .find(|p| p.alive)
+                    .map(|p| (p.x, p.z));
+                let v07 = self.v07.as_mut().expect("checked is_some");
+                let (lx, lz) = lightning_anchor.unwrap_or((v07.spawn_x, v07.spawn_z));
+                let env = v07.climate.step_environment(effective_dt, lx, lz, false);
+                v07.ambient_temp_c = env.ambient_temp_c;
+                self.clock.day = v07.climate.clock.total_day;
+                self.clock.time_in_day = v07.climate.clock.time_in_day;
+                let cf_mult = v07.climate.weather.fire_rain_burn_multiplier(crate::climate::HeatSourceKind::Campfire);
+                let fp_mult = v07.climate.weather.fire_rain_burn_multiplier(crate::climate::HeatSourceKind::Firepit);
+                let tr_mult = v07.climate.weather.fire_rain_burn_multiplier(crate::climate::HeatSourceKind::Torch);
+                let regrow_mult = env.season.growth_rate_mult();
+                let p_mult = (crate::climate::tuning::PERISH_GLOBAL_MULT as f32)
+                    * env.season.perish_mult();
+                (cf_mult, fp_mult, tr_mult, regrow_mult, p_mult, heat_sources, Some(env))
+            } else {
+                self.clock.advance(effective_dt);
+                (1.0, 1.0, 1.0, 1.0, 1.0, Vec::new(), None)
+            };
+
         self.tick = self.tick.saturating_add(1);
         for entity in &mut self.entities {
             if !entity.alive { continue; }
             match &mut entity.kind {
-                SurvivalEntityKind::Campfire { fuel, .. } if *fuel > 0.0 => *fuel = (*fuel - effective_dt).max(0.0),
-                SurvivalEntityKind::Firepit { fuel, .. } if *fuel > 0.0 => *fuel = (*fuel - effective_dt).max(0.0),
+                SurvivalEntityKind::Campfire { fuel, .. } if *fuel > 0.0 => {
+                    *fuel = (*fuel - effective_dt * campfire_rain_mult).max(0.0);
+                }
+                SurvivalEntityKind::Firepit { fuel, .. } if *fuel > 0.0 => {
+                    *fuel = (*fuel - effective_dt * firepit_rain_mult).max(0.0);
+                }
                 SurvivalEntityKind::Sapling { regrow_secs }
                 | SurvivalEntityKind::Grass { regrow_secs }
-                | SurvivalEntityKind::BerryBush { regrow_secs } if *regrow_secs > 0.0 => *regrow_secs = (*regrow_secs - effective_dt).max(0.0),
+                | SurvivalEntityKind::BerryBush { regrow_secs } if *regrow_secs > 0.0 => {
+                    *regrow_secs = (*regrow_secs - effective_dt * regrowth_mult).max(0.0);
+                }
                 SurvivalEntityKind::Cookpot { cook_timer, cook_duration_s, cook_result, slots }
                     if *cook_timer > 0.0 => {
                         *cook_timer = (*cook_timer - effective_dt).max(0.0);
@@ -806,7 +1602,7 @@ impl Day1World {
             }
         }
 
-        let phase = self.clock.phase();
+        let phase = self.current_phase();
         let is_night = phase == DayPhase::Night;
         let is_dusk = phase == DayPhase::Dusk;
         let lights: Vec<(f32, f32)> = self.entities.iter().filter_map(|entity| {
@@ -829,12 +1625,78 @@ impl Day1World {
             }
             let holding_torch = player.hands.item == ItemKind::Torch && player.hands.uses > 0;
             if holding_torch && effective_dt > 0.0 {
-                let burn = effective_dt + player.hands.freshness_remainder;
+                let burn = effective_dt * torch_rain_mult + player.hands.freshness_remainder;
                 let whole = burn.floor();
                 player.hands.freshness_remainder = burn - whole;
                 player.hands.uses = player.hands.uses.saturating_sub(whole.min(u16::MAX as f32) as u16);
                 if player.hands.uses == 0 {
                     player.hands = InventorySlot::default();
+                }
+            }
+            if let Some(env) = env_report {
+                let loadout = crate::climate::ThermalLoadout {
+                    head: player.head_item.to_climate_gear(),
+                    body: player.body_item.to_climate_gear(),
+                    hands: player.hands.item.to_climate_gear(),
+                    beard_bits: 0,
+                };
+                let carries_heat_rock = has_item(player, ItemKind::HeatRock, 1);
+                if carries_heat_rock && player.heat_rock.is_none() {
+                    player.heat_rock = Some(crate::climate::HeatRockState::new(true));
+                } else if !carries_heat_rock {
+                    player.heat_rock = None;
+                }
+                let mut player_sources: Vec<crate::climate::HeatSource>;
+                let sources_slice: &[crate::climate::HeatSource] = if let Some(rock) = player.heat_rock.as_mut() {
+                    let mut rock_target = env.ambient_temp_c;
+                    for src in &world_heat_sources {
+                        let falloff = src.radial_falloff(player.x, player.z, env.season);
+                        if falloff > 0.0 {
+                            rock_target += src.heat_delta_c * falloff;
+                        }
+                    }
+                    rock.step(effective_dt, rock_target);
+                    player_sources = Vec::with_capacity(world_heat_sources.len() + 1);
+                    player_sources.extend_from_slice(&world_heat_sources);
+                    player_sources.push(rock.as_heat_source(player.x, player.z, env.ambient_temp_c));
+                    &player_sources
+                } else {
+                    &world_heat_sources
+                };
+                let temp_res = player.temp_state.step(
+                    effective_dt,
+                    player.x,
+                    player.z,
+                    env.ambient_temp_c,
+                    env.season,
+                    env.phase,
+                    &player.wetness_state,
+                    &loadout,
+                    sources_slice,
+                );
+                let wet_res = player.wetness_state.step(
+                    effective_dt,
+                    env.weather.rain_rate,
+                    loadout.waterproofness(),
+                    temp_res.fire_radiance_c,
+                    env.ambient_temp_c,
+                );
+                player.temperature_c = temp_res.current_c;
+                player.wetness = wet_res.moisture;
+                if temp_res.health_delta != 0.0 {
+                    player.health = (player.health + temp_res.health_delta).clamp(0.0, tuning::WILSON_HEALTH);
+                }
+                if wet_res.sanity_delta != 0.0 {
+                    player.sanity = (player.sanity + wet_res.sanity_delta).clamp(0.0, tuning::WILSON_SANITY);
+                }
+                if let Some(strike) = env.weather.lightning_strike {
+                    if !strike.absorbed_by_rod {
+                        let radius = crate::climate::tuning::LIGHTNING_STRIKE_RADIUS as f32;
+                        if distance_sq(player.x, player.z, strike.x, strike.z) <= radius * radius {
+                            let dmg = crate::climate::tuning::LIGHTNING_DAMAGE as f32;
+                            player.health = (player.health - dmg).max(0.0);
+                        }
+                    }
                 }
             }
             player.in_light = !is_night
@@ -860,7 +1722,12 @@ impl Day1World {
             }
             if player.health <= 0.0 { player.alive = false; }
         }
-        self.tick_perishables(effective_dt);
+        if let (Some(v07), Some(p0)) = (self.v07.as_mut(), self.players.first()) {
+            v07.climate.player_temp = p0.temp_state.clone();
+            v07.climate.player_wetness = p0.wetness_state;
+            v07.climate.heat_rock = p0.heat_rock;
+        }
+        self.tick_perishables(effective_dt, base_perish_mult);
         self.step_mob_ai(safe_dt);
     }
 
@@ -932,12 +1799,20 @@ impl Day1World {
                 SurvivalEntityKind::Rock { .. } => hands_item == ItemKind::Pickaxe && hands_uses > 0,
                 SurvivalEntityKind::Campfire { fuel, max_fuel } | SurvivalEntityKind::Firepit { fuel, max_fuel } => can_refuel && *fuel < *max_fuel,
                 SurvivalEntityKind::Cookpot { cook_result, .. } => *cook_result != ItemKind::None,
+                SurvivalEntityKind::FarmPlot { plot_id } => self.v07.as_ref().is_some_and(|v07| {
+                    v07.climate
+                        .farm_plots
+                        .iter()
+                        .any(|p| p.id == *plot_id && p.stage == crate::climate::FarmStage::Ready)
+                }),
                 SurvivalEntityKind::ResearchLab
                 | SurvivalEntityKind::SpiderDen
                 | SurvivalEntityKind::PigHouse
                 | SurvivalEntityKind::Spider { .. }
                 | SurvivalEntityKind::Pigman { .. }
-                | SurvivalEntityKind::Hound { .. } => false,
+                | SurvivalEntityKind::Hound { .. }
+                | SurvivalEntityKind::TreasureChest { .. }
+                | SurvivalEntityKind::IceBox { .. } => false,
             };
             active.then_some((distance_sq(px, pz, entity.x, entity.z), entity.id, index))
         }).min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1015,6 +1890,9 @@ impl Day1World {
             SurvivalEntityKind::Campfire { fuel, max_fuel } | SurvivalEntityKind::Firepit { fuel, max_fuel } if fuel < max_fuel => {
                 self.refuel(player_slot, index);
             }
+            SurvivalEntityKind::FarmPlot { plot_id } => {
+                self.farm_interact(player_slot, plot_id, 3, 0);
+            }
             _ => {}
         }
     }
@@ -1047,9 +1925,12 @@ impl Day1World {
         let near_lab = self.entities.iter().any(|entity| entity.alive
             && matches!(entity.kind, SurvivalEntityKind::ResearchLab)
             && distance_sq(px, pz, entity.x, entity.z) <= 4.5 * 4.5);
-        let prototype_bit = 1u16 << (recipe as u8 - 1);
+        let prototype_bit = 1u32 << (recipe as u8 - 1);
+        let already_prototyped = (self.players[player_index].prototyped_mask_v07 & prototype_bit != 0)
+            || ((recipe as u8) <= 16
+                && self.players[player_index].prototyped_mask & (1u16 << (recipe as u8 - 1)) != 0);
         let tier_one_allowed = recipe.tech_tier() == crate::data::TechTier::None
-            || near_lab || self.players[player_index].prototyped_mask & prototype_bit != 0;
+            || near_lab || already_prototyped;
         if !tier_one_allowed || !has_all_items(&self.players[player_index], ingredients) { return; }
         let output_item = recipe_item(recipe);
         if output_item != ItemKind::None {
@@ -1062,11 +1943,13 @@ impl Day1World {
 
         remove_items(&mut self.players[player_index], ingredients);
         if recipe.tech_tier() == crate::data::TechTier::ScienceOne
-            && near_lab && self.players[player_index].prototyped_mask & prototype_bit == 0
+            && near_lab && !already_prototyped
         {
-            self.players[player_index].prototyped_mask |= prototype_bit;
+            self.players[player_index].prototyped_mask_v07 |= prototype_bit;
+            self.players[player_index].prototyped_mask |= (prototype_bit & 0xFFFF) as u16;
             self.players[player_index].sanity = (self.players[player_index].sanity + crate::data::tuning::SANITY_MED).min(tuning::WILSON_SANITY);
         }
+        let place_bound = if self.v07.is_some() { self.half_bound } else { 118.0 };
         match recipe {
             CraftRecipe::Axe => {
                 let axe = InventorySlot { item: ItemKind::Axe, count: 1, uses: tuning::AXE_USES, freshness_permille: 0, freshness_remainder: 0.0 };
@@ -1074,11 +1957,17 @@ impl Day1World {
                 else { let _ = add_item(&mut self.players[player_index], ItemKind::Axe, 1, tuning::AXE_USES); }
                 self.players[player_index].axes_crafted = self.players[player_index].axes_crafted.saturating_add(1);
             }
-            CraftRecipe::Campfire | CraftRecipe::ResearchLab | CraftRecipe::Firepit | CraftRecipe::Cookpot => {
+            CraftRecipe::Campfire
+            | CraftRecipe::ResearchLab
+            | CraftRecipe::Firepit
+            | CraftRecipe::Cookpot
+            | CraftRecipe::TreasureChest
+            | CraftRecipe::IceBox
+            | CraftRecipe::FarmPlot => {
                 let (px, pz, facing) = { let p = &self.players[player_index]; (p.x, p.z, p.facing) };
                 let (dx, dz) = facing_delta(facing);
-                let x = (px + dx * 2.2).clamp(-118.0, 118.0);
-                let z = (pz + dz * 2.2).clamp(-118.0, 118.0);
+                let x = (px + dx * 2.2).clamp(-place_bound, place_bound);
+                let z = (pz + dz * 2.2).clamp(-place_bound, place_bound);
                 let kind = match recipe {
                     CraftRecipe::Campfire => {
                         self.players[player_index].campfires_crafted = self.players[player_index].campfires_crafted.saturating_add(1);
@@ -1090,6 +1979,18 @@ impl Day1World {
                         max_fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
                     },
                     CraftRecipe::Cookpot => SurvivalEntityKind::Cookpot { slots: [ItemKind::None; 4], cook_timer: 0.0, cook_duration_s: 0.0, cook_result: ItemKind::None },
+                    CraftRecipe::TreasureChest => {
+                        let cid = self.allocate_container(crate::climate::ContainerKind::TreasureChest, x, z);
+                        SurvivalEntityKind::TreasureChest { container_id: cid }
+                    }
+                    CraftRecipe::IceBox => {
+                        let cid = self.allocate_container(crate::climate::ContainerKind::IceBox, x, z);
+                        SurvivalEntityKind::IceBox { container_id: cid }
+                    }
+                    CraftRecipe::FarmPlot => {
+                        let pid = self.allocate_farm_plot(x, z);
+                        SurvivalEntityKind::FarmPlot { plot_id: pid }
+                    }
                     _ => unreachable!(),
                 };
                 let id = self.allocate_entity_id();
@@ -1103,48 +2004,158 @@ impl Day1World {
         }
     }
 
+    fn allocate_container(&mut self, kind: crate::climate::ContainerKind, x: f32, z: f32) -> u32 {
+        if let Some(v07) = self.v07.as_mut() {
+            let cid = v07.next_container_id.max(1);
+            v07.next_container_id = cid.saturating_add(1);
+            v07.climate.containers.push(crate::climate::ContainerState::new(cid, kind, x, z));
+            cid
+        } else {
+            0
+        }
+    }
+
+    fn allocate_farm_plot(&mut self, x: f32, z: f32) -> u32 {
+        if let Some(v07) = self.v07.as_mut() {
+            let pid = v07.next_plot_id.max(1);
+            v07.next_plot_id = pid.saturating_add(1);
+            v07.climate.farm_plots.push(crate::climate::FarmPlotState::new(pid, x, z));
+            v07.set_tile_at_world(x, z, opendst_world::worldsim::world_tiles::FARMING_SOIL);
+            pid
+        } else {
+            0
+        }
+    }
+
     fn use_slot(&mut self, player_slot: u32, slot: u8) {
         let slot_index = usize::from(slot);
-        if slot_index >= tuning::INVENTORY_SLOTS { return; }
         let Some(player_index) = self.players.iter().position(|player| player.player_slot == player_slot && player.alive) else { return; };
-        let slot_item = self.players[player_index].slots[slot_index].item;
-        if self.nearest_cookpot(self.players[player_index].x, self.players[player_index].z).is_some()
-            && is_cookpot_ingredient(slot_item)
+        let in_backpack = slot_index >= tuning::INVENTORY_SLOTS;
+        let bp_index = slot_index.saturating_sub(tuning::INVENTORY_SLOTS);
+        let item = if in_backpack {
+            if self.players[player_index].body_item != ItemKind::Backpack
+                || bp_index >= self.players[player_index].backpack_slots.len()
+            {
+                return;
+            }
+            self.players[player_index].backpack_slots[bp_index]
+        } else {
+            self.players[player_index].slots[slot_index]
+        };
+        if !in_backpack
+            && self.nearest_cookpot(self.players[player_index].x, self.players[player_index].z).is_some()
+            && is_cookpot_ingredient(item.item)
         {
             let before = self.players[player_index].slots[slot_index].count;
             self.cookpot_insert(player_slot, slot);
             if self.players[player_index].slots[slot_index].count < before { return; }
         }
-        let item = self.players[player_index].slots[slot_index];
-        if item.count == 0 { return; }
-        if matches!(item.item, ItemKind::Axe | ItemKind::Pickaxe | ItemKind::Spear | ItemKind::Torch) {
-            self.players[player_index].slots[slot_index] = self.players[player_index].hands;
-            self.players[player_index].hands = item;
-            return;
-        }
-        if matches!(item.item, ItemKind::ArmorWood | ItemKind::ArmorGrass) {
-            let old_item = self.players[player_index].body_item;
-            let old_uses = self.players[player_index].body_uses;
-            self.players[player_index].body_item = item.item;
-            self.players[player_index].body_uses = if item.uses > 0 { item.uses } else { item_uses(item.item) };
-            if old_item == ItemKind::None {
-                self.players[player_index].slots[slot_index] = InventorySlot::default();
+        if item.count == 0 || item.item == ItemKind::None { return; }
+
+        // Head equipment slot (v0.7).
+        if matches!(
+            item.item,
+            ItemKind::WinterHat
+                | ItemKind::BeefaloHat
+                | ItemKind::EarmuffsHat
+                | ItemKind::StrawHat
+                | ItemKind::RainHat
+        ) {
+            let old_item = self.players[player_index].head_item;
+            let old_uses = self.players[player_index].head_uses;
+            self.players[player_index].head_item = item.item;
+            self.players[player_index].head_uses = if item.uses > 0 { item.uses } else { item_uses(item.item) };
+            let replacement = if old_item == ItemKind::None {
+                InventorySlot::default()
             } else {
-                self.players[player_index].slots[slot_index] = InventorySlot { item: old_item, count: 1, uses: old_uses, freshness_permille: 0, freshness_remainder: 0.0 };
+                InventorySlot { item: old_item, count: 1, uses: old_uses, freshness_permille: 0, freshness_remainder: 0.0 }
+            };
+            if in_backpack {
+                self.players[player_index].backpack_slots[bp_index] = replacement;
+            } else {
+                self.players[player_index].slots[slot_index] = replacement;
             }
             return;
         }
+
+        // Hands equipment slot.
+        if matches!(
+            item.item,
+            ItemKind::Axe | ItemKind::Pickaxe | ItemKind::Spear | ItemKind::Torch | ItemKind::Umbrella
+        ) {
+            let old_hands = self.players[player_index].hands;
+            let mut equipped = item;
+            if equipped.uses == 0 {
+                equipped.uses = item_uses(equipped.item);
+            }
+            self.players[player_index].hands = equipped;
+            if in_backpack {
+                self.players[player_index].backpack_slots[bp_index] = old_hands;
+            } else {
+                self.players[player_index].slots[slot_index] = old_hands;
+            }
+            return;
+        }
+
+        // Body equipment slot (ArmorWood, ArmorGrass, RainCoat, Backpack).
+        if matches!(
+            item.item,
+            ItemKind::ArmorWood | ItemKind::ArmorGrass | ItemKind::RainCoat | ItemKind::Backpack
+        ) {
+            // Prevent putting a backpack inside a backpack slot.
+            if in_backpack && item.item == ItemKind::Backpack {
+                return;
+            }
+            let old_item = self.players[player_index].body_item;
+            let old_uses = self.players[player_index].body_uses;
+            if old_item == ItemKind::Backpack && item.item != ItemKind::Backpack {
+                // Spill any backpack items back to main inventory or ground before unequipping.
+                let spilled = std::mem::take(&mut self.players[player_index].backpack_slots);
+                let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
+                for s in spilled {
+                    if s.item != ItemKind::None && s.count > 0 {
+                        let leftover = add_item_main_only(&mut self.players[player_index], s.item, s.count, s.uses);
+                        if leftover > 0 {
+                            self.spawn_ground(px, pz, s.item, leftover, s.uses);
+                        }
+                    }
+                }
+            }
+            self.players[player_index].body_item = item.item;
+            self.players[player_index].body_uses = if item.uses > 0 { item.uses } else { item_uses(item.item) };
+            if item.item == ItemKind::Backpack && self.players[player_index].backpack_slots.len() != 8 {
+                self.players[player_index].backpack_slots = vec![InventorySlot::default(); 8];
+            }
+            let replacement = if old_item == ItemKind::None {
+                InventorySlot::default()
+            } else {
+                InventorySlot { item: old_item, count: 1, uses: old_uses, freshness_permille: 0, freshness_remainder: 0.0 }
+            };
+            if in_backpack {
+                self.players[player_index].backpack_slots[bp_index] = replacement;
+            } else {
+                self.players[player_index].slots[slot_index] = replacement;
+            }
+            return;
+        }
+
         let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
         if let Some((cooked, fuel_index)) = self.nearby_roaster(px, pz, item.item) {
-            let mut source = self.players[player_index].slots[slot_index];
-            if source.count == 1 {
-                source.item = cooked;
-                source.uses = 0;
-                source.freshness_permille = 1000;
-                source.freshness_remainder = 0.0;
-                self.players[player_index].slots[slot_index] = source;
+            if item.count == 1 {
+                let cooked_slot = InventorySlot {
+                    item: cooked,
+                    count: 1,
+                    uses: 0,
+                    freshness_permille: 1000,
+                    freshness_remainder: 0.0,
+                };
+                if in_backpack {
+                    self.players[player_index].backpack_slots[bp_index] = cooked_slot;
+                } else {
+                    self.players[player_index].slots[slot_index] = cooked_slot;
+                }
             } else {
-                self.players[player_index].slots[slot_index].count -= 1;
+                self.consume_any_slot(player_index, slot_index);
                 let leftover = add_item(&mut self.players[player_index], cooked, 1, 0);
                 if leftover > 0 {
                     self.spawn_ground(px, pz, cooked, leftover, 0);
@@ -1155,7 +2166,7 @@ impl Day1World {
         }
         if let Some(fuel_amount) = fuel_value(item.item) {
             if let Some(fire_index) = self.nearest_refuelable_fire(px, pz) {
-                self.consume_slot(player_index, slot_index);
+                self.consume_any_slot(player_index, slot_index);
                 match &mut self.entities[fire_index].kind {
                     SurvivalEntityKind::Campfire { fuel, max_fuel }
                     | SurvivalEntityKind::Firepit { fuel, max_fuel } => {
@@ -1167,12 +2178,12 @@ impl Day1World {
             }
         }
         if item.item == ItemKind::SpiderGland {
-            self.consume_slot(player_index, slot_index);
+            self.consume_any_slot(player_index, slot_index);
             self.players[player_index].health = (self.players[player_index].health + crate::data::tuning::HEALING_MEDSMALL).min(tuning::WILSON_HEALTH);
             return;
         }
         if let Some((hunger, health, sanity)) = food_values(item.item) {
-            self.consume_slot(player_index, slot_index);
+            self.consume_any_slot(player_index, slot_index);
             let player = &mut self.players[player_index];
             player.hunger = (player.hunger + hunger).min(tuning::WILSON_HUNGER);
             player.health = (player.health + health).clamp(0.0, tuning::WILSON_HEALTH);
@@ -1180,10 +2191,239 @@ impl Day1World {
         }
     }
 
-    fn consume_slot(&mut self, player_index: usize, slot_index: usize) {
-        let slot = &mut self.players[player_index].slots[slot_index];
-        slot.count -= 1;
-        if slot.count == 0 { *slot = InventorySlot::default(); }
+    fn consume_any_slot(&mut self, player_index: usize, slot_index: usize) {
+        if slot_index >= tuning::INVENTORY_SLOTS {
+            let bp_idx = slot_index - tuning::INVENTORY_SLOTS;
+            if let Some(slot) = self.players[player_index].backpack_slots.get_mut(bp_idx) {
+                slot.count = slot.count.saturating_sub(1);
+                if slot.count == 0 { *slot = InventorySlot::default(); }
+            }
+        } else {
+            let slot = &mut self.players[player_index].slots[slot_index];
+            slot.count = slot.count.saturating_sub(1);
+            if slot.count == 0 { *slot = InventorySlot::default(); }
+        }
+    }
+
+    fn container_transfer(&mut self, player_slot: u32, container_id: u32, slot: u8, to_container: bool) {
+        let Some(player_index) = self.players.iter().position(|p| p.player_slot == player_slot && p.alive) else { return; };
+        let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
+        let Some(v07) = self.v07.as_mut() else { return; };
+        let reach_sq = 4.5 * 4.5;
+        let container_idx = if container_id == 0 {
+            v07.climate
+                .containers
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| distance_sq(px, pz, c.x, c.z) <= reach_sq)
+                .min_by(|(_, a), (_, b)| {
+                    distance_sq(px, pz, a.x, a.z)
+                        .total_cmp(&distance_sq(px, pz, b.x, b.z))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|(i, _)| i)
+        } else {
+            v07.climate
+                .containers
+                .iter()
+                .position(|c| c.id == container_id && distance_sq(px, pz, c.x, c.z) <= reach_sq)
+        };
+        let Some(c_idx) = container_idx else { return; };
+
+        if to_container {
+            let slot_idx = usize::from(slot);
+            let taken = if slot_idx < tuning::INVENTORY_SLOTS {
+                let s = self.players[player_index].slots[slot_idx];
+                if s.item == ItemKind::None || s.count == 0 || s.item == ItemKind::Backpack {
+                    return;
+                }
+                self.players[player_index].slots[slot_idx] = InventorySlot::default();
+                s
+            } else {
+                let bp_idx = slot_idx - tuning::INVENTORY_SLOTS;
+                if self.players[player_index].body_item != ItemKind::Backpack
+                    || bp_idx >= self.players[player_index].backpack_slots.len()
+                {
+                    return;
+                }
+                let s = self.players[player_index].backpack_slots[bp_idx];
+                if s.item == ItemKind::None || s.count == 0 || s.item == ItemKind::Backpack {
+                    return;
+                }
+                self.players[player_index].backpack_slots[bp_idx] = InventorySlot::default();
+                s
+            };
+            let stack = if let Some(pt) = perish_time(taken.item) {
+                let mut cs = crate::climate::ContainerSlot::perishable(
+                    taken.item as u16,
+                    taken.count,
+                    taken.item.max_stack(),
+                    pt,
+                );
+                cs.freshness = (f32::from(taken.freshness_permille.clamp(1, 1000)) / 1000.0).clamp(0.0, 1.0);
+                cs
+            } else {
+                crate::climate::ContainerSlot::non_perishable(
+                    taken.item as u16,
+                    taken.count,
+                    taken.item.max_stack(),
+                )
+            };
+            if let Some(leftover) = v07.climate.containers[c_idx].insert(stack) {
+                let restored = InventorySlot {
+                    item: taken.item,
+                    count: leftover.count,
+                    uses: taken.uses,
+                    freshness_permille: if leftover.is_perishable() {
+                        (leftover.freshness.clamp(0.0, 1.0) * 1000.0).round() as u16
+                    } else {
+                        0
+                    },
+                    freshness_remainder: 0.0,
+                };
+                if slot_idx < tuning::INVENTORY_SLOTS {
+                    self.players[player_index].slots[slot_idx] = restored;
+                } else {
+                    self.players[player_index].backpack_slots[slot_idx - tuning::INVENTORY_SLOTS] = restored;
+                }
+            }
+        } else {
+            let slot_idx = usize::from(slot);
+            let Some(peek) = v07.climate.containers[c_idx].slots.get(slot_idx) else {
+                return;
+            };
+            if peek.is_empty() {
+                return;
+            }
+            let Ok(item_code) = u8::try_from(peek.item_id) else {
+                return;
+            };
+            let item = ItemKind::from_u8(item_code);
+            if item == ItemKind::None {
+                return;
+            }
+            let Some(taken) = v07.climate.containers[c_idx].take_slot(slot_idx) else {
+                return;
+            };
+            let fresh_permille = if taken.is_perishable() {
+                (taken.freshness.clamp(0.0, 1.0) * 1000.0).round().clamp(1.0, 1000.0) as u16
+            } else {
+                1000
+            };
+            let leftover = add_item_with_freshness(
+                &mut self.players[player_index],
+                item,
+                taken.count,
+                item_uses(item),
+                fresh_permille,
+            );
+            if leftover > 0 {
+                let mut back = taken;
+                back.count = leftover;
+                if let Some(uninserted) = v07.climate.containers[c_idx].insert(back) {
+                    eprintln!(
+                        "opendst-sim warning: container_transfer failed to re-insert leftover (container_id={}, item_id={}, count={})",
+                        v07.climate.containers[c_idx].id,
+                        uninserted.item_id,
+                        uninserted.count
+                    );
+                }
+            }
+        }
+    }
+
+    fn farm_interact(&mut self, player_slot: u32, plot_id: u32, action: u8, item_slot: u8) {
+        let Some(player_index) = self.players.iter().position(|p| p.player_slot == player_slot && p.alive) else { return; };
+        let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
+        let reach_sq = 4.5 * 4.5;
+        let plot_idx = {
+            let Some(v07) = self.v07.as_ref() else { return; };
+            if plot_id == 0 {
+                v07.climate
+                    .farm_plots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| distance_sq(px, pz, p.x, p.z) <= reach_sq)
+                    .min_by(|(_, a), (_, b)| {
+                        distance_sq(px, pz, a.x, a.z)
+                            .total_cmp(&distance_sq(px, pz, b.x, b.z))
+                            .then_with(|| a.id.cmp(&b.id))
+                    })
+                    .map(|(i, _)| i)
+            } else {
+                v07.climate
+                    .farm_plots
+                    .iter()
+                    .position(|p| p.id == plot_id && distance_sq(px, pz, p.x, p.z) <= reach_sq)
+            }
+        };
+        let Some(p_idx) = plot_idx else { return; };
+
+        match action {
+            // 0 = plant seeds
+            0 => {
+                let Some(seed_slot) = find_item_slot_prefer(&self.players[player_index], ItemKind::Seeds, usize::from(item_slot)) else {
+                    return;
+                };
+                let planted = self
+                    .v07
+                    .as_mut()
+                    .is_some_and(|v07| v07.climate.farm_plots[p_idx].plant(crate::climate::CropKind::Carrot).is_ok());
+                if planted {
+                    self.consume_any_slot(player_index, seed_slot);
+                }
+            }
+            // 1 = water
+            1 => {
+                if let Some(v07) = self.v07.as_mut() {
+                    v07.climate.farm_plots[p_idx].water(35.0);
+                }
+            }
+            // 2 = fertilize with poop
+            2 => {
+                let Some(poop_slot) = find_item_slot_prefer(&self.players[player_index], ItemKind::Poop, usize::from(item_slot)) else {
+                    return;
+                };
+                if let Some(v07) = self.v07.as_mut() {
+                    v07.climate.farm_plots[p_idx].fertilize_poop();
+                    self.consume_any_slot(player_index, poop_slot);
+                }
+            }
+            // 3 = harvest
+            3 => {
+                let harvested = self
+                    .v07
+                    .as_mut()
+                    .and_then(|v07| v07.climate.farm_plots[p_idx].harvest().ok());
+                if let Some(yield_) = harvested {
+                    let crop_item = ItemKind::from_u8(yield_.crop_item_code as u8);
+                    if crop_item != ItemKind::None && yield_.crop_count > 0 {
+                        self.add_or_drop(player_slot, crop_item, yield_.crop_count, 0, px, pz);
+                    }
+                    if yield_.seeds_count > 0 {
+                        self.add_or_drop(player_slot, ItemKind::Seeds, yield_.seeds_count, 0, px, pz);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scenario_advance_climate(&mut self, season: u8, season_day: u16, rain_rate_u8: u8) {
+        if self.scenario != SurvivalScenario::V07World {
+            return;
+        }
+        let Some(v07) = self.v07.as_mut() else { return; };
+        let Some(season_kind) = crate::climate::SeasonKind::from_u8(season) else { return; };
+        v07.climate.clock.set_season_day(season_kind, season_day.max(1), 60.0);
+        if rain_rate_u8 > 0 {
+            v07.climate.weather.force_rain(f32::from(rain_rate_u8) / 255.0, 600.0);
+        } else {
+            v07.climate.weather.force_clear(600.0);
+        }
+        v07.ambient_temp_c = v07.climate.clock.ambient_temp_c(v07.climate.weather.rain_rate);
+        self.clock.day = v07.climate.clock.total_day;
+        self.clock.time_in_day = v07.climate.clock.time_in_day;
     }
 
     fn nearest_refuelable_fire(&self, x: f32, z: f32) -> Option<usize> {
@@ -1216,6 +2456,7 @@ impl Day1World {
             ItemKind::Berries => ItemKind::BerriesCooked,
             ItemKind::Meat => ItemKind::CookedMeat,
             ItemKind::MonsterMeat => ItemKind::CookedMonsterMeat,
+            ItemKind::Carrot => ItemKind::CarrotCooked,
             _ => return None,
         };
         self.entities.iter().enumerate().filter_map(|(index, entity)| {
@@ -1258,6 +2499,7 @@ impl Day1World {
         match &mut self.entities[entity_index].kind {
             SurvivalEntityKind::Spider { brain } | SurvivalEntityKind::Pigman { brain } | SurvivalEntityKind::Hound { brain } => {
                 brain.on_attacked(damage, player_pos);
+                brain.provoked_by_player = true;
             }
             _ => return,
         }
@@ -1283,10 +2525,21 @@ impl Day1World {
         let _ = attacker;
     }
 
-    fn tick_perishables(&mut self, dt: f32) {
-        if dt <= 0.0 { return; }
+    fn tick_perishables(&mut self, effective_dt: f32, base_perish_mult: f32) {
+        if effective_dt <= 0.0 || base_perish_mult <= 0.0 { return; }
+        let is_v07 = self.v07.is_some();
         for player in &mut self.players {
-            for slot in player.slots.iter_mut().chain(std::iter::once(&mut player.hands)) {
+            let dt = if is_v07 {
+                effective_dt * base_perish_mult * player.wetness_state.perish_mult()
+            } else {
+                effective_dt * base_perish_mult
+            };
+            for slot in player
+                .slots
+                .iter_mut()
+                .chain(player.backpack_slots.iter_mut())
+                .chain(std::iter::once(&mut player.hands))
+            {
                 if slot.item == ItemKind::Torch { continue; }
                 let Some(perish_time) = perish_time(slot.item) else { slot.freshness_permille = 0; slot.freshness_remainder = 0.0; continue; };
                 if slot.count == 0 || slot.freshness_permille == 0 { continue; }
@@ -1301,7 +2554,8 @@ impl Day1World {
 
     fn step_mob_ai(&mut self, dt: f32) {
         if dt <= 0.0 { return; }
-        let phase = self.clock.phase();
+        let phase = self.current_phase();
+        let bound = if self.v07.is_some() { self.half_bound } else { 118.0 };
         let living_players: Vec<(usize, f32, f32)> = self.players.iter().enumerate()
             .filter(|(_, player)| player.alive).map(|(index, player)| (index, player.x, player.z)).collect();
         let pig_target_dist_sq = crate::data::tuning::PIG_TARGET_DIST * crate::data::tuning::PIG_TARGET_DIST;
@@ -1337,10 +2591,40 @@ impl Day1World {
                     .then_with(|| self.players[a.0].player_slot.cmp(&self.players[b.0].player_slot))
             }).copied();
 
+            let pig_provoked_by_player = match &self.entities[entity_index].kind {
+                SurvivalEntityKind::Pigman { brain } => brain.provoked_by_player,
+                _ => false,
+            };
+
+            // Stage 2 R2 P2 fix: isolate Pigman aggro on hostile mobs vs players.
+            // If no hostile mob is present and no player provoked this Pigman, clear any
+            // residual mob-combat aggro so an innocent player is never permanently attacked.
+            if is_pigman && hostile_mob_target.is_none() {
+                if let SurvivalEntityKind::Pigman { brain } = &mut self.entities[entity_index].kind {
+                    if !brain.provoked_by_player {
+                        if brain.aggro {
+                            brain.aggro = false;
+                            if matches!(
+                                brain.state,
+                                crate::ai::StateGraph::Chase
+                                    | crate::ai::StateGraph::AttackWindup
+                                    | crate::ai::StateGraph::AttackCooldown
+                            ) {
+                                brain.state = crate::ai::StateGraph::Idle;
+                                brain.timer = 0.0;
+                            }
+                        }
+                    } else if player_target.is_none() {
+                        brain.provoked_by_player = false;
+                        brain.aggro = false;
+                    }
+                }
+            }
+
             let (target, target_pos, target_alive, provoked) = if let Some((idx, tx, tz)) = hostile_mob_target {
                 (MobTarget::HostileMob(idx), (tx, tz), true, true)
             } else if let Some((idx, tx, tz)) = player_target {
-                (MobTarget::Player(idx), (tx, tz), true, false)
+                (MobTarget::Player(idx), (tx, tz), true, is_pigman && pig_provoked_by_player)
             } else {
                 (MobTarget::None, (mob_x, mob_z), false, false)
             };
@@ -1356,13 +2640,21 @@ impl Day1World {
             for action in actions {
                 match action {
                     crate::ai::BrainAction::Move { dx, dz, speed } => {
-                        let entity = &mut self.entities[entity_index];
-                        entity.x = (entity.x + dx * speed * dt).clamp(-118.0, 118.0);
-                        entity.z = (entity.z + dz * speed * dt).clamp(-118.0, 118.0);
+                        let cand_x = (self.entities[entity_index].x + dx * speed * dt).clamp(-bound, bound);
+                        let cand_z = (self.entities[entity_index].z + dz * speed * dt).clamp(-bound, bound);
+                        let walkable = self.v07.as_ref().is_none_or(|v07| v07.is_walkable(cand_x, cand_z));
+                        if walkable {
+                            let entity = &mut self.entities[entity_index];
+                            entity.x = cand_x;
+                            entity.z = cand_z;
+                        }
                     }
                     crate::ai::BrainAction::Attack { damage } => {
                         match target {
                             MobTarget::Player(target_index) => {
+                                if is_pigman && !pig_provoked_by_player {
+                                    continue;
+                                }
                                 if self.players[target_index].alive
                                     && distance_sq(self.entities[entity_index].x, self.entities[entity_index].z,
                                         self.players[target_index].x, self.players[target_index].z) <= 3.0 * 3.0
@@ -1398,9 +2690,11 @@ impl Day1World {
                                             self.spawn_ground(tx, tz, item, count, 0);
                                         }
                                         if let SurvivalEntityKind::Pigman { brain } = &mut self.entities[entity_index].kind {
-                                            brain.aggro = false;
-                                            brain.state = crate::ai::StateGraph::Idle;
-                                            brain.timer = 0.0;
+                                            brain.aggro = brain.provoked_by_player;
+                                            if !brain.provoked_by_player {
+                                                brain.state = crate::ai::StateGraph::Idle;
+                                                brain.timer = 0.0;
+                                            }
                                         }
                                     }
                                 }
@@ -1437,6 +2731,8 @@ impl Day1World {
                 SurvivalEntityKind::Cookpot { cook_result, .. } if *cook_result != ItemKind::None => PromptKind::HarvestCookpot,
                 SurvivalEntityKind::Campfire { fuel, max_fuel } if *fuel < *max_fuel => PromptKind::RefuelCampfire,
                 SurvivalEntityKind::Firepit { fuel, max_fuel } if *fuel < *max_fuel => PromptKind::RefuelCampfire,
+                SurvivalEntityKind::TreasureChest { .. } | SurvivalEntityKind::IceBox { .. } => PromptKind::OpenContainer,
+                SurvivalEntityKind::FarmPlot { .. } => PromptKind::InteractFarmPlot,
                 _ => return None,
             };
             Some((distance, entity.id, prompt))
@@ -1450,11 +2746,13 @@ impl Day1World {
             && matches!(entity.kind, SurvivalEntityKind::ResearchLab)
             && distance_sq(player.x, player.z, entity.x, entity.z) <= 4.5 * 4.5);
         let mut mask = 0u16;
-        for code in 1..=13 {
-            let recipe = craft_recipe_from_code(code).expect("all v0.6 recipe codes are assigned");
+        for code in 1..=16 {
+            let recipe = craft_recipe_from_code(code).expect("all recipe codes 1..=16 are assigned");
             let bit = 1u16 << (code - 1);
             let tier_ok = recipe.tech_tier() == crate::data::TechTier::None
-                || near_lab || player.prototyped_mask & bit != 0;
+                || near_lab
+                || player.prototyped_mask & bit != 0
+                || player.prototyped_mask_v07 & (1u32 << (code - 1)) != 0;
             if tier_ok && has_all_items(player, recipe_ingredients(recipe)) { mask |= bit; }
         }
         mask
@@ -1525,6 +2823,33 @@ impl Day1World {
                 SurvivalEntityKind::Spider { brain } => (45, mob_anim(brain.state), percentage(brain.health, crate::data::tuning::SPIDER_HEALTH), 0),
                 SurvivalEntityKind::Pigman { brain } => (46, mob_anim(brain.state), percentage(brain.health, crate::data::tuning::PIG_HEALTH), 0),
                 SurvivalEntityKind::Hound { brain } => (47, mob_anim(brain.state), percentage(brain.health, crate::data::tuning::HOUND_HEALTH), 0),
+                SurvivalEntityKind::TreasureChest { container_id } => {
+                    let items = self.v07.as_ref().and_then(|v07| {
+                        v07.climate.containers.iter().find(|c| c.id == *container_id)
+                    }).map_or(0, |c| c.occupied_slots());
+                    (63, EntityAnimState::Idle, percentage(items as f32, 9.0), 0)
+                }
+                SurvivalEntityKind::IceBox { container_id } => {
+                    let items = self.v07.as_ref().and_then(|v07| {
+                        v07.climate.containers.iter().find(|c| c.id == *container_id)
+                    }).map_or(0, |c| c.occupied_slots());
+                    (64, EntityAnimState::Idle, percentage(items as f32, 9.0), 0)
+                }
+                SurvivalEntityKind::FarmPlot { plot_id } => {
+                    let (anim, pct) = self.v07.as_ref().and_then(|v07| {
+                        v07.climate.farm_plots.iter().find(|p| p.id == *plot_id)
+                    }).map_or((EntityAnimState::Idle, 0), |plot| {
+                        let anim = match plot.stage {
+                            crate::climate::FarmStage::Empty => EntityAnimState::Idle,
+                            crate::climate::FarmStage::Planted => EntityAnimState::LitSmall,
+                            crate::climate::FarmStage::Growing => EntityAnimState::LitMed,
+                            crate::climate::FarmStage::Ready => EntityAnimState::LitLarge,
+                            crate::climate::FarmStage::Withered => EntityAnimState::Depleted,
+                        };
+                        (anim, (plot.growth_pct.clamp(0.0, 1.0) * 100.0).round() as u8)
+                    });
+                    (65, anim, pct, 0)
+                }
             };
             result.push(SurvivalNetEntity { entity_id: entity.id, x: entity.x, z: entity.z, prefab_id, sg_and_facing: pack_sg_facing(anim, 0), hp_pct, light_intensity_u8: light });
         }
@@ -1532,7 +2857,125 @@ impl Day1World {
         result
     }
 
+    /// Post-deserialize structural and numerical invariant validation.
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        let expects_v07 = self.scenario == SurvivalScenario::V07World;
+        if expects_v07 != self.v07.is_some() {
+            return Err(format!(
+                "scenario {:?} incompatible with v07.is_some() == {}",
+                self.scenario,
+                self.v07.is_some()
+            ));
+        }
+        if let Some(v07) = &self.v07 {
+            v07.validate_invariants()?;
+        }
+        for player in &self.players {
+            if !player.temperature_c.is_finite()
+                || !player.wetness.is_finite()
+                || !player.temp_state.current_c.is_finite()
+                || !player.temp_state.target_c.is_finite()
+                || !player.wetness_state.moisture.is_finite()
+            {
+                return Err(format!(
+                    "player_slot {} has non-finite climate float(s)",
+                    player.player_slot
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the Schema v5 authoritative world digest including all Stage 3 state
+    /// (`scenario`, `worldgen_seed`, map tile RLE, season/rain, player temp/wetness/head/backpack/biomes,
+    /// containers, farm plots, and `provoked_by_player`).
     pub fn survival_digest(&self) -> [u8; 16] {
+        use crate::DigestHasher;
+        let mut hasher = DigestHasher::new();
+        hasher.write_u64(self.seed);
+        hasher.write_u64(self.tick);
+        hasher.write_u32(self.clock.day);
+        hasher.write_f32(self.clock.time_in_day);
+        hasher.write_f32(self.half_bound);
+        hasher.write_u8(self.scenario as u8);
+        hasher.write_u32(self.players.len() as u32);
+        for player in &self.players {
+            hasher.write_u32(player.entity_id);
+            hasher.write_u32(player.player_slot);
+            hasher.write_f32(player.x); hasher.write_f32(player.z);
+            hasher.write_f32(player.move_x); hasher.write_f32(player.move_z);
+            hasher.write_u8(player.facing); hasher.write_u8(player.anim_state as u8); hasher.write_u8(player.chop_anim_ticks);
+            hasher.write_f32(player.health); hasher.write_f32(player.hunger); hasher.write_f32(player.sanity);
+            hasher.write_f32(player.dark_timer); hasher.write_u8(u8::from(player.charlie_warning)); hasher.write_u8(u8::from(player.in_light)); hasher.write_u8(u8::from(player.alive));
+            hasher.write_u32(player.items_picked); hasher.write_u32(player.trees_chopped); hasher.write_u32(player.axes_crafted); hasher.write_u32(player.campfires_crafted); hasher.write_u16(player.charlie_hits);
+            hasher.write_u8(player.body_item as u8); hasher.write_u16(player.body_uses); hasher.write_f32(player.attack_cooldown_s);
+            hasher.write_u16(player.kills); hasher.write_u16(player.prototyped_mask);
+            hasher.write_f32(player.temperature_c);
+            hasher.write_f32(player.wetness);
+            player.temp_state.digest_into(&mut hasher);
+            player.wetness_state.digest_into(&mut hasher);
+            match &player.heat_rock {
+                Some(rock) => {
+                    hasher.write_u8(1);
+                    rock.digest_into(&mut hasher);
+                }
+                None => hasher.write_u8(0),
+            }
+            hasher.write_u8(player.head_item as u8);
+            hasher.write_u16(player.head_uses);
+            hasher.write_u16(player.biomes_visited_mask);
+            hasher.write_u16(player.current_tile_id);
+            hasher.write_u32(player.prototyped_mask_v07);
+            write_inventory(&mut hasher, player.hands);
+            for slot in player.slots { write_inventory(&mut hasher, slot); }
+            hasher.write_u32(player.backpack_slots.len() as u32);
+            for slot in &player.backpack_slots { write_inventory(&mut hasher, *slot); }
+        }
+        hasher.write_u32(self.entities.len() as u32);
+        for entity in &self.entities {
+            hasher.write_u32(entity.id); hasher.write_f32(entity.x); hasher.write_f32(entity.z); hasher.write_u8(u8::from(entity.alive));
+            match &entity.kind {
+                SurvivalEntityKind::Evergreen { chops_left, max_chops } => { hasher.write_u8(0); hasher.write_u8(*chops_left); hasher.write_u8(*max_chops); }
+                SurvivalEntityKind::Sapling { regrow_secs } => { hasher.write_u8(1); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::Grass { regrow_secs } => { hasher.write_u8(2); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::BerryBush { regrow_secs } => { hasher.write_u8(3); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::GroundItem { item, count, uses } => { hasher.write_u8(4); hasher.write_u8(*item as u8); hasher.write_u16(*count); hasher.write_u16(*uses); }
+                SurvivalEntityKind::Campfire { fuel, max_fuel } => { hasher.write_u8(5); hasher.write_f32(*fuel); hasher.write_f32(*max_fuel); }
+                SurvivalEntityKind::Rock { rocks_left, flint_left, gold_left } => { hasher.write_u8(6); hasher.write_u8(*rocks_left); hasher.write_u8(*flint_left); hasher.write_u8(*gold_left); }
+                SurvivalEntityKind::ResearchLab => { hasher.write_u8(7); }
+                SurvivalEntityKind::Firepit { fuel, max_fuel } => { hasher.write_u8(8); hasher.write_f32(*fuel); hasher.write_f32(*max_fuel); }
+                SurvivalEntityKind::Cookpot { slots, cook_timer, cook_duration_s, cook_result } => {
+                    hasher.write_u8(9); for item in slots { hasher.write_u8(*item as u8); }
+                    hasher.write_f32(*cook_timer); hasher.write_f32(*cook_duration_s); hasher.write_u8(*cook_result as u8);
+                }
+                SurvivalEntityKind::SpiderDen => { hasher.write_u8(10); }
+                SurvivalEntityKind::PigHouse => { hasher.write_u8(11); }
+                SurvivalEntityKind::Spider { brain } => { hasher.write_u8(12); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::Pigman { brain } => { hasher.write_u8(13); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::Hound { brain } => { hasher.write_u8(14); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::TreasureChest { container_id } => { hasher.write_u8(15); hasher.write_u32(*container_id); }
+                SurvivalEntityKind::IceBox { container_id } => { hasher.write_u8(16); hasher.write_u32(*container_id); }
+                SurvivalEntityKind::FarmPlot { plot_id } => { hasher.write_u8(17); hasher.write_u32(*plot_id); }
+            }
+        }
+        match &self.v07 {
+            Some(v07) => {
+                hasher.write_u8(1);
+                v07.digest_into(&mut hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        hasher.write_u32(self.next_entity_id);
+        hasher.write_u64(self.rng_state);
+        let digest = hasher.finish();
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&digest.lo.to_le_bytes());
+        bytes[8..].copy_from_slice(&digest.hi.to_le_bytes());
+        bytes
+    }
+
+    /// Computes the exact v0.6 Schema v4 digest for legacy ODSV v4 save verification.
+    pub fn survival_digest_v4(&self) -> [u8; 16] {
         use crate::DigestHasher;
         let mut hasher = DigestHasher::new();
         hasher.write_u64(self.seed);
@@ -1577,6 +3020,7 @@ impl Day1World {
                 SurvivalEntityKind::Spider { brain } => { hasher.write_u8(12); write_brain(&mut hasher, brain); }
                 SurvivalEntityKind::Pigman { brain } => { hasher.write_u8(13); write_brain(&mut hasher, brain); }
                 SurvivalEntityKind::Hound { brain } => { hasher.write_u8(14); write_brain(&mut hasher, brain); }
+                _ => {}
             }
         }
         hasher.write_u32(self.next_entity_id);
@@ -1645,7 +3089,10 @@ fn command_player_slot(command: &SurvivalCommand) -> u32 {
         | SurvivalCommand::UseSlot { player_slot, .. }
         | SurvivalCommand::AttackNearest { player_slot }
         | SurvivalCommand::AttackEntity { player_slot, .. }
-        | SurvivalCommand::CookpotInsert { player_slot, .. } => *player_slot,
+        | SurvivalCommand::CookpotInsert { player_slot, .. }
+        | SurvivalCommand::ContainerTransfer { player_slot, .. }
+        | SurvivalCommand::FarmInteract { player_slot, .. }
+        | SurvivalCommand::ScenarioAdvanceClimate { player_slot, .. } => *player_slot,
     }
 }
 
@@ -1664,6 +3111,14 @@ fn recipe_ingredients(recipe: CraftRecipe) -> &'static [(ItemKind, u16)] {
         CraftRecipe::Spear => &[(ItemKind::Twigs, 2), (ItemKind::Rope, 1), (ItemKind::Flint, 1)],
         CraftRecipe::ArmorWood => &[(ItemKind::Log, 8), (ItemKind::Rope, 2)],
         CraftRecipe::Cookpot => &[(ItemKind::CutStone, 3), (ItemKind::Charcoal, 6), (ItemKind::Twigs, 6)],
+        CraftRecipe::Backpack => &[(ItemKind::CutGrass, 4), (ItemKind::Twigs, 4)],
+        CraftRecipe::WinterHat => &[(ItemKind::BeefaloWool, 4), (ItemKind::Silk, 4)],
+        CraftRecipe::BeefaloHat => &[(ItemKind::BeefaloWool, 6), (ItemKind::Silk, 2)],
+        CraftRecipe::Umbrella => &[(ItemKind::Twigs, 6), (ItemKind::PigSkin, 1), (ItemKind::Silk, 2)],
+        CraftRecipe::HeatRock => &[(ItemKind::Rocks, 6), (ItemKind::Flint, 3)],
+        CraftRecipe::TreasureChest => &[(ItemKind::Boards, 3)],
+        CraftRecipe::IceBox => &[(ItemKind::GoldNugget, 2), (ItemKind::CutStone, 2), (ItemKind::Boards, 1)],
+        CraftRecipe::FarmPlot => &[(ItemKind::CutGrass, 8), (ItemKind::Poop, 4), (ItemKind::Log, 4)],
     }
 }
 
@@ -1678,17 +3133,31 @@ fn recipe_item(recipe: CraftRecipe) -> ItemKind {
         CraftRecipe::CutStone => ItemKind::CutStone,
         CraftRecipe::Spear => ItemKind::Spear,
         CraftRecipe::ArmorWood => ItemKind::ArmorWood,
-        CraftRecipe::Campfire | CraftRecipe::ResearchLab | CraftRecipe::Firepit | CraftRecipe::Cookpot => ItemKind::None,
+        CraftRecipe::Backpack => ItemKind::Backpack,
+        CraftRecipe::WinterHat => ItemKind::WinterHat,
+        CraftRecipe::BeefaloHat => ItemKind::BeefaloHat,
+        CraftRecipe::Umbrella => ItemKind::Umbrella,
+        CraftRecipe::HeatRock => ItemKind::HeatRock,
+        CraftRecipe::Campfire
+        | CraftRecipe::ResearchLab
+        | CraftRecipe::Firepit
+        | CraftRecipe::Cookpot
+        | CraftRecipe::TreasureChest
+        | CraftRecipe::IceBox
+        | CraftRecipe::FarmPlot => ItemKind::None,
     }
 }
 
-fn craft_recipe_from_code(code: u8) -> Option<CraftRecipe> {
+pub fn craft_recipe_from_code(code: u8) -> Option<CraftRecipe> {
     match code {
         1 => Some(CraftRecipe::Axe), 2 => Some(CraftRecipe::Campfire), 3 => Some(CraftRecipe::Pickaxe),
         4 => Some(CraftRecipe::Torch), 5 => Some(CraftRecipe::ArmorGrass), 6 => Some(CraftRecipe::ResearchLab),
         7 => Some(CraftRecipe::Firepit), 8 => Some(CraftRecipe::Rope), 9 => Some(CraftRecipe::Boards),
         10 => Some(CraftRecipe::CutStone), 11 => Some(CraftRecipe::Spear), 12 => Some(CraftRecipe::ArmorWood),
-        13 => Some(CraftRecipe::Cookpot), _ => None,
+        13 => Some(CraftRecipe::Cookpot), 14 => Some(CraftRecipe::Backpack), 15 => Some(CraftRecipe::WinterHat),
+        16 => Some(CraftRecipe::BeefaloHat), 17 => Some(CraftRecipe::Umbrella), 18 => Some(CraftRecipe::HeatRock),
+        19 => Some(CraftRecipe::TreasureChest), 20 => Some(CraftRecipe::IceBox), 21 => Some(CraftRecipe::FarmPlot),
+        _ => None,
     }
 }
 
@@ -1711,7 +3180,16 @@ fn item_uses(item: ItemKind) -> u16 {
     } else if let Some(armor) = def.armor {
         armor.durability.round() as u16
     } else {
-        0
+        match item {
+            ItemKind::WinterHat => crate::climate::tuning::WINTERHAT_PERISHTIME as u16,
+            ItemKind::BeefaloHat => crate::climate::tuning::BEEFALOHAT_PERISHTIME as u16,
+            ItemKind::EarmuffsHat => crate::climate::tuning::EARMUFF_PERISHTIME as u16,
+            ItemKind::StrawHat => crate::climate::tuning::STRAWHAT_PERISHTIME as u16,
+            ItemKind::RainHat => crate::climate::tuning::RAINHAT_PERISHTIME as u16,
+            ItemKind::RainCoat => crate::climate::tuning::RAINCOAT_PERISHTIME as u16,
+            ItemKind::HeatRock => crate::climate::tuning::HEATROCK_NUMUSES as u16,
+            _ => 0,
+        }
     }
 }
 
@@ -1777,7 +3255,38 @@ fn world_ground(id: u32, x: f32, z: f32, item: ItemKind, count: u16, uses: u16) 
 }
 
 fn has_item(player: &PlayerSurvivalState, item: ItemKind, count: u16) -> bool {
-    player.slots.iter().filter(|slot| slot.item == item).map(|slot| slot.count).sum::<u16>() >= count
+    let total: u16 = player
+        .slots
+        .iter()
+        .chain(player.backpack_slots.iter())
+        .filter(|slot| slot.item == item)
+        .map(|slot| slot.count)
+        .sum();
+    total >= count
+}
+
+fn find_item_slot_prefer(player: &PlayerSurvivalState, item: ItemKind, preferred: usize) -> Option<usize> {
+    if preferred < tuning::INVENTORY_SLOTS {
+        if player.slots[preferred].item == item && player.slots[preferred].count > 0 {
+            return Some(preferred);
+        }
+    } else if player.body_item == ItemKind::Backpack {
+        let bp_idx = preferred - tuning::INVENTORY_SLOTS;
+        if let Some(s) = player.backpack_slots.get(bp_idx) {
+            if s.item == item && s.count > 0 {
+                return Some(preferred);
+            }
+        }
+    }
+    if let Some(i) = player.slots.iter().position(|s| s.item == item && s.count > 0) {
+        return Some(i);
+    }
+    if player.body_item == ItemKind::Backpack {
+        if let Some(i) = player.backpack_slots.iter().position(|s| s.item == item && s.count > 0) {
+            return Some(tuning::INVENTORY_SLOTS + i);
+        }
+    }
+    None
 }
 
 fn has_all_items(player: &PlayerSurvivalState, ingredients: &[(ItemKind, u16)]) -> bool {
@@ -1786,7 +3295,7 @@ fn has_all_items(player: &PlayerSurvivalState, ingredients: &[(ItemKind, u16)]) 
 
 fn remove_items(player: &mut PlayerSurvivalState, ingredients: &[(ItemKind, u16)]) {
     for &(item, mut count) in ingredients {
-        for slot in &mut player.slots {
+        for slot in player.slots.iter_mut().chain(player.backpack_slots.iter_mut()) {
             if slot.item != item || count == 0 { continue; }
             let removed = slot.count.min(count);
             slot.count -= removed;
@@ -1796,11 +3305,58 @@ fn remove_items(player: &mut PlayerSurvivalState, ingredients: &[(ItemKind, u16)
     }
 }
 
+fn item_keeps_uses(item: ItemKind) -> bool {
+    matches!(
+        item,
+        ItemKind::Axe
+            | ItemKind::Pickaxe
+            | ItemKind::Spear
+            | ItemKind::Torch
+            | ItemKind::ArmorWood
+            | ItemKind::ArmorGrass
+            | ItemKind::WinterHat
+            | ItemKind::BeefaloHat
+            | ItemKind::EarmuffsHat
+            | ItemKind::StrawHat
+            | ItemKind::Umbrella
+            | ItemKind::RainHat
+            | ItemKind::RainCoat
+            | ItemKind::HeatRock
+    )
+}
+
+fn add_item_main_only(player: &mut PlayerSurvivalState, item: ItemKind, count: u16, uses: u16) -> u16 {
+    add_item_inner(player, item, count, uses, 1000, false)
+}
+
+fn add_item_with_freshness(
+    player: &mut PlayerSurvivalState,
+    item: ItemKind,
+    count: u16,
+    uses: u16,
+    freshness_permille: u16,
+) -> u16 {
+    add_item_inner(player, item, count, uses, freshness_permille, true)
+}
+
 fn add_item(player: &mut PlayerSurvivalState, item: ItemKind, count: u16, uses: u16) -> u16 {
+    add_item_inner(player, item, count, uses, 1000, true)
+}
+
+fn add_item_inner(
+    player: &mut PlayerSurvivalState,
+    item: ItemKind,
+    count: u16,
+    uses: u16,
+    freshness_permille: u16,
+    allow_backpack: bool,
+) -> u16 {
     if item == ItemKind::None || count == 0 { return count; }
     let max_stack = item.max_stack();
     let mut remaining = count;
-    if item != ItemKind::Axe {
+    let use_bp = allow_backpack && player.body_item == ItemKind::Backpack && item != ItemKind::Backpack;
+    let new_fresh = if perish_time(item).is_some() { freshness_permille.clamp(1, 1000) } else { 0 };
+    if item != ItemKind::Axe && max_stack > 1 {
         for slot in &mut player.slots {
             if slot.item == item && slot.count < max_stack {
                 let added = remaining.min(max_stack - slot.count);
@@ -1809,12 +3365,30 @@ fn add_item(player: &mut PlayerSurvivalState, item: ItemKind, count: u16, uses: 
                     let new_count = u32::from(added);
                     let old_fresh = u32::from(slot.freshness_permille.min(1000));
                     let total = old_count + new_count;
-                    slot.freshness_permille = ((old_count * old_fresh + new_count * 1000) / total) as u16;
+                    slot.freshness_permille = ((old_count * old_fresh + new_count * u32::from(new_fresh)) / total) as u16;
                     slot.freshness_remainder *= (old_count as f32) / (total as f32);
                 }
                 slot.count += added;
                 remaining -= added;
                 if remaining == 0 { return 0; }
+            }
+        }
+        if use_bp {
+            for slot in &mut player.backpack_slots {
+                if slot.item == item && slot.count < max_stack {
+                    let added = remaining.min(max_stack - slot.count);
+                    if perish_time(item).is_some() {
+                        let old_count = u32::from(slot.count);
+                        let new_count = u32::from(added);
+                        let old_fresh = u32::from(slot.freshness_permille.min(1000));
+                        let total = old_count + new_count;
+                        slot.freshness_permille = ((old_count * old_fresh + new_count * u32::from(new_fresh)) / total) as u16;
+                        slot.freshness_remainder *= (old_count as f32) / (total as f32);
+                    }
+                    slot.count += added;
+                    remaining -= added;
+                    if remaining == 0 { return 0; }
+                }
             }
         }
     }
@@ -1824,12 +3398,28 @@ fn add_item(player: &mut PlayerSurvivalState, item: ItemKind, count: u16, uses: 
             *slot = InventorySlot {
                 item,
                 count: added,
-                uses: if matches!(item, ItemKind::Axe | ItemKind::Pickaxe | ItemKind::Spear | ItemKind::Torch | ItemKind::ArmorWood | ItemKind::ArmorGrass) { uses } else { 0 },
-                freshness_permille: if perish_time(item).is_some() { 1000 } else { 0 },
+                uses: if item_keeps_uses(item) { uses } else { 0 },
+                freshness_permille: new_fresh,
                 freshness_remainder: 0.0,
             };
             remaining -= added;
             if remaining == 0 { return 0; }
+        }
+    }
+    if use_bp {
+        for slot in &mut player.backpack_slots {
+            if slot.item == ItemKind::None {
+                let added = remaining.min(max_stack);
+                *slot = InventorySlot {
+                    item,
+                    count: added,
+                    uses: if item_keeps_uses(item) { uses } else { 0 },
+                    freshness_permille: new_fresh,
+                    freshness_remainder: 0.0,
+                };
+                remaining -= added;
+                if remaining == 0 { return 0; }
+            }
         }
     }
     remaining
@@ -1866,6 +3456,11 @@ fn write_brain(hasher: &mut crate::DigestHasher, brain: &crate::ai::MobBrain) {
     hasher.write_f32(brain.target_x);
     hasher.write_f32(brain.target_z);
     hasher.write_u8(brain.wander_heading);
+}
+
+fn write_brain_v5(hasher: &mut crate::DigestHasher, brain: &crate::ai::MobBrain) {
+    write_brain(hasher, brain);
+    hasher.write_u8(u8::from(brain.provoked_by_player));
 }
 
 #[cfg(test)]
@@ -2222,5 +3817,381 @@ mod tests {
         world.step_tick(1.0 / 30.0, 1.0, &[]);
         let pig = world.entities.iter().find(|e| e.id == pig_id).unwrap();
         assert!(matches!(&pig.kind, SurvivalEntityKind::Pigman { brain } if brain.aggro));
+    }
+
+    #[test]
+    fn pigman_does_not_aggro_innocent_player_after_hostile_mob_dies() {
+        let mut world = Day1World::new_v06_clearing(707);
+        // Clear other mobs so only our test Pigman & Spider exist near player.
+        for ent in &mut world.entities {
+            if matches!(ent.kind, SurvivalEntityKind::Spider { .. } | SurvivalEntityKind::Pigman { .. } | SurvivalEntityKind::Hound { .. }) {
+                ent.alive = false;
+            }
+        }
+        world.players[0].x = 0.0;
+        world.players[0].z = 0.0;
+        world.players[0].health = tuning::WILSON_HEALTH;
+        world.clock.time_in_day = 20.0; // Day
+
+        let pig_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: pig_id,
+            x: 1.5,
+            z: 0.0,
+            kind: SurvivalEntityKind::Pigman {
+                brain: crate::ai::MobBrain::new(crate::ai::MobKind::Pigman, 1.5, 0.0),
+            },
+            alive: true,
+        });
+        let spider_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: spider_id,
+            x: 4.5,
+            z: 0.0,
+            kind: SurvivalEntityKind::Spider {
+                brain: crate::ai::MobBrain::new(crate::ai::MobKind::Spider, 4.5, 0.0),
+            },
+            alive: true,
+        });
+
+        // Step a few ticks so Pigman acquires hostile Spider and becomes aggro.
+        for _ in 0..5 {
+            world.step_tick(1.0 / 30.0, 1.0, &[]);
+        }
+        let pig = world.entities.iter().find(|e| e.id == pig_id).unwrap();
+        assert!(matches!(&pig.kind, SurvivalEntityKind::Pigman { brain } if brain.aggro && !brain.provoked_by_player));
+
+        // Now Spider dies (e.g. killed by player or external cause) while player stands right beside Pigman!
+        world.entities.iter_mut().find(|e| e.id == spider_id).unwrap().alive = false;
+        let hp_before = world.players[0].health;
+        for _ in 0..90 {
+            world.step_tick(1.0 / 30.0, 1.0, &[]);
+        }
+        let pig = world.entities.iter().find(|e| e.id == pig_id).unwrap();
+        assert!(
+            matches!(&pig.kind, SurvivalEntityKind::Pigman { brain } if !brain.aggro && !brain.provoked_by_player),
+            "unprovoked Pigman must drop aggro when hostile mob target dies"
+        );
+        assert_eq!(world.players[0].health, hp_before, "innocent player must take zero damage from unprovoked Pigman");
+
+        // Now player provokes the Pigman -> Pigman MUST retaliate!
+        world.entities.iter_mut().find(|e| e.id == pig_id).unwrap().x = 1.0;
+        world.entities.iter_mut().find(|e| e.id == pig_id).unwrap().z = 0.0;
+        world.step_tick(1.0 / 30.0, 1.0, &[SurvivalCommand::AttackEntity { player_slot: 0, entity_id: pig_id }]);
+        let pig = world.entities.iter().find(|e| e.id == pig_id).unwrap();
+        assert!(matches!(&pig.kind, SurvivalEntityKind::Pigman { brain } if brain.aggro && brain.provoked_by_player));
+    }
+
+    #[test]
+    fn v07_world_deterministic_worldgen_walkability_road_speed_and_biomes() {
+        use opendst_world::worldsim::world_tiles as wt;
+
+        let world_a = Day1World::new_v07_world(1337);
+        let world_b = Day1World::new_v07_world(1337);
+        assert_eq!(world_a.scenario, SurvivalScenario::V07World);
+        assert_eq!(world_a.survival_digest(), world_b.survival_digest());
+
+        let v07 = world_a.v07.as_ref().expect("v07 data present");
+        assert_eq!((v07.map_width, v07.map_height), (128, 128));
+        // Verify all 7 biome tiles + road + ocean exist on the generated 128x128 continent.
+        for tile in [wt::GRASS, wt::FOREST, wt::SAVANNA, wt::ROCKY, wt::MARSH, wt::DECIDUOUS, wt::ROAD, wt::OCEAN_COASTAL, wt::OCEAN_HAZARDOUS] {
+            assert!(v07.tiles.contains(&tile), "generated v07 world missing tile {tile}");
+        }
+        // Verify >= 12u hostile spiderden exclusion around spawn.
+        for ent in &world_a.entities {
+            if matches!(ent.kind, SurvivalEntityKind::SpiderDen) {
+                let dist = distance_sq(ent.x, ent.z, v07.spawn_x, v07.spawn_z).sqrt();
+                assert!(dist >= 12.0, "spiderden too close to spawn: {dist}");
+            }
+        }
+
+        // Verify ROAD=2 grants 1.3x speed bonus and OCEAN blocks movement.
+        let mut world = Day1World::new_v07_world(1337);
+        let (sx, sz) = (world.players[0].x, world.players[0].z);
+        world.v07.as_mut().unwrap().set_tile_at_world(sx, sz, wt::GRASS);
+        world.v07.as_mut().unwrap().set_tile_at_world(sx + 4.0, sz, wt::GRASS);
+        let x0 = world.players[0].x;
+        world.step_tick(1.0 / 30.0, 1.0, &[SurvivalCommand::MoveIntent { player_slot: 0, x: 1.0, z: 0.0 }]);
+        let grass_dx = world.players[0].x - x0;
+
+        world.v07.as_mut().unwrap().set_tile_at_world(world.players[0].x, sz, wt::ROAD);
+        let x1 = world.players[0].x;
+        world.step_tick(1.0 / 30.0, 1.0, &[SurvivalCommand::MoveIntent { player_slot: 0, x: 1.0, z: 0.0 }]);
+        let road_dx = world.players[0].x - x1;
+        assert!((road_dx / grass_dx - 1.3).abs() < 0.02, "expected 1.3x road speed bonus, got {}", road_dx / grass_dx);
+
+        // Place player adjacent to ocean and try walking into OCEAN_COASTAL -> must stay on walkable land!
+        world.v07.as_mut().unwrap().set_tile_at_world(sx + 4.0, sz, wt::OCEAN_COASTAL);
+        world.players[0].x = sx + 1.9;
+        world.players[0].z = sz;
+        for _ in 0..10 {
+            world.step_tick(1.0 / 30.0, 1.0, &[SurvivalCommand::MoveIntent { player_slot: 0, x: 1.0, z: 0.0 }]);
+        }
+        assert!(world.v07.as_ref().unwrap().is_walkable(world.players[0].x, world.players[0].z));
+        assert_ne!(world.players[0].current_tile_id, wt::OCEAN_COASTAL);
+    }
+
+    #[test]
+    fn v07_climate_winter_freeze_warm_and_spring_rain_umbrella() {
+        let mut world = Day1World::new_v07_world(1337);
+        // Move away from starter firepit, switch to Winter solstice -> temp cools down.
+        let (sx, sz) = (world.players[0].x, world.players[0].z);
+        for ent in &mut world.entities {
+            if matches!(ent.kind, SurvivalEntityKind::Firepit { .. }) {
+                ent.x = sx + 40.0;
+                ent.z = sz + 40.0;
+            }
+        }
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ScenarioAdvanceClimate { player_slot: 0, season: 1, season_day: 8, rain_rate_u8: 0 }],
+        );
+        let hud_winter = world.v07_hud_fields(0);
+        assert_eq!(hud_winter.season, 1);
+        assert!(hud_winter.ambient_temp_c_x10 < 50, "Winter ambient should be cold (< 5.0C), got {}", hud_winter.ambient_temp_c_x10);
+        let temp_start = world.players[0].temperature_c;
+        for _ in 0..60 {
+            world.step_tick(1.0 / 30.0, 8.0, &[]);
+        }
+        let temp_cooled = world.players[0].temperature_c;
+        assert!(temp_cooled < temp_start, "player must cool in Winter away from fire");
+
+        // Equip WinterHat and stand next to lit Firepit -> player warms back up!
+        world.players[0].slots[0] = InventorySlot { item: ItemKind::WinterHat, count: 1, uses: 4800, freshness_permille: 0, freshness_remainder: 0.0 };
+        world.step_tick(1.0 / 30.0, 1.0, &[SurvivalCommand::UseSlot { player_slot: 0, slot: 0 }]);
+        assert_eq!(world.players[0].head_item, ItemKind::WinterHat);
+        for ent in &mut world.entities {
+            if matches!(ent.kind, SurvivalEntityKind::Firepit { .. }) {
+                ent.x = world.players[0].x + 1.0;
+                ent.z = world.players[0].z;
+            }
+        }
+        for _ in 0..60 {
+            world.step_tick(1.0 / 30.0, 8.0, &[]);
+        }
+        assert!(world.players[0].temperature_c > temp_cooled, "player must warm beside lit Firepit in Winter");
+
+        // Switch to Spring rain -> wetness rises without umbrella, stays controlled with Umbrella equipped.
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ScenarioAdvanceClimate { player_slot: 0, season: 2, season_day: 5, rain_rate_u8: 230 }],
+        );
+        world.players[0].slots[1] = InventorySlot { item: ItemKind::Umbrella, count: 1, uses: 20, freshness_permille: 0, freshness_remainder: 0.0 };
+        world.step_tick(1.0 / 30.0, 1.0, &[SurvivalCommand::UseSlot { player_slot: 0, slot: 1 }]);
+        assert_eq!(world.players[0].hands.item, ItemKind::Umbrella);
+        let wet_start = world.players[0].wetness;
+        for _ in 0..60 {
+            world.step_tick(1.0 / 30.0, 4.0, &[]);
+        }
+        assert!(world.v07_hud_fields(0).rain_rate_u8 > 0);
+        assert!(world.players[0].wetness < 35.0 && world.players[0].wetness >= wet_start, "Umbrella keeps wetness below wet threshold");
+    }
+
+    #[test]
+    fn v07_backpack_container_transfer_and_farm_lifecycle() {
+        let mut world = Day1World::new_v07_world(1337);
+        // Equip Backpack -> expands 8 slots; fill main 15 slots and verify overflow into backpack!
+        world.players[0].slots[0] = InventorySlot { item: ItemKind::Backpack, count: 1, uses: 0, freshness_permille: 0, freshness_remainder: 0.0 };
+        world.step_tick(1.0 / 30.0, 1.0, &[SurvivalCommand::UseSlot { player_slot: 0, slot: 0 }]);
+        assert_eq!(world.players[0].body_item, ItemKind::Backpack);
+        assert_eq!(world.players[0].backpack_slots.len(), 8);
+        for s in &mut world.players[0].slots {
+            *s = InventorySlot { item: ItemKind::Rocks, count: 40, uses: 0, freshness_permille: 0, freshness_remainder: 0.0 };
+        }
+        assert_eq!(add_item(&mut world.players[0], ItemKind::Carrot, 5, 0), 0);
+        assert_eq!(world.v07_hud_fields(0).backpack_item_count, 5);
+
+        // Move Carrot from backpack slot 15 into starter TreasureChest and back -> atomic zero duplication!
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ContainerTransfer { player_slot: 0, container_id: 0, slot: 15, to_container: true }],
+        );
+        assert_eq!(world.v07_hud_fields(0).backpack_item_count, 0);
+        assert_eq!(world.v07_hud_fields(0).chest_item_count, 5);
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ContainerTransfer { player_slot: 0, container_id: 0, slot: 0, to_container: false }],
+        );
+        assert_eq!(world.v07_hud_fields(0).chest_item_count, 0);
+        assert_eq!(world.v07_hud_fields(0).backpack_item_count, 5);
+
+        // Farm lifecycle: plant Seeds -> water -> fertilize -> grow to Grown -> harvest Carrot + Seeds!
+        world.players[0].slots[0] = InventorySlot { item: ItemKind::Seeds, count: 2, uses: 0, freshness_permille: 1000, freshness_remainder: 0.0 };
+        world.players[0].slots[1] = InventorySlot { item: ItemKind::Poop, count: 2, uses: 0, freshness_permille: 0, freshness_remainder: 0.0 };
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[
+                SurvivalCommand::FarmInteract { player_slot: 0, plot_id: 0, action: 0, item_slot: 0 },
+                SurvivalCommand::FarmInteract { player_slot: 0, plot_id: 0, action: 1, item_slot: 0 },
+                SurvivalCommand::FarmInteract { player_slot: 0, plot_id: 0, action: 2, item_slot: 1 },
+            ],
+        );
+        assert_eq!(world.v07_hud_fields(0).farm_stage, 1);
+        for _ in 0..800 {
+            world.players[0].hunger = tuning::WILSON_HUNGER;
+            world.players[0].health = tuning::WILSON_HEALTH;
+            for ent in &mut world.entities {
+                if let SurvivalEntityKind::Firepit { fuel, max_fuel } = &mut ent.kind {
+                    *fuel = *max_fuel;
+                }
+            }
+            world.step_tick(1.0 / 30.0, 60.0, &[]);
+            if world.v07_hud_fields(0).farm_stage == 3 {
+                break;
+            }
+        }
+        assert!(world.players[0].alive, "player must stay alive during farm growth test");
+        assert_eq!(world.v07_hud_fields(0).farm_stage, 3, "farm plot should reach Ready stage");
+        let carrots_before: u16 = world.players[0].slots.iter().chain(world.players[0].backpack_slots.iter())
+            .filter(|s| s.item == ItemKind::Carrot).map(|s| s.count).sum();
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::FarmInteract { player_slot: 0, plot_id: 0, action: 3, item_slot: 0 }],
+        );
+        let carrots_after: u16 = world.players[0].slots.iter().chain(world.players[0].backpack_slots.iter())
+            .filter(|s| s.item == ItemKind::Carrot).map(|s| s.count).sum();
+        assert_eq!(carrots_after, carrots_before + 1);
+        assert_eq!(world.v07_hud_fields(0).farm_stage, 0);
+    }
+
+    #[test]
+    fn v07_multiplayer_climate_and_lightning_are_decoupled_per_player() {
+        let mut world = Day1World::new_v07_world(1337);
+        world.ensure_player(1);
+        let (sx, sz) = (world.players[0].x, world.players[0].z);
+
+        // Place player 0 right beside a lit Firepit and place player 1 far away in Winter.
+        for ent in &mut world.entities {
+            if matches!(ent.kind, SurvivalEntityKind::Firepit { .. }) {
+                ent.x = sx + 1.0;
+                ent.z = sz;
+            }
+        }
+        world.players[1].x = sx + 60.0;
+        world.players[1].z = sz + 60.0;
+
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[SurvivalCommand::ScenarioAdvanceClimate {
+                player_slot: 0,
+                season: 1,
+                season_day: 8,
+                rain_rate_u8: 0,
+            }],
+        );
+
+        let p0_start = world.players[0].temperature_c;
+        let p1_start = world.players[1].temperature_c;
+        for _ in 0..90 {
+            world.players[0].hunger = tuning::WILSON_HUNGER;
+            world.players[1].hunger = tuning::WILSON_HUNGER;
+            world.step_tick(1.0 / 30.0, 8.0, &[]);
+        }
+        let p0_temp = world.players[0].temperature_c;
+        let p1_temp = world.players[1].temperature_c;
+        assert!(
+            p0_temp > p1_temp + 10.0,
+            "player 0 beside Firepit ({p0_temp:.2}C) must stay significantly warmer than distant player 1 ({p1_temp:.2}C)"
+        );
+        assert!(
+            p0_temp >= p0_start - 2.0,
+            "player 0 near Firepit must stay warm (start={p0_start:.2}C, end={p0_temp:.2}C)"
+        );
+        assert!(
+            p1_temp < p1_start - 10.0,
+            "distant player 1 in Winter must cool independently (start={p1_start:.2}C, end={p1_temp:.2}C)"
+        );
+
+        // Spring rain: player 0 equips Umbrella while player 1 has no rain gear -> wetness diverges!
+        world.players[0].slots[0] = InventorySlot {
+            item: ItemKind::Umbrella,
+            count: 1,
+            uses: 20,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[
+                SurvivalCommand::UseSlot { player_slot: 0, slot: 0 },
+                SurvivalCommand::ScenarioAdvanceClimate {
+                    player_slot: 0,
+                    season: 2,
+                    season_day: 5,
+                    rain_rate_u8: 230,
+                },
+            ],
+        );
+        // Move fire away so wetness comparison tests gear decoupling cleanly.
+        for ent in &mut world.entities {
+            if matches!(ent.kind, SurvivalEntityKind::Firepit { .. }) {
+                ent.x = sx - 80.0;
+                ent.z = sz - 80.0;
+            }
+        }
+        // Reset health and trigger storm ticks until lightning strikes near player 0.
+        world.players[0].health = tuning::WILSON_HEALTH;
+        world.players[1].health = tuning::WILSON_HEALTH;
+        let mut saw_lightning_hit_p0_only = false;
+        for _ in 0..300 {
+            world.players[0].hunger = tuning::WILSON_HUNGER;
+            world.players[1].hunger = tuning::WILSON_HUNGER;
+            let p0_hp_before = world.players[0].health;
+            let p1_hp_before = world.players[1].health;
+            world.step_tick(1.0 / 30.0, 8.0, &[]);
+            if world.players[0].health < p0_hp_before - 5.0 {
+                assert!(
+                    (world.players[1].health - p1_hp_before).abs() < 0.01,
+                    "distant player 1 must not take lightning damage from strike near player 0"
+                );
+                saw_lightning_hit_p0_only = true;
+                break;
+            }
+        }
+        assert!(
+            world.players[1].wetness > world.players[0].wetness + 10.0,
+            "unprotected player 1 ({:.2}) must get wetter than Umbrella-equipped player 0 ({:.2})",
+            world.players[1].wetness,
+            world.players[0].wetness
+        );
+        assert!(
+            saw_lightning_hit_p0_only,
+            "storm should trigger a lightning strike within radius of player 0 without harming distant player 1"
+        );
+    }
+
+    #[test]
+    fn v07_container_withdraw_preserves_invalid_item_id_without_destroying_slot() {
+        let mut world = Day1World::new_v07_world(1337);
+        let (px, pz) = (world.players[0].x, world.players[0].z);
+        {
+            let v07 = world.v07.as_mut().unwrap();
+            let chest = &mut v07.climate.containers[0];
+            chest.x = px + 1.0;
+            chest.z = pz;
+            chest.slots[0] = crate::climate::ContainerSlot::non_perishable(300, 3, 20);
+            chest.slots[1] = crate::climate::ContainerSlot::non_perishable(250, 2, 20);
+        }
+        world.step_tick(
+            1.0 / 30.0,
+            1.0,
+            &[
+                SurvivalCommand::ContainerTransfer { player_slot: 0, container_id: 0, slot: 0, to_container: false },
+                SurvivalCommand::ContainerTransfer { player_slot: 0, container_id: 0, slot: 1, to_container: false },
+            ],
+        );
+        let chest = &world.v07.as_ref().unwrap().climate.containers[0];
+        assert_eq!(chest.slots[0].item_id, 300, "out-of-u8 item_id must not be removed");
+        assert_eq!(chest.slots[0].count, 3);
+        assert_eq!(chest.slots[1].item_id, 250, "unknown ItemKind code must not be removed");
+        assert_eq!(chest.slots[1].count, 2);
     }
 }

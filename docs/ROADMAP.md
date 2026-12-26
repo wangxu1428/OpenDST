@@ -47,14 +47,13 @@
     - [x] 联机协议 + Schema v4 原子存读档（向下兼容 v1/v2/v3）+ 双端 `WSAEMSGSIZE (10040)` / `EMSGSIZE (90)` 超大包保护 + Vulkan 客户端战斗/生物/科技台/烹饪锅交互渲染与 HUD（115 项 Steam 实测 Prefab 目录）
     - [x] `tools/v06_e2e_verify.py --round 2` **9/9 PASS**（冷重启摘要逐位一致 `a2be03bcceb7e9ae5cc4855f477f0b88`、`charlie_hits=0`、6 帧真机 Vulkan 截图与 `1.75 MiB` 预览图主控亲眼核验）+ `v05` 回归 **8/8 PASS** + `149/149` Release 单测 0 警告 + `n0_isolation_audit` **5/5 PASS** + A100 云端 Linux 静态 `musl` ELF 实跑全绿 + 两轮零上下文盲审 **APPROVED（0 P0/P1）**
 
-- [ ] **Stage 3 (`v0.7-worldgen-seasons`) — 多生态群系原生世界生成 + 四季气候/体温潮湿 + 背包箱子/基础农耕**
-  - **目标**：将局部试验林地升级为纯 Rust 确定性生成的多生物群系饥荒大陆，并接入完整四季轮转、体温过冷过热、降雨潮湿度、容器背包与基础农田。
-  - **核心交付项**：
-    - [ ] 纯 Rust 多群系世界生成器（`crates/opendst-world/src/worldgen.rs`）：按种子生成 `Forest`、`Grasslands`、`Savanna`、`Rocky`、`Marsh`、`Deciduous`、`Mosaic` 多群系大陆、海岸线/海洋、道路拓扑与原版 `GROUND` 地皮 ID（对照 `.cache/dst_oracle/world_tiles.json` 76 项地皮真值），并在 Vulkan 客户端真实渲染多群系地皮纹理与小地图区块
-    - [ ] 四季与昼夜段表系统：秋冬春夏轮转（默认 `20/15/20/15` 天及各季昼/黄昏/夜段长）、环境温度与角色体温模型（`<0°C` 冻伤、`>70°C` 过热伤）、火堆/暖石热辐射、冬帽保暖隔热（`winterhat` / `beefalohat`）
-    - [ ] 天气与潮湿度系统：降雨状态机、淋雨增湿（`0..100`）、潮湿理智衰减与靠近火源烘干、雨伞防雨
-    - [ ] 容器与基础农耕：`backpack`（+8 扩展槽）、`treasurechest`（9 格持久箱子）、`farm_plot` 播种/水分/成熟收获闭环
-    - [ ] Schema v5 原子存读档（含世界地皮/四季温湿/容器/农田）+ `tools/v07_e2e_verify.py` 实机多群系与冬季保暖/降雨/容器重连 E2E + 视觉核验 + 零上下文盲审 → 打勾并 `git push private`
+- [x] **Stage 3 (`v0.7-worldgen-seasons`) — 多生态群系原生世界生成 + 四季气候/体温潮湿 + 背包箱子/基础农耕**
+  - **状态**：已完成并验收结项 · Tag: `v0.7-worldgen-seasons` · 报告：[docs/V07_REPORT.md](docs/V07_REPORT.md) · 规格：[docs/V07_SPEC.md](docs/V07_SPEC.md) · 实机预览：[opendst_v07_preview.png](docs/screenshots/opendst_v07_preview.png)
+  - **已交付核验**：
+    - [x] 纯 Rust 多群系世界生成器（`crates/opendst-world/src/worldgen.rs`）：纯 Rust 确定性三角函数与种子生成 `128×128` 大陆（`Forest`、`Grasslands`、`Savanna`、`Rocky`、`Marsh`、`Deciduous`、`Mosaic` 7 群系、5 环海洋测深、鹅卵石道路 `1.3×` 移速、`>=6` 格出生空地与 `>=12u` 蜘蛛巢排除），严格对照 `.cache/dst_oracle/world_tiles.json` **76/76** 官方地皮 ID 全绿；Vulkan 客户端真实渲染多群系地皮、5 环海洋与左下实时迷雾小地图（`crates/opendst-client/src/minimap.rs`）；A100 Linux `1,000/1,000` 种子（500 Forest + 500 Caves）2.42s 0 失败压测通过
+    - [x] 四季与昼夜段表、独立逐玩家体温与潮湿系统（`crates/opendst-sim/src/climate.rs` + `survival.rs`）：秋冬春夏（`20/15/20/15`）及段长、环境/角色独立体温模型（`<0°C` 冻伤、`>70°C` 过热伤）、火堆/暖石热辐射、冬帽/牛帽保暖隔热、降雨增湿/烘干/雨伞防水与范围雷击；对照官方真值表 **167 >= 121** 项常量全绿
+    - [x] 容器与基础农耕：`backpack`（+8 扩展槽）、`treasurechest` / `icebox`（9 格容器原子转移防复制）、`farm_plot` 播种/浇水/施肥/生长收获闭环；同步加固主线 `UdpServerTransport` 双桶限流防泛洪饿死（实测洪泛下健康对端 `p99=6.17ms`）与未鉴权对端配额驱逐，并修复 Stage 2 遗留猪人跨目标仇恨 P2
+    - [x] Schema v5 (`ODSV`) 原子存读档（RLE 地图 + 16 MiB 预读上限 + 反序列化不变量校验，向下兼容 v1/v2/v3/v4）+ `tools/v07_e2e_verify.py --round 2` **10/10 PASS**（冷重启摘要逐位一致 `f30a067f4dd3feab7447c0ac5bdf6524`、6 帧实机预览 `1.56 MiB` 主控亲眼核验）+ `v06` 9/9 + `v05` 8/8 + `204/204` Release 单测 0 警告 + `n0_isolation_audit` **5/5 PASS** + A100 Linux 静态 `musl` ELF 全绿 + 双轮零上下文盲审 **APPROVED（0 P0/P1/P2）**
 
 - [ ] **Stage 4 (`v0.8-bosses-raids-multiplayer`) — 周期猎犬潮 + 四季巨兽 Boss + 真多客户端联机协作**
   - **目标**：实装原版中后期核心威胁（猎犬袭击与巨兽 Boss 多阶段战斗）与真正的多人实时联机协作体验。
@@ -93,18 +92,18 @@
 
 | # | 子系统 (`subsystem`) | 当前状态 | 对应验证阶段 | 证据 / 说明 |
 |---|---|---|---|---|
-| 1 | `day_night_dusk_cycle` | `已测(Day-1秋日子集)` | Stage 1 (v0.5) / Stage 3 (四季段表) | [V05_REPORT.md](docs/V05_REPORT.md) |
-| 2 | `hunger_sanity_temperature` | `已测(饥饿/理智子集; 体温/潮湿未测)` | Stage 1 (v0.5) / Stage 3 (v0.7) | [V05_REPORT.md](docs/V05_REPORT.md) |
-| 3 | `inventory_and_containers` | `已测(15格背包+手/身装备+腐烂; 箱子/背囊待Stage 3)` | Stage 1–2 / Stage 3 | [V06_REPORT.md](docs/V06_REPORT.md) |
-| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3/v4 有界异步原子恢复)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V06_REPORT.md](docs/V06_REPORT.md) |
-| 5 | `multiplayer_sync` | `已测(10/10矩阵 + 单人实机UDP + 超大包防护; 多人协同待Stage 4)` | Stage 0–2 / Stage 4 (v0.8) | [N4_REPORT.md](docs/N4_REPORT.md) / [V06_REPORT.md](docs/V06_REPORT.md) |
-| 6 | `crafting_and_recipes` | `已测(13项Tier0/SCI-1配方+原型理智; 炼金/魔法待Stage 6)` | Stage 1–2 (v0.6) / Stage 6 | [V06_REPORT.md](docs/V06_REPORT.md) |
-| 7 | `prefab_lifecycle` | `已测(Day-1+采矿/战斗/科技/烹饪锅实体; 115项资产目录已校验)` | Stage 1–2 / Stage 3–6 | [V06_REPORT.md](docs/V06_REPORT.md) |
+| 1 | `day_night_dusk_cycle` | `已测(四季昼/黄昏/夜段表 + 冬至极夜)` | Stage 1 / Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
+| 2 | `hunger_sanity_temperature` | `已测(独立逐玩家三围/体温/冻伤过热/潮湿/隔热防水)` | Stage 1 / Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
+| 3 | `inventory_and_containers` | `已测(15格+8格背囊+头/手/身装备+9格箱子/冰箱+多因子腐烂)` | Stage 1–3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
+| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3/v4/v5 RLE原子恢复+16MiB/不变量校验)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V07_REPORT.md](docs/V07_REPORT.md) |
+| 5 | `multiplayer_sync` | `已测(10/10矩阵+实机UDP+双桶泛洪防护+未鉴权驱逐; 多人合击待Stage 4)` | Stage 0–3 / Stage 4 (v0.8) | [N4_REPORT.md](docs/N4_REPORT.md) / [V07_REPORT.md](docs/V07_REPORT.md) |
+| 6 | `crafting_and_recipes` | `已测(21项Tier0/SCI-1/四季/容器配方; 炼金/魔法待Stage 6)` | Stage 1–3 / Stage 6 | [V07_REPORT.md](docs/V07_REPORT.md) |
+| 7 | `prefab_lifecycle` | `已测(采矿/战斗/科技/烹饪锅/容器/农田实体; 115项资产目录已校验)` | Stage 1–3 / Stage 4–6 | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 8 | `combat_and_health` | `已测(v0.6武器/木甲80%减伤/耐久/掉落/回血; Boss战待Stage 4)` | Stage 2 (v0.6) / Stage 4 | [V06_REPORT.md](docs/V06_REPORT.md) |
-| 9 | `ai_and_stategraphs` | `已测(蜘蛛/猪人/猎犬确定性StateGraph; 巨兽与洞穴生物待Stage 4–5)` | Stage 2 (v0.6) / Stage 4–5 | [V06_REPORT.md](docs/V06_REPORT.md) |
-| 10 | `farming_and_cooking` | `已测(烹饪锅6配方+篝火烤制; 农耕水分待Stage 3)` | Stage 2 (烹饪锅) / Stage 3 (农耕) | [V06_REPORT.md](docs/V06_REPORT.md) |
-| 11 | `worldgen` | `未测` | Stage 3 (v0.7) | 多生态群系/道路/海洋世界生成待实现 |
-| 12 | `tiles_and_biomes` | `未测` | Stage 3 (v0.7) | 76 项官方地皮与通行性待实现 |
-| 13 | `seasons_and_weather` | `未测` | Stage 3 (v0.7) | 四季轮转、降雨、雷电与过冷过热待实现 |
+| 9 | `ai_and_stategraphs` | `已测(蜘蛛/猪人/猎犬确定性StateGraph; 巨兽与洞穴生物待Stage 4–5)` | Stage 2–3 / Stage 4–5 | [V06_REPORT.md](docs/V06_REPORT.md) |
+| 10 | `farming_and_cooking` | `已测(烹饪锅6配方+烤制+基础农田播种/浇水/施肥/生长)` | Stage 2–3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
+| 11 | `worldgen` | `已测(v0.7纯Rust 7群系大陆/5环海洋/道路/1000种子Linux零错压测)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
+| 12 | `tiles_and_biomes` | `已测(76/76官方GROUND地皮ID+通行性/1.3x道路移速+迷雾小地图)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
+| 13 | `seasons_and_weather` | `已测(秋冬春夏轮转/降雨潮湿/雨伞防水/范围雷击/冬帽保暖)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 14 | `bosses_and_raids` | `未测` | Stage 4 (v0.8) | 猎犬潮、巨鹿、熊獾待实现 |
 | 15 | `caves_and_shards` | `未测` | Stage 5 (v0.9) | 地表↔洞穴实机双分片迁移待实现 |

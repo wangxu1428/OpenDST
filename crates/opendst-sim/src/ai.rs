@@ -54,6 +54,8 @@ pub struct MobBrain {
     pub x: f32,
     pub z: f32,
     pub aggro: bool,
+    #[serde(default)]
+    pub provoked_by_player: bool,
     pub death_reported: bool,
     pub target_x: f32,
     pub target_z: f32,
@@ -73,6 +75,7 @@ impl MobBrain {
             x: home_x,
             z: home_z,
             aggro: false,
+            provoked_by_player: false,
             death_reported: false,
             target_x: home_x,
             target_z: home_z,

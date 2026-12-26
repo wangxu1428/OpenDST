@@ -120,9 +120,23 @@ mod tests {
             cookpot_result: 26,
             kills: 12,
             world_digest: [0xA5; 16],
+            season: 1,
+            season_day: 7,
+            ambient_temp_c_x10: -85,
+            player_temp_c_x10: 215,
+            wetness_u8: 42,
+            rain_rate_u8: 180,
+            current_tile_id: 2,
+            head_item: 33,
+            head_uses: 4200,
+            backpack_item_count: 3,
+            chest_item_count: 5,
+            farm_stage: 2,
+            farm_growth_u8: 67,
+            biomes_visited_mask: 0x001F,
         };
         let payload = snapshot.encode();
-        assert_eq!(payload.len(), 133);
+        assert_eq!(payload.len(), 153);
         let packet =
             encode_packet(PacketKind::PlayerHudSnapshot, 31, snapshot.server_tick, &payload)
                 .unwrap();
@@ -168,12 +182,39 @@ mod tests {
             cookpot_result: 0,
             kills: 0,
             world_digest: [0; 16],
+            season: 0,
+            season_day: 1,
+            ambient_temp_c_x10: 200,
+            player_temp_c_x10: 350,
+            wetness_u8: 0,
+            rain_rate_u8: 0,
+            current_tile_id: 6,
+            head_item: 0,
+            head_uses: 0,
+            backpack_item_count: 0,
+            chest_item_count: 0,
+            farm_stage: 0,
+            farm_growth_u8: 0,
+            biomes_visited_mask: 1,
         };
         let mut payload = snapshot.encode();
         assert!(PlayerHudSnapshot::decode(&payload[..payload.len() - 1]).is_err());
         payload.push(0);
         assert!(PlayerHudSnapshot::decode(&payload).is_err());
-        payload.truncate(133);
+        payload.truncate(153);
+        let mut bad_season = payload.clone();
+        bad_season[133] = 4;
+        assert!(PlayerHudSnapshot::decode(&bad_season).is_err());
+        let mut bad_season_day = payload.clone();
+        bad_season_day[134] = 0;
+        bad_season_day[135] = 0;
+        assert!(PlayerHudSnapshot::decode(&bad_season_day).is_err());
+        let mut bad_wetness = payload.clone();
+        bad_wetness[140] = 101;
+        assert!(PlayerHudSnapshot::decode(&bad_wetness).is_err());
+        let mut bad_farm = payload.clone();
+        bad_farm[149] = 5;
+        assert!(PlayerHudSnapshot::decode(&bad_farm).is_err());
         payload[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(PlayerHudSnapshot::decode(&payload).is_err());
     }

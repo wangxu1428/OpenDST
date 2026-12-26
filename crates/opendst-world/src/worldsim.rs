@@ -12,9 +12,69 @@ pub mod world_tiles {
     pub const ROAD: u16 = 2;
     pub const ROCKY: u16 = 3;
     pub const DIRT: u16 = 4;
+    pub const SAVANNA: u16 = 5;
+    pub const GRASS: u16 = 6;
+    pub const FOREST: u16 = 7;
+    pub const MARSH: u16 = 8;
+    pub const WEB: u16 = 9;
+    pub const WOODFLOOR: u16 = 10;
+    pub const CARPET: u16 = 11;
+    pub const CHECKER: u16 = 12;
+    pub const CAVE: u16 = 13;
+    pub const FUNGUS: u16 = 14;
+    pub const SINKHOLE: u16 = 15;
+    pub const UNDERROCK: u16 = 16;
+    pub const MUD: u16 = 17;
     pub const BRICK: u16 = 18;
+    pub const BRICK_GLOW: u16 = 19;
+    pub const TILES: u16 = 20;
+    pub const TILES_GLOW: u16 = 21;
+    pub const TRIM: u16 = 22;
+    pub const TRIM_GLOW: u16 = 23;
+    pub const FUNGUSRED: u16 = 24;
+    pub const FUNGUSGREEN: u16 = 25;
+    pub const DECIDUOUS: u16 = 30;
+    pub const DESERT_DIRT: u16 = 31;
+    pub const SCALE: u16 = 32;
+    pub const LAVAARENA_FLOOR: u16 = 33;
+    pub const LAVAARENA_TRIM: u16 = 34;
+    pub const QUAGMIRE_PEATFOREST: u16 = 35;
+    pub const QUAGMIRE_PARKFIELD: u16 = 36;
+    pub const QUAGMIRE_PARKSTONE: u16 = 37;
+    pub const QUAGMIRE_GATEWAY: u16 = 38;
+    pub const QUAGMIRE_SOIL: u16 = 39;
+    pub const QUAGMIRE_CITYSTONE: u16 = 41;
+    pub const PEBBLEBEACH: u16 = 42;
+    pub const METEOR: u16 = 43;
+    pub const SHELLBEACH: u16 = 44;
+    pub const ARCHIVE: u16 = 45;
+    pub const FUNGUSMOON: u16 = 46;
+    pub const FARMING_SOIL: u16 = 47;
+    pub const FUNGUSMOON_NOISE: u16 = 120;
+    pub const METEORMINE_NOISE: u16 = 121;
+    pub const METEORCOAST_NOISE: u16 = 122;
+    pub const DIRT_NOISE: u16 = 123;
+    pub const ABYSS_NOISE: u16 = 124;
+    pub const GROUND_NOISE: u16 = 125;
+    pub const CAVE_NOISE: u16 = 126;
+    pub const FUNGUS_NOISE: u16 = 127;
+    pub const UNDERGROUND: u16 = 128;
+    pub const WALL_ROCKY: u16 = 151;
+    pub const WALL_DIRT: u16 = 152;
+    pub const WALL_MARSH: u16 = 153;
+    pub const WALL_CAVE: u16 = 154;
+    pub const WALL_FUNGUS: u16 = 155;
+    pub const WALL_SINKHOLE: u16 = 156;
+    pub const WALL_MUD: u16 = 157;
+    pub const WALL_TOP: u16 = 158;
+    pub const WALL_WOOD: u16 = 159;
+    pub const WALL_HUNESTONE: u16 = 160;
+    pub const WALL_HUNESTONE_GLOW: u16 = 161;
+    pub const WALL_STONEEYE: u16 = 162;
+    pub const WALL_STONEEYE_GLOW: u16 = 163;
     pub const FAKE_GROUND: u16 = 200;
     pub const OCEAN_COASTAL: u16 = 201;
+    pub const OCEAN_START: u16 = 201;
     pub const OCEAN_COASTAL_SHORE: u16 = 202;
     pub const OCEAN_SWELL: u16 = 203;
     pub const OCEAN_ROUGH: u16 = 204;
@@ -22,6 +82,90 @@ pub mod world_tiles {
     pub const OCEAN_BRINEPOOL_SHORE: u16 = 206;
     pub const OCEAN_HAZARDOUS: u16 = 207;
     pub const OCEAN_WATERLOG: u16 = 208;
+    pub const OCEAN_END: u16 = 247;
+
+    /// Returns all 76 official Steam DST `GROUND` / `WORLD_TILES` name-to-ID pairs
+    /// matching `.cache/dst_oracle/world_tiles.json`.
+    pub fn world_tile_entries() -> [(&'static str, u16); 76] {
+        [
+            ("IMPASSABLE", IMPASSABLE),
+            ("ROAD", ROAD),
+            ("ROCKY", ROCKY),
+            ("DIRT", DIRT),
+            ("SAVANNA", SAVANNA),
+            ("GRASS", GRASS),
+            ("FOREST", FOREST),
+            ("MARSH", MARSH),
+            ("WEB", WEB),
+            ("WOODFLOOR", WOODFLOOR),
+            ("CARPET", CARPET),
+            ("CHECKER", CHECKER),
+            ("CAVE", CAVE),
+            ("FUNGUS", FUNGUS),
+            ("SINKHOLE", SINKHOLE),
+            ("UNDERROCK", UNDERROCK),
+            ("MUD", MUD),
+            ("BRICK", BRICK),
+            ("BRICK_GLOW", BRICK_GLOW),
+            ("TILES", TILES),
+            ("TILES_GLOW", TILES_GLOW),
+            ("TRIM", TRIM),
+            ("TRIM_GLOW", TRIM_GLOW),
+            ("FUNGUSRED", FUNGUSRED),
+            ("FUNGUSGREEN", FUNGUSGREEN),
+            ("DECIDUOUS", DECIDUOUS),
+            ("DESERT_DIRT", DESERT_DIRT),
+            ("SCALE", SCALE),
+            ("LAVAARENA_FLOOR", LAVAARENA_FLOOR),
+            ("LAVAARENA_TRIM", LAVAARENA_TRIM),
+            ("QUAGMIRE_PEATFOREST", QUAGMIRE_PEATFOREST),
+            ("QUAGMIRE_PARKFIELD", QUAGMIRE_PARKFIELD),
+            ("QUAGMIRE_PARKSTONE", QUAGMIRE_PARKSTONE),
+            ("QUAGMIRE_GATEWAY", QUAGMIRE_GATEWAY),
+            ("QUAGMIRE_SOIL", QUAGMIRE_SOIL),
+            ("QUAGMIRE_CITYSTONE", QUAGMIRE_CITYSTONE),
+            ("PEBBLEBEACH", PEBBLEBEACH),
+            ("METEOR", METEOR),
+            ("SHELLBEACH", SHELLBEACH),
+            ("ARCHIVE", ARCHIVE),
+            ("FUNGUSMOON", FUNGUSMOON),
+            ("FARMING_SOIL", FARMING_SOIL),
+            ("FUNGUSMOON_NOISE", FUNGUSMOON_NOISE),
+            ("METEORMINE_NOISE", METEORMINE_NOISE),
+            ("METEORCOAST_NOISE", METEORCOAST_NOISE),
+            ("DIRT_NOISE", DIRT_NOISE),
+            ("ABYSS_NOISE", ABYSS_NOISE),
+            ("GROUND_NOISE", GROUND_NOISE),
+            ("CAVE_NOISE", CAVE_NOISE),
+            ("FUNGUS_NOISE", FUNGUS_NOISE),
+            ("UNDERGROUND", UNDERGROUND),
+            ("WALL_ROCKY", WALL_ROCKY),
+            ("WALL_DIRT", WALL_DIRT),
+            ("WALL_MARSH", WALL_MARSH),
+            ("WALL_CAVE", WALL_CAVE),
+            ("WALL_FUNGUS", WALL_FUNGUS),
+            ("WALL_SINKHOLE", WALL_SINKHOLE),
+            ("WALL_MUD", WALL_MUD),
+            ("WALL_TOP", WALL_TOP),
+            ("WALL_WOOD", WALL_WOOD),
+            ("WALL_HUNESTONE", WALL_HUNESTONE),
+            ("WALL_HUNESTONE_GLOW", WALL_HUNESTONE_GLOW),
+            ("WALL_STONEEYE", WALL_STONEEYE),
+            ("WALL_STONEEYE_GLOW", WALL_STONEEYE_GLOW),
+            ("FAKE_GROUND", FAKE_GROUND),
+            ("OCEAN_COASTAL", OCEAN_COASTAL),
+            ("OCEAN_START", OCEAN_START),
+            ("OCEAN_COASTAL_SHORE", OCEAN_COASTAL_SHORE),
+            ("OCEAN_SWELL", OCEAN_SWELL),
+            ("OCEAN_ROUGH", OCEAN_ROUGH),
+            ("OCEAN_BRINEPOOL", OCEAN_BRINEPOOL),
+            ("OCEAN_BRINEPOOL_SHORE", OCEAN_BRINEPOOL_SHORE),
+            ("OCEAN_HAZARDOUS", OCEAN_HAZARDOUS),
+            ("OCEAN_WATERLOG", OCEAN_WATERLOG),
+            ("OCEAN_END", OCEAN_END),
+            ("INVALID", INVALID),
+        ]
+    }
 }
 
 pub mod node_type {
@@ -2556,5 +2700,20 @@ mod tests {
                 assert_ne!(ns_map.get(&(x - 8, y)).copied().unwrap_or(0) & maze_exits::EAST, 0, "WEST at ({x},{y}) must connect to EAST at ({},{y})", x - 8);
             }
         }
+    }
+
+    #[test]
+    fn world_tile_entries_expose_all_76_official_ground_tiles() {
+        let entries = world_tiles::world_tile_entries();
+        assert_eq!(entries.len(), 76);
+        let gen_entries = crate::worldgen::official_tile_entries();
+        assert_eq!(gen_entries.len(), 76);
+        assert_eq!(entries.as_slice(), gen_entries.as_slice());
+        assert!(entries.contains(&("GRASS", 6)));
+        assert!(entries.contains(&("ROAD", 2)));
+        assert!(entries.contains(&("OCEAN_COASTAL", 201)));
+        assert!(entries.contains(&("OCEAN_START", 201)));
+        assert!(entries.contains(&("OCEAN_END", 247)));
+        assert!(entries.contains(&("INVALID", 65_535)));
     }
 }

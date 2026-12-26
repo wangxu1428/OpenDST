@@ -27,12 +27,16 @@ pub const LEGACY_PERSISTENCE_SCHEMA_VERSION: u32 = 1;
 pub const SNAPSHOT_HEADER_SIZE: usize = 24;
 /// Magic bytes for the Day-1 survival save format.
 pub const SURVIVAL_MAGIC: [u8; 4] = *b"ODSV";
-/// Current Day-1 survival save schema.
-pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 4;
-/// Previous Day-1 survival save schema.
+/// Current Day-1/v0.6/v0.7 survival save schema (`ODSV` v5).
+pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 5;
+/// Previous v0.6 survival save schema (`ODSV` v4).
+pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4: u32 = 4;
+/// Legacy pre-v0.6 survival save schema (`ODSV` v3).
 pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 3;
 /// `magic + schema + tick + digest + payload length + CRC32`.
 pub const SURVIVAL_HEADER_SIZE: usize = 40;
+/// Maximum allowed `.odsv` survival save size on disk (16 MiB).
+pub const MAX_ODSV_SAVE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum PersistenceError {
@@ -65,6 +69,10 @@ pub enum PersistenceError {
     TickMismatch { header: u64, payload: u64 },
     #[error("survival save digest mismatch")]
     SurvivalDigestMismatch { got: [u8; 16], expected: [u8; 16] },
+    #[error("survival save too large: {size} bytes exceeds max {max} bytes")]
+    SaveTooLarge { size: u64, max: u64 },
+    #[error("invalid survival world state: {0}")]
+    InvalidWorldState(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,7 +539,24 @@ fn encode_day1_save(world: &Day1World) -> Result<(Vec<u8>, [u8; 16]), Persistenc
     Ok((bytes, digest))
 }
 
+fn read_bounded_odsv(path: &Path) -> Result<Vec<u8>, PersistenceError> {
+    let size = fs::metadata(path)?.len();
+    if size > MAX_ODSV_SAVE_BYTES {
+        return Err(PersistenceError::SaveTooLarge {
+            size,
+            max: MAX_ODSV_SAVE_BYTES,
+        });
+    }
+    Ok(fs::read(path)?)
+}
+
 fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), PersistenceError> {
+    if bytes.len() as u64 > MAX_ODSV_SAVE_BYTES {
+        return Err(PersistenceError::SaveTooLarge {
+            size: bytes.len() as u64,
+            max: MAX_ODSV_SAVE_BYTES,
+        });
+    }
     if bytes.len() < SURVIVAL_HEADER_SIZE {
         return Err(PersistenceError::Truncated(bytes.len()));
     }
@@ -540,6 +565,7 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
     }
     let schema_version = u32::from_le_bytes(bytes[4..8].try_into().expect("fixed header range"));
     if schema_version != SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION
     {
         return Err(PersistenceError::UnsupportedSchema {
@@ -567,8 +593,13 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
     }
     let world: Day1World = serde_json::from_slice(payload)
         .map_err(|error| PersistenceError::Codec(error.to_string()))?;
+    world
+        .validate_invariants()
+        .map_err(PersistenceError::InvalidWorldState)?;
     let got_digest = if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION {
         world.survival_digest_v3()
+    } else if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4 {
+        world.survival_digest_v4()
     } else {
         world.survival_digest()
     };
@@ -605,7 +636,7 @@ pub fn write_day1_save_atomic(
         }
     }
     if path.is_file() {
-        if let Ok(existing) = fs::read(path) {
+        if let Ok(existing) = read_bounded_odsv(path) {
             if decode_day1_save_verified(&existing).is_ok() {
                 atomic_copy(path, &survival_backup_path(path))?;
             }
@@ -620,14 +651,13 @@ pub fn load_day1_save_verified_with_status(
     path: impl AsRef<Path>,
 ) -> Result<(Day1World, bool), PersistenceError> {
     let path = path.as_ref();
-    let primary_result = fs::read(path)
-        .map_err(PersistenceError::from)
+    let primary_result = read_bounded_odsv(path)
         .and_then(|bytes| decode_day1_save_verified(&bytes).map(|(world, _)| world));
     match primary_result {
         Ok(world) => Ok((world, false)),
         Err(primary_error) => {
             let backup = survival_backup_path(path);
-            match fs::read(&backup) {
+            match read_bounded_odsv(&backup) {
                 Ok(bytes) => match decode_day1_save_verified(&bytes) {
                     Ok((world, _)) => {
                         eprintln!(
@@ -1383,20 +1413,41 @@ mod tests {
 
     fn encode_legacy_day1_v3(world: &Day1World) -> Vec<u8> {
         let mut payload_value = serde_json::to_value(world).unwrap();
+        let root = payload_value.as_object_mut().unwrap();
+        root.remove("scenario");
+        root.remove("v07");
         let players = payload_value["players"].as_array_mut().unwrap();
         for player in players {
-            player.as_object_mut().unwrap().remove("body_item");
-            player.as_object_mut().unwrap().remove("body_uses");
-            player.as_object_mut().unwrap().remove("attack_cooldown_s");
-            player.as_object_mut().unwrap().remove("kills");
-            player.as_object_mut().unwrap().remove("prototyped_mask");
+            let obj = player.as_object_mut().unwrap();
+            for key in [
+                "body_item",
+                "body_uses",
+                "attack_cooldown_s",
+                "kills",
+                "prototyped_mask",
+                "temperature_c",
+                "wetness",
+                "head_item",
+                "head_uses",
+                "backpack_slots",
+                "biomes_visited_mask",
+                "current_tile_id",
+                "prototyped_mask_v07",
+            ] {
+                obj.remove(key);
+            }
             for slot in player["slots"].as_array_mut().unwrap() {
                 slot.as_object_mut().unwrap().remove("freshness_permille");
+                slot.as_object_mut().unwrap().remove("freshness_remainder");
             }
             player["hands"]
                 .as_object_mut()
                 .unwrap()
                 .remove("freshness_permille");
+            player["hands"]
+                .as_object_mut()
+                .unwrap()
+                .remove("freshness_remainder");
         }
         let payload = serde_json::to_vec(&payload_value).unwrap();
         let payload_len = u32::try_from(payload.len()).unwrap();
@@ -1404,6 +1455,54 @@ mod tests {
         let mut bytes = Vec::with_capacity(SURVIVAL_HEADER_SIZE + payload.len());
         bytes.extend_from_slice(&SURVIVAL_MAGIC);
         bytes.extend_from_slice(&LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&world.tick.to_le_bytes());
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(&payload_len.to_le_bytes());
+        bytes.extend_from_slice(&crc32_of(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    fn encode_legacy_day1_v4(world: &Day1World) -> Vec<u8> {
+        let mut payload_value = serde_json::to_value(world).unwrap();
+        let root = payload_value.as_object_mut().unwrap();
+        root.remove("scenario");
+        root.remove("v07");
+        let players = payload_value["players"].as_array_mut().unwrap();
+        for player in players {
+            let obj = player.as_object_mut().unwrap();
+            for key in [
+                "temperature_c",
+                "wetness",
+                "head_item",
+                "head_uses",
+                "backpack_slots",
+                "biomes_visited_mask",
+                "current_tile_id",
+                "prototyped_mask_v07",
+            ] {
+                obj.remove(key);
+            }
+        }
+        if let Some(entities) = payload_value["entities"].as_array_mut() {
+            for ent in entities {
+                if let Some(kind) = ent.get_mut("kind").and_then(|k| k.as_object_mut()) {
+                    for mob_key in ["Spider", "Pigman", "Hound"] {
+                        if let Some(mob) = kind.get_mut(mob_key).and_then(|m| m.as_object_mut()) {
+                            if let Some(brain) = mob.get_mut("brain").and_then(|b| b.as_object_mut()) {
+                                brain.remove("provoked_by_player");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let payload = serde_json::to_vec(&payload_value).unwrap();
+        let payload_len = u32::try_from(payload.len()).unwrap();
+        let digest = world.survival_digest_v4();
+        let mut bytes = Vec::with_capacity(SURVIVAL_HEADER_SIZE + payload.len());
+        bytes.extend_from_slice(&SURVIVAL_MAGIC);
+        bytes.extend_from_slice(&LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4.to_le_bytes());
         bytes.extend_from_slice(&world.tick.to_le_bytes());
         bytes.extend_from_slice(&digest);
         bytes.extend_from_slice(&payload_len.to_le_bytes());
@@ -1485,6 +1584,121 @@ mod tests {
         assert_eq!(loaded.tick, legacy_world.tick);
         assert_eq!(loaded.seed, legacy_world.seed);
         assert_eq!(loaded.survival_digest_v3(), legacy_world.survival_digest_v3());
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn day1_save_loads_real_legacy_v4_file() {
+        let path = day1_test_path("legacy-v4");
+        remove_day1_test_files(&path);
+        let mut legacy_world = Day1World::new_v06_clearing(0x4B22);
+        legacy_world.tick = 144;
+        let bytes = encode_legacy_day1_v4(&legacy_world);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4
+        );
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = load_day1_save_verified(&path).unwrap();
+        assert_eq!(loaded.tick, legacy_world.tick);
+        assert_eq!(loaded.seed, legacy_world.seed);
+        assert_eq!(loaded.survival_digest_v4(), legacy_world.survival_digest_v4());
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn v07_world_schema_v5_roundtrip_and_corrupt_crc_recovery() {
+        use opendst_sim::survival::{CraftRecipe, ItemKind, SurvivalCommand};
+
+        let path = day1_test_path("v07-schema-v5");
+        remove_day1_test_files(&path);
+        let mut world = Day1World::new_v07_world(1337);
+        world.players[0].slots[0] = opendst_sim::survival::InventorySlot {
+            item: ItemKind::WinterHat,
+            count: 1,
+            uses: 4800,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        world.players[0].slots[1] = opendst_sim::survival::InventorySlot {
+            item: ItemKind::Backpack,
+            count: 1,
+            uses: 0,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        world.players[0].slots[2] = opendst_sim::survival::InventorySlot {
+            item: ItemKind::Seeds,
+            count: 3,
+            uses: 0,
+            freshness_permille: 1000,
+            freshness_remainder: 0.0,
+        };
+        world.players[0].slots[3] = opendst_sim::survival::InventorySlot {
+            item: ItemKind::Poop,
+            count: 2,
+            uses: 0,
+            freshness_permille: 0,
+            freshness_remainder: 0.0,
+        };
+        world.players[0].slots[4] = opendst_sim::survival::InventorySlot {
+            item: ItemKind::Carrot,
+            count: 2,
+            uses: 0,
+            freshness_permille: 1000,
+            freshness_remainder: 0.0,
+        };
+        world.step_tick(
+            1.0 / 30.0,
+            8.0,
+            &[
+                SurvivalCommand::UseSlot { player_slot: 0, slot: 0 },
+                SurvivalCommand::UseSlot { player_slot: 0, slot: 1 },
+                SurvivalCommand::ContainerTransfer { player_slot: 0, container_id: 0, slot: 4, to_container: true },
+                SurvivalCommand::FarmInteract { player_slot: 0, plot_id: 0, action: 0, item_slot: 2 },
+                SurvivalCommand::FarmInteract { player_slot: 0, plot_id: 0, action: 1, item_slot: 0 },
+                SurvivalCommand::FarmInteract { player_slot: 0, plot_id: 0, action: 2, item_slot: 3 },
+                SurvivalCommand::ScenarioAdvanceClimate { player_slot: 0, season: 1, season_day: 6, rain_rate_u8: 0 },
+            ],
+        );
+        for _ in 0..30 {
+            world.step_tick(1.0 / 30.0, 8.0, &[]);
+        }
+        let _ = CraftRecipe::Backpack;
+
+        let digest1 = write_day1_save_atomic(&path, &world).unwrap();
+        assert_eq!(digest1, world.survival_digest());
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(&raw[..4], &SURVIVAL_MAGIC);
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 5);
+
+        let loaded = load_day1_save_verified(&path).unwrap();
+        assert_eq!(loaded, world);
+        assert_eq!(loaded.survival_digest(), digest1);
+        let hud_pre = world.v07_hud_fields(0);
+        let hud_post = loaded.v07_hud_fields(0);
+        assert_eq!(hud_pre, hud_post);
+        assert_eq!(hud_post.season, 1);
+        assert_eq!(hud_post.head_item, ItemKind::WinterHat as u8);
+        assert!(hud_post.chest_item_count >= 2);
+        assert!(hud_post.farm_stage >= 1);
+
+        let mut world2 = world.clone();
+        world2.step_tick(1.0 / 30.0, 8.0, &[]);
+        write_day1_save_atomic(&path, &world2).unwrap();
+        let mut corrupted = fs::read(&path).unwrap();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x5A;
+        fs::write(&path, &corrupted).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&corrupted),
+            Err(PersistenceError::CrcMismatch { .. })
+        ));
+        let (recovered, used_backup) = load_day1_save_verified_with_status(&path).unwrap();
+        assert!(used_backup);
+        assert_eq!(recovered, world);
+        assert_eq!(recovered.survival_digest(), digest1);
         remove_day1_test_files(&path);
     }
 
@@ -1858,5 +2072,86 @@ mod tests {
         assert_eq!(restored.netvars().get_entity_guid(live), Some(11));
         assert_eq!(restored.netvars().get_name(live), Some("status"));
         assert_eq!(restored.netvars().get_dirty_event(live), Some("status_dirty"));
+    }
+
+    #[test]
+    fn day1_save_rejects_oversized_file_before_reading() {
+        let path = day1_test_path("oversized-odsv");
+        remove_day1_test_files(&path);
+        let file = File::create(&path).expect("create oversized fixture");
+        file.set_len(MAX_ODSV_SAVE_BYTES + 1)
+            .expect("set oversized fixture length");
+        drop(file);
+
+        let err = load_day1_save_verified_with_status(&path).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PersistenceError::SaveTooLarge { size, max }
+                    if size == MAX_ODSV_SAVE_BYTES + 1 && max == MAX_ODSV_SAVE_BYTES
+            ),
+            "expected SaveTooLarge, got {err:?}"
+        );
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn day1_save_rejects_v07_invariant_violations() {
+        // 1. Mismatched tile dimensions (map_width * map_height != tiles.len()).
+        let mut bad_dims = Day1World::new_v07_world(1337);
+        bad_dims.v07.as_mut().unwrap().tiles.pop();
+        let (bytes, _) = encode_day1_save(&bad_dims).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&bytes),
+            Err(PersistenceError::InvalidWorldState(_))
+        ));
+
+        // 2. Zero map dimensions with empty tiles.
+        let mut zero_dims = Day1World::new_v07_world(1337);
+        {
+            let v07 = zero_dims.v07.as_mut().unwrap();
+            v07.map_width = 0;
+            v07.map_height = 0;
+            v07.tiles.clear();
+        }
+        let (bytes, _) = encode_day1_save(&zero_dims).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&bytes),
+            Err(PersistenceError::InvalidWorldState(_))
+        ));
+
+        // 3. Zero or negative tile_scale.
+        let mut zero_scale = Day1World::new_v07_world(1337);
+        zero_scale.v07.as_mut().unwrap().tile_scale = 0.0;
+        let (bytes, _) = encode_day1_save(&zero_scale).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&bytes),
+            Err(PersistenceError::InvalidWorldState(_))
+        ));
+
+        // 4. Scenario mismatch (V07World without v07 payload, and Day1Survival with v07 payload).
+        let mut missing_v07 = Day1World::new_v07_world(1337);
+        missing_v07.v07 = None;
+        let (bytes, _) = encode_day1_save(&missing_v07).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&bytes),
+            Err(PersistenceError::InvalidWorldState(_))
+        ));
+
+        let mut stray_v07 = Day1World::new_v07_world(1337);
+        stray_v07.scenario = opendst_sim::SurvivalScenario::Day1Survival;
+        let (bytes, _) = encode_day1_save(&stray_v07).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&bytes),
+            Err(PersistenceError::InvalidWorldState(_))
+        ));
+
+        // 5. Non-finite player climate float rejected by validator.
+        let mut nan_temp = Day1World::new_v07_world(1337);
+        nan_temp.players[0].temperature_c = f32::NAN;
+        assert!(nan_temp.validate_invariants().is_err());
+        nan_temp.players[0].temperature_c = 35.0;
+        nan_temp.players[0].wetness = f32::INFINITY;
+        assert!(nan_temp.validate_invariants().is_err());
     }
 }

@@ -38,8 +38,7 @@ use crate::minimap::{
     build_minimap_vertices, MinimapFogOfWar, MinimapMarker, MinimapMarkerKind, MinimapRect,
 };
 use crate::renderer::WgpuRenderer;
-use crate::scene::{prefab_name, WorldScene};
-use crate::skeleton::{entity_skeleton_spec, SkeletonCategory};
+use crate::scene::{SceneBuildStats, WorldScene};
 use crate::types::{
     CameraMode, GameplayHudState, HudStats, HudVertex, TimeOfDay, V07HudState, V08RaidHudState,
     V09CaveHudState, V10ParityHudState,
@@ -50,7 +49,7 @@ use crate::ui_state::{
     MapMarkerKind, MapMarkerUi, UiState,
 };
 use crate::weather_fx::{BurstKind, WeatherEnv, WeatherFxSystem};
-use opendst_net::lan_discovery::{LanBeaconInfo, LanBeaconResponder, LanServerBrowser};
+use opendst_net::lan_discovery::LanServerBrowser;
 
 pub struct NetworkClient {
     transport: UdpClientTransport,
@@ -7888,11 +7887,23 @@ pub fn sync_world_map_markers(
     for ent in replica.values() {
         let (ex, ez) = QuantizedEntityNetState::to_world_pos(ent.x_q16, ent.z_q16);
         match ent.prefab_id {
-            74 | 75 => {
+            74 | 75 | 118..=124 => {
                 has_boss_marker = true;
+                let label = match ent.prefab_id {
+                    74 => "DEERCLOPS",
+                    75 => "BEARGER",
+                    118 => "DRAGONFLY",
+                    119 => "MOOSEGOOSE",
+                    120 => "ANTLION",
+                    121 => "BEEQUEEN",
+                    122 => "GUARDIAN",
+                    123 => "KLAUS",
+                    124 => "TOADSTOOL",
+                    _ => "BOSS",
+                };
                 markers.push(MapMarkerUi {
                     kind: MapMarkerKind::Boss,
-                    label: if ent.prefab_id == 74 { "DEERCLOPS" } else { "BEARGER" }.to_string(),
+                    label: label.to_string(),
                     world_x: ex,
                     world_z: ez,
                 });
@@ -7993,29 +8004,6 @@ fn decode_real_vorbis_probe(
     )
 }
 
-fn count_rendered_skeleton_categories(
-    replica: &BTreeMap<u32, QuantizedEntityNetState>,
-) -> (u32, u32, u32) {
-    let mut bosses = 0u32;
-    let mut mobs = 0u32;
-    let mut structs = 0u32;
-    for ent in replica.values() {
-        let Some(key) = prefab_name(ent.prefab_id) else {
-            continue;
-        };
-        let Some(spec) = entity_skeleton_spec(key) else {
-            continue;
-        };
-        match spec.category {
-            SkeletonCategory::Boss => bosses += 1,
-            SkeletonCategory::Mob => mobs += 1,
-            SkeletonCategory::Structure => structs += 1,
-            SkeletonCategory::Character | SkeletonCategory::Boat => {}
-        }
-    }
-    (bosses, mobs, structs)
-}
-
 fn v30_render_ui_capture(
     scene: &mut WorldScene,
     camera: &mut DstCamera,
@@ -8029,7 +8017,7 @@ fn v30_render_ui_capture(
     banner_lines: &[String],
     label: &str,
     path: &Path,
-) -> Result<(u32, u32), String> {
+) -> Result<(SceneBuildStats, u32), String> {
     let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
     camera.target_x = px;
     camera.target_z = pz;
@@ -8059,12 +8047,13 @@ fn v30_render_ui_capture(
     let (rgba, _, _) =
         renderer.render_headless_rgba_with_ui(&packet, &stats, Some(&layout), &extra, true)?;
     save_rgba_png(rgba, 1280, 720, path)?;
-    Ok((scene.skeleton_layers_rendered(), scene.paperdoll_swaps_active()))
+    Ok((scene.last_build_stats(), scene.paperdoll_swaps_active()))
 }
 
 /// Phase 3 (`v3.0-v3.3`) live UDP + real Vulkan + real Steam FSB5 Vorbis + LAN discovery E2E driver.
 pub fn run_v30_e2e(
     addr: &str,
+    lan_probe_addr: &str,
     screenshots_dir: &Path,
     muted: bool,
 ) -> Result<serde_json::Value, String> {
@@ -8120,47 +8109,46 @@ pub fn run_v30_e2e(
         &screenshots_dir.join("01_18char_select_page3.png"),
     )?;
 
-    // 2. Real UDP loopback LanBeaconResponder <-> LanServerBrowser discovery capture.
-    let server_port = addr
+    // 2. Real UDP LAN discovery against the live opendst-server process.
+    let expected_server_port = addr
         .parse::<std::net::SocketAddr>()
-        .map(|s| s.port())
-        .unwrap_or(11_000);
-    let beacon_info = LanBeaconInfo {
-        game_port: server_port,
-        server_name: "OPENDST FULL DST LAN".to_string(),
-        scenario_name: "full_dst".to_string(),
-        players_online: 1,
-        max_players: 8,
-        world_day: init_hud.day_count.max(1),
-        season_id: init_hud.season,
-        caves_linked: false,
-        has_password: false,
-    };
-    let mut responder = LanBeaconResponder::bind("127.0.0.1:0", beacon_info)
-        .map_err(|e| format!("bind LanBeaconResponder failed: {e}"))?;
-    let responder_addr = responder
-        .local_addr()
-        .map_err(|e| format!("LanBeaconResponder local_addr failed: {e}"))?;
+        .map_err(|e| format!("invalid server addr {addr}: {e}"))?
+        .port();
+    let probe_addr = lan_probe_addr
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| format!("invalid lan probe addr {lan_probe_addr}: {e}"))?;
     let mut browser = LanServerBrowser::bind("127.0.0.1:0")
         .map_err(|e| format!("bind LanServerBrowser failed: {e}"))?;
     let _ = browser
-        .send_probe_to(responder_addr)
+        .send_probe_to(probe_addr)
         .map_err(|e| format!("LanServerBrowser send_probe_to failed: {e}"))?;
-    let lan_deadline = Instant::now() + Duration::from_secs(3);
+    let lan_deadline = Instant::now() + Duration::from_secs(4);
+    let mut last_probe = Instant::now();
     let mut discovered = Vec::new();
+    let mut matched_idx = None;
     while Instant::now() < lan_deadline {
-        let _ = responder.poll_and_respond();
+        if last_probe.elapsed() >= Duration::from_millis(500) {
+            let _ = browser.send_probe_to(probe_addr);
+            last_probe = Instant::now();
+        }
         let _ = browser.poll();
         discovered = browser.servers();
-        if !discovered.is_empty() {
+        matched_idx = discovered.iter().position(|s| {
+            s.game_addr.port() == expected_server_port
+                && s.info.scenario_name.eq_ignore_ascii_case("full_dst")
+        });
+        if matched_idx.is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    if discovered.is_empty() {
-        return Err("v3.0 E2E: UDP LanServerBrowser discovered 0 LAN servers".into());
-    }
-    let lan_ping_ms = discovered[0].ping_ms;
+    let Some(matched_idx) = matched_idx else {
+        return Err(format!(
+            "v3.0 E2E: UDP LanServerBrowser at {probe_addr} did not discover live full_dst server on port {expected_server_port} (found={})",
+            discovered.len()
+        ));
+    };
+    let lan_ping_ms = discovered[matched_idx].ping_ms;
     ui.discovered_servers = discovered
         .iter()
         .map(|s| DiscoveredServerEntry {
@@ -8173,7 +8161,7 @@ pub fn run_v30_e2e(
             ping_ms: s.ping_ms.round().clamp(0.0, u16::MAX as f32) as u16,
         })
         .collect();
-    ui.select_server_row(0);
+    ui.select_server_row(matched_idx);
     ui.screen = ClientScreen::ServerBrowser;
     let _ = v30_render_ui_capture(
         &mut scene,
@@ -8237,14 +8225,9 @@ pub fn run_v30_e2e(
         }
     }
     if inserted < 4 {
-        // Fallback fill via direct berry item code if stack layout differed.
-        let berry_code = ItemKind::Berries as u8;
-        for s in 0..4 {
-            if ui.crockpot.slots[s].is_none() {
-                ui.crockpot.slots[s] = Some(berry_code);
-            }
-        }
-        ui.update_crockpot_prediction();
+        return Err(format!(
+            "v3.0 E2E: expected 4 real berries in crockpot, inserted {inserted}"
+        ));
     }
     let crockpot_predicted_dish = ui
         .crockpot
@@ -8267,6 +8250,7 @@ pub fn run_v30_e2e(
         &screenshots_dir.join("03_crockpot_4slot_panel.png"),
     )?;
     // Trigger live cook through ExtendedUiAction pipeline!
+    let cooked_before = p2_cook.cooked_dishes_count;
     let _ = ui.crockpot_try_cook();
     for ext in ui.take_extended_actions() {
         if let crate::ui_state::ExtendedUiAction::CookCrockpot(slots) = ext {
@@ -8283,16 +8267,31 @@ pub fn run_v30_e2e(
                     ing3: i3,
                     portable: ui.selected_character == 12,
                 })?;
+                ui.finish_crockpot_cook();
+            } else {
+                ui.crockpot.cooking = false;
+                return Err(format!("v3.0 E2E: invalid crockpot ingredient codes {slots:?}"));
             }
         }
     }
     let cook_deadline = Instant::now() + Duration::from_secs(3);
+    let mut cook_confirmed = false;
     while Instant::now() < cook_deadline {
         client.pump()?;
-        if client.last_phase2.as_ref().is_some_and(|p| p.cooked_dishes_count >= 1) {
+        if client
+            .last_phase2
+            .as_ref()
+            .is_some_and(|p| p.cooked_dishes_count >= cooked_before.saturating_add(1))
+        {
+            cook_confirmed = true;
             break;
         }
         thread::sleep(Duration::from_millis(25));
+    }
+    if !cook_confirmed {
+        return Err(format!(
+            "v3.0 E2E: crockpot cook not confirmed by server within 3s (before={cooked_before})"
+        ));
     }
     ui.close_crockpot();
 
@@ -8324,53 +8323,40 @@ pub fn run_v30_e2e(
     )?;
     ui.world_map.open = false;
 
-    // 5. Multi-entity Boss + Mob + Structure BILD/ANIM skeletons + Top-Center Boss HUD + Paperdoll swaps.
+    // 5. Real server-replicated Boss + Mob + Structure BILD/ANIM skeletons + Top-Center Boss HUD + Paperdoll swaps.
+    // Walk near FullDst's authoritative Antlion (18, -14), Tallbird (16, -10), Spider & base structures.
+    let _ = v20_move_towards(&mut client, 15.0, -10.0, 3.0, Duration::from_secs(12))?;
     let (hud_boss, p2_boss) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud_boss.player_x_q16, hud_boss.player_z_q16);
     sync_ui_state_from_hud(&mut ui, &hud_boss, client.last_v10.as_ref());
     sync_boss_hud_from_phase2(&mut ui, Some(&p2_boss));
     let boss_hud_visible = ui.active_boss.is_some();
-    // Build a presentation-only replica clone layering Boss + Mob visual proxies anchored to live Phase2WorldSnapshot.
-    let mut render_replica = client.client_replica.clone();
-    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud_boss.player_x_q16, hud_boss.player_z_q16);
-    let mut next_visual_id = 90_000u32;
-    for (prefab_id, ox, oz) in [
-        (74u16, -4.6f32, -0.4f32), // deerclops (Boss skeleton)
-        (75u16, 4.8f32, -0.6f32),  // bearger (Boss skeleton)
-        (45u16, -2.0f32, 2.8f32),  // spider (Mob skeleton)
-        (46u16, 2.0f32, 2.6f32),   // pigman (Mob skeleton)
-    ] {
-        let (x_q16, z_q16) = QuantizedEntityNetState::from_world_pos(px + ox, pz + oz);
-        render_replica.insert(
-            next_visual_id,
-            QuantizedEntityNetState {
-                entity_id: next_visual_id,
-                x_q16,
-                z_q16,
-                prefab_id,
-                sg_and_facing: 0,
-                hp_pct: 100,
-            },
-        );
-        next_visual_id += 1;
-    }
-    let (boss_skeletons_rendered, mob_skeletons_rendered, structure_skeletons_rendered) =
-        count_rendered_skeleton_categories(&render_replica);
     scene.set_active_character(p2_boss.full_character_id, 1);
     camera.set_distance_immediate(29.0);
-    let (multi_entity_skeleton_layers, equipment_swaps) = v30_render_ui_capture(
+    let (build_stats, equipment_swaps) = v30_render_ui_capture(
         &mut scene,
         &mut camera,
         &mut renderer,
         &ui,
         &icons,
         &hud_boss,
-        &render_replica,
+        &client.client_replica,
         TimeOfDay::Dusk,
         2.25,
         &[],
         "V30_MULTI_BOSS_SKELETONS",
         &screenshots_dir.join("05_multi_boss_skeletons_hud.png"),
     )?;
+    let multi_entity_skeleton_layers = build_stats.skeleton_layers_rendered;
+    let boss_skeletons_rendered = build_stats.boss_skeletons_rendered;
+    let mob_skeletons_rendered = build_stats.mob_skeletons_rendered;
+    let structure_skeletons_rendered = build_stats.structure_skeletons_rendered;
+    if boss_skeletons_rendered < 1 || mob_skeletons_rendered < 1 || structure_skeletons_rendered < 1 {
+        return Err(format!(
+            "v3.0 E2E: insufficient real server-replicated skeletons rendered at ({px:.1},{pz:.1}): bosses={boss_skeletons_rendered}, mobs={mob_skeletons_rendered}, structures={structure_skeletons_rendered}, layers={multi_entity_skeleton_layers}, replica_len={}",
+            client.client_replica.len()
+        ));
+    }
 
     // 6. Real Steam FSB5 Mode-15 Vorbis audio decode & PCM RMS check + save digest capture.
     let (fsb_banks_indexed, vorbis_decoded_real_count, foley_fallback_count, voices_played, audio_rms) =
@@ -8473,6 +8459,13 @@ pub fn run_v30_reconnect_check(
         decode_real_vorbis_probe(vfs.as_deref(), muted, (sx, sz));
     let digest = hex_digest(&hud.world_digest);
     let digest_bit_exact = expected_digest.map(|exp| exp.eq_ignore_ascii_case(&digest));
+    if digest_bit_exact == Some(false) {
+        let _ = client.disconnect();
+        return Err(format!(
+            "v3.0 reconnect digest mismatch: expected={}, got={digest}",
+            expected_digest.unwrap_or_default()
+        ));
+    }
     let banner = vec![
         format!(
             "V3.0 RECONNECTED | DIGEST {} | MATCH: {}",

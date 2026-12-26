@@ -152,17 +152,13 @@ def validate_png(path: Path) -> Dict[str, Any]:
     width, height = struct.unpack(">II", raw[16:24])
     if width != FRAME_W or height != FRAME_H:
         return {"ok": False, "path": str(path), "width": width, "height": height, "error": "unexpected_dimensions"}
-    luma_var = 0.0
-    mean_luma = 0.0
-    if Image is not None:
-        with Image.open(path) as img:
-            gray = img.convert("L").resize((160, 90))
-            px = list(gray.getdata())
-            mean_luma = sum(px) / len(px)
-            luma_var = sum((v - mean_luma) ** 2 for v in px) / len(px)
-    else:
-        luma_var = 100.0
-        mean_luma = 128.0
+    if Image is None:
+        return {"ok": False, "path": str(path), "error": "pillow_unavailable"}
+    with Image.open(path) as img:
+        gray = img.convert("L").resize((160, 90))
+        px = list(gray.getdata())
+        mean_luma = sum(px) / len(px)
+        luma_var = sum((v - mean_luma) ** 2 for v in px) / len(px)
     sha = _sha256_file(path)
     return {
         "ok": luma_var >= 8.0 and mean_luma > 2.0,
@@ -285,8 +281,15 @@ def evaluate_gates(
     unique_hashes = {fc.get("sha256") for fc in frame_checks if fc.get("ok") and fc.get("sha256")}
     all_frames_ok = len(frame_checks) == 6 and all(bool(fc.get("ok")) for fc in frame_checks)
     all_zero_exit = all(code == 0 for code in exit_codes.values())
+    play_ok = play_doc.get("ok") is True
+    reconn_ok = reconn_doc.get("ok") is True
     preview_bytes = int(preview_info.get("bytes") or 0)
-    bit_exact = bool(digest_before) and digest_before.lower() == digest_after.lower() and bool(reconn_doc.get("reconnected"))
+    bit_exact = (
+        reconn_ok
+        and bool(digest_before)
+        and digest_before.lower() == digest_after.lower()
+        and bool(reconn_doc.get("reconnected"))
+    )
 
     gates: Dict[str, bool] = {
         "vorbis_real_pcm_decoded": (
@@ -302,11 +305,11 @@ def evaluate_gates(
         "odsv_save_valid": bool(save_check.get("ok")),
         "cold_restart_bit_exact": bit_exact,
         "preview_under_2mib": bool(preview_info.get("ok")) and 0 < preview_bytes <= MAX_PREVIEW_BYTES,
-        "six_unique_frames_zero_crash": all_frames_ok and len(unique_hashes) == 6 and all_zero_exit,
+        "six_unique_frames_zero_crash": all_frames_ok and len(unique_hashes) == 6 and all_zero_exit and play_ok and reconn_ok,
     }
     passed = sum(1 for v in gates.values() if v)
     return {
-        "ok": passed == len(gates),
+        "ok": passed == len(gates) and play_ok and reconn_ok,
         "gates_passed": passed,
         "gates_total": len(gates),
         "gates": gates,
@@ -322,6 +325,12 @@ def _default_bins(repo_root: Path) -> Tuple[Path, Path]:
         repo_root / "target" / "release" / f"opendst-server{ext}",
         repo_root / "target" / "release" / f"opendst-client{ext}",
     )
+
+
+def _normalize_server_rc(rc: int, was_alive: bool) -> int:
+    if not was_alive:
+        return rc if rc != 0 else -1
+    return 0 if rc in (0, -15, 1, 15) else rc
 
 
 def run_live_e2e(
@@ -340,6 +349,10 @@ def run_live_e2e(
 
     port1 = pick_free_udp_port()
     addr1 = f"127.0.0.1:{port1}"
+    lan_port = pick_free_udp_port()
+    while lan_port == port1:
+        lan_port = pick_free_udp_port()
+    lan_addr = f"127.0.0.1:{lan_port}"
     srv1 = subprocess.Popen(
         _cmd_for_bin(
             server_bin,
@@ -347,6 +360,9 @@ def run_live_e2e(
                 "--serve", addr1,
                 "--scenario", "full_dst",
                 "--allow-scenario-commands",
+                "--lan-beacon",
+                "--lan-bind", lan_addr,
+                "--server-name", "OpenDST Full DST LAN",
                 "--save-dir", str(save_dir),
                 "--seed", "4242",
                 "--json",
@@ -363,6 +379,7 @@ def run_live_e2e(
             [
                 "--connect", addr1,
                 "--play-v30-e2e",
+                "--lan-probe-addr", lan_addr,
                 "--screenshot-dir", str(shot_dir),
                 "--json",
             ],
@@ -372,6 +389,7 @@ def run_live_e2e(
         text=True,
         timeout=120,
     )
+    srv1_was_alive = srv1.poll() is None
     _, _, srv1_rc = _stop_process(srv1)
     play_doc = _parse_last_json_object(cli1.stdout) or {"ok": False, "stderr": cli1.stderr[-1000:]}
     save_check = inspect_save_dir(save_dir, expected_schema=EXPECTED_ODSV_VERSION)
@@ -412,6 +430,7 @@ def run_live_e2e(
         text=True,
         timeout=120,
     )
+    srv2_was_alive = srv2.poll() is None
     _, _, srv2_rc = _stop_process(srv2)
     reconn_doc = _parse_last_json_object(cli2.stdout) or {"ok": False, "stderr": cli2.stderr[-1000:]}
 
@@ -423,12 +442,12 @@ def run_live_e2e(
     else:
         preview_info = {"ok": False, "path": str(preview_out), "bytes": 0, "error": "invalid_frames"}
 
-    # Clean termination returns 0 on client binaries; terminated server returns 0 or platform signal code.
+    # Only normalize termination signal codes when the server process was still alive until stop.
     exit_codes = {
         "client_play": int(cli1.returncode),
         "client_reconnect": int(cli2.returncode),
-        "server_play_alive_until_stop": 0 if srv1_rc in (0, -15, 1, 15) else srv1_rc,
-        "server_reconn_alive_until_stop": 0 if srv2_rc in (0, -15, 1, 15) else srv2_rc,
+        "server_play_alive_until_stop": _normalize_server_rc(srv1_rc, srv1_was_alive),
+        "server_reconn_alive_until_stop": _normalize_server_rc(srv2_rc, srv2_was_alive),
     }
     eval_res = evaluate_gates(play_doc, reconn_doc, save_check, frame_checks, preview_info, exit_codes)
     # Mirror cold-restart fields onto top-level report for easy inspection.
@@ -478,6 +497,8 @@ class SelfTest(unittest.TestCase):
                 "p = argparse.ArgumentParser()\n"
                 "p.add_argument('--serve'); p.add_argument('--scenario')\n"
                 "p.add_argument('--allow-scenario-commands', action='store_true')\n"
+                "p.add_argument('--lan-beacon', action='store_true')\n"
+                "p.add_argument('--lan-bind'); p.add_argument('--server-name')\n"
                 "p.add_argument('--save-dir'); p.add_argument('--resume-day1', action='store_true')\n"
                 "p.add_argument('--seed', type=int); p.add_argument('--json', action='store_true')\n"
                 "a = p.parse_args()\n"
@@ -504,6 +525,7 @@ class SelfTest(unittest.TestCase):
                 "    path.write_bytes(b'\\x89PNG\\r\\n\\x1a\\n' + ch(b'IHDR', struct.pack('>IIBBBBB',w,h,8,2,0,0,0)) + ch(b'IDAT', zlib.compress(bytes(raw),1)) + ch(b'IEND', b''))\n"
                 "p = argparse.ArgumentParser()\n"
                 "p.add_argument('--connect'); p.add_argument('--play-v30-e2e', action='store_true')\n"
+                "p.add_argument('--lan-probe-addr')\n"
                 "p.add_argument('--play-v30-reconnect-check', action='store_true')\n"
                 "p.add_argument('--expected-digest'); p.add_argument('--screenshot-dir'); p.add_argument('--json', action='store_true')\n"
                 "a = p.parse_args()\n"
@@ -537,6 +559,48 @@ class SelfTest(unittest.TestCase):
             )
             self.assertFalse(neg["gates"]["vorbis_real_pcm_decoded"])
             self.assertFalse(neg["ok"])
+
+            # Negative check: play_doc["ok"] = False must fail gate & overall ok.
+            bad_play_ok = dict(res["play"])
+            bad_play_ok["ok"] = False
+            neg_play_ok = evaluate_gates(
+                bad_play_ok, res["reconnect"], res["save_check"], res["frame_checks"], res["preview"], res["exit_codes"]
+            )
+            self.assertFalse(neg_play_ok["gates"]["six_unique_frames_zero_crash"])
+            self.assertFalse(neg_play_ok["ok"])
+
+            # Negative check: reconn_doc["ok"] = False must fail gate & overall ok.
+            bad_reconn_ok = dict(res["reconnect"])
+            bad_reconn_ok["ok"] = False
+            neg_reconn_ok = evaluate_gates(
+                res["play"], bad_reconn_ok, res["save_check"], res["frame_checks"], res["preview"], res["exit_codes"]
+            )
+            self.assertFalse(neg_reconn_ok["gates"]["six_unique_frames_zero_crash"])
+            self.assertFalse(neg_reconn_ok["gates"]["cold_restart_bit_exact"])
+            self.assertFalse(neg_reconn_ok["ok"])
+
+            # Negative check: early server exit before stop (even rc=0 or rc=1) must fail.
+            self.assertEqual(_normalize_server_rc(1, True), 0)
+            self.assertNotEqual(_normalize_server_rc(1, False), 0)
+            self.assertNotEqual(_normalize_server_rc(0, False), 0)
+            crash_srv = root / "crash_server.py"
+            crash_srv.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+            crash_res = run_live_e2e(
+                crash_srv, mock_cli, root / "save_crash", root / "shots_crash", root / "preview_crash.png", round_num=1, server_warmup_s=0.2
+            )
+            self.assertFalse(crash_res["gates"]["six_unique_frames_zero_crash"])
+            self.assertFalse(crash_res["ok"])
+
+            # Negative check: missing Pillow must return ok=False rather than fabricated luma.
+            global Image
+            saved_image = Image
+            try:
+                Image = None
+                no_pil = validate_png(shot_dir / "01_18char_select_page3.png")
+                self.assertFalse(no_pil["ok"])
+                self.assertEqual(no_pil.get("error"), "pillow_unavailable")
+            finally:
+                Image = saved_image
 
 
 def run_self_test() -> int:

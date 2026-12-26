@@ -200,6 +200,9 @@ struct Args {
     /// Optional expected hex digest checked by `--play-v30-reconnect-check`
     #[arg(long)]
     expected_digest: Option<String>,
+    /// Live server UDP LAN beacon address probed by `--play-v30-e2e`
+    #[arg(long)]
+    lan_probe_addr: Option<String>,
     /// Output directory for E2E PNG captures
     #[arg(long, alias = "screenshot-dir")]
     screenshots_dir: Option<PathBuf>,
@@ -848,17 +851,29 @@ impl InteractiveApp {
                         item_code_to_cooking_index(slots[3]),
                     ) {
                         (Some(ing0), Some(ing1), Some(ing2), Some(ing3)) => {
-                            if let Some(net) = &mut self.network {
-                                let _ = net.send_command(opendst_net::NetCommandKind::CookFullPot {
-                                    ing0,
-                                    ing1,
-                                    ing2,
-                                    ing3,
-                                    portable: self.ui.selected_character == 12,
-                                });
+                            let Some(net) = self.network.as_mut() else {
+                                self.ui.crockpot.cooking = false;
+                                self.ui.status_message =
+                                    Some("Connect to a server to cook".to_string());
+                                continue;
+                            };
+                            match net.send_command(opendst_net::NetCommandKind::CookFullPot {
+                                ing0,
+                                ing1,
+                                ing2,
+                                ing3,
+                                portable: self.ui.selected_character == 12,
+                            }) {
+                                Ok(()) => {
+                                    self.ui.finish_crockpot_cook();
+                                    let px = self.current_player_xz();
+                                    self.audio.play_foley(FoleyKind::CookFinish, px, px, 0.9);
+                                }
+                                Err(e) => {
+                                    self.ui.crockpot.cooking = false;
+                                    self.ui.status_message = Some(format!("Cook failed: {e}"));
+                                }
                             }
-                            let px = self.current_player_xz();
-                            self.audio.play_foley(FoleyKind::CookFinish, px, px, 0.9);
                         }
                         _ => {
                             self.ui.crockpot.cooking = false;
@@ -969,7 +984,7 @@ impl InteractiveApp {
                     self.ui.placement_ghost = None;
                     self.ui.active_drag = None;
                     self.ui.open_container = None;
-                    self.ui.crockpot.open = false;
+                    self.ui.close_crockpot();
                     self.ui.container.open = false;
                     self.ui.world_map.open = false;
                     self.ui.active_boss = None;
@@ -1521,6 +1536,10 @@ fn main() {
         eprintln!("[OpenDST] E2E driver modes require --connect <ADDR>");
         std::process::exit(2);
     }
+    if args.play_v30_e2e && args.lan_probe_addr.is_none() {
+        eprintln!("[OpenDST] --play-v30-e2e requires --lan-probe-addr <ADDR>");
+        std::process::exit(2);
+    }
     if (args.play_day1_e2e
         || args.play_v06_e2e
         || args.play_v07_e2e
@@ -1808,7 +1827,13 @@ fn main() {
     }
     if args.play_v30_e2e {
         let address = args.connect.as_deref().unwrap_or_default();
-        match opendst_client::network::run_v30_e2e(address, args.screenshots_dir.as_deref().unwrap(), args.mute) {
+        let lan_probe = args.lan_probe_addr.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v30_e2e(
+            address,
+            lan_probe,
+            args.screenshots_dir.as_deref().unwrap(),
+            args.mute,
+        ) {
             Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
             Err(error) => {
                 eprintln!("[OpenDST] v3.0 E2E failed: {error}");

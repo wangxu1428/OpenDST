@@ -206,7 +206,7 @@ os.execute("echo HACKED")
     )
     .unwrap();
 
-    // Mod D: malicious `modinfo.lua` with infinite loop.
+    // Mod D: malicious `modinfo.lua` with infinite loop (wrapped in `pcall`!).
     let mod_d = workshop_dir.join("100004");
     fs::create_dir_all(&mod_d).unwrap();
     fs::write(
@@ -214,7 +214,74 @@ os.execute("echo HACKED")
         r#"
 name = "Evil Infinite Loop"
 priority = 1
-while true do end
+if pcall then pcall(function() while true do end end) else while true do end end
+"#,
+    )
+    .unwrap();
+
+    // Mod E: malicious `modmain.lua` probing `GLOBAL.os.execute`, `GLOBAL.io.open`,
+    // `GLOBAL.package.loadlib`, binary `load("\x1bLJ...")`, and partial hook scrub.
+    let mod_e = workshop_dir.join("100005");
+    fs::create_dir_all(&mod_e).unwrap();
+    fs::write(
+        mod_e.join("modinfo.lua"),
+        r#"
+name = "Evil Modmain Escape"
+version = "1.0"
+api_version_dst = 10
+dst_compatible = true
+priority = 0
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_e.join("modmain.lua"),
+        r#"
+assert(GLOBAL.os.execute == nil, "GLOBAL.os.execute must be nil")
+assert(GLOBAL.os.remove == nil, "GLOBAL.os.remove must be nil")
+assert(GLOBAL.io == nil, "GLOBAL.io must be nil")
+assert(GLOBAL.package.loadlib == nil, "GLOBAL.package.loadlib must be nil")
+local bf, berr = GLOBAL.load("\27LJ\1\0")
+assert(bf == nil and berr ~= nil, "binary load must be rejected")
+local lf, lerr = GLOBAL.loadstring("\27LuaQ\0")
+assert(lf == nil and lerr ~= nil, "binary loadstring must be rejected")
+local hf, herr = GLOBAL.loadfile("../secret.lua")
+assert(hf == nil and herr ~= nil, "host loadfile traversal must be rejected")
+-- Register a hook, then fail: staged registration must scrub it so it never fires!
+AddPrefabPostInit("wilson", function(inst)
+    inst.evil_partial_hook_fired = true
+end)
+error("intentional modmain failure")
+"#,
+    )
+    .unwrap();
+
+    // Mod F: `GetModConfigData` honoring `get_local_config` & non-contiguous table.
+    let mod_f = workshop_dir.join("100006");
+    fs::create_dir_all(&mod_f).unwrap();
+    fs::write(
+        mod_f.join("modinfo.lua"),
+        r#"
+name = "NonContiguous Config Mod"
+version = "1.0"
+api_version_dst = 10
+dst_compatible = true
+priority = -1
+configuration_options = {
+    [1] = { name = "OPT_A", default = "def_a", saved_server = "srv_a", saved_client = "cli_a" },
+    [4] = { name = "OPT_B", default = true, saved = false },
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_f.join("modmain.lua"),
+        r#"
+GLOBAL.CFG_F = {
+    srv = GetModConfigData("OPT_A", false),
+    cli = GetModConfigData("OPT_A", true),
+    b_saved = GetModConfigData("OPT_B", false),
+}
 "#,
     )
     .unwrap();
@@ -269,6 +336,23 @@ while true do end
         rep_d.error
     );
 
+    // Mod E passed security assertions then failed intentionally -> excluded & scrubbed!
+    let rep_e = report.find("100005").expect("mod E report");
+    assert!(rep_e.modinfo_loaded);
+    assert!(!rep_e.modmain_loaded);
+    assert!(
+        rep_e
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("intentional modmain failure")),
+        "expected intentional failure (meaning all sandbox asserts passed!), got {:?}",
+        rep_e.error
+    );
+    assert!(!report.enabled_mod_names.iter().any(|n| n == "workshop-100005"));
+
+    let rep_f = report.find("100006").expect("mod F report");
+    assert!(rep_f.modinfo_loaded && rep_f.modmain_loaded && rep_f.error.is_none(), "{rep_f:?}");
+
     // Fire registered postinits against synthetic wilson/health/badge instances.
     let wilson_tbl = lua_rt.lua().create_table().unwrap();
     wilson_tbl.raw_set("prefab", "wilson").unwrap();
@@ -286,10 +370,15 @@ while true do end
             assert(SYNTH_CFG.mult == 5, "override DAMAGE_MULT failed")
             assert(SYNTH_CFG.greet == "default_hi", "default GREETING failed")
             assert(SYNTH_CFG.flag == false, "override ENABLED=false failed")
+            assert(CFG_F.srv == "srv_a", "saved_server config failed")
+            assert(CFG_F.cli == "cli_a", "saved_client config failed")
+            assert(CFG_F.b_saved == false, "non-contiguous false config failed")
             assert(MOD_A_SIM_HIT == true, "AddSimPostInit did not fire")
             for _, fn in ipairs(ModManager:GetPostInitFns("PrefabPostInit", "wilson")) do fn(wilson) end
             assert(wilson.mod_a_prefab_hit == "A:5", "mod A prefab postinit mutation missing")
             assert(wilson.mod_b_prefab_hit == true, "mod B prefab postinit mutation missing")
+            assert(wilson.evil_partial_hook_fired == nil, "failed mod E partial hook leaked!")
+            assert(not KnownModIndex:IsModEnabled("workshop-100005"), "failed mod E must not be enabled")
             local hp = {}
             for _, fn in ipairs(ModManager:GetPostInitFns("ComponentPostInit", "health")) do fn(hp) end
             assert(hp.mod_a_comp_hit == true, "component postinit mutation missing")
@@ -338,7 +427,7 @@ fn real_steam_workshop_five_popular_mods_e2e() {
     }
 
     let mut vfs = VirtualFs::open(install).expect("open read-only Steam VFS");
-    let mod_rt = WorkshopModRuntime::from_workshop_dir(&workshop_root, Some(&target_ids))
+    let mut mod_rt = WorkshopModRuntime::from_workshop_dir(&workshop_root, Some(&target_ids))
         .expect("scan 5 target real Workshop mods")
         .with_client_only_mods(true);
     assert_eq!(mod_rt.mods().len(), 5, "expected all 5 target mods discovered");

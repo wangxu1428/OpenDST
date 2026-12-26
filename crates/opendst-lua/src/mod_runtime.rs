@@ -3,20 +3,34 @@
 //!
 //! Runs strictly per-world with zero process-global statics on top of
 //! `opendst_vfs::workshop::WorkshopModRegistry` and `VirtualFs::mount_workshop_mods`.
-//! Mod metadata (`modinfo.lua`) always executes in a restricted Lua sandbox with
-//! instruction-count termination (`maxops`) and LuaJIT trace compilation temporarily
-//! disabled via a `Drop` guard. Mod runtime scripts (`modworldgenmain.lua`, `modmain.lua`,
-//! and `modimport` targets) load strictly through `VirtualFs::resolve_mod_file` with
-//! UTF-8 BOM stripping and `\x1b` bytecode rejection, isolating errors per mod.
+//!
+//! Security & isolation invariants:
+//! - Every `modinfo.lua` executes in a **dedicated fresh restricted `mlua::Lua` VM**
+//!   (`StdLib::TABLE | StdLib::STRING | StdLib::MATH`, 16 MiB memory cap, no `os`/`io`/
+//!   `debug`/`package`/`load*`/`require`/`pcall`/`xpcall`/`setmetatable`/`getmetatable`),
+//!   with LuaJIT trace compilation disabled and a sticky `AtomicBool` instruction-count
+//!   cancellation hook. Only plain Rust metadata crosses back to the host VM.
+//! - Host VM `os` is unconditionally replaced with a locked read-only `{clock,time,difftime}`
+//!   table; `io`, `package.loadlib`, `dofile`, and `loadfile` are stripped; `load`/`loadstring`
+//!   reject `\x1b` binary chunks and mode `"b"`.
+//! - All mod scripts (`modworldgenmain.lua`, `modmain.lua`, `modimport`) load strictly through
+//!   `VirtualFs::resolve_mod_file_bounded` (UTF-8 BOM stripped, `\x1b` bytecode rejected,
+//!   16 MiB cap, non-`NotFound` errors propagated rather than masked), execute under a
+//!   generous sticky op budget with RAII `Drop` guards, and stage registration until load
+//!   succeeds so failed mods never leave partial hooks active.
+//! - Note: `modworldgenmain.lua` executes during `load_into_lua` for registration/postinit
+//!   visibility; full worldgen-phase task/level mutation requires invoking `load_into_lua`
+//!   on the worldgen VM prior to executing `scripts/worldgen_main.lua`.
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mlua::{Function, Lua, MultiValue, Table, Value};
+use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
 use opendst_vfs::workshop::WorkshopModRegistry;
-use opendst_vfs::{VirtualFs, WorkshopModInfo};
+use opendst_vfs::{VirtualFs, WorkshopModInfo, MAX_MODINFO_BYTES, MAX_MOD_SCRIPT_BYTES};
 use opendst_world::map_grid::{Pathfinder, ServerMap};
 use opendst_world::netvars::NetVarStore;
 use serde::{Deserialize, Serialize};
@@ -40,6 +54,12 @@ pub type WorkshopModMetadata = WorkshopModInfo;
 
 /// Default instruction budget for executing a single untrusted `modinfo.lua`.
 pub const DEFAULT_MODINFO_MAX_OPS: u32 = 250_000;
+/// Memory cap for each isolated `modinfo.lua` sandbox VM (16 MiB).
+pub const MODINFO_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Default instruction budget for executing `modworldgenmain.lua` / `modmain.lua` / `modimport`.
+pub const DEFAULT_MODMAIN_MAX_OPS: u32 = 20_000_000;
+/// Memory cap for the host modded simulation VM (512 MiB).
+pub const HOST_MOD_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 
 /// Typed value allowed in per-mod `configuration_options` overrides.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +159,7 @@ pub struct ModLoadReport {
 pub struct ModRuntimeReport {
     pub enabled_mod_names: Vec<String>,
     pub mods: Vec<ModLoadReport>,
+    pub postinit_errors: Vec<String>,
     pub total_errors: usize,
     pub total_prefab_postinits: usize,
     pub total_component_postinits: usize,
@@ -150,14 +171,50 @@ pub struct ModRuntimeReport {
 
 impl ModRuntimeReport {
     fn recompute_totals(&mut self) {
-        self.enabled_mod_names = self.mods.iter().map(|m| m.mod_name.clone()).collect();
-        self.total_errors = self.mods.iter().filter(|m| m.error.is_some()).count();
-        self.total_prefab_postinits = self.mods.iter().map(|m| m.prefab_postinits).sum();
-        self.total_component_postinits = self.mods.iter().map(|m| m.component_postinits).sum();
-        self.total_class_postconstructs = self.mods.iter().map(|m| m.class_postconstructs).sum();
-        self.total_sim_postinits = self.mods.iter().map(|m| m.sim_postinits).sum();
-        self.total_game_postinits = self.mods.iter().map(|m| m.game_postinits).sum();
-        self.total_player_postinits = self.mods.iter().map(|m| m.player_postinits).sum();
+        self.enabled_mod_names = self
+            .mods
+            .iter()
+            .filter(|m| m.error.is_none() && m.modinfo_loaded)
+            .map(|m| m.mod_name.clone())
+            .collect();
+        self.total_errors =
+            self.mods.iter().filter(|m| m.error.is_some()).count() + self.postinit_errors.len();
+        self.total_prefab_postinits = self
+            .mods
+            .iter()
+            .filter(|m| m.error.is_none())
+            .map(|m| m.prefab_postinits)
+            .sum();
+        self.total_component_postinits = self
+            .mods
+            .iter()
+            .filter(|m| m.error.is_none())
+            .map(|m| m.component_postinits)
+            .sum();
+        self.total_class_postconstructs = self
+            .mods
+            .iter()
+            .filter(|m| m.error.is_none())
+            .map(|m| m.class_postconstructs)
+            .sum();
+        self.total_sim_postinits = self
+            .mods
+            .iter()
+            .filter(|m| m.error.is_none())
+            .map(|m| m.sim_postinits)
+            .sum();
+        self.total_game_postinits = self
+            .mods
+            .iter()
+            .filter(|m| m.error.is_none())
+            .map(|m| m.game_postinits)
+            .sum();
+        self.total_player_postinits = self
+            .mods
+            .iter()
+            .filter(|m| m.error.is_none())
+            .map(|m| m.player_postinits)
+            .sum();
     }
 
     pub fn find(&self, id_or_name: &str) -> Option<&ModLoadReport> {
@@ -168,13 +225,74 @@ impl ModRuntimeReport {
     }
 }
 
+/// Plain Rust metadata extracted from an isolated `modinfo.lua` sandbox VM.
+#[derive(Debug, Clone, Default)]
+struct EvaluatedModInfo {
+    name: Option<String>,
+    version: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+    priority: Option<f64>,
+    api_version: Option<i64>,
+    api_version_dst: Option<i64>,
+    dst_compatible: Option<bool>,
+    client_only_mod: Option<bool>,
+    all_clients_require_mod: Option<bool>,
+    server_filter_tags: Vec<String>,
+    modinfo_message: String,
+    forumthread: String,
+    configuration_options: Vec<EvaluatedConfigOption>,
+}
+
+#[derive(Debug, Clone)]
+struct EvaluatedConfigOption {
+    name: String,
+    default: PlainVal,
+    saved: Option<PlainVal>,
+    saved_server: Option<PlainVal>,
+    saved_client: Option<PlainVal>,
+}
+
+#[derive(Debug, Clone)]
+enum PlainVal {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+impl PlainVal {
+    fn from_lua(val: &Value) -> Self {
+        match val {
+            Value::Boolean(b) => PlainVal::Bool(*b),
+            Value::Integer(i) => PlainVal::Int(*i as i64),
+            Value::Number(n) if n.is_finite() => PlainVal::Float(*n),
+            Value::String(s) => PlainVal::Str(String::from_utf8_lossy(&s.as_bytes()).into_owned()),
+            _ => PlainVal::Nil,
+        }
+    }
+
+    fn to_lua(&self, lua: &Lua) -> mlua::Result<Value> {
+        match self {
+            PlainVal::Nil => Ok(Value::Nil),
+            PlainVal::Bool(b) => Ok(Value::Boolean(*b)),
+            PlainVal::Int(i) => Ok(Value::Integer(*i as _)),
+            PlainVal::Float(f) => Ok(Value::Number(*f)),
+            PlainVal::Str(s) => Ok(Value::String(lua.create_string(s)?)),
+        }
+    }
+}
+
 /// Strictly per-world Workshop mod discovery, mounting, sandbox loading, and hook tracking.
 pub struct WorkshopModRuntime {
     mods: Vec<WorkshopModInfo>,
+    evaluated_infos: HashMap<String, Result<EvaluatedModInfo, String>>,
     config_overrides: HashMap<String, ModConfigOverride>,
     locale: String,
     allow_client_only_in_headless: bool,
     modinfo_max_ops: u32,
+    modmain_max_ops: u32,
     report: ModRuntimeReport,
 }
 
@@ -185,10 +303,12 @@ impl WorkshopModRuntime {
         sort_mods_deterministic(&mut mods);
         Self {
             mods,
+            evaluated_infos: HashMap::new(),
             config_overrides: HashMap::new(),
             locale: "en".to_string(),
             allow_client_only_in_headless: true,
             modinfo_max_ops: DEFAULT_MODINFO_MAX_OPS,
+            modmain_max_ops: DEFAULT_MODMAIN_MAX_OPS,
             report: ModRuntimeReport::default(),
         }
     }
@@ -219,10 +339,7 @@ impl WorkshopModRuntime {
         cfg: ModConfigOverride,
     ) -> Self {
         let key = workshop_id_or_modname.into();
-        let norm = key
-            .strip_prefix("workshop-")
-            .unwrap_or(&key)
-            .to_string();
+        let norm = key.strip_prefix("workshop-").unwrap_or(&key).to_string();
         self.config_overrides.insert(norm, cfg);
         self
     }
@@ -244,6 +361,12 @@ impl WorkshopModRuntime {
         self
     }
 
+    /// Sets the Lua instruction budget enforced while executing `modmain.lua` / `modimport`.
+    pub fn with_modmain_max_ops(mut self, max_ops: u32) -> Self {
+        self.modmain_max_ops = max_ops.max(1);
+        self
+    }
+
     pub fn mods(&self) -> &[WorkshopModInfo] {
         &self.mods
     }
@@ -252,18 +375,68 @@ impl WorkshopModRuntime {
         &self.report
     }
 
-    /// Mounts all selected mods onto `vfs` in priority-descending order.
-    pub fn mount_into_vfs(&self, vfs: &mut VirtualFs) -> Result<(), LuaError> {
+    /// Evaluates every mod's `modinfo.lua` in an isolated sandbox VM FIRST so one
+    /// authoritative `(priority desc, workshop_id asc)` order governs VFS mounting,
+    /// module resolution, and mod initialization.
+    pub fn evaluate_and_sort_modinfos(&mut self) {
+        self.evaluated_infos.clear();
+        for m in &mut self.mods {
+            let mod_name = canonical_mod_name(&m.workshop_id);
+            let modinfo_path = m.root_path.join("modinfo.lua");
+            let res = read_disk_file_bounded(&modinfo_path, &m.root_path, MAX_MODINFO_BYTES)
+                .and_then(|bytes| {
+                    exec_modinfo_in_isolated_vm(
+                        &bytes,
+                        &format!("@mods/{mod_name}/modinfo.lua"),
+                        &mod_name,
+                        &self.locale,
+                        self.modinfo_max_ops,
+                    )
+                })
+                .map_err(|e| e.to_string());
+            if let Ok(ref info) = res {
+                if let Some(p) = info.priority {
+                    if p.is_finite() {
+                        m.priority = p;
+                    }
+                }
+                if let Some(ref name) = info.name {
+                    if !name.is_empty() {
+                        m.name = name.clone();
+                    }
+                }
+                if let Some(ref ver) = info.version {
+                    m.version = ver.clone();
+                }
+                if let Some(b) = info.dst_compatible {
+                    m.dst_compatible = b;
+                }
+                if let Some(b) = info.client_only_mod {
+                    m.client_only_mod = b;
+                }
+                if let Some(b) = info.all_clients_require_mod {
+                    m.all_clients_require_mod = b;
+                }
+            }
+            self.evaluated_infos.insert(m.workshop_id.clone(), res);
+        }
+        sort_mods_deterministic(&mut self.mods);
+    }
+
+    /// Evaluates `modinfo.lua` metadata for authoritative priority ordering, then
+    /// mounts all selected mods onto `vfs` in `(priority desc, workshop_id asc)` order.
+    pub fn mount_into_vfs(&mut self, vfs: &mut VirtualFs) -> Result<(), LuaError> {
+        if self.evaluated_infos.is_empty() {
+            self.evaluate_and_sort_modinfos();
+        }
         vfs.mount_workshop_mods(&self.mods)
             .map_err(|e| LuaError::Provider(e.to_string()))
     }
 
-    /// Installs VFS-backed mod file hooks (`kleiloadlua`, `kleifileexists`,
-    /// `resolvefilepath`, `package.loaders[1]`, `TheSim:GetModDirectoryNames`,
-    /// `TheNet:GetServerModNames`), loads every mod's `modinfo.lua` through the
-    /// hardened sandbox, creates per-mod isolated `env` tables matching Klei's
-    /// `mods.lua`/`modutil.lua` contract, executes `modworldgenmain.lua` and
-    /// `modmain.lua`, and wires `KnownModIndex` + `ModManager`.
+    /// Installs hardened globals and VFS-backed mod hooks, transfers sandboxed
+    /// `modinfo.lua` metadata into the host VM, executes `modworldgenmain.lua` /
+    /// `modmain.lua` in authoritative priority order, and stages `ModManager` /
+    /// `KnownModIndex` registration so failed mods cannot fire partial hooks.
     pub fn load_into_lua(
         &mut self,
         lua: &Lua,
@@ -282,7 +455,16 @@ impl WorkshopModRuntime {
         vfs: Arc<VirtualFs>,
         base_vfs: Arc<VirtualFs>,
     ) -> Result<&ModRuntimeReport, LuaError> {
-        let mut ordered_mod_names: Vec<String> = self
+        // Phase 1: evaluate `modinfo.lua` in isolated VMs first so one authoritative
+        // priority order governs index, module search, and initialization.
+        if self.evaluated_infos.is_empty() {
+            self.evaluate_and_sort_modinfos();
+        }
+
+        // Best-effort host VM memory cap (512 MiB) to bound runaway mod allocations.
+        let _ = lua.set_memory_limit(HOST_MOD_MEMORY_LIMIT_BYTES);
+
+        let ordered_mod_names: Vec<String> = self
             .mods
             .iter()
             .map(|m| canonical_mod_name(&m.workshop_id))
@@ -290,30 +472,30 @@ impl WorkshopModRuntime {
         let active_mod_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let active_report_slot: Arc<Mutex<Option<Arc<Mutex<ModLoadReport>>>>> =
             Arc::new(Mutex::new(None));
-        let hook_tracker = Arc::new(Mutex::new(HashMap::<String, Arc<Mutex<ModLoadReport>>>::new()));
         let mod_file_index = Arc::new(build_mod_file_index(&self.mods));
 
         install_mod_vfs_hooks(
             lua,
             Arc::clone(&vfs),
-            base_vfs,
+            Arc::clone(&base_vfs),
             Arc::clone(&mod_file_index),
             ordered_mod_names.clone(),
             Arc::clone(&active_mod_slot),
         )?;
         install_safe_mod_globals(
             lua,
+            Arc::clone(&base_vfs),
             self.allow_client_only_in_headless,
             Arc::clone(&active_report_slot),
         )?;
         ensure_mod_index_and_manager(lua)?;
 
-        // Phase 1: execute each mod's `modinfo.lua` inside the hardened sandbox.
-        let mut loaded_infos: Vec<(WorkshopModInfo, Table, Arc<Mutex<ModLoadReport>>)> =
+        // Phase 2: materialize plain Rust `EvaluatedModInfo` into host Lua tables.
+        let mut staged: Vec<(WorkshopModInfo, Table, Arc<Mutex<ModLoadReport>>, bool)> =
             Vec::with_capacity(self.mods.len());
         for m in &self.mods {
             let mod_name = canonical_mod_name(&m.workshop_id);
-            let rep = Arc::new(Mutex::new(ModLoadReport {
+            let mut report = ModLoadReport {
                 workshop_id: m.workshop_id.clone(),
                 mod_name: mod_name.clone(),
                 title: m.name.clone(),
@@ -323,235 +505,239 @@ impl WorkshopModRuntime {
                 all_clients_require_mod: m.all_clients_require_mod,
                 dst_compatible: m.dst_compatible,
                 ..ModLoadReport::default()
-            }));
-            hook_tracker
-                .lock()
-                .map_err(|_| LuaError::Runtime("hook_tracker mutex poisoned".to_string()))?
-                .insert(mod_name.clone(), Arc::clone(&rep));
+            };
 
-            let modinfo_tbl = lua.create_table()?;
-            match read_mod_script_bytes(&vfs, &mod_name, "modinfo.lua") {
-                Ok(bytes) => {
-                    match exec_modinfo_sandboxed(
-                        lua,
-                        &bytes,
-                        &format!("@mods/{mod_name}/modinfo.lua"),
-                        &mod_name,
-                        &self.locale,
-                        self.modinfo_max_ops,
-                    ) {
-                        Ok(tbl) => {
-                            let mut r = rep.lock().map_err(|_| {
-                                LuaError::Runtime("mod report mutex poisoned".to_string())
-                            })?;
-                            r.modinfo_loaded = true;
-                            if let Ok(name) = tbl.raw_get::<String>("name") {
-                                if !name.is_empty() {
-                                    r.title = name;
-                                }
-                            }
-                            if let Ok(ver) = tbl.raw_get::<String>("version") {
-                                r.version = ver;
-                            }
-                            if let Ok(p) = tbl.raw_get::<f64>("priority") {
-                                if p.is_finite() {
-                                    r.priority = p;
-                                }
-                            }
-                            if let Ok(b) = tbl.raw_get::<bool>("dst_compatible") {
-                                r.dst_compatible = b;
-                            }
-                            if let Ok(b) = tbl.raw_get::<bool>("client_only_mod") {
-                                r.client_only_mod = b;
-                            }
-                            if let Ok(b) = tbl.raw_get::<bool>("all_clients_require_mod") {
-                                r.all_clients_require_mod = b;
-                            }
-                            drop(r);
-                            // Populate defaults expected by Klei's `KnownModIndex`.
-                            ensure_modinfo_defaults(lua, &tbl, m)?;
-                            loaded_infos.push((m.clone(), tbl, rep));
-                        }
-                        Err(err) => {
-                            let mut r = rep.lock().map_err(|_| {
-                                LuaError::Runtime("mod report mutex poisoned".to_string())
-                            })?;
-                            r.error = Some(format!("modinfo.lua error: {err}"));
-                            drop(r);
-                            ensure_modinfo_defaults(lua, &modinfo_tbl, m)?;
-                            loaded_infos.push((m.clone(), modinfo_tbl, rep));
-                        }
-                    }
+            let eval_res = match self.evaluated_infos.get(&m.workshop_id) {
+                Some(r) => r.clone(),
+                None => read_mod_script_bytes(&vfs, &mod_name, "modinfo.lua", MAX_MODINFO_BYTES)
+                    .and_then(|bytes| {
+                        exec_modinfo_in_isolated_vm(
+                            &bytes,
+                            &format!("@mods/{mod_name}/modinfo.lua"),
+                            &mod_name,
+                            &self.locale,
+                            self.modinfo_max_ops,
+                        )
+                    })
+                    .map_err(|e| e.to_string()),
+            };
+
+            let info_tbl = lua.create_table()?;
+            let ok = match eval_res {
+                Ok(info) => {
+                    report.modinfo_loaded = true;
+                    materialize_modinfo_table(lua, &info_tbl, &info, m)?;
+                    true
                 }
                 Err(err) => {
-                    let mut r = rep
-                        .lock()
-                        .map_err(|_| LuaError::Runtime("mod report mutex poisoned".to_string()))?;
-                    r.error = Some(format!("modinfo.lua read error: {err}"));
-                    drop(r);
-                    ensure_modinfo_defaults(lua, &modinfo_tbl, m)?;
-                    loaded_infos.push((m.clone(), modinfo_tbl, rep));
+                    report.error = Some(format!("modinfo.lua error: {err}"));
+                    ensure_modinfo_defaults(lua, &info_tbl, m)?;
+                    false
                 }
-            }
+            };
+            staged.push((m.clone(), info_tbl, Arc::new(Mutex::new(report)), ok));
         }
 
-        // Re-sort by sandbox-evaluated `(priority desc, workshop_id asc)` matching Klei's `mods.lua:500`.
-        loaded_infos.sort_by(|a, b| {
-            let pa = a.2.lock().map(|r| r.priority).unwrap_or(a.0.priority);
-            let pb = b.2.lock().map(|r| r.priority).unwrap_or(b.0.priority);
-            pb.total_cmp(&pa)
-                .then_with(|| a.0.workshop_id.cmp(&b.0.workshop_id))
-        });
-        ordered_mod_names = loaded_infos
-            .iter()
-            .map(|(m, _, _)| canonical_mod_name(&m.workshop_id))
-            .collect();
-
-        // Populate `KnownModIndex` and `TheSim:GetModDirectoryNames` / `TheNet:GetServerModNames`.
-        populate_known_mod_index(lua, &loaded_infos, &self.config_overrides)?;
-        install_mod_name_queries(lua, &ordered_mod_names)?;
-
-        // Phase 2: construct isolated mod `env`s, wrap hooks, run `modworldgenmain.lua` + `modmain.lua`.
+        // Phase 3: construct isolated mod `env`s and execute entry scripts in strict priority order.
+        // Mods are NOT added to `ModManager.enabledmods` or `KnownModIndex` (as enabled) until
+        // BOTH `modinfo.lua` AND their entry scripts complete without error.
         let mod_manager: Table = lua.globals().get("ModManager")?;
         let mm_mods: Table = mod_manager.get("mods")?;
         let mm_modnames: Table = mod_manager.get("modnames")?;
         let mm_enabledmods: Table = mod_manager.get("enabledmods")?;
 
-        let mut env_entries: Vec<(String, Table, Arc<Mutex<ModLoadReport>>, bool)> =
-            Vec::with_capacity(loaded_infos.len());
+        let mut env_entries: Vec<(WorkshopModInfo, Table, Table, Arc<Mutex<ModLoadReport>>, bool)> =
+            Vec::with_capacity(staged.len());
 
-        for (idx, (m, modinfo_tbl, rep)) in loaded_infos.iter().enumerate() {
+        for (m, modinfo_tbl, rep, modinfo_ok) in staged {
             let mod_name = canonical_mod_name(&m.workshop_id);
             let cfg_override = self.config_overrides.get(&m.workshop_id).cloned();
-
-            let modinfo_ok = rep.lock().map(|r| r.modinfo_loaded).unwrap_or(false);
             let env = create_mod_environment(
                 lua,
                 Arc::clone(&vfs),
                 &mod_name,
-                modinfo_tbl,
+                &modinfo_tbl,
                 cfg_override,
-                Arc::clone(rep),
+                Arc::clone(&rep),
                 Arc::clone(&active_mod_slot),
+                self.modmain_max_ops,
             )?;
 
-            mm_mods.raw_set((idx + 1) as i64, env.clone())?;
-            mm_modnames.raw_set((idx + 1) as i64, mod_name.clone())?;
-            mm_enabledmods.raw_set((idx + 1) as i64, mod_name.clone())?;
-            env_entries.push((mod_name, env, Arc::clone(rep), modinfo_ok));
-        }
-
-        // Execute mod entry scripts in strict priority order.
-        for (mod_name, env, rep, modinfo_ok) in &env_entries {
-            if !*modinfo_ok {
-                continue;
-            }
-            if let Ok(mut slot) = active_mod_slot.lock() {
-                *slot = Some(mod_name.clone());
-            }
-            if let Ok(mut rslot) = active_report_slot.lock() {
-                *rslot = Some(Arc::clone(rep));
-            }
-
-            // Optional `modworldgenmain.lua`.
-            if vfs.exists(&format!("mods/{mod_name}/modworldgenmain.lua")) {
-                match read_mod_script_bytes(&vfs, mod_name, "modworldgenmain.lua") {
-                    Ok(bytes) => {
-                        match run_chunk_in_mod_env(
-                            lua,
-                            &bytes,
-                            &format!("@mods/{mod_name}/modworldgenmain.lua"),
-                            env,
-                        ) {
-                            Ok(()) => {
-                                if let Ok(mut r) = rep.lock() {
-                                    r.modworldgenmain_loaded = true;
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut r) = rep.lock() {
-                                    r.error = Some(format!("modworldgenmain.lua error: {err}"));
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if let Ok(mut r) = rep.lock() {
-                            r.error = Some(format!("modworldgenmain.lua read error: {err}"));
-                        }
-                    }
-                }
-            }
-
-            // Skip `modmain.lua` if `modworldgenmain.lua` already recorded a fatal error.
-            let has_err = rep.lock().map(|r| r.error.is_some()).unwrap_or(true);
-            if !has_err && vfs.exists(&format!("mods/{mod_name}/modmain.lua")) {
-                let prev_pkg_path: Option<String> = lua
+            let mut succeeded = modinfo_ok;
+            if succeeded {
+                // Temporarily expose the mod in `KnownModIndex` + `ModManager` while its own
+                // `modmain.lua` runs (matching Klei `scripts/mods.lua:479`). If it fails, it
+                // is rolled back and its hooks are scrubbed below before committing Phase 4.
+                let kmi_known: Option<Table> = lua
                     .globals()
-                    .get::<Table>("package")
+                    .get::<Table>("KnownModIndex")
                     .ok()
-                    .and_then(|p| p.get::<Option<String>>("path").ok().flatten());
-                if let Ok(pkg) = lua.globals().get::<Table>("package") {
-                    let mod_path = format!(
-                        "mods/{mod_name}/scripts/?.lua;mods/{mod_name}/?.lua;scripts/?.lua"
-                    );
-                    let _ = pkg.set("path", mod_path);
+                    .and_then(|kmi| kmi.get::<Table>("savedata").ok())
+                    .and_then(|sd| sd.get::<Table>("known_mods").ok());
+                if let Some(ref km) = kmi_known {
+                    let temp_entry = lua.create_table()?;
+                    temp_entry.raw_set("enabled", true)?;
+                    temp_entry.raw_set("disabled_bad", false)?;
+                    temp_entry.raw_set("modinfo", modinfo_tbl.clone())?;
+                    km.raw_set(mod_name.as_str(), temp_entry)?;
                 }
-                let _ = mod_manager.set("currentlyloadingmod", mod_name.as_str());
+                let prev_mm_len = mm_mods.raw_len();
+                let temp_idx = (prev_mm_len + 1) as i64;
+                mm_mods.raw_set(temp_idx, env.clone())?;
+                mm_modnames.raw_set(temp_idx, mod_name.clone())?;
+                mm_enabledmods.raw_set(temp_idx, mod_name.clone())?;
 
-                match read_mod_script_bytes(&vfs, mod_name, "modmain.lua") {
-                    Ok(bytes) => {
-                        match run_chunk_in_mod_env(
-                            lua,
-                            &bytes,
-                            &format!("@mods/{mod_name}/modmain.lua"),
-                            env,
-                        ) {
-                            Ok(()) => {
-                                let assets_len = table_len_opt(env.raw_get::<Value>("Assets").ok());
-                                let prefabs_len =
-                                    table_len_opt(env.raw_get::<Value>("PrefabFiles").ok());
-                                if let Ok(mut r) = rep.lock() {
-                                    r.modmain_loaded = true;
-                                    r.assets_registered = assets_len;
-                                    r.prefab_files_registered = prefabs_len;
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut r) = rep.lock() {
-                                    r.error = Some(format!("modmain.lua error: {err}"));
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        if let Ok(mut r) = rep.lock() {
-                            r.error = Some(format!("modmain.lua read error: {err}"));
-                        }
-                    }
-                }
+                let _active_guard = ActiveModGuard::enter(
+                    &active_mod_slot,
+                    &active_report_slot,
+                    mod_name.clone(),
+                    Arc::clone(&rep),
+                );
 
-                let _ = mod_manager.set("currentlyloadingmod", Value::Nil);
-                if let (Ok(pkg), Some(old_path)) =
-                    (lua.globals().get::<Table>("package"), prev_pkg_path)
+                // Optional `modworldgenmain.lua`.
+                if lookup_indexed_mod_file(&mod_file_index, &mod_name, "modworldgenmain.lua")
+                    .is_some()
                 {
-                    let _ = pkg.set("path", old_path);
+                    match read_mod_script_bytes(
+                        &vfs,
+                        &mod_name,
+                        "modworldgenmain.lua",
+                        MAX_MOD_SCRIPT_BYTES,
+                    ) {
+                        Ok(bytes) => {
+                            match run_chunk_in_mod_env_with_budget(
+                                lua,
+                                &bytes,
+                                &format!("@mods/{mod_name}/modworldgenmain.lua"),
+                                &env,
+                                self.modmain_max_ops,
+                            ) {
+                                Ok(()) => {
+                                    if let Ok(mut r) = rep.lock() {
+                                        r.modworldgenmain_loaded = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    succeeded = false;
+                                    if let Ok(mut r) = rep.lock() {
+                                        r.error = Some(format!("modworldgenmain.lua error: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            succeeded = false;
+                            if let Ok(mut r) = rep.lock() {
+                                r.error = Some(format!("modworldgenmain.lua read error: {err}"));
+                            }
+                        }
+                    }
+                }
+
+                // `modmain.lua`.
+                if succeeded
+                    && lookup_indexed_mod_file(&mod_file_index, &mod_name, "modmain.lua").is_some()
+                {
+                    let prev_pkg_path: Option<String> = lua
+                        .globals()
+                        .get::<Table>("package")
+                        .ok()
+                        .and_then(|p| p.get::<Option<String>>("path").ok().flatten());
+                    if let Ok(pkg) = lua.globals().get::<Table>("package") {
+                        let mod_path = format!(
+                            "mods/{mod_name}/scripts/?.lua;mods/{mod_name}/?.lua;scripts/?.lua"
+                        );
+                        let _ = pkg.set("path", mod_path);
+                    }
+                    let _ = mod_manager.set("currentlyloadingmod", mod_name.as_str());
+
+                    match read_mod_script_bytes(
+                        &vfs,
+                        &mod_name,
+                        "modmain.lua",
+                        MAX_MOD_SCRIPT_BYTES,
+                    ) {
+                        Ok(bytes) => {
+                            match run_chunk_in_mod_env_with_budget(
+                                lua,
+                                &bytes,
+                                &format!("@mods/{mod_name}/modmain.lua"),
+                                &env,
+                                self.modmain_max_ops,
+                            ) {
+                                Ok(()) => {
+                                    let assets_len =
+                                        table_len_opt(env.raw_get::<Value>("Assets").ok());
+                                    let prefabs_len =
+                                        table_len_opt(env.raw_get::<Value>("PrefabFiles").ok());
+                                    if let Ok(mut r) = rep.lock() {
+                                        r.modmain_loaded = true;
+                                        r.assets_registered = assets_len;
+                                        r.prefab_files_registered = prefabs_len;
+                                    }
+                                }
+                                Err(err) => {
+                                    succeeded = false;
+                                    if let Ok(mut r) = rep.lock() {
+                                        r.error = Some(format!("modmain.lua error: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            succeeded = false;
+                            if let Ok(mut r) = rep.lock() {
+                                r.error = Some(format!("modmain.lua read error: {err}"));
+                            }
+                        }
+                    }
+
+                    let _ = mod_manager.set("currentlyloadingmod", Value::Nil);
+                    if let (Ok(pkg), Some(old_path)) =
+                        (lua.globals().get::<Table>("package"), prev_pkg_path)
+                    {
+                        let _ = pkg.set("path", old_path);
+                    }
                 }
             }
+
+            if !succeeded {
+                // Roll back staged registration and scrub partially registered hooks so
+                // failed mods can never remain enabled or fire postinits.
+                let _ = env.raw_set("postinitfns", lua.create_table()?);
+                let _ = env.raw_set("postinitdata", lua.create_table()?);
+                let _ = env.raw_set("Assets", lua.create_table()?);
+                let _ = env.raw_set("PrefabFiles", lua.create_table()?);
+            }
+            env_entries.push((m, modinfo_tbl, env, rep, succeeded));
         }
 
-        if let Ok(mut slot) = active_mod_slot.lock() {
-            *slot = None;
+        // Phase 4: rewrite `ModManager` arrays cleanly with ONLY succeeded mods.
+        for tbl in [&mm_mods, &mm_modnames, &mm_enabledmods] {
+            let n = tbl.raw_len();
+            for i in 1..=n {
+                tbl.raw_set(i as i64, Value::Nil)?;
+            }
         }
-        if let Ok(mut rslot) = active_report_slot.lock() {
-            *rslot = None;
+        let mut enabled_idx = 1i64;
+        let mut enabled_names: Vec<String> = Vec::new();
+        for (m, _info_tbl, env, _rep, succeeded) in &env_entries {
+            if *succeeded {
+                let mn = canonical_mod_name(&m.workshop_id);
+                mm_mods.raw_set(enabled_idx, env.clone())?;
+                mm_modnames.raw_set(enabled_idx, mn.clone())?;
+                mm_enabledmods.raw_set(enabled_idx, mn.clone())?;
+                enabled_names.push(mn);
+                enabled_idx += 1;
+            }
         }
+        populate_known_mod_index(lua, &env_entries, &self.config_overrides)?;
+        install_mod_name_queries(lua, &enabled_names)?;
 
-        // Mark `MODS_ENABLED = true` so official `ModManager:RegisterPrefabs()` / `SetPostEnv()` run.
         lua.globals().set("MODS_ENABLED", true)?;
 
         let mut reports = Vec::with_capacity(env_entries.len());
-        for (_, _, rep, _) in env_entries {
+        for (_, _, _, rep, _) in env_entries {
             let guard = rep
                 .lock()
                 .map_err(|_| LuaError::Runtime("mod report mutex poisoned".to_string()))?;
@@ -565,44 +751,163 @@ impl WorkshopModRuntime {
         Ok(&self.report)
     }
 
-    /// Fires `ModManager:RegisterPrefabs()`, `GamePostInit`, and `SimPostInit`
-    /// when running against a standalone/synthetic VM (official `Start()` fires
-    /// them automatically when booted via [`ModdedSimHost`]).
-    pub fn fire_post_inits(&self, lua: &Lua, wilson: Option<Value>) -> Result<(), LuaError> {
-        lua.load(
-            r#"
-            local wilson = ...
-            local mm = rawget(_G, "ModManager")
-            if mm == nil then return end
-            if type(mm.RegisterPrefabs) == "function" then
-                pcall(function() mm:RegisterPrefabs() end)
-            end
-            if type(mm.SetPostEnv) == "function" then
-                pcall(function() mm:SetPostEnv() end)
-            elseif type(mm.mods) == "table" then
-                for _, mod in ipairs(mm.mods) do
-                    if mod.postinitfns and mod.postinitfns.GamePostInit then
-                        for _, fn in ipairs(mod.postinitfns.GamePostInit) do
-                            fn()
+    /// Fires `ModManager:RegisterPrefabs()`, `SetPostEnv()`, and `SimPostInit()`,
+    /// recording any error into `self.report.postinit_errors` and returning `Err`
+    /// instead of silently swallowing failures.
+    pub fn fire_post_inits(&mut self, lua: &Lua, wilson: Option<Value>) -> Result<(), LuaError> {
+        let errs: Table = lua
+            .load(
+                r#"
+                local wilson = ...
+                local errors = {}
+                local mm = rawget(_G, "ModManager")
+                if mm == nil then return errors end
+                if type(mm.RegisterPrefabs) == "function" then
+                    local ok, err = pcall(function() mm:RegisterPrefabs() end)
+                    if not ok then table.insert(errors, "RegisterPrefabs: " .. tostring(err)) end
+                end
+                if type(mm.SetPostEnv) == "function" then
+                    local ok, err = pcall(function() mm:SetPostEnv() end)
+                    if not ok then table.insert(errors, "SetPostEnv: " .. tostring(err)) end
+                elseif type(mm.mods) == "table" then
+                    for _, mod in ipairs(mm.mods) do
+                        if mod.postinitfns and mod.postinitfns.GamePostInit then
+                            for _, fn in ipairs(mod.postinitfns.GamePostInit) do
+                                local ok, err = pcall(fn)
+                                if not ok then
+                                    table.insert(errors, tostring(mod.modname) .. " GamePostInit: " .. tostring(err))
+                                end
+                            end
                         end
                     end
                 end
-            end
-            if type(mm.SimPostInit) == "function" then
-                mm:SimPostInit(wilson)
-            elseif type(mm.mods) == "table" then
-                for _, mod in ipairs(mm.mods) do
-                    if mod.postinitfns and mod.postinitfns.SimPostInit then
-                        for _, fn in ipairs(mod.postinitfns.SimPostInit) do
-                            fn(wilson)
+                if type(mm.SimPostInit) == "function" then
+                    local ok, err = pcall(function() mm:SimPostInit(wilson) end)
+                    if not ok then table.insert(errors, "SimPostInit: " .. tostring(err)) end
+                elseif type(mm.mods) == "table" then
+                    for _, mod in ipairs(mm.mods) do
+                        if mod.postinitfns and mod.postinitfns.SimPostInit then
+                            for _, fn in ipairs(mod.postinitfns.SimPostInit) do
+                                local ok, err = pcall(fn, wilson)
+                                if not ok then
+                                    table.insert(errors, tostring(mod.modname) .. " SimPostInit: " .. tostring(err))
+                                end
+                            end
                         end
                     end
                 end
-            end
-            "#,
-        )
-        .call::<()>(wilson.unwrap_or(Value::Nil))?;
+                return errors
+                "#,
+            )
+            .call(wilson.unwrap_or(Value::Nil))?;
+
+        let mut recorded = Vec::new();
+        for pair in errs.sequence_values::<String>() {
+            let msg = pair?;
+            recorded.push(msg);
+        }
+        if !recorded.is_empty() {
+            let summary = recorded.join("; ");
+            self.report.postinit_errors.extend(recorded);
+            self.report.recompute_totals();
+            return Err(LuaError::Runtime(format!(
+                "mod postinit error(s): {summary}"
+            )));
+        }
         Ok(())
+    }
+}
+
+/// RAII guard restoring `active_mod_slot` and `active_report_slot` on every exit path.
+struct ActiveModGuard<'a> {
+    mod_slot: &'a Arc<Mutex<Option<String>>>,
+    report_slot: &'a Arc<Mutex<Option<Arc<Mutex<ModLoadReport>>>>>,
+    prev_mod: Option<String>,
+    prev_report: Option<Arc<Mutex<ModLoadReport>>>,
+}
+
+impl<'a> ActiveModGuard<'a> {
+    fn enter(
+        mod_slot: &'a Arc<Mutex<Option<String>>>,
+        report_slot: &'a Arc<Mutex<Option<Arc<Mutex<ModLoadReport>>>>>,
+        mod_name: String,
+        report: Arc<Mutex<ModLoadReport>>,
+    ) -> Self {
+        let prev_mod = mod_slot.lock().ok().and_then(|mut g| g.replace(mod_name));
+        let prev_report = report_slot.lock().ok().and_then(|mut g| g.replace(report));
+        Self {
+            mod_slot,
+            report_slot,
+            prev_mod,
+            prev_report,
+        }
+    }
+}
+
+impl Drop for ActiveModGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.mod_slot.lock() {
+            *g = self.prev_mod.take();
+        }
+        if let Ok(mut g) = self.report_slot.lock() {
+            *g = self.prev_report.take();
+        }
+    }
+}
+
+/// RAII guard restoring `active_mod_slot` only (used inside `modimport`).
+struct ModNameGuard<'a> {
+    slot: &'a Arc<Mutex<Option<String>>>,
+    prev: Option<String>,
+}
+
+impl<'a> ModNameGuard<'a> {
+    fn enter(slot: &'a Arc<Mutex<Option<String>>>, name: String) -> Self {
+        let prev = slot.lock().ok().and_then(|mut g| g.replace(name));
+        Self { slot, prev }
+    }
+}
+
+impl Drop for ModNameGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.slot.lock() {
+            *g = self.prev.take();
+        }
+    }
+}
+
+/// RAII guard saving & restoring all temporarily overridden `TheNet` methods.
+struct TheNetOverrideGuard<'a> {
+    lua: &'a Lua,
+    saved: Vec<(&'static str, Value)>,
+}
+
+impl<'a> TheNetOverrideGuard<'a> {
+    fn capture(lua: &'a Lua) -> mlua::Result<Option<Self>> {
+        let Value::Table(tn) = lua.globals().raw_get::<Value>("TheNet")? else {
+            return Ok(None);
+        };
+        let mut saved = Vec::with_capacity(5);
+        for key in [
+            "IsDedicated",
+            "GetServerIsDedicated",
+            "GetIsServer",
+            "GetIsServerAdmin",
+            "GetIsMasterSimulation",
+        ] {
+            saved.push((key, tn.raw_get::<Value>(key)?));
+        }
+        Ok(Some(Self { lua, saved }))
+    }
+}
+
+impl Drop for TheNetOverrideGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(Value::Table(tn)) = self.lua.globals().raw_get::<Value>("TheNet") {
+            for (k, v) in self.saved.drain(..) {
+                let _ = tn.raw_set(k, v);
+            }
+        }
     }
 }
 
@@ -659,9 +964,14 @@ impl ModdedSimHost {
         server_cfg: &DedicatedServerConfig,
         mut mod_runtime: WorkshopModRuntime,
     ) -> Result<Self, LuaError> {
-        // Keep base official `scripts/*` unshadowed during `main.lua` boot so mod
-        // files like `mods/workshop-1185229307/scripts/frontend.lua` only resolve
-        // after their `modmain.lua` initializes globals (`Tykvesh`, etc.).
+        // Evaluate `modinfo.lua` files first and remount a priority-consistent VFS overlay
+        // so module/asset resolution matches runtime hook priority exactly.
+        mod_runtime.evaluate_and_sort_modinfos();
+        let mut ordered_vfs = VirtualFs::open(vfs.install().clone())
+            .map_err(|e| LuaError::Provider(e.to_string()))?;
+        mod_runtime.mount_into_vfs(&mut ordered_vfs)?;
+        let ordered_vfs = Arc::new(ordered_vfs);
+
         let provider: Arc<dyn ScriptProvider> = Arc::clone(&base_vfs) as Arc<dyn ScriptProvider>;
         let runtime = LuaRuntime::new(provider)?;
         let persistent_store = PersistentStore::new();
@@ -686,33 +996,18 @@ impl ModdedSimHost {
         install_anim_sound_net(lua, &bridge)?;
         install_server_env_with_bridge(lua, server_cfg, &bridge)?;
 
-        // Load official `scripts/main.lua` first with `MODS_ENABLED = false` so
-        // `mods.lua`, `modutil.lua`, and `modindex.lua` initialize cleanly without
-        // blocking on async disk `modindex` callbacks.
         runtime.exec_script("scripts/main.lua")?;
         install_sandbox_catch_loops_compat(lua)?;
 
-        // Load all selected Workshop mods BEFORE calling official `Start()`.
-        // Temporarily expose listen-host flags so client-only HUD mods pass their
-        // top-level `if TheNet:IsDedicated() then return end` guards, then restore
-        // headless server flags so `gamelogic.lua` skips GUI `ShowLoading()`.
-        let orig_net_fns: Option<(Value, Value)> = if mod_runtime.allow_client_only_in_headless {
-            match lua.globals().raw_get::<Value>("TheNet")? {
-                Value::Table(tn) => Some((
-                    tn.raw_get::<Value>("IsDedicated")?,
-                    tn.raw_get::<Value>("GetServerIsDedicated")?,
-                )),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        mod_runtime.load_into_lua_with_base(lua, Arc::clone(&vfs), base_vfs)?;
-        if let Some((orig_is_ded, orig_srv_ded)) = orig_net_fns {
-            if let Value::Table(tn) = lua.globals().raw_get::<Value>("TheNet")? {
-                tn.raw_set("IsDedicated", orig_is_ded)?;
-                tn.raw_set("GetServerIsDedicated", orig_srv_ded)?;
-            }
+        // Temporarily override `TheNet` listen-host flags during mod loading, restoring
+        // ALL overridden methods cleanly via RAII guard before `Start()`.
+        {
+            let _net_guard = if mod_runtime.allow_client_only_in_headless {
+                TheNetOverrideGuard::capture(lua)?
+            } else {
+                None
+            };
+            mod_runtime.load_into_lua_with_base(lua, ordered_vfs, base_vfs)?;
         }
 
         let start_fn: Function = lua.globals().get("Start").map_err(|e| {
@@ -736,7 +1031,6 @@ impl ModdedSimHost {
             st.debug_paused = false;
         }
 
-        // Verify world boot contract.
         let (has_world, is_master, num_ents): (bool, bool, i64) = lua
             .load(
                 r#"
@@ -800,61 +1094,96 @@ impl ModdedSimHost {
         userid: &str,
         display_name: &str,
     ) -> Result<u32, LuaError> {
-        {
+        // Deduplicate by `userid` and snapshot prior state for rollback if Lua spawn fails.
+        let rollback_state: (Option<(usize, ConnectedClient)>, bool) = {
             let mut st = self
                 .bridge
                 .state
                 .lock()
                 .map_err(|_| LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string()))?;
-            st.connected_clients.push(ConnectedClient {
-                userid: userid.to_string(),
-                name: display_name.to_string(),
-                prefab: prefab.to_string(),
-                admin: true,
-                performance: 0,
-                colour: [1.0, 1.0, 1.0, 1.0],
-            });
+            let prev_in_world = st.client_in_world;
+            let prev_client = if let Some((idx, existing)) = st
+                .connected_clients
+                .iter_mut()
+                .enumerate()
+                .find(|(_, c)| c.userid == userid)
+            {
+                let old = existing.clone();
+                existing.name = display_name.to_string();
+                existing.prefab = prefab.to_string();
+                Some((idx, old))
+            } else {
+                st.connected_clients.push(ConnectedClient {
+                    userid: userid.to_string(),
+                    name: display_name.to_string(),
+                    prefab: prefab.to_string(),
+                    admin: true,
+                    performance: 0,
+                    colour: [1.0, 1.0, 1.0, 1.0],
+                });
+                None
+            };
             st.client_in_world = true;
-        }
-        let guid_val: Value = self
-            .runtime
-            .lua()
-            .load(
-                r#"
-                local prefab, userid, display_name = ...
-                local player = SpawnPrefab(prefab)
-                assert(player ~= nil, "SpawnPrefab(" .. tostring(prefab) .. ") returned nil")
-                player.userid = userid
-                player.name = display_name
-                if player.Network ~= nil and player.Network.SetClassifiedTarget ~= nil then
-                    player.Network:SetClassifiedTarget(player)
-                end
-                if player.player_classified ~= nil and player.player_classified.Network ~= nil and player.player_classified.Network.SetClassifiedTarget ~= nil then
-                    player.player_classified.Network:SetClassifiedTarget(player)
-                end
-                if player.components ~= nil and player.components.playercontroller == nil and player.AddComponent ~= nil then
-                    player:AddComponent("playercontroller")
-                end
-                if type(rawget(_G, "SpawnNewPlayerOnServerFromSim")) == "function" then
-                    SpawnNewPlayerOnServerFromSim(player.GUID, "", "", "", "", "", {}, {0}, nil)
-                elseif TheWorld.components ~= nil and TheWorld.components.playerspawner ~= nil then
-                    TheWorld.components.playerspawner:SpawnAtNextLocation(TheWorld, player)
-                elseif player.Transform ~= nil then
-                    player.Transform:SetPosition(0, 0, 0)
-                end
-                TheWorld:PushEvent("ms_playerspawn", player)
-                if type(AllPlayers) == "table" then
-                    local found = false
-                    for _, p in ipairs(AllPlayers) do
-                        if p == player then found = true break end
+            (prev_client, prev_in_world)
+        };
+
+        let spawn_res: Result<u32, LuaError> = (|| {
+            let guid_val: Value = self
+                .runtime
+                .lua()
+                .load(
+                    r#"
+                    local prefab, userid, display_name = ...
+                    local player = SpawnPrefab(prefab)
+                    assert(player ~= nil, "SpawnPrefab(" .. tostring(prefab) .. ") returned nil")
+                    player.userid = userid
+                    player.name = display_name
+                    if player.Network ~= nil and player.Network.SetClassifiedTarget ~= nil then
+                        player.Network:SetClassifiedTarget(player)
                     end
-                    if not found then table.insert(AllPlayers, player) end
-                end
-                return player.GUID
-                "#,
-            )
-            .call((prefab, userid, display_name))?;
-        extract_guid(&guid_val).map_err(|e| LuaError::Runtime(format!("invalid player GUID: {e}")))
+                    if player.player_classified ~= nil and player.player_classified.Network ~= nil and player.player_classified.Network.SetClassifiedTarget ~= nil then
+                        player.player_classified.Network:SetClassifiedTarget(player)
+                    end
+                    if player.components ~= nil and player.components.playercontroller == nil and player.AddComponent ~= nil then
+                        player:AddComponent("playercontroller")
+                    end
+                    if type(rawget(_G, "SpawnNewPlayerOnServerFromSim")) == "function" then
+                        SpawnNewPlayerOnServerFromSim(player.GUID, "", "", "", "", "", {}, {0}, nil)
+                    elseif TheWorld.components ~= nil and TheWorld.components.playerspawner ~= nil then
+                        TheWorld.components.playerspawner:SpawnAtNextLocation(TheWorld, player)
+                    elseif player.Transform ~= nil then
+                        player.Transform:SetPosition(0, 0, 0)
+                    end
+                    TheWorld:PushEvent("ms_playerspawn", player)
+                    if type(AllPlayers) == "table" then
+                        local found = false
+                        for _, p in ipairs(AllPlayers) do
+                            if p == player then found = true break end
+                        end
+                        if not found then table.insert(AllPlayers, player) end
+                    end
+                    return player.GUID
+                    "#,
+                )
+                .call((prefab, userid, display_name))?;
+            extract_guid(&guid_val)
+                .map_err(|e| LuaError::Runtime(format!("invalid player GUID: {e}")))
+        })();
+
+        if spawn_res.is_err() {
+            if let Ok(mut st) = self.bridge.state.lock() {
+                st.client_in_world = rollback_state.1;
+                match rollback_state.0 {
+                    Some((idx, old)) if idx < st.connected_clients.len() => {
+                        st.connected_clients[idx] = old;
+                    }
+                    _ => {
+                        st.connected_clients.retain(|c| c.userid != userid);
+                    }
+                }
+            }
+        }
+        spawn_res
     }
 
     pub fn step_ticks(
@@ -974,6 +1303,55 @@ impl ModdedSimHost {
     }
 }
 
+fn is_safe_os_date_format(fmt: &str) -> bool {
+    if fmt.len() > 64 {
+        return false;
+    }
+    if fmt == "*t" || fmt == "!*t" {
+        return true;
+    }
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let Some(&spec) = bytes.get(i + 1) else {
+                return false;
+            };
+            if !matches!(
+                spec,
+                b'Y' | b'y'
+                    | b'm'
+                    | b'd'
+                    | b'H'
+                    | b'I'
+                    | b'M'
+                    | b'S'
+                    | b'p'
+                    | b'j'
+                    | b'w'
+                    | b'W'
+                    | b'U'
+                    | b'x'
+                    | b'X'
+                    | b'c'
+                    | b'Z'
+                    | b'z'
+                    | b'a'
+                    | b'A'
+                    | b'b'
+                    | b'B'
+                    | b'%'
+            ) {
+                return false;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 fn canonical_mod_name(workshop_id: &str) -> String {
     if workshop_id.starts_with("workshop-") {
         workshop_id.to_string()
@@ -997,8 +1375,6 @@ fn table_len_opt(val: Option<Value>) -> usize {
     }
 }
 
-/// Strips `../`, `./`, leading `/`, and `mods/<modname>/` prefixes to extract
-/// `(mod_name, relative_path)` safely without allowing `..` traversal.
 fn parse_mod_vfs_path(raw: &str) -> Option<(String, String)> {
     let mut norm = raw.trim().replace('\\', "/");
     while norm.contains("//") {
@@ -1010,12 +1386,11 @@ fn parse_mod_vfs_path(raw: &str) -> Option<(String, String)> {
     while let Some(rest) = norm.strip_prefix('/') {
         norm = rest.to_string();
     }
-    let lower = norm.to_ascii_lowercase();
-    let rest = if lower.starts_with("mods/") {
-        &norm[5..]
-    } else {
+    let bytes = norm.as_bytes();
+    if bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"mods/") {
         return None;
-    };
+    }
+    let rest = &norm[5..];
     let (mod_name, inner) = rest.split_once('/')?;
     if mod_name.is_empty() || inner.is_empty() {
         return None;
@@ -1026,10 +1401,47 @@ fn parse_mod_vfs_path(raw: &str) -> Option<(String, String)> {
     Some((mod_name.to_string(), inner.to_string()))
 }
 
+fn read_disk_file_bounded(path: &Path, mod_root: &Path, max_bytes: usize) -> Result<Vec<u8>, LuaError> {
+    use std::io::Read;
+    let canon_root = std::fs::canonicalize(mod_root)
+        .map_err(|e| LuaError::Provider(format!("mod root error: {e}")))?;
+    let canon_file = std::fs::canonicalize(path)
+        .map_err(|e| LuaError::NotFound(format!("{}: {e}", path.display())))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(LuaError::Provider(format!(
+            "modinfo escapes mod root: {}",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(&canon_file)
+        .map_err(|e| LuaError::Provider(format!("open {}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| LuaError::Provider(format!("read {}: {e}", path.display())))?;
+    if bytes.len() > max_bytes {
+        return Err(LuaError::Provider(format!(
+            "file exceeds {max_bytes} byte limit: {}",
+            path.display()
+        )));
+    }
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        bytes.drain(..3);
+    }
+    if bytes.first() == Some(&0x1b) {
+        return Err(LuaError::Provider(format!(
+            "compiled Lua bytecode is prohibited: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 fn read_mod_script_bytes(
     vfs: &VirtualFs,
     mod_name: &str,
     rel_path: &str,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, LuaError> {
     let mut clean_rel = rel_path.trim().replace('\\', "/");
     while let Some(rest) = clean_rel.strip_prefix("./").or_else(|| clean_rel.strip_prefix('/')) {
@@ -1039,7 +1451,7 @@ fn read_mod_script_bytes(
         return Err(LuaError::NotFound(format!("mods/{mod_name}/{rel_path}")));
     }
     let mut bytes = vfs
-        .resolve_mod_file(mod_name, &clean_rel)
+        .resolve_mod_file_bounded(mod_name, &clean_rel, max_bytes)
         .map_err(|e| match e {
             opendst_vfs::VfsError::NotFound(p) => LuaError::NotFound(p),
             other => LuaError::Provider(other.to_string()),
@@ -1055,16 +1467,19 @@ fn read_mod_script_bytes(
     Ok(bytes)
 }
 
-/// Runs `modinfo.lua` inside a hardened isolated environment with zero `os`/`io`/`debug`/`require`
-/// access, LuaJIT trace compilation disabled, and an instruction-count hook (`max_ops`).
-fn exec_modinfo_sandboxed(
-    lua: &Lua,
+/// Executes `modinfo.lua` in a brand-new dedicated restricted `mlua::Lua` VM with:
+/// - `StdLib::TABLE | StdLib::STRING | StdLib::MATH` only (no `os`/`io`/`debug`/`package`)
+/// - hard 16 MiB memory cap
+/// - no `pcall`/`xpcall`/`setmetatable`/`getmetatable`/`load*`/`dofile`/`loadfile`/`require`
+/// - LuaJIT trace compilation disabled + sticky `AtomicBool` op-budget cancellation
+/// - only plain Rust [`EvaluatedModInfo`] extracted back to the caller.
+fn exec_modinfo_in_isolated_vm(
     bytes: &[u8],
     chunk_name: &str,
     mod_name: &str,
     locale: &str,
     max_ops: u32,
-) -> Result<Table, LuaError> {
+) -> Result<EvaluatedModInfo, LuaError> {
     let clean = strip_utf8_bom_bytes(bytes);
     if clean.first() == Some(&0x1b) {
         return Err(LuaError::Provider(format!(
@@ -1072,53 +1487,44 @@ fn exec_modinfo_sandboxed(
         )));
     }
 
-    let env = lua.create_table()?;
-    let g = lua.globals();
-    // Safe pure standard library surface (zero os/io/debug/package/load*/dofile).
-    for name in [
-        "pairs",
-        "ipairs",
-        "next",
-        "tonumber",
-        "tostring",
-        "type",
-        "select",
-        "unpack",
+    let sandbox_lua = Lua::new_with(
+        StdLib::TABLE | StdLib::STRING | StdLib::MATH,
+        LuaOptions::default(),
+    )?;
+    let _ = sandbox_lua.set_memory_limit(MODINFO_MEMORY_LIMIT_BYTES);
+
+    let g = sandbox_lua.globals();
+    // Explicitly strip every escape hatch / dynamic loader / metatable mutator / pcall wrapper.
+    for forbidden in [
+        "os",
+        "io",
+        "debug",
+        "package",
+        "coroutine",
+        "require",
+        "module",
+        "dofile",
+        "loadfile",
+        "load",
+        "loadstring",
         "pcall",
         "xpcall",
-        "error",
-        "assert",
         "setmetatable",
         "getmetatable",
-        "rawget",
-        "rawset",
-        "rawlen",
-        "rawequal",
+        "collectgarbage",
+        "newproxy",
     ] {
-        let v: Value = g.raw_get(name)?;
-        if !matches!(v, Value::Nil) {
-            env.raw_set(name, v)?;
-        }
+        g.raw_set(forbidden, Value::Nil)?;
     }
-    for tbl_name in ["table", "string", "math"] {
-        if let Value::Table(src) = g.raw_get::<Value>(tbl_name)? {
-            let copy = lua.create_table()?;
-            for pair in src.pairs::<Value, Value>() {
-                let (k, v) = pair?;
-                copy.raw_set(k, v)?;
-            }
-            env.raw_set(tbl_name, copy)?;
-        }
-    }
-    env.raw_set("locale", locale)?;
-    env.raw_set("folder_name", mod_name)?;
-    env.raw_set("language", locale)?;
-    env.raw_set("BRANCH", "release")?;
-    env.raw_set("PLATFORM", "WIN32_STEAM")?;
-    env.raw_set("CONFIGURATION", "PRODUCTION")?;
-    env.raw_set(
+    g.raw_set("locale", locale)?;
+    g.raw_set("folder_name", mod_name)?;
+    g.raw_set("language", locale)?;
+    g.raw_set("BRANCH", "release")?;
+    g.raw_set("PLATFORM", "WIN32_STEAM")?;
+    g.raw_set("CONFIGURATION", "PRODUCTION")?;
+    g.raw_set(
         "ChooseTranslationTable",
-        lua.create_function({
+        sandbox_lua.create_function({
             let loc = locale.to_string();
             move |lua, tbl: Table| -> mlua::Result<Value> {
                 for key in [loc.as_str(), "en"] {
@@ -1136,103 +1542,231 @@ fn exec_modinfo_sandboxed(
         })?,
     )?;
 
-    let func = load_lua_bytes_with_upval_compat(lua, clean, chunk_name)?;
-    func.set_environment(env.clone())?;
+    // Disable LuaJIT trace compilation if present (mlua exposes no `jit` unless opened,
+    // double-guard here via safe `raw_get`).
+    if let Ok(Value::Table(jt)) = g.raw_get::<Value>("jit") {
+        if let Ok(Value::Function(off_fn)) = jt.raw_get::<Value>("off") {
+            let _ = off_fn.call::<()>(());
+        }
+    }
 
-    let jit_tbl: Option<Table> = match g.raw_get::<Value>("jit")? {
-        Value::Table(t) => Some(t),
-        _ => None,
-    };
-    struct HookGuard<'a> {
-        lua: &'a Lua,
-        jit_tbl: Option<Table>,
-        jit_was_on: bool,
-    }
-    impl Drop for HookGuard<'_> {
-        fn drop(&mut self) {
-            self.lua.remove_hook();
-            if self.jit_was_on {
-                if let Some(ref jt) = self.jit_tbl {
-                    if let Ok(Value::Function(on_fn)) = jt.raw_get::<Value>("on") {
-                        let _ = on_fn.call::<()>(());
-                    }
-                }
-            }
-        }
-    }
-    let mut guard = HookGuard {
-        lua,
-        jit_tbl,
-        jit_was_on: false,
-    };
-    let jit_on = guard
-        .jit_tbl
-        .as_ref()
-        .and_then(|jt| jt.raw_get::<Value>("status").ok())
-        .and_then(|v| match v {
-            Value::Function(f) => f.call::<bool>(()).ok(),
-            _ => None,
-        })
-        .unwrap_or(false);
-    if jit_on {
-        guard.jit_was_on = true;
-        if let Some(ref jt) = guard.jit_tbl {
-            if let Ok(Value::Function(off_fn)) = jt.raw_get::<Value>("off") {
-                let _ = off_fn.call::<()>(());
-            }
-        }
-    }
-    lua.set_hook(
-        mlua::HookTriggers::new().every_nth_instruction(max_ops),
-        |_, _| Err(mlua::Error::RuntimeError("modinfo infinite loop detected".to_string())),
+    let budget_exceeded = Arc::new(AtomicBool::new(false));
+    let flag_hook = Arc::clone(&budget_exceeded);
+    sandbox_lua.set_hook(
+        mlua::HookTriggers::new().every_nth_instruction(max_ops.max(1)),
+        move |_, _| {
+            flag_hook.store(true, Ordering::SeqCst);
+            Err(mlua::Error::RuntimeError(
+                "modinfo infinite loop detected".to_string(),
+            ))
+        },
     );
+
+    let func = load_mod_lua_with_compat(&sandbox_lua, clean, chunk_name)?;
     let exec_res = func.call::<()>(());
-    drop(guard);
+    sandbox_lua.remove_hook();
+
+    if budget_exceeded.load(Ordering::SeqCst) {
+        return Err(LuaError::Runtime(
+            "modinfo infinite loop detected".to_string(),
+        ));
+    }
     exec_res?;
-    Ok(env)
+
+    Ok(extract_evaluated_modinfo(&g))
 }
 
-fn ensure_modinfo_defaults(
+fn extract_evaluated_modinfo(g: &Table) -> EvaluatedModInfo {
+    let get_str = |k: &str| -> Option<String> {
+        match g.raw_get::<Value>(k).ok()? {
+            Value::String(s) => Some(String::from_utf8_lossy(&s.as_bytes()).into_owned()),
+            _ => None,
+        }
+    };
+    let get_bool = |k: &str| -> Option<bool> {
+        match g.raw_get::<Value>(k).ok()? {
+            Value::Boolean(b) => Some(b),
+            _ => None,
+        }
+    };
+    let get_f64 = |k: &str| -> Option<f64> {
+        match g.raw_get::<Value>(k).ok()? {
+            Value::Number(n) if n.is_finite() => Some(n),
+            Value::Integer(i) => Some(i as f64),
+            _ => None,
+        }
+    };
+    let get_i64 = |k: &str| -> Option<i64> {
+        match g.raw_get::<Value>(k).ok()? {
+            Value::Integer(i) => Some(i as i64),
+            Value::Number(n) if n.is_finite() => Some(n as i64),
+            _ => None,
+        }
+    };
+
+    let mut server_filter_tags = Vec::new();
+    if let Ok(Value::Table(tags)) = g.raw_get::<Value>("server_filter_tags") {
+        for v in tags.sequence_values::<Value>().flatten() {
+            if let Value::String(s) = v {
+                server_filter_tags.push(String::from_utf8_lossy(&s.as_bytes()).into_owned());
+            }
+        }
+    }
+
+    let mut configuration_options = Vec::new();
+    if let Ok(Value::Table(opts)) = g.raw_get::<Value>("configuration_options") {
+        // Iterate via `pairs` to support non-contiguous tables, capping at 512 options.
+        let mut entries: Vec<(i64, Table)> = Vec::new();
+        for (idx, pair) in opts.pairs::<Value, Value>().flatten().enumerate() {
+            if idx >= 512 {
+                break;
+            }
+            if let Value::Table(opt_tbl) = pair.1 {
+                let sort_key = match pair.0 {
+                    Value::Integer(i) => i as i64,
+                    Value::Number(n) if n.is_finite() => n as i64,
+                    _ => idx as i64,
+                };
+                entries.push((sort_key, opt_tbl));
+            }
+        }
+        entries.sort_by_key(|(k, _)| *k);
+        for (_, opt_tbl) in entries {
+            let Ok(Value::String(name_s)) = opt_tbl.raw_get::<Value>("name") else {
+                continue;
+            };
+            let name = String::from_utf8_lossy(&name_s.as_bytes()).into_owned();
+            let default = opt_tbl
+                .raw_get::<Value>("default")
+                .map(|v| PlainVal::from_lua(&v))
+                .unwrap_or(PlainVal::Nil);
+            let saved = opt_tbl
+                .raw_get::<Value>("saved")
+                .ok()
+                .filter(|v| !matches!(v, Value::Nil))
+                .map(|v| PlainVal::from_lua(&v));
+            let saved_server = opt_tbl
+                .raw_get::<Value>("saved_server")
+                .ok()
+                .filter(|v| !matches!(v, Value::Nil))
+                .map(|v| PlainVal::from_lua(&v));
+            let saved_client = opt_tbl
+                .raw_get::<Value>("saved_client")
+                .ok()
+                .filter(|v| !matches!(v, Value::Nil))
+                .map(|v| PlainVal::from_lua(&v));
+            configuration_options.push(EvaluatedConfigOption {
+                name,
+                default,
+                saved,
+                saved_server,
+                saved_client,
+            });
+        }
+    }
+
+    EvaluatedModInfo {
+        name: get_str("name"),
+        version: get_str("version"),
+        author: get_str("author"),
+        description: get_str("description"),
+        priority: get_f64("priority"),
+        api_version: get_i64("api_version"),
+        api_version_dst: get_i64("api_version_dst"),
+        dst_compatible: get_bool("dst_compatible"),
+        client_only_mod: get_bool("client_only_mod"),
+        all_clients_require_mod: get_bool("all_clients_require_mod"),
+        server_filter_tags,
+        modinfo_message: get_str("modinfo_message").unwrap_or_default(),
+        forumthread: get_str("forumthread").unwrap_or_default(),
+        configuration_options,
+    }
+}
+
+fn materialize_modinfo_table(
     lua: &Lua,
     info: &Table,
+    eval: &EvaluatedModInfo,
     meta: &WorkshopModInfo,
 ) -> mlua::Result<()> {
-    if matches!(info.raw_get::<Value>("name")?, Value::Nil) {
-        info.raw_set("name", meta.name.as_str())?;
+    info.raw_set("name", eval.name.as_deref().unwrap_or(meta.name.as_str()))?;
+    info.raw_set(
+        "version",
+        eval.version.as_deref().unwrap_or(meta.version.as_str()),
+    )?;
+    info.raw_set(
+        "author",
+        eval.author.as_deref().unwrap_or(meta.author.as_str()),
+    )?;
+    if let Some(ref desc) = eval.description {
+        info.raw_set("description", desc.as_str())?;
     }
-    if matches!(info.raw_get::<Value>("version")?, Value::Nil) {
-        info.raw_set("version", meta.version.as_str())?;
+    info.raw_set("priority", eval.priority.unwrap_or(meta.priority))?;
+    info.raw_set(
+        "api_version",
+        eval.api_version.unwrap_or(meta.api_version.unwrap_or(10) as i64),
+    )?;
+    info.raw_set(
+        "api_version_dst",
+        eval.api_version_dst
+            .unwrap_or(meta.api_version.unwrap_or(10) as i64),
+    )?;
+    info.raw_set(
+        "dst_compatible",
+        eval.dst_compatible.unwrap_or(meta.dst_compatible),
+    )?;
+    info.raw_set(
+        "client_only_mod",
+        eval.client_only_mod.unwrap_or(meta.client_only_mod),
+    )?;
+    info.raw_set(
+        "all_clients_require_mod",
+        eval.all_clients_require_mod
+            .unwrap_or(meta.all_clients_require_mod),
+    )?;
+    let tags = lua.create_table()?;
+    for (i, t) in eval.server_filter_tags.iter().enumerate() {
+        tags.raw_set((i + 1) as i64, t.as_str())?;
     }
-    if matches!(info.raw_get::<Value>("author")?, Value::Nil) {
-        info.raw_set("author", meta.author.as_str())?;
+    info.raw_set("server_filter_tags", tags)?;
+    info.raw_set("modinfo_message", eval.modinfo_message.as_str())?;
+    info.raw_set("forumthread", eval.forumthread.as_str())?;
+
+    if !eval.configuration_options.is_empty() {
+        let opts_tbl = lua.create_table()?;
+        for (i, opt) in eval.configuration_options.iter().enumerate() {
+            let entry = lua.create_table()?;
+            entry.raw_set("name", opt.name.as_str())?;
+            entry.raw_set("default", opt.default.to_lua(lua)?)?;
+            if let Some(ref v) = opt.saved {
+                entry.raw_set("saved", v.to_lua(lua)?)?;
+            }
+            if let Some(ref v) = opt.saved_server {
+                entry.raw_set("saved_server", v.to_lua(lua)?)?;
+            }
+            if let Some(ref v) = opt.saved_client {
+                entry.raw_set("saved_client", v.to_lua(lua)?)?;
+            }
+            opts_tbl.raw_set((i + 1) as i64, entry)?;
+        }
+        info.raw_set("configuration_options", opts_tbl)?;
     }
-    if matches!(info.raw_get::<Value>("priority")?, Value::Nil) {
-        info.raw_set("priority", meta.priority)?;
-    }
-    if matches!(info.raw_get::<Value>("api_version")?, Value::Nil) {
-        info.raw_set("api_version", meta.api_version.unwrap_or(10) as i64)?;
-    }
-    if matches!(info.raw_get::<Value>("api_version_dst")?, Value::Nil) {
-        info.raw_set("api_version_dst", meta.api_version.unwrap_or(10) as i64)?;
-    }
-    if matches!(info.raw_get::<Value>("dst_compatible")?, Value::Nil) {
-        info.raw_set("dst_compatible", meta.dst_compatible)?;
-    }
-    if matches!(info.raw_get::<Value>("client_only_mod")?, Value::Nil) {
-        info.raw_set("client_only_mod", meta.client_only_mod)?;
-    }
-    if matches!(info.raw_get::<Value>("all_clients_require_mod")?, Value::Nil) {
-        info.raw_set("all_clients_require_mod", meta.all_clients_require_mod)?;
-    }
-    if matches!(info.raw_get::<Value>("server_filter_tags")?, Value::Nil) {
-        info.raw_set("server_filter_tags", lua.create_table()?)?;
-    }
-    if matches!(info.raw_get::<Value>("modinfo_message")?, Value::Nil) {
-        info.raw_set("modinfo_message", "")?;
-    }
-    if matches!(info.raw_get::<Value>("forumthread")?, Value::Nil) {
-        info.raw_set("forumthread", "")?;
-    }
+    Ok(())
+}
+
+fn ensure_modinfo_defaults(lua: &Lua, info: &Table, meta: &WorkshopModInfo) -> mlua::Result<()> {
+    info.raw_set("name", meta.name.as_str())?;
+    info.raw_set("version", meta.version.as_str())?;
+    info.raw_set("author", meta.author.as_str())?;
+    info.raw_set("priority", meta.priority)?;
+    info.raw_set("api_version", meta.api_version.unwrap_or(10) as i64)?;
+    info.raw_set("api_version_dst", meta.api_version.unwrap_or(10) as i64)?;
+    info.raw_set("dst_compatible", meta.dst_compatible)?;
+    info.raw_set("client_only_mod", meta.client_only_mod)?;
+    info.raw_set("all_clients_require_mod", meta.all_clients_require_mod)?;
+    info.raw_set("server_filter_tags", lua.create_table()?)?;
+    info.raw_set("modinfo_message", "")?;
+    info.raw_set("forumthread", "")?;
     Ok(())
 }
 
@@ -1278,11 +1812,7 @@ fn lookup_indexed_mod_file(
     mod_name: &str,
     rel_path: &str,
 ) -> Option<String> {
-    let key = if mod_name.starts_with("workshop-") {
-        mod_name.to_string()
-    } else {
-        format!("workshop-{mod_name}")
-    };
+    let key = canonical_mod_name(mod_name);
     let mut clean = rel_path.trim().replace('\\', "/");
     while let Some(rest) = clean.strip_prefix("./").or_else(|| clean.strip_prefix('/')) {
         clean = rest.to_string();
@@ -1304,7 +1834,6 @@ fn install_mod_vfs_hooks(
 ) -> Result<(), LuaError> {
     let globals = lua.globals();
 
-    // `kleifileexists` checks the O(1) mod file index before hitting base VFS.
     {
         let idx = Arc::clone(&mod_index);
         let bv = Arc::clone(&base_vfs);
@@ -1323,7 +1852,6 @@ fn install_mod_vfs_hooks(
         )?;
     }
 
-    // `resolvefilepath` preserves valid mod paths using the O(1) mod file index.
     {
         let idx = Arc::clone(&mod_index);
         let bv = Arc::clone(&base_vfs);
@@ -1358,7 +1886,6 @@ fn install_mod_vfs_hooks(
         )?;
     }
 
-    // `kleiloadlua` loads mod scripts via `VirtualFs::resolve_mod_file` and base scripts via `base_vfs`.
     {
         let v = Arc::clone(&vfs);
         let idx = Arc::clone(&mod_index);
@@ -1377,7 +1904,7 @@ fn install_mod_vfs_hooks(
                     let Some(exact) = lookup_indexed_mod_file(&idx, &mn, &inner) else {
                         return Ok(Value::Nil);
                     };
-                    match read_mod_script_bytes(&v, &mn, &exact) {
+                    match read_mod_script_bytes(&v, &mn, &exact, MAX_MOD_SCRIPT_BYTES) {
                         Ok(b) => (format!("@mods/{mn}/{exact}"), b),
                         Err(LuaError::NotFound(_)) => return Ok(Value::Nil),
                         Err(e) => return Ok(Value::String(lua.create_string(e.to_string())?)),
@@ -1391,7 +1918,7 @@ fn install_mod_vfs_hooks(
                     }
                 };
                 let clean = strip_utf8_bom_bytes(&bytes);
-                match load_lua_bytes_with_upval_compat(lua, clean, &chunk_name) {
+                match load_mod_lua_with_compat(lua, clean, &chunk_name) {
                     Ok(func) => Ok(Value::Function(func)),
                     Err(err) => Ok(Value::String(lua.create_string(err.to_string())?)),
                 }
@@ -1399,9 +1926,10 @@ fn install_mod_vfs_hooks(
         )?;
     }
 
-    // Replace `package.loaders[1]` with O(1) indexed lookup:
-    //   - During active mod loading: active mod -> base `scripts.zip` -> other mods.
-    //   - Outside mod loading (`Start()` / runtime): base `scripts.zip` -> mods (never shadowing core scripts!).
+    // Replace `package.loaders[1]`:
+    // - Non-`NotFound` errors (symlink escape, I/O failure, size cap, `\x1b` bytecode)
+    //   propagate loudly instead of falling through to lower-priority mods!
+    // - Base `scripts.zip` modules stay protected outside active mod loading.
     {
         let v = Arc::clone(&vfs);
         let idx = mod_index;
@@ -1420,41 +1948,66 @@ fn install_mod_vfs_hooks(
             let cand_scripts = format!("scripts/{rel_script}");
 
             let active_mod = active.lock().ok().and_then(|g| g.clone());
-            // 1. If a mod is currently loading, prefer its own scripts first.
+            // 1. Active mod scripts first (only fall through on genuine `NotFound`).
             if let Some(ref cur) = active_mod {
                 for candidate in [&cand_scripts, &rel_script] {
                     if let Some(exact) = lookup_indexed_mod_file(&idx, cur, candidate) {
-                        if let Ok(bytes) = read_mod_script_bytes(&v, cur, &exact) {
-                            let clean = strip_utf8_bom_bytes(&bytes);
-                            let chunk = format!("@mods/{cur}/{exact}");
-                            let func = load_lua_bytes_with_upval_compat(lua, clean, &chunk)?;
-                            return Ok(Value::Function(func));
+                        match read_mod_script_bytes(&v, cur, &exact, MAX_MOD_SCRIPT_BYTES) {
+                            Ok(bytes) => {
+                                let clean = strip_utf8_bom_bytes(&bytes);
+                                let chunk = format!("@mods/{cur}/{exact}");
+                                let func = load_mod_lua_with_compat(lua, clean, &chunk)?;
+                                return Ok(Value::Function(func));
+                            }
+                            Err(LuaError::NotFound(_)) => continue,
+                            Err(err) => {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "error loading mod module '{chunk}': {err}",
+                                    chunk = format!("mods/{cur}/{exact}")
+                                )));
+                            }
                         }
                     }
                 }
             }
 
-            // 2. Check unmodified base `scripts.zip`.
+            // 2. Unmodified official base `scripts.zip`.
             let canonical = crate::normalize_module_name(&module);
-            if let Ok(bytes) = bv.read_script_bytes(&canonical) {
-                let clean = strip_utf8_bom_bytes(&bytes);
-                let chunk = format!("@{canonical}");
-                let func = load_lua_bytes_with_upval_compat(lua, clean, &chunk)?;
-                return Ok(Value::Function(func));
+            match bv.read_script_bytes(&canonical) {
+                Ok(bytes) => {
+                    let clean = strip_utf8_bom_bytes(&bytes);
+                    let chunk = format!("@{canonical}");
+                    let func = load_lua_bytes_with_upval_compat(lua, clean, &chunk)?;
+                    return Ok(Value::Function(func));
+                }
+                Err(opendst_vfs::VfsError::NotFound(_)) => {}
+                Err(err) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "error loading base script '{canonical}': {err}"
+                    )));
+                }
             }
 
-            // 3. Fall back to enabled mods' custom modules (O(1) HashMap lookup per mod).
+            // 3. Other enabled mods' custom modules in authoritative priority order.
             for mn in &mods_order {
                 if active_mod.as_deref() == Some(mn.as_str()) {
                     continue;
                 }
                 for candidate in [&cand_scripts, &rel_script] {
                     if let Some(exact) = lookup_indexed_mod_file(&idx, mn, candidate) {
-                        if let Ok(bytes) = read_mod_script_bytes(&v, mn, &exact) {
-                            let clean = strip_utf8_bom_bytes(&bytes);
-                            let chunk = format!("@mods/{mn}/{exact}");
-                            let func = load_lua_bytes_with_upval_compat(lua, clean, &chunk)?;
-                            return Ok(Value::Function(func));
+                        match read_mod_script_bytes(&v, mn, &exact, MAX_MOD_SCRIPT_BYTES) {
+                            Ok(bytes) => {
+                                let clean = strip_utf8_bom_bytes(&bytes);
+                                let chunk = format!("@mods/{mn}/{exact}");
+                                let func = load_mod_lua_with_compat(lua, clean, &chunk)?;
+                                return Ok(Value::Function(func));
+                            }
+                            Err(LuaError::NotFound(_)) => continue,
+                            Err(err) => {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "error loading mod module 'mods/{mn}/{exact}': {err}"
+                                )));
+                            }
                         }
                     }
                 }
@@ -1471,39 +2024,249 @@ fn install_mod_vfs_hooks(
     Ok(())
 }
 
+/// Unconditionally hardens host VM globals against `os`/`io`/`package.loadlib`/
+/// `dofile`/`loadfile` and binary-bytecode `load`/`loadstring` escapes.
 fn install_safe_mod_globals(
     lua: &Lua,
+    base_vfs: Arc<VirtualFs>,
     allow_client_only_in_headless: bool,
     active_report: Arc<Mutex<Option<Arc<Mutex<ModLoadReport>>>>>,
 ) -> Result<(), LuaError> {
     let globals = lua.globals();
 
-    // Safe read-only `os` subset (zero execute/remove/rename/exit/getenv/tmpname).
-    if matches!(globals.raw_get::<Value>("os")?, Value::Nil) {
-        let start = Instant::now();
-        let os_tbl = lua.create_table()?;
-        os_tbl.raw_set(
-            "clock",
-            lua.create_function(move |_, ()| Ok(start.elapsed().as_secs_f64()))?,
+    // [P0 #1] ALWAYS replace `_G.os` (even when `StdLib::ALL_SAFE` already populated it!)
+    // with a locked read-only `{ clock, time, difftime, date }` surface.
+    let orig_date: Option<Function> = match globals.raw_get::<Value>("os")? {
+        Value::Table(orig_os) => match orig_os.raw_get::<Value>("date")? {
+            Value::Function(f) => Some(f),
+            _ => None,
+        },
+        _ => None,
+    };
+    let start = Instant::now();
+    let safe_os_backing = lua.create_table()?;
+    safe_os_backing.raw_set(
+        "clock",
+        lua.create_function(move |_, ()| Ok(start.elapsed().as_secs_f64()))?,
+    )?;
+    safe_os_backing.raw_set(
+        "time",
+        lua.create_function(|_, ()| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as f64)
+                .unwrap_or(0.0);
+            Ok(secs)
+        })?,
+    )?;
+    safe_os_backing.raw_set(
+        "difftime",
+        lua.create_function(|_, (t2, t1): (f64, f64)| Ok(t2 - t1))?,
+    )?;
+    if let Some(date_fn) = orig_date {
+        safe_os_backing.raw_set(
+            "date",
+            lua.create_function(
+                move |lua, (fmt, ts): (Option<String>, Option<f64>)| -> mlua::Result<Value> {
+                    if let Some(ref f) = fmt {
+                        if !is_safe_os_date_format(f) {
+                            return Err(mlua::Error::RuntimeError(
+                                "unsupported os.date format directive".to_string(),
+                            ));
+                        }
+                    }
+                    let mut args = MultiValue::new();
+                    if let Some(f) = fmt {
+                        args.push_back(Value::String(lua.create_string(&f)?));
+                        if let Some(t) = ts {
+                            if t.is_finite() {
+                                args.push_back(Value::Number(t));
+                            }
+                        }
+                    }
+                    date_fn.call::<Value>(args)
+                },
+            )?,
         )?;
-        os_tbl.raw_set(
-            "time",
-            lua.create_function(|_, ()| {
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as f64)
-                    .unwrap_or(0.0);
-                Ok(secs)
-            })?,
+    }
+    let safe_os = lua.create_table()?;
+    let os_mt = lua.create_table()?;
+    os_mt.raw_set("__index", safe_os_backing)?;
+    os_mt.raw_set(
+        "__newindex",
+        lua.create_function(|_, _args: MultiValue| -> mlua::Result<()> {
+            Err(mlua::Error::RuntimeError(
+                "os library table is read-only".to_string(),
+            ))
+        })?,
+    )?;
+    os_mt.raw_set("__metatable", false)?;
+    safe_os.set_metatable(Some(os_mt));
+    globals.raw_set("os", safe_os.clone())?;
+
+    // Strip host filesystem & native dynamic-library loaders unconditionally.
+    // Route `loadfile` strictly through read-only VFS (text-only, no `\x1b` bytecode)
+    // so official `scripts/dlcsupport.lua:61` does not trip `strict.lua`.
+    globals.raw_set("io", Value::Nil)?;
+    globals.raw_set("dofile", Value::Nil)?;
+    {
+        let bv = base_vfs;
+        globals.raw_set(
+            "loadfile",
+            lua.create_function(
+                move |lua, path: Option<String>| -> mlua::Result<(Value, Value)> {
+                    let Some(raw) = path else {
+                        return Ok((
+                            Value::Nil,
+                            Value::String(lua.create_string("loadfile requires a VFS path")?),
+                        ));
+                    };
+                    if raw.contains('\0') || raw.contains("..") {
+                        return Ok((
+                            Value::Nil,
+                            Value::String(lua.create_string("loadfile path denied")?),
+                        ));
+                    }
+                    let canonical = crate::normalize_script_path(&raw);
+                    let bytes = match bv.read_script_bytes(&canonical) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return Ok((
+                                Value::Nil,
+                                Value::String(lua.create_string(e.to_string())?),
+                            ));
+                        }
+                    };
+                    let clean = strip_utf8_bom_bytes(&bytes);
+                    match load_lua_bytes_with_upval_compat(lua, clean, &format!("@{canonical}")) {
+                        Ok(func) => Ok((Value::Function(func), Value::Nil)),
+                        Err(e) => Ok((
+                            Value::Nil,
+                            Value::String(lua.create_string(e.to_string())?),
+                        )),
+                    }
+                },
+            )?,
         )?;
-        os_tbl.raw_set(
-            "difftime",
-            lua.create_function(|_, (t2, t1): (f64, f64)| Ok(t2 - t1))?,
-        )?;
-        globals.raw_set("os", os_tbl)?;
+    }
+    if let Value::Table(package) = globals.raw_get::<Value>("package")? {
+        package.raw_set("loadlib", Value::Nil)?;
+        if let Value::Table(loaded) = package.raw_get::<Value>("loaded")? {
+            loaded.raw_set("os", safe_os)?;
+            loaded.raw_set("io", Value::Nil)?;
+        }
     }
 
-    // Ensure `TheSim:GetGameID()` returns `"DST"` (required by Combined Status / Geometric Placement).
+    // Guard `load` and `loadstring` against `\x1b` binary chunks and mode `"b"`.
+    if let Value::Function(orig_loadstring) = globals.raw_get::<Value>("loadstring")? {
+        let orig = orig_loadstring.clone();
+        globals.raw_set(
+            "loadstring",
+            lua.create_function(
+                move |lua, (src, chunk_name): (mlua::String, Option<String>)| -> mlua::Result<(Value, Value)> {
+                    let bytes = src.as_bytes();
+                    if bytes.first() == Some(&0x1b) {
+                        return Ok((
+                            Value::Nil,
+                            Value::String(lua.create_string("binary bytecode is prohibited")?),
+                        ));
+                    }
+                    let res: MultiValue = orig.call((src, chunk_name))?;
+                    let mut it = res.into_iter();
+                    let f = it.next().unwrap_or(Value::Nil);
+                    let e = it.next().unwrap_or(Value::Nil);
+                    Ok((f, e))
+                },
+            )?,
+        )?;
+    }
+    if let Value::Function(orig_load) = globals.raw_get::<Value>("load")? {
+        let orig = orig_load.clone();
+        globals.raw_set(
+            "load",
+            lua.create_function(
+                move |lua,
+                      (chunk, chunk_name, mode, env): (
+                    Value,
+                    Option<String>,
+                    Option<String>,
+                    Option<Value>,
+                )|
+                      -> mlua::Result<(Value, Value)> {
+                    if let Some(ref m) = mode {
+                        if m.contains('b') {
+                            return Ok((
+                                Value::Nil,
+                                Value::String(lua.create_string("binary bytecode mode is prohibited")?),
+                            ));
+                        }
+                    }
+                    let checked_chunk = match chunk {
+                        Value::String(ref s) => {
+                            if s.as_bytes().first() == Some(&0x1b) {
+                                return Ok((
+                                    Value::Nil,
+                                    Value::String(
+                                        lua.create_string("binary bytecode is prohibited")?,
+                                    ),
+                                ));
+                            }
+                            chunk
+                        }
+                        Value::Function(reader) => {
+                            // Eagerly inspect first non-empty chunk from reader function.
+                            let mut buf = Vec::new();
+                            loop {
+                                let part: Value = reader.call(())?;
+                                match part {
+                                    Value::Nil => break,
+                                    Value::String(s) => {
+                                        let b = s.as_bytes();
+                                        if buf.is_empty() && b.first() == Some(&0x1b) {
+                                            return Ok((
+                                                Value::Nil,
+                                                Value::String(lua.create_string(
+                                                    "binary bytecode is prohibited",
+                                                )?),
+                                            ));
+                                        }
+                                        if buf.len() + b.len() > MAX_MOD_SCRIPT_BYTES {
+                                            return Ok((
+                                                Value::Nil,
+                                                Value::String(lua.create_string(
+                                                    "load() chunk exceeded size limit",
+                                                )?),
+                                            ));
+                                        }
+                                        buf.extend_from_slice(&b);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            Value::String(lua.create_string(&buf)?)
+                        }
+                        other => other,
+                    };
+                    let mut args = MultiValue::new();
+                    args.push_back(checked_chunk);
+                    args.push_back(match chunk_name {
+                        Some(s) => Value::String(lua.create_string(&s)?),
+                        None => Value::Nil,
+                    });
+                    args.push_back(Value::String(lua.create_string("t")?));
+                    if let Some(e) = env {
+                        args.push_back(e);
+                    }
+                    let res: MultiValue = orig.call(args)?;
+                    let mut it = res.into_iter();
+                    let f = it.next().unwrap_or(Value::Nil);
+                    let e = it.next().unwrap_or(Value::Nil);
+                    Ok((f, e))
+                },
+            )?,
+        )?;
+    }
+
     if let Value::Table(the_sim) = globals.raw_get::<Value>("TheSim")? {
         the_sim.raw_set(
             "GetGameID",
@@ -1511,7 +2274,6 @@ fn install_safe_mod_globals(
         )?;
     }
 
-    // Listen-host compatibility flags when client-only HUD mods are enabled in headless mode.
     if allow_client_only_in_headless {
         if let Value::Table(the_net) = globals.raw_get::<Value>("TheNet")? {
             the_net.raw_set(
@@ -1537,10 +2299,12 @@ fn install_safe_mod_globals(
         }
     }
 
-    // Minimal headless `TheFrontEnd` stub for client HUD mods (Combined Status / TMIP).
     if matches!(globals.raw_get::<Value>("TheFrontEnd")?, Value::Nil) {
         let fe = lua.create_table()?;
-        fe.raw_set("GetHUDScale", lua.create_function(|_, _self: Value| Ok(1.0_f64))?)?;
+        fe.raw_set(
+            "GetHUDScale",
+            lua.create_function(|_, _self: Value| Ok(1.0_f64))?,
+        )?;
         fe.raw_set(
             "GetActiveScreen",
             lua.create_function(|_, _self: Value| Ok(Value::Nil))?,
@@ -1560,7 +2324,6 @@ fn install_safe_mod_globals(
         globals.raw_set("TheFrontEnd", fe)?;
     }
 
-    // Ensure `TheInput` exists and wrap key/control handler registration to count per-mod handlers.
     let existing_input = globals.raw_get::<Value>("TheInput")?;
     let the_input = match existing_input {
         Value::Table(t) => t,
@@ -1637,7 +2400,16 @@ fn ensure_mod_index_and_manager(lua: &Lua) -> Result<(), LuaError> {
     lua.load(
         r#"
         if rawget(_G, "KnownModIndex") == nil then
-            local kmi = { savedata = { known_mods = {} } }
+            local kmi = {
+                savedata = { known_mods = {} },
+                modsettings = {
+                    forceenable = {},
+                    initdebugprint = false,
+                    moderror = false,
+                    localmodwarning = false,
+                    disablemods = false,
+                },
+            }
             function kmi:GetModInfo(modname)
                 local entry = self.savedata.known_mods[modname]
                 return (entry and entry.modinfo) or {}
@@ -1670,11 +2442,13 @@ fn ensure_mod_index_and_manager(lua: &Lua) -> Result<(), LuaError> {
             function kmi:GetEnabledMods()
                 return self:GetModsToLoad()
             end
-            function kmi:GetModConfigurationOption(modname, optname)
+            function kmi:GetModConfigurationOption(modname, optname, get_local_config)
                 local info = self:GetModInfo(modname)
                 if type(info.configuration_options) == "table" then
-                    for _, opt in ipairs(info.configuration_options) do
-                        if opt.name == optname then
+                    for _, opt in pairs(info.configuration_options) do
+                        if type(opt) == "table" and opt.name == optname then
+                            if get_local_config and opt.saved_client ~= nil then return opt.saved_client end
+                            if not get_local_config and opt.saved_server ~= nil then return opt.saved_server end
                             if opt.saved ~= nil then return opt.saved end
                             return opt.default
                         end
@@ -1700,11 +2474,13 @@ fn ensure_mod_index_and_manager(lua: &Lua) -> Result<(), LuaError> {
                 function KnownModIndex:GetEnabledMods() return self:GetModsToLoad() end
             end
             if KnownModIndex.GetModConfigurationOption == nil then
-                function KnownModIndex:GetModConfigurationOption(modname, optname)
+                function KnownModIndex:GetModConfigurationOption(modname, optname, get_local_config)
                     local info = self:GetModInfo(modname)
                     if type(info.configuration_options) == "table" then
-                        for _, opt in ipairs(info.configuration_options) do
-                            if opt.name == optname then
+                        for _, opt in pairs(info.configuration_options) do
+                            if type(opt) == "table" and opt.name == optname then
+                                if get_local_config and opt.saved_client ~= nil then return opt.saved_client end
+                                if not get_local_config and opt.saved_server ~= nil then return opt.saved_server end
                                 if opt.saved ~= nil then return opt.saved end
                                 return opt.default
                             end
@@ -1805,20 +2581,21 @@ fn ensure_mod_index_and_manager(lua: &Lua) -> Result<(), LuaError> {
 
 fn populate_known_mod_index(
     lua: &Lua,
-    loaded_infos: &[(WorkshopModInfo, Table, Arc<Mutex<ModLoadReport>>)],
+    entries: &[(WorkshopModInfo, Table, Table, Arc<Mutex<ModLoadReport>>, bool)],
     config_overrides: &HashMap<String, ModConfigOverride>,
 ) -> Result<(), LuaError> {
     let kmi: Table = lua.globals().get("KnownModIndex")?;
     let savedata: Table = kmi.get("savedata")?;
     let known_mods: Table = savedata.get("known_mods")?;
 
-    for (m, modinfo_tbl, _rep) in loaded_infos {
+    let order_tbl = lua.create_table()?;
+    let mut order_idx = 1i64;
+    for (m, modinfo_tbl, _env, _rep, succeeded) in entries {
         let mod_name = canonical_mod_name(&m.workshop_id);
-        // Apply per-mod overrides directly into `modinfo.configuration_options[i].saved`.
         if let Some(ov) = config_overrides.get(&m.workshop_id) {
             if let Ok(Value::Table(opts)) = modinfo_tbl.raw_get::<Value>("configuration_options") {
-                for pair in opts.sequence_values::<Value>() {
-                    if let Ok(Value::Table(opt_tbl)) = pair {
+                for pair in opts.pairs::<Value, Value>() {
+                    if let Ok((_, Value::Table(opt_tbl))) = pair {
                         if let Ok(opt_name) = opt_tbl.raw_get::<String>("name") {
                             if let Some(val) = ov.get(&opt_name) {
                                 opt_tbl.raw_set("saved", val.to_lua(lua)?)?;
@@ -1829,20 +2606,19 @@ fn populate_known_mod_index(
             }
         }
         let entry = lua.create_table()?;
-        entry.raw_set("enabled", true)?;
-        entry.raw_set("disabled_bad", false)?;
+        entry.raw_set("enabled", *succeeded)?;
+        entry.raw_set("disabled_bad", !*succeeded)?;
         entry.raw_set("disabled_incompatible_with_mode", false)?;
         entry.raw_set("temp_enabled", false)?;
         entry.raw_set("temp_disabled", false)?;
         entry.raw_set("modinfo", modinfo_tbl.clone())?;
-        known_mods.raw_set(mod_name, entry)?;
+        known_mods.raw_set(mod_name.clone(), entry)?;
+        if *succeeded {
+            order_tbl.raw_set(order_idx, mod_name)?;
+            order_idx += 1;
+        }
     }
 
-    // Override `GetModsToLoad` / `GetEnabledMods` to preserve deterministic priority order.
-    let order_tbl = lua.create_table()?;
-    for (idx, (m, _, _)) in loaded_infos.iter().enumerate() {
-        order_tbl.raw_set((idx + 1) as i64, canonical_mod_name(&m.workshop_id))?;
-    }
     let ord_copy = order_tbl.clone();
     kmi.raw_set(
         "GetModsToLoad",
@@ -1903,6 +2679,7 @@ fn install_mod_name_queries(lua: &Lua, mod_names: &[String]) -> Result<(), LuaEr
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_mod_environment(
     lua: &Lua,
     vfs: Arc<VirtualFs>,
@@ -1911,12 +2688,12 @@ fn create_mod_environment(
     cfg_override: Option<ModConfigOverride>,
     rep: Arc<Mutex<ModLoadReport>>,
     active_mod_slot: Arc<Mutex<Option<String>>>,
+    max_ops: u32,
 ) -> Result<Table, LuaError> {
     let g = lua.globals();
     let env = lua.create_table()?;
     let modroot = format!("mods/{mod_name}/");
 
-    // Standard Klei `CreateEnvironment` bindings (`scripts/mods.lua:263-299`).
     for key in [
         "pairs",
         "ipairs",
@@ -1966,7 +2743,8 @@ fn create_mod_environment(
     env.raw_set("postinitfns", lua.create_table()?)?;
     env.raw_set("postinitdata", lua.create_table()?)?;
 
-    // `modimport(modulename)` strictly via `VirtualFs::resolve_mod_file` inside this mod's `env`.
+    // `modimport(modulename)` strictly via bounded `VirtualFs::resolve_mod_file_bounded`,
+    // RAII `ModNameGuard`, and op-budget enforcement.
     {
         let v = Arc::clone(&vfs);
         let mn = mod_name.to_string();
@@ -1978,7 +2756,8 @@ fn create_mod_environment(
                 if !modulename.to_ascii_lowercase().ends_with(".lua") {
                     modulename.push_str(".lua");
                 }
-                let bytes = match read_mod_script_bytes(&v, &mn, &modulename) {
+                let bytes = match read_mod_script_bytes(&v, &mn, &modulename, MAX_MOD_SCRIPT_BYTES)
+                {
                     Ok(b) => b,
                     Err(e) => {
                         return Err(mlua::Error::RuntimeError(format!(
@@ -1986,25 +2765,19 @@ fn create_mod_environment(
                         )));
                     }
                 };
-                let prev = active.lock().ok().and_then(|g| g.clone());
-                if let Ok(mut slot) = active.lock() {
-                    *slot = Some(mn.clone());
-                }
-                let clean = strip_utf8_bom_bytes(&bytes);
-                let chunk_name = format!("@mods/{mn}/{modulename}");
-                let func = load_mod_lua_with_compat(lua, clean, &chunk_name)?;
-                func.set_environment(env_ref.clone())?;
-                let res = func.call::<()>(());
-                if let Ok(mut slot) = active.lock() {
-                    *slot = prev;
-                }
-                res
+                let _guard = ModNameGuard::enter(&active, mn.clone());
+                run_chunk_in_mod_env_with_budget(
+                    lua,
+                    &bytes,
+                    &format!("@mods/{mn}/{modulename}"),
+                    &env_ref,
+                    max_ops,
+                )
+                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))
             })?,
         )?;
     }
 
-    // Bind Klei's official `modutil.InsertPostInitFunctions(env, false, false)` if loaded,
-    // otherwise install a faithful pure-Lua equivalent for synthetic VMs.
     let used_official_modutil: bool = lua
         .load(
             r#"
@@ -2025,25 +2798,37 @@ fn create_mod_environment(
         install_fallback_modutil_env(lua, &env)?;
     }
 
-    // Override `GetModConfigData(optionname, get_local_config)` so `ModConfigOverride`
-    // always takes precedence over `modinfo.configuration_options` defaults -> `nil`.
+    // `GetModConfigData(optionname, get_local_config)`:
+    // Rust `ModConfigOverride` (incl. `false`) -> `saved_client`/`saved_server` -> `saved` -> `default` -> `nil`.
     {
         let info = modinfo_tbl.clone();
         let ov = cfg_override;
         env.raw_set(
             "GetModConfigData",
             lua.create_function(
-                move |lua, (optname, _get_local): (String, Option<bool>)| -> mlua::Result<Value> {
+                move |lua, (optname, get_local): (String, Option<bool>)| -> mlua::Result<Value> {
                     if let Some(ref map) = ov {
                         if let Some(val) = map.get(&optname) {
                             return val.to_lua(lua);
                         }
                     }
+                    let want_local = get_local.unwrap_or(false);
                     if let Ok(Value::Table(opts)) = info.raw_get::<Value>("configuration_options") {
-                        for pair in opts.sequence_values::<Value>() {
-                            if let Ok(Value::Table(opt)) = pair {
+                        for pair in opts.pairs::<Value, Value>() {
+                            if let Ok((_, Value::Table(opt))) = pair {
                                 if let Ok(name) = opt.raw_get::<String>("name") {
                                     if name == optname {
+                                        if want_local {
+                                            let sc: Value = opt.raw_get("saved_client")?;
+                                            if !matches!(sc, Value::Nil) {
+                                                return Ok(sc);
+                                            }
+                                        } else {
+                                            let ss: Value = opt.raw_get("saved_server")?;
+                                            if !matches!(ss, Value::Nil) {
+                                                return Ok(ss);
+                                            }
+                                        }
                                         let saved: Value = opt.raw_get("saved")?;
                                         if !matches!(saved, Value::Nil) {
                                             return Ok(saved);
@@ -2060,18 +2845,32 @@ fn create_mod_environment(
         )?;
     }
 
-    // Wrap Klei postinit/registration APIs to maintain exact per-mod counters.
-    wrap_hook_counter(lua, &env, "AddPrefabPostInit", &rep, |r| r.prefab_postinits += 1)?;
-    wrap_hook_counter(lua, &env, "AddPrefabPostInitAny", &rep, |r| r.prefab_postinits += 1)?;
-    wrap_hook_counter(lua, &env, "AddPlayerPostInit", &rep, |r| r.player_postinits += 1)?;
-    wrap_hook_counter(lua, &env, "AddComponentPostInit", &rep, |r| r.component_postinits += 1)?;
-    wrap_hook_counter(lua, &env, "AddClassPostConstruct", &rep, |r| r.class_postconstructs += 1)?;
-    wrap_hook_counter(lua, &env, "AddGlobalClassPostConstruct", &rep, |r| r.class_postconstructs += 1)?;
-    wrap_hook_counter(lua, &env, "AddSimPostInit", &rep, |r| r.sim_postinits += 1)?;
-    wrap_hook_counter(lua, &env, "AddGamePostInit", &rep, |r| r.game_postinits += 1)?;
+    wrap_hook_counter(lua, &env, "AddPrefabPostInit", &rep, |r| {
+        r.prefab_postinits += 1
+    })?;
+    wrap_hook_counter(lua, &env, "AddPrefabPostInitAny", &rep, |r| {
+        r.prefab_postinits += 1
+    })?;
+    wrap_hook_counter(lua, &env, "AddPlayerPostInit", &rep, |r| {
+        r.player_postinits += 1
+    })?;
+    wrap_hook_counter(lua, &env, "AddComponentPostInit", &rep, |r| {
+        r.component_postinits += 1
+    })?;
+    wrap_hook_counter(lua, &env, "AddClassPostConstruct", &rep, |r| {
+        r.class_postconstructs += 1
+    })?;
+    wrap_hook_counter(lua, &env, "AddGlobalClassPostConstruct", &rep, |r| {
+        r.class_postconstructs += 1
+    })?;
+    wrap_hook_counter(lua, &env, "AddSimPostInit", &rep, |r| {
+        r.sim_postinits += 1
+    })?;
+    wrap_hook_counter(lua, &env, "AddGamePostInit", &rep, |r| {
+        r.game_postinits += 1
+    })?;
     wrap_hook_counter(lua, &env, "AddAction", &rep, |r| r.actions_added += 1)?;
 
-    // Ensure `LoadPrefabFile` exists cleanly on `env`.
     if matches!(env.raw_get::<Value>("LoadPrefabFile")?, Value::Nil) {
         let g_lpf: Value = g.raw_get("LoadPrefabFile")?;
         if matches!(g_lpf, Value::Function(_)) {
@@ -2202,15 +3001,11 @@ fn load_mod_lua_with_compat(
     }
 }
 
-/// Lua 5.1 (stock DST) silently treats unrecognized `\X` escapes inside quoted
-/// strings as literal `X`, whereas LuaJIT 2.1 raises `invalid escape sequence`.
-/// Preserves all valid Lua 5.1/5.2/LuaJIT escapes and long strings/comments.
 fn sanitize_lua51_escapes_in_strings(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
     let mut i = 0usize;
     while i < src.len() {
         let b = src[i];
-        // Skip line & long comments verbatim.
         if b == b'-' && src.get(i + 1) == Some(&b'-') {
             out.push(b);
             out.push(b'-');
@@ -2227,14 +3022,12 @@ fn sanitize_lua51_escapes_in_strings(src: &[u8]) -> Vec<u8> {
             }
             continue;
         }
-        // Skip long bracket strings verbatim.
         if let Some(eqs) = match_mod_long_bracket(src, i) {
             let end = skip_mod_long_bracket(src, i, eqs);
             out.extend_from_slice(&src[i..end]);
             i = end;
             continue;
         }
-        // Short quoted strings: strip stray `\` before unknown escape chars.
         if b == b'"' || b == b'\'' {
             let quote = b;
             out.push(quote);
@@ -2314,23 +3107,89 @@ fn skip_mod_long_bracket(bytes: &[u8], pos: usize, eq_count: usize) -> usize {
     bytes.len()
 }
 
-fn run_chunk_in_mod_env(
+fn run_chunk_in_mod_env_with_budget(
     lua: &Lua,
     bytes: &[u8],
     chunk_name: &str,
     env: &Table,
+    max_ops: u32,
 ) -> Result<(), LuaError> {
     let clean = strip_utf8_bom_bytes(bytes);
     let func = load_mod_lua_with_compat(lua, clean, chunk_name)?;
     func.set_environment(env.clone())?;
-    func.call::<()>(())?;
+
+    let jit_tbl: Option<Table> = match lua.globals().raw_get::<Value>("jit")? {
+        Value::Table(t) => Some(t),
+        _ => None,
+    };
+    struct BudgetGuard<'a> {
+        lua: &'a Lua,
+        jit_tbl: Option<Table>,
+        jit_was_on: bool,
+    }
+    impl Drop for BudgetGuard<'_> {
+        fn drop(&mut self) {
+            self.lua.remove_hook();
+            if self.jit_was_on {
+                if let Some(ref jt) = self.jit_tbl {
+                    if let Ok(Value::Function(on_fn)) = jt.raw_get::<Value>("on") {
+                        let _ = on_fn.call::<()>(());
+                    }
+                }
+            }
+        }
+    }
+    let mut guard = BudgetGuard {
+        lua,
+        jit_tbl,
+        jit_was_on: false,
+    };
+    let jit_on = guard
+        .jit_tbl
+        .as_ref()
+        .and_then(|jt| jt.raw_get::<Value>("status").ok())
+        .and_then(|v| match v {
+            Value::Function(st) => st.call::<bool>(()).ok(),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if jit_on {
+        guard.jit_was_on = true;
+        if let Some(ref jt) = guard.jit_tbl {
+            if let Ok(Value::Function(off_fn)) = jt.raw_get::<Value>("off") {
+                let _ = off_fn.call::<()>(());
+            }
+        }
+    }
+
+    let budget_exceeded = Arc::new(AtomicBool::new(false));
+    let flag_hook = Arc::clone(&budget_exceeded);
+    lua.set_hook(
+        mlua::HookTriggers::new().every_nth_instruction(max_ops.max(1)),
+        move |_, _| {
+            flag_hook.store(true, Ordering::SeqCst);
+            Err(mlua::Error::RuntimeError(
+                "mod instruction budget exceeded".to_string(),
+            ))
+        },
+    );
+
+    let res = func.call::<()>(());
+    drop(guard);
+
+    if budget_exceeded.load(Ordering::SeqCst) {
+        return Err(LuaError::Runtime(
+            "mod instruction budget exceeded".to_string(),
+        ));
+    }
+    res?;
     Ok(())
 }
 
 fn install_sandbox_catch_loops_compat(lua: &Lua) -> mlua::Result<()> {
-    // Reuse the hardened `sim_host` contract if already missing.
     if !matches!(
-        lua.globals().raw_get::<Value>("RunInSandboxSafeCatchInfiniteLoops")?,
+        lua.globals()
+            .raw_get::<Value>("RunInSandboxSafeCatchInfiniteLoops")?,
         Value::Function(_)
     ) {
         let f = lua.create_function(
@@ -2339,7 +3198,10 @@ fn install_sandbox_catch_loops_compat(lua: &Lua) -> mlua::Result<()> {
              -> mlua::Result<(bool, Value)> {
                 let bytes = code.as_bytes();
                 if bytes.first() == Some(&0x1b) {
-                    return Ok((false, Value::String(lua.create_string("binary bytecode prohibited")?)));
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string("binary bytecode prohibited")?),
+                    ));
                 }
                 let empty_env = lua.create_table()?;
                 let chunk = match lua
@@ -2397,12 +3259,26 @@ fn install_sandbox_catch_loops_compat(lua: &Lua) -> mlua::Result<()> {
                         }
                     }
                 }
+                let exceeded = Arc::new(AtomicBool::new(false));
+                let flag = Arc::clone(&exceeded);
                 lua.set_hook(
                     mlua::HookTriggers::new().every_nth_instruction(limit),
-                    |_, _| Err(mlua::Error::RuntimeError("infinite loop detected".to_string())),
+                    move |_, _| {
+                        flag.store(true, Ordering::SeqCst);
+                        Err(mlua::Error::RuntimeError("infinite loop detected".to_string()))
+                    },
                 );
                 let res = chunk.call::<Value>(());
                 drop(guard);
+                if exceeded.load(Ordering::SeqCst) {
+                    let es = Value::String(lua.create_string("infinite loop detected")?);
+                    let handled = if let Some(eh) = error_handler {
+                        eh.call::<Value>(es)?
+                    } else {
+                        es
+                    };
+                    return Ok((false, handled));
+                }
                 match res {
                     Ok(v) => Ok((true, v)),
                     Err(err) => {
@@ -2423,8 +3299,9 @@ fn install_sandbox_catch_loops_compat(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Reassembles `worldgen_main.lua`'s raw serialized `savedata` sections.
-fn assemble_worldgen_save_lua_compat_inner(output: &crate::WorldGenOutput) -> Result<String, LuaError> {
+fn assemble_worldgen_save_lua_compat_inner(
+    output: &crate::WorldGenOutput,
+) -> Result<String, LuaError> {
     let sections = &output.raw_savedata_lua_sections;
     if !sections.contains_key("map") {
         return output.to_lua_save_string();

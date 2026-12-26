@@ -11,6 +11,7 @@ pub mod netvar_bindings;
 pub mod save_loader;
 pub mod server_env;
 pub mod sim_host;
+pub mod ui_widgets;
 pub mod worldgen_env;
 pub mod worldsim;
 

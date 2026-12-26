@@ -28,9 +28,8 @@ use opendst_persistence::{
     capture_snapshot, combined_snapshot_digest, encode_snapshot, load_day1_save_verified,
     load_day1_save_verified_with_status, load_multi_shard_verified, migrate_v1_to_v2,
     restore_snapshot, rollback_v2_to_v1_metadata, verify_and_recover_dir,
-    write_multi_shard_atomic, BoundedSnapshotWriter, BoundedSurvivalSaveWriter,
-    MultiShardSnapshot, LEGACY_PERSISTENCE_SCHEMA_VERSION, MAX_ODSV_SAVE_BYTES,
-    PERSISTENCE_SCHEMA_VERSION,
+    write_multi_shard_atomic, BoundedSnapshotWriter, MultiShardSnapshot, SaveCompletion,
+    LEGACY_PERSISTENCE_SCHEMA_VERSION, MAX_ODSV_SAVE_BYTES, PERSISTENCE_SCHEMA_VERSION,
 };
 use opendst_sim::{
     build_thread_pool, compute_world_digest, v09_player_id_to_slot, CraftRecipe, Day1World,
@@ -1719,38 +1718,235 @@ fn atomic_write_file_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_res
 }
 
+const SERVER_SAVE_QUEUE_CAPACITY: usize = 4;
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Verify an exact in-memory ODSV byte slice via `opendst_persistence` without
+/// re-reading the source file (eliminates TOCTOU) and without permitting `.bak` fallback.
+fn verify_odsv_bytes(bytes: &[u8], parent_hint: Option<&Path>) -> Result<Day1World, String> {
+    use std::io::Write;
+    if bytes.len() as u64 > MAX_ODSV_SAVE_BYTES {
+        return Err(format!(
+            "save payload exceeds max size {} bytes ({} bytes)",
+            MAX_ODSV_SAVE_BYTES,
+            bytes.len()
+        ));
+    }
+    let dir = parent_hint
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".odsv_verify.{}.{seq}", std::process::id()));
+    let _guard = TempFileGuard(tmp_path.clone());
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create verify temp file {}: {e}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("failed to write verify temp file {}: {e}", tmp_path.display()))?;
+    }
+    match load_day1_save_verified_with_status(&tmp_path) {
+        Ok((world, false)) => Ok(world),
+        Ok((_, true)) => Err("unexpected secondary .bak fallback during byte verification".into()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn rotate_and_write_day1_save(path: &Path, world: &Day1World) -> Result<[u8; 16], String> {
+    if let Some(save_dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(err) = rotate_verified_day1_backups(save_dir) {
+            log::warn!(
+                "backup rotation warning before save {}: {err}",
+                path.display()
+            );
+        }
+    }
+    opendst_persistence::write_day1_save_atomic(path, world).map_err(|e| e.to_string())
+}
+
+enum ServerSaveMessage {
+    WriteAsync(PathBuf, Day1World),
+    WriteSync(
+        PathBuf,
+        Day1World,
+        std::sync::mpsc::Sender<Result<[u8; 16], String>>,
+    ),
+    #[cfg(test)]
+    Flush(std::sync::mpsc::Sender<()>),
+    Stop,
+}
+
+/// Single-threaded bounded survival save writer that serializes verified backup
+/// rotation together with both async (`enqueue`) and synchronous (`write_sync`)
+/// saves, eliminating races between the main thread and background disk writes.
+struct ServerSurvivalSaveWriter {
+    sender: std::sync::mpsc::SyncSender<ServerSaveMessage>,
+    completions: std::sync::mpsc::Receiver<SaveCompletion>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ServerSurvivalSaveWriter {
+    fn new() -> Self {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(SERVER_SAVE_QUEUE_CAPACITY);
+        let (completion_sender, completions) = std::sync::mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("opendst-survival-save-writer".into())
+            .spawn(move || {
+                while let Ok(message) = receiver.recv() {
+                    match message {
+                        ServerSaveMessage::WriteAsync(path, world) => {
+                            let error = match rotate_and_write_day1_save(&path, &world) {
+                                Ok(_) => None,
+                                Err(err) => {
+                                    log::error!(
+                                        "async Day-1 save failed for {} at tick {}: {err}",
+                                        path.display(),
+                                        world.tick
+                                    );
+                                    Some(err)
+                                }
+                            };
+                            let completion = SaveCompletion {
+                                server_tick: world.tick,
+                                saved_ok: error.is_none(),
+                                world_digest: world.survival_digest(),
+                                error,
+                            };
+                            if completion_sender.send(completion).is_err() {
+                                break;
+                            }
+                        }
+                        ServerSaveMessage::WriteSync(path, world, reply) => {
+                            let result = rotate_and_write_day1_save(&path, &world);
+                            let _ = reply.send(result);
+                        }
+                        #[cfg(test)]
+                        ServerSaveMessage::Flush(reply) => {
+                            let _ = reply.send(());
+                        }
+                        ServerSaveMessage::Stop => break,
+                    }
+                }
+            })
+            .expect("failed to start server survival save writer thread");
+        Self {
+            sender,
+            completions,
+            worker: Some(worker),
+        }
+    }
+
+    fn enqueue(&self, path: impl AsRef<Path>, world: &Day1World) -> Result<(), String> {
+        match self.sender.try_send(ServerSaveMessage::WriteAsync(
+            path.as_ref().to_owned(),
+            world.clone(),
+        )) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                Err("survival save writer queue is full".into())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                Err("survival save writer worker stopped".into())
+            }
+        }
+    }
+
+    fn write_sync(
+        &self,
+        path: impl AsRef<Path>,
+        world: &Day1World,
+    ) -> Result<[u8; 16], String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.sender
+            .send(ServerSaveMessage::WriteSync(
+                path.as_ref().to_owned(),
+                world.clone(),
+                reply_tx,
+            ))
+            .map_err(|_| "survival save writer worker stopped".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "survival save writer dropped sync reply".to_string())?
+    }
+
+    #[cfg(test)]
+    fn flush_and_wait(&self) -> Result<(), String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.sender
+            .send(ServerSaveMessage::Flush(reply_tx))
+            .map_err(|_| "survival save writer worker stopped".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "survival save writer dropped flush reply".to_string())
+    }
+
+    fn drain_completions(&self) -> Vec<SaveCompletion> {
+        self.completions.try_iter().collect()
+    }
+}
+
+impl Drop for ServerSurvivalSaveWriter {
+    fn drop(&mut self) {
+        let _ = self.sender.send(ServerSaveMessage::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 fn rotate_verified_day1_backups(save_dir: &Path) -> Result<(), String> {
     let save_path = day1_save_path(save_dir);
     if !save_path.is_file() {
         return Ok(());
     }
-    // Verify the primary file directly without accepting `.bak` fallback so a corrupt
-    // primary can never overwrite valid rotating backup slots.
-    match load_day1_save_verified_with_status(&save_path) {
-        Ok((_, false)) => {}
-        Ok((_, true)) => {
-            log::warn!(
-                "skipping backup rotation: primary {} failed direct verification (used .bak fallback)",
-                save_path.display()
-            );
-            return Ok(());
-        }
-        Err(err) => {
-            log::warn!(
-                "skipping backup rotation: primary {} failed verification ({err})",
-                save_path.display()
-            );
-            return Ok(());
-        }
-    }
+    // Read primary bytes ONCE and verify those exact bytes so a corrupt primary
+    // (or a concurrent replacement between verify and read) can never overwrite backups.
     let current_bytes = read_bounded_save_file(&save_path)?;
+    if let Err(err) = verify_odsv_bytes(&current_bytes, save_path.parent()) {
+        log::warn!(
+            "skipping backup rotation: primary {} failed verification ({err})",
+            save_path.display()
+        );
+        return Ok(());
+    }
+    // Verify each existing backup slot ONCE before shifting it upward so a corrupt
+    // `.bak1`/`.bak2` can never pollute older healthy backup slots.
     for src_slot in (1..DAY1_BACKUP_SLOTS).rev() {
         let src_path = day1_backup_slot_path(&save_path, src_slot);
-        if src_path.is_file() {
-            let dst_path = day1_backup_slot_path(&save_path, src_slot + 1);
-            let bytes = read_bounded_save_file(&src_path)?;
-            atomic_write_file_synced(&dst_path, &bytes)?;
+        if !src_path.is_file() {
+            continue;
         }
+        let src_bytes = match read_bounded_save_file(&src_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                log::warn!(
+                    "skipping backup shift bak{src_slot}->bak{}: failed to read {} ({err})",
+                    src_slot + 1,
+                    src_path.display()
+                );
+                continue;
+            }
+        };
+        if let Err(err) = verify_odsv_bytes(&src_bytes, src_path.parent()) {
+            log::warn!(
+                "skipping backup shift bak{src_slot}->bak{}: {} failed verification ({err})",
+                src_slot + 1,
+                src_path.display()
+            );
+            continue;
+        }
+        let dst_path = day1_backup_slot_path(&save_path, src_slot + 1);
+        atomic_write_file_synced(&dst_path, &src_bytes)?;
     }
     let bak1_path = day1_backup_slot_path(&save_path, 1);
     atomic_write_file_synced(&bak1_path, &current_bytes)?;
@@ -1772,18 +1968,12 @@ fn rollback_day1_save(save_dir: &Path, slot: u8) -> Result<RollbackSaveReport, S
         ));
     }
     let backup_bytes = read_bounded_save_file(&backup_path)?;
-    let (world, used_backup) = load_day1_save_verified_with_status(&backup_path).map_err(|e| {
+    let world = verify_odsv_bytes(&backup_bytes, backup_path.parent()).map_err(|e| {
         format!(
             "backup slot {slot} ({}) failed verification: {e}",
             backup_path.display()
         )
     })?;
-    if used_backup {
-        return Err(format!(
-            "backup slot {slot} ({}) failed direct verification (refusing secondary .bak fallback)",
-            backup_path.display()
-        ));
-    }
     atomic_write_file_synced(&save_path, &backup_bytes)?;
     Ok(RollbackSaveReport {
         ok: true,
@@ -3255,7 +3445,7 @@ fn run_live_day1_server_transport(
     mut lan_beacon: Option<LanBeaconResponder>,
     stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
-    let save_writer = BoundedSurvivalSaveWriter::new();
+    let save_writer = ServerSurvivalSaveWriter::new();
     let mut pending_save_completions: HashMap<u64, PendingCoordinatedSave> = HashMap::new();
     let mut peers: HashMap<PeerId, LivePeer> = HashMap::new();
     let mut commands: Vec<(u32, u32, u32, SurvivalCommand)> = Vec::new();
@@ -4014,13 +4204,9 @@ fn run_live_day1_server_transport(
                             }
                             if let Some(dir) = cli.save_dir.as_deref() {
                                 persist_wal_logged(Some(dir), &world, "wal_reconcile_reply");
-                                if let Err(err) = rotate_verified_day1_backups(dir) {
-                                    log::warn!("backup rotation warning before WAL reconcile save: {err}");
-                                }
-                                if let Err(err) = opendst_persistence::write_day1_save_atomic(
-                                    day1_save_path(dir),
-                                    &world,
-                                ) {
+                                if let Err(err) =
+                                    save_writer.write_sync(day1_save_path(dir), &world)
+                                {
                                     log::error!(
                                         "WAL reconcile atomic save failed for transfer_id={transfer_id}: {err}"
                                     );
@@ -4055,9 +4241,6 @@ fn run_live_day1_server_transport(
                                 }
                             } else {
                                 persist_wal_logged(Some(save_dir), &world, "peer_save_request");
-                                if let Err(err) = rotate_verified_day1_backups(save_dir) {
-                                    log::warn!("backup rotation warning before peer save: {err}");
-                                }
                                 match save_writer.enqueue(day1_save_path(save_dir), &world) {
                                     Ok(()) => {
                                         shard_rt.pending_peer_save_ack =
@@ -4346,13 +4529,9 @@ fn run_live_day1_server_transport(
                                 });
                                 persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_committed_in");
                                 if let Some(dir) = cli.save_dir.as_deref() {
-                                    if let Err(err) = rotate_verified_day1_backups(dir) {
-                                        log::warn!("backup rotation warning before CommittedIn save: {err}");
-                                    }
-                                    if let Err(err) = opendst_persistence::write_day1_save_atomic(
-                                        day1_save_path(dir),
-                                        &world,
-                                    ) {
+                                    if let Err(err) =
+                                        save_writer.write_sync(day1_save_path(dir), &world)
+                                    {
                                         log::error!("durable CommittedIn atomic save failed: {err}");
                                     }
                                 }
@@ -4827,9 +5006,6 @@ fn run_live_day1_server_transport(
                     &world,
                     if auto_save_due { "auto_save" } else { "request_save" },
                 );
-                if let Err(err) = rotate_verified_day1_backups(save_dir) {
-                    log::warn!("backup rotation warning before save: {err}");
-                }
                 let dual_shard_mode =
                     is_peer_save_request && world.v09.is_some() && shard_rt.ipc.is_some();
                 let mut peer_req_id = None;
@@ -7865,6 +8041,113 @@ mod live_tests {
             load_day1_save_verified_with_status(&save_path).expect("reload archipelago");
         assert!(!used_bak);
         assert_eq!(reloaded.survival_digest(), w1.survival_digest());
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn corrupt_bak1_never_pollutes_bak3_and_preserves_healthy_bak2() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-corrupt-bak1-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create corrupt bak1 test dir");
+        let save_path = day1_save_path(&save_dir);
+
+        // Seed healthy primary (tick 30), healthy bak1 (tick 20), healthy bak2 (tick 10).
+        let mut digests = BTreeMap::new();
+        for target_tick in [10u64, 20, 30] {
+            let mut world = Day1World::new_day1_clearing(888);
+            for _ in 0..target_tick {
+                world.step_tick(1.0 / 30.0, 1.0, &[]);
+            }
+            digests.insert(target_tick, world.survival_digest_hex());
+            rotate_verified_day1_backups(&save_dir).expect("seed backup rotation");
+            opendst_persistence::write_day1_save_atomic(&save_path, &world)
+                .expect("seed primary save");
+        }
+        let bak1 = day1_backup_slot_path(&save_path, 1);
+        let bak2 = day1_backup_slot_path(&save_path, 2);
+        let bak3 = day1_backup_slot_path(&save_path, 3);
+        assert!(!bak3.exists());
+        let healthy_bak2_bytes = fs::read(&bak2).expect("read healthy bak2");
+
+        // Corrupt bak1 while leaving primary (tick 30) and bak2 (tick 10) healthy.
+        let mut corrupt_bak1 = fs::read(&bak1).expect("read bak1");
+        corrupt_bak1[0] ^= 0xFF;
+        fs::write(&bak1, &corrupt_bak1).expect("write corrupt bak1");
+
+        // Rotate again: bak2->bak3 must succeed cleanly, corrupt bak1->bak2 must be skipped,
+        // and primary (tick 30) becomes the new healthy bak1.
+        rotate_verified_day1_backups(&save_dir).expect("rotate with corrupt bak1");
+
+        let (b1, used1) = load_day1_save_verified_with_status(&bak1).expect("bak1 valid");
+        assert!(!used1);
+        assert_eq!(b1.tick, 30);
+        assert_eq!(b1.survival_digest_hex(), digests[&30]);
+
+        let (b2, used2) = load_day1_save_verified_with_status(&bak2).expect("bak2 preserved");
+        assert!(!used2);
+        assert_eq!(b2.tick, 10);
+        assert_eq!(b2.survival_digest_hex(), digests[&10]);
+        assert_eq!(fs::read(&bak2).expect("re-read bak2"), healthy_bak2_bytes);
+
+        let (b3, used3) = load_day1_save_verified_with_status(&bak3).expect("bak3 unpolluted");
+        assert!(!used3);
+        assert_eq!(b3.tick, 10);
+        assert_eq!(b3.survival_digest_hex(), digests[&10]);
+        assert_ne!(fs::read(&bak3).expect("re-read bak3"), corrupt_bak1);
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn save_writer_serializes_async_and_sync_writes_with_verified_rotation() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-writer-serial-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create writer serial test dir");
+        let save_path = day1_save_path(&save_dir);
+        let writer = ServerSurvivalSaveWriter::new();
+
+        let make_world = |ticks: u64| {
+            let mut w = Day1World::new_day1_clearing(999);
+            for _ in 0..ticks {
+                w.step_tick(1.0 / 30.0, 1.0, &[]);
+            }
+            w
+        };
+        let w10 = make_world(10);
+        let w20 = make_world(20);
+        let w30 = make_world(30);
+        let w40 = make_world(40);
+
+        writer.enqueue(&save_path, &w10).expect("enqueue w10");
+        writer.enqueue(&save_path, &w20).expect("enqueue w20");
+        writer.write_sync(&save_path, &w30).expect("write_sync w30");
+        writer.enqueue(&save_path, &w40).expect("enqueue w40");
+        writer.flush_and_wait().expect("flush writer");
+
+        let completions = writer.drain_completions();
+        assert_eq!(completions.len(), 3);
+        assert!(completions.iter().all(|c| c.saved_ok));
+        assert_eq!(
+            completions.iter().map(|c| c.server_tick).collect::<Vec<_>>(),
+            vec![10, 20, 40]
+        );
+
+        let (primary, used_p) = load_day1_save_verified_with_status(&save_path).expect("primary");
+        assert!(!used_p);
+        assert_eq!(primary.tick, 40);
+        for (slot, expected_tick) in [(1u8, 30u64), (2, 20), (3, 10)] {
+            let bak = day1_backup_slot_path(&save_path, slot);
+            let (w, used_b) = load_day1_save_verified_with_status(&bak).expect("backup slot");
+            assert!(!used_b);
+            assert_eq!(w.tick, expected_tick);
+        }
+
         let _ = fs::remove_dir_all(&save_dir);
     }
 }

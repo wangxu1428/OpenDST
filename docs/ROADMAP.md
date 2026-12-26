@@ -154,3 +154,33 @@
     - [x] 云端 A100-SXM4-80GB 执行真 30 分钟（`1,795.33s`，`183` 轮，`3,294,000` ticks，`0` 失败，`unique_digests=1`，`max_slowest=0.599ms`）双分片连续长稳浸泡 + 真 10,000 种子世界生成 Fuzz（`forest=5000/5000`, `caves=5000/5000`, `fail=0`, `24.41s`）+ 20k/70k/200k/500k CUDA 空间网格性能总表 + 最终 Linux `musl` 静态服务端 Win↔Linux 跨系统位精确一致对拍（双端分表、零造假）
     - [x] 本机 RTX 4060 全历史 + Phase 2 **15/15** 硬门禁通关（`tools/phase2_full_regression.py --suite all`，418/418 单测 0w，ODSV v1–v9 28/28 0w，`v05..v10` + `v20` + `v21_v23` 全绿）与诚实总审报告（[V25_PHASE2_PARITY_REPORT.md](V25_PHASE2_PARITY_REPORT.md)）
     - [x] 双端 0 警告复建 + 全链零上下文盲审 `APPROVED`（0 P0/P1/P2）+ 推送 `private` 并同步云盘交付件
+
+---
+
+## Phase 3 全面补完与真·原生体验攻坚路线（`v3.0` → `v3.4`，Stages 14–18）
+
+> **目标**：把 Phase 2 诚实披露的残留短板全部打穿——告别 Vorbis 合成兜底、告别固定 6 角色选人/简化面板、告别静态贴图生物、打通真实海洋/月岛世界生成与洞穴双分片无缝穿梭，并借助云端 A100 完成极限压测与性能剖析！
+
+- [ ] **Stage 14 (`v3.0-native-fsb5-vorbis-audio`) — 纯 Rust FSB5 原生 Vorbis 音频解码与真实 Steam 音效播放**
+  - **目标交付**：
+    - [ ] 在 `opendst-formats` 实现纯 Rust FSB5 Mode-15 Vorbis 码流重构 + 原生 Vorbis I PCM 解码器（覆盖本地 Steam 143 个 Vorbis `.fsb` 音频库），实测解码输出非零真实 PCM 波形
+    - [ ] 接入 `opendst-client::audio` 实时混音后端（保留无头 Linux `musl` 服务端 0 音频依赖）并跑通真机音频解码校验与盲审放行
+
+- [ ] **Stage 15 (`v3.1-full-interactive-ui-and-skeletons`) — 全量 18 角色交互界面、烹饪锅/箱子面板、交互大地图、Boss 血条与全实体多图层骨骼渲染**
+  - **目标交付**：
+    - [ ] 18 全角色分页/网格选人界面（`Wilson`..`Wanda` 全部可选并下发 `SelectFullCharacter`）+ 选人页错误横幅
+    - [ ] 可点击交互 4 格烹饪锅面板（选材/入锅/一键烹饪）、箱子/冰箱/背包面板、全屏可缩放平移世界大地图（`M` 键切换）与 Boss 战斗多阶段血条 HUD
+    - [ ] 客户端多实体真实 `BILD`/`ANIM` 多图层骨骼与纸娃娃换装扩展至 Boss、生物、牛群、船只与建筑
+
+- [ ] **Stage 16 (`v3.2-ocean-lunar-worldgen-and-cave-travel`) — 真实海洋/月岛群系世界生成、扩展生态行为与洞穴落水洞实机穿梭**
+  - **目标交付**：
+    - [ ] 新增 `WorldGenPreset::FullDstArchipelago`（保持原 `ForestContinent`/`Caves` 100% 确定性不回归），原生生成海洋 4 层水深带、月岛大陆、海蚀柱/盐矿/海带浮木与配对洞穴落水洞/楼梯
+    - [ ] 实机桌面客户端支持走入落水洞/洞穴楼梯实现地表 ↔ 洞穴双分片无缝穿梭
+
+- [ ] **Stage 17 (`v3.3-multiplayer-lan-lobby-and-admin`) — 真局域网发现、联机大厅、服务器浏览器与专服运维回档**
+  - **目标交付**：
+    - [ ] 原生 UDP 局域网广播发现协议（`opendst-net::lan_discovery`，0 外部依赖）+ 客户端联机大厅/服务器浏览器 UI + 专服自动定时存盘与一键回档
+
+- [ ] **Stage 18 (`v3.4-a100-deep-perf-and-final-signoff`) — 云端 A100 深度剖析、100k+ 压测与 Phase 3 全量回归收官**
+  - **目标交付**：
+    - [ ] 云端 A100 100k+ 高密度与多客户端网络长稳压测 + Windows/Linux 跨端位一致对拍 + 全历史 `v05..v34` 回归全绿 + 零上下文盲审 `APPROVED` + 推送 `private` 同步云盘

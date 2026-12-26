@@ -20,10 +20,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use opendst_formats::atlas::parse_atlas_xml;
-use opendst_formats::ktex::decode_mip0;
+use opendst_formats::ktex::{decode_mip0, KtexHeader};
 use opendst_vfs::VirtualFs;
 
 /// Default maximum number of decoded UI atlases kept resident in [`UiAtlasCache`].
@@ -32,10 +33,37 @@ pub const DEFAULT_MAX_ATLAS_COUNT: usize = 64;
 pub const DEFAULT_MAX_ATLAS_BYTES: usize = 128 * 1024 * 1024;
 /// Default maximum number of missing/invalid atlas keys cached negatively.
 pub const DEFAULT_MAX_NEGATIVE_CACHE: usize = 1024;
+/// Pre-allocation ceiling for raw atlas XML files read from VFS.
+pub const MAX_ATLAS_XML_BYTES: usize = 8 * 1024 * 1024;
+/// Pre-allocation ceiling for raw KTEX payloads read from VFS or font pages.
+pub const MAX_KTEX_RAW_BYTES: usize = 64 * 1024 * 1024;
+/// Default decoded RGBA byte cap for BMFont KTEX page textures.
+pub const DEFAULT_MAX_FONT_PAGE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Horizontal text alignment values for [`UiBatchItem::TextRun::h_align`].
-pub const TEXT_ALIGN_LEFT: i32 = 0;
-pub const TEXT_ALIGN_CENTER: i32 = 1;
+/// Typed horizontal text alignment matching Klei's `scripts/constants.lua`
+/// (`ANCHOR_MIDDLE = 0`, `ANCHOR_LEFT = 1`, `ANCHOR_RIGHT = 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiTextAlign {
+    Center = 0,
+    Left = 1,
+    Right = 2,
+}
+
+impl UiTextAlign {
+    /// Converts a Klei anchor constant (`0 = MIDDLE`, `1 = LEFT`, `2 = RIGHT`).
+    pub const fn from_klei_anchor(anchor: i32) -> Self {
+        match anchor {
+            1 => Self::Left,
+            2 => Self::Right,
+            _ => Self::Center,
+        }
+    }
+}
+
+/// Horizontal text alignment values for [`UiBatchItem::TextRun::h_align`]
+/// (aligned with Klei's `ANCHOR_MIDDLE = 0`, `ANCHOR_LEFT = 1`, `ANCHOR_RIGHT = 2`).
+pub const TEXT_ALIGN_CENTER: i32 = 0;
+pub const TEXT_ALIGN_LEFT: i32 = 1;
 pub const TEXT_ALIGN_RIGHT: i32 = 2;
 
 const BUILTIN_FONT_KEY: &str = "__builtin_5x7__";
@@ -178,6 +206,18 @@ pub enum UiBatchItem {
         scissor: Option<UiScissorPx>,
         z_order: i32,
     },
+    /// General screen-space quad supporting rotation and UV scaling for lossless
+    /// mapping from `UiWidgetGraph` transforms.
+    Quad {
+        atlas_key: Option<String>,
+        texture_name: Option<String>,
+        rect_px: [f32; 4],
+        rotation_rad: f32,
+        uv_scale: [f32; 2],
+        tint: [f32; 4],
+        scissor: Option<UiScissorPx>,
+        z_order: i32,
+    },
     TextRun {
         text: String,
         x_px: f32,
@@ -199,11 +239,13 @@ pub struct UiDrawCall {
     pub vertex_range: Range<usize>,
 }
 
-/// Compiled GPU-ready vertex list and minimal merged draw calls.
+/// Compiled GPU-ready vertex list, minimal merged draw calls, and retained atlas
+/// handles preventing mid-batch or post-compile eviction from invalidating draws.
 #[derive(Debug, Clone, Default)]
 pub struct UiCompiledBatch {
     pub vertices: Vec<UiBatchVertex>,
     pub draw_calls: Vec<UiDrawCall>,
+    pub retained_atlases: HashMap<u32, Arc<UiAtlasTexture>>,
     pub skipped_items: usize,
 }
 
@@ -282,9 +324,10 @@ pub struct UiAtlasCache {
     max_negative: usize,
     current_bytes: usize,
     next_texture_id: u32,
-    entries: HashMap<String, UiAtlasTexture>,
+    entries: HashMap<String, Arc<UiAtlasTexture>>,
     id_to_key: HashMap<u32, String>,
     lru_order: VecDeque<String>,
+    pinned_ids: HashSet<u32>,
     negative_set: HashSet<String>,
     negative_order: VecDeque<String>,
     evicted_ids: Vec<u32>,
@@ -312,6 +355,7 @@ impl UiAtlasCache {
             entries: HashMap::new(),
             id_to_key: HashMap::new(),
             lru_order: VecDeque::new(),
+            pinned_ids: HashSet::new(),
             negative_set: HashSet::new(),
             negative_order: VecDeque::new(),
             evicted_ids: Vec::new(),
@@ -334,9 +378,25 @@ impl UiAtlasCache {
         self.negative_set.len()
     }
 
+    #[cfg(test)]
+    fn negative_order_len(&self) -> usize {
+        self.negative_order.len()
+    }
+
     pub fn clear_negative_cache(&mut self) {
         self.negative_set.clear();
         self.negative_order.clear();
+    }
+
+    /// Pins a texture ID so LRU eviction skips it until [`Self::end_batch_pin`].
+    pub fn pin_texture(&mut self, id: u32) {
+        self.pinned_ids.insert(id);
+    }
+
+    /// Releases all batch pins and trims cache occupancy back within configured limits.
+    pub fn end_batch_pin(&mut self) {
+        self.pinned_ids.clear();
+        self.evict_excess(0);
     }
 
     /// Drains texture IDs evicted since the previous call so GPU caches can release them.
@@ -346,19 +406,25 @@ impl UiAtlasCache {
 
     /// Iterates over all currently resident atlases.
     pub fn iter_textures(&self) -> impl Iterator<Item = &UiAtlasTexture> {
-        self.entries.values()
+        self.entries.values().map(Arc::as_ref)
     }
 
     /// Looks up a resident atlas by its unique texture ID without touching LRU order.
     pub fn texture_by_id(&self, id: u32) -> Option<&UiAtlasTexture> {
         let key = self.id_to_key.get(&id)?;
-        self.entries.get(key)
+        self.entries.get(key).map(Arc::as_ref)
+    }
+
+    /// Returns a cloned `Arc` handle to a resident atlas by its texture ID.
+    pub fn texture_arc_by_id(&self, id: u32) -> Option<Arc<UiAtlasTexture>> {
+        let key = self.id_to_key.get(&id)?;
+        self.entries.get(key).cloned()
     }
 
     /// Looks up a resident atlas by normalized key without loading from disk.
     pub fn get_cached(&self, atlas_key: &str) -> Option<&UiAtlasTexture> {
         let key = normalize_path(atlas_key);
-        self.entries.get(&key)
+        self.entries.get(&key).map(Arc::as_ref)
     }
 
     /// Inserts a pre-decoded atlas (useful for synthetic tests and procedural assets).
@@ -385,9 +451,9 @@ impl UiAtlasCache {
         if self.entries.contains_key(&key) {
             self.remove_entry(&key);
         }
-        self.negative_set.remove(&key);
+        self.remove_negative(&key);
         let id = self.allocate_id();
-        let tex = UiAtlasTexture {
+        let tex = Arc::new(UiAtlasTexture {
             id,
             key: key.clone(),
             texture_path: normalize_path(texture_path),
@@ -395,7 +461,7 @@ impl UiAtlasCache {
             height,
             rgba,
             elements,
-        };
+        });
         self.insert_entry(key, tex);
         Some(id)
     }
@@ -408,7 +474,7 @@ impl UiAtlasCache {
         }
         if self.entries.contains_key(&key) {
             self.touch_lru(&key);
-            return self.entries.get(&key);
+            return self.entries.get(&key).map(Arc::as_ref);
         }
         if self.negative_set.contains(&key) {
             return None;
@@ -420,8 +486,9 @@ impl UiAtlasCache {
         if tex.byte_len() > self.max_bytes {
             return None;
         }
-        self.insert_entry(key.clone(), tex);
-        self.entries.get(&key)
+        self.remove_negative(&key);
+        self.insert_entry(key.clone(), Arc::new(tex));
+        self.entries.get(&key).map(Arc::as_ref)
     }
 
     /// Resolves `(texture_id, uv)` for `texture_name` inside `atlas_key`, loading on demand.
@@ -454,10 +521,15 @@ impl UiAtlasCache {
 
     fn load_from_vfs(&mut self, vfs: &VirtualFs, key: &str) -> Option<UiAtlasTexture> {
         let xml_bytes = vfs.read_file(key).ok()?;
+        if xml_bytes.len() > MAX_ATLAS_XML_BYTES {
+            return None;
+        }
         let xml_text = String::from_utf8(xml_bytes).ok()?;
         let parsed = parse_atlas_xml(&xml_text).ok()?;
         let tex_path = resolve_companion_texture_path(key, &parsed.texture_filename, vfs)?;
         let tex_bytes = vfs.read_file(&tex_path).ok()?;
+        let raw_cap = MAX_KTEX_RAW_BYTES.max(self.max_bytes.saturating_add(1024));
+        validate_ktex_budget(&tex_bytes, raw_cap, self.max_bytes).ok()?;
         let (decoded, _) = decode_mip0(&tex_bytes, true).ok()?;
         if decoded.width == 0 || decoded.height == 0 {
             return None;
@@ -465,7 +537,7 @@ impl UiAtlasCache {
         let expected_bytes = (decoded.width as usize)
             .checked_mul(decoded.height as usize)?
             .checked_mul(4)?;
-        if decoded.rgba.len() != expected_bytes {
+        if expected_bytes > self.max_bytes || decoded.rgba.len() != expected_bytes {
             return None;
         }
         let mut elements = HashMap::with_capacity(parsed.elements.len());
@@ -502,17 +574,29 @@ impl UiAtlasCache {
         id
     }
 
-    fn insert_entry(&mut self, key: String, tex: UiAtlasTexture) {
-        let bytes = tex.byte_len();
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.max_atlases
-                || self.current_bytes.saturating_add(bytes) > self.max_bytes)
+    fn evict_excess(&mut self, incoming_bytes: usize) {
+        let reserve_slot = usize::from(incoming_bytes > 0);
+        let mut idx = 0usize;
+        while idx < self.lru_order.len()
+            && (self.entries.len() + reserve_slot > self.max_atlases
+                || self.current_bytes.saturating_add(incoming_bytes) > self.max_bytes)
         {
-            let Some(victim_key) = self.lru_order.pop_front() else {
-                break;
-            };
+            let is_pinned = self
+                .entries
+                .get(&self.lru_order[idx])
+                .is_some_and(|tex| self.pinned_ids.contains(&tex.id));
+            if is_pinned {
+                idx += 1;
+                continue;
+            }
+            let victim_key = self.lru_order.remove(idx).expect("index checked");
             self.remove_entry(&victim_key);
         }
+    }
+
+    fn insert_entry(&mut self, key: String, tex: Arc<UiAtlasTexture>) {
+        let bytes = tex.byte_len();
+        self.evict_excess(bytes);
         let id = tex.id;
         self.current_bytes = self.current_bytes.saturating_add(bytes);
         self.id_to_key.insert(id, key.clone());
@@ -524,6 +608,7 @@ impl UiAtlasCache {
         if let Some(removed) = self.entries.remove(key) {
             self.current_bytes = self.current_bytes.saturating_sub(removed.byte_len());
             self.id_to_key.remove(&removed.id);
+            self.pinned_ids.remove(&removed.id);
             self.evicted_ids.push(removed.id);
         }
         self.lru_order.retain(|k| k != key);
@@ -537,6 +622,12 @@ impl UiAtlasCache {
         self.lru_order.push_back(key.to_owned());
     }
 
+    fn remove_negative(&mut self, key: &str) {
+        if self.negative_set.remove(key) {
+            self.negative_order.retain(|k| k != key);
+        }
+    }
+
     fn record_negative(&mut self, key: &str) {
         if self.max_negative == 0 || self.negative_set.contains(key) {
             return;
@@ -547,9 +638,42 @@ impl UiAtlasCache {
             };
             self.negative_set.remove(&oldest);
         }
-        self.negative_set.insert(key.to_owned());
-        self.negative_order.push_back(key.to_owned());
+        if self.negative_set.insert(key.to_owned()) {
+            self.negative_order.push_back(key.to_owned());
+        }
     }
+}
+
+fn validate_ktex_budget(
+    ktex_bytes: &[u8],
+    max_raw_bytes: usize,
+    max_rgba_bytes: usize,
+) -> Result<(u32, u32), UiFontError> {
+    if ktex_bytes.len() > max_raw_bytes {
+        return Err(UiFontError::DecodeFailed(format!(
+            "KTEX raw size {} exceeds cap {max_raw_bytes}",
+            ktex_bytes.len()
+        )));
+    }
+    let (header, _) =
+        KtexHeader::parse(ktex_bytes).map_err(|e| UiFontError::DecodeFailed(e.to_string()))?;
+    let mip0 = header
+        .mips
+        .first()
+        .ok_or_else(|| UiFontError::DecodeFailed("KTEX has no mip0 descriptor".into()))?;
+    if mip0.width == 0 || mip0.height == 0 {
+        return Err(UiFontError::DecodeFailed("KTEX mip0 has zero dimensions".into()));
+    }
+    let rgba_bytes = (mip0.width as usize)
+        .checked_mul(mip0.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| UiFontError::DecodeFailed("KTEX dimensions overflow".into()))?;
+    if rgba_bytes > max_rgba_bytes {
+        return Err(UiFontError::DecodeFailed(format!(
+            "KTEX decoded size {rgba_bytes} exceeds budget {max_rgba_bytes}"
+        )));
+    }
+    Ok((u32::from(mip0.width), u32::from(mip0.height)))
 }
 
 fn resolve_companion_texture_path(
@@ -808,6 +932,18 @@ impl UiBitmapFont {
     /// Decodes a KTEX `.tex` font page (e.g. `font.tex` from DST `fonts/*.zip`)
     /// using top-down orientation and attaches it to `page`.
     pub fn load_page_ktex(&mut self, page: u32, ktex_bytes: &[u8]) -> Result<(), UiFontError> {
+        self.load_page_ktex_with_limit(page, ktex_bytes, DEFAULT_MAX_FONT_PAGE_BYTES)
+    }
+
+    /// Decodes a KTEX `.tex` font page after verifying header dimensions fit `max_rgba_bytes`.
+    pub fn load_page_ktex_with_limit(
+        &mut self,
+        page: u32,
+        ktex_bytes: &[u8],
+        max_rgba_bytes: usize,
+    ) -> Result<(), UiFontError> {
+        let raw_cap = MAX_KTEX_RAW_BYTES.max(max_rgba_bytes.saturating_add(1024));
+        validate_ktex_budget(ktex_bytes, raw_cap, max_rgba_bytes)?;
         let (decoded, _) =
             decode_mip0(ktex_bytes, true).map_err(|e| UiFontError::DecodeFailed(e.to_string()))?;
         self.attach_page_texture(page, decoded.width, decoded.height, decoded.rgba)
@@ -871,10 +1007,10 @@ impl UiBitmapFont {
         for (line_idx, line_str) in wrapped_lines.into_iter().enumerate() {
             let line_w = self.measure_line_px(&line_str, scale);
             max_line_w = max_line_w.max(line_w);
-            let align_x = match h_align {
-                TEXT_ALIGN_CENTER => -line_w * 0.5,
-                x if x >= TEXT_ALIGN_RIGHT => -line_w,
-                _ => 0.0,
+            let align_x = match UiTextAlign::from_klei_anchor(h_align) {
+                UiTextAlign::Center => -line_w * 0.5,
+                UiTextAlign::Left => 0.0,
+                UiTextAlign::Right => -line_w,
             };
             let line_y = line_idx as f32 * line_h;
             let mut cursor_x = align_x;
@@ -952,86 +1088,133 @@ impl UiBitmapFont {
             }
             let mut cur = String::new();
             let mut cur_w = 0.0f32;
+            let mut cur_last: Option<char> = None;
             let mut word = String::new();
             let mut word_w = 0.0f32;
+            let mut word_last: Option<char> = None;
+
+            let push_broken_word =
+                |out: &mut Vec<String>, cur: &mut String, cur_w: &mut f32, cur_last: &mut Option<char>, word: &str| {
+                    for ch in word.chars() {
+                        let (_, adv) = self.glyph_metrics(ch, scale);
+                        let k = cur_last.map_or(0.0, |p| self.kerning(p, ch) * scale);
+                        if !cur.is_empty() && *cur_w + k + adv > max_w {
+                            out.push(std::mem::take(cur));
+                            cur.push(ch);
+                            *cur_w = adv;
+                        } else {
+                            cur.push(ch);
+                            *cur_w += k + adv;
+                        }
+                        *cur_last = Some(ch);
+                    }
+                };
 
             let flush_word = |out: &mut Vec<String>,
                               cur: &mut String,
                               cur_w: &mut f32,
+                              cur_last: &mut Option<char>,
                               word: &mut String,
-                              word_w: &mut f32| {
+                              word_w: &mut f32,
+                              word_last: &mut Option<char>| {
                 if word.is_empty() {
                     return;
                 }
+                let boundary_k = match (*cur_last, word.chars().next()) {
+                    (Some(p), Some(n)) => self.kerning(p, n) * scale,
+                    _ => 0.0,
+                };
                 if cur.is_empty() {
                     if *word_w <= max_w {
                         cur.push_str(word);
                         *cur_w = *word_w;
+                        *cur_last = *word_last;
                     } else {
-                        for ch in word.chars() {
-                            let (_, adv) = self.glyph_metrics(ch, scale);
-                            if !cur.is_empty() && *cur_w + adv > max_w {
-                                out.push(std::mem::take(cur));
-                                *cur_w = 0.0;
-                            }
-                            cur.push(ch);
-                            *cur_w += adv;
-                        }
+                        push_broken_word(out, cur, cur_w, cur_last, word);
                     }
-                } else if *cur_w + *word_w <= max_w {
+                } else if *cur_w + boundary_k + *word_w <= max_w {
                     cur.push_str(word);
-                    *cur_w += *word_w;
+                    *cur_w += boundary_k + *word_w;
+                    *cur_last = *word_last;
                 } else {
                     let trimmed = cur.trim_end().to_owned();
                     out.push(trimmed);
                     cur.clear();
                     *cur_w = 0.0;
+                    *cur_last = None;
                     if *word_w <= max_w {
                         cur.push_str(word);
                         *cur_w = *word_w;
+                        *cur_last = *word_last;
                     } else {
-                        for ch in word.chars() {
-                            let (_, adv) = self.glyph_metrics(ch, scale);
-                            if !cur.is_empty() && *cur_w + adv > max_w {
-                                out.push(std::mem::take(cur));
-                                *cur_w = 0.0;
-                            }
-                            cur.push(ch);
-                            *cur_w += adv;
-                        }
+                        push_broken_word(out, cur, cur_w, cur_last, word);
                     }
                 }
                 word.clear();
                 *word_w = 0.0;
+                *word_last = None;
             };
 
             for ch in paragraph.chars() {
                 let (_, adv) = self.glyph_metrics(ch, scale);
                 if ch.is_whitespace() {
-                    flush_word(&mut out, &mut cur, &mut cur_w, &mut word, &mut word_w);
-                    if !cur.is_empty() && cur_w + adv <= max_w {
+                    flush_word(
+                        &mut out,
+                        &mut cur,
+                        &mut cur_w,
+                        &mut cur_last,
+                        &mut word,
+                        &mut word_w,
+                        &mut word_last,
+                    );
+                    let k = cur_last.map_or(0.0, |p| self.kerning(p, ch) * scale);
+                    if !cur.is_empty() && cur_w + k + adv <= max_w {
                         cur.push(ch);
-                        cur_w += adv;
+                        cur_w += k + adv;
+                        cur_last = Some(ch);
                     } else if !cur.is_empty() {
                         out.push(cur.trim_end().to_owned());
                         cur.clear();
                         cur_w = 0.0;
+                        cur_last = None;
                     }
                 } else if is_cjk_or_wide(ch) {
-                    flush_word(&mut out, &mut cur, &mut cur_w, &mut word, &mut word_w);
-                    if !cur.is_empty() && cur_w + adv > max_w {
+                    flush_word(
+                        &mut out,
+                        &mut cur,
+                        &mut cur_w,
+                        &mut cur_last,
+                        &mut word,
+                        &mut word_w,
+                        &mut word_last,
+                    );
+                    let k = cur_last.map_or(0.0, |p| self.kerning(p, ch) * scale);
+                    if !cur.is_empty() && cur_w + k + adv > max_w {
                         out.push(cur.trim_end().to_owned());
                         cur.clear();
-                        cur_w = 0.0;
+                        cur.push(ch);
+                        cur_w = adv;
+                    } else {
+                        cur.push(ch);
+                        cur_w += k + adv;
                     }
-                    cur.push(ch);
-                    cur_w += adv;
+                    cur_last = Some(ch);
                 } else {
+                    let k = word_last.map_or(0.0, |p| self.kerning(p, ch) * scale);
                     word.push(ch);
-                    word_w += adv;
+                    word_w += k + adv;
+                    word_last = Some(ch);
                 }
             }
-            flush_word(&mut out, &mut cur, &mut cur_w, &mut word, &mut word_w);
+            flush_word(
+                &mut out,
+                &mut cur,
+                &mut cur_w,
+                &mut cur_last,
+                &mut word,
+                &mut word_w,
+                &mut word_last,
+            );
             if !cur.is_empty() {
                 out.push(cur.trim_end().to_owned());
             }
@@ -1356,7 +1539,7 @@ impl UiBatchCompiler {
                         batch.skipped_items += 1;
                         continue;
                     }
-                    push_quad(
+                    if !push_quad(
                         &mut batch,
                         UiTextureKey::SolidWhite,
                         sc,
@@ -1367,10 +1550,13 @@ impl UiBatchCompiler {
                             u1: 0.5,
                             v1: 0.5,
                         },
+                        0.0,
                         col,
                         vp_w,
                         vp_h,
-                    );
+                    ) {
+                        batch.skipped_items += 1;
+                    }
                 }
                 UiBatchItem::TexturedQuad {
                     atlas_key,
@@ -1406,7 +1592,11 @@ impl UiBatchCompiler {
                         batch.skipped_items += 1;
                         continue;
                     }
-                    push_quad(
+                    atlas_cache.pin_texture(texture_id);
+                    if let Some(arc) = atlas_cache.texture_arc_by_id(texture_id) {
+                        batch.retained_atlases.entry(texture_id).or_insert(arc);
+                    }
+                    if !push_quad(
                         &mut batch,
                         UiTextureKey::Atlas {
                             atlas_key: normalize_path(atlas_key),
@@ -1415,10 +1605,99 @@ impl UiBatchCompiler {
                         sc,
                         rect,
                         uv,
+                        0.0,
                         col,
                         vp_w,
                         vp_h,
-                    );
+                    ) {
+                        batch.skipped_items += 1;
+                    }
+                }
+                UiBatchItem::Quad {
+                    atlas_key,
+                    texture_name,
+                    rect_px,
+                    rotation_rad,
+                    uv_scale,
+                    tint,
+                    scissor,
+                    ..
+                } => {
+                    let Some(sc) = resolve_scissor(*scissor, vp_w, vp_h) else {
+                        batch.skipped_items += 1;
+                        continue;
+                    };
+                    let Some(rect) = sanitize_rect(*rect_px) else {
+                        batch.skipped_items += 1;
+                        continue;
+                    };
+                    if !rotation_rad.is_finite()
+                        || !uv_scale[0].is_finite()
+                        || !uv_scale[1].is_finite()
+                    {
+                        batch.skipped_items += 1;
+                        continue;
+                    }
+                    let col = sanitize_color(*tint);
+                    if col[3] <= 0.0 {
+                        batch.skipped_items += 1;
+                        continue;
+                    }
+                    let (tex_key, base_uv) = match (atlas_key.as_deref(), texture_name.as_deref()) {
+                        (Some(ak), Some(tn)) => {
+                            let resolved = if let Some(vfs) = vfs {
+                                atlas_cache.resolve_element(vfs, ak, tn)
+                            } else {
+                                atlas_cache.resolve_cached_element(ak, tn)
+                            };
+                            let Some((texture_id, uv)) = resolved else {
+                                batch.skipped_items += 1;
+                                continue;
+                            };
+                            if !uv.is_valid() {
+                                batch.skipped_items += 1;
+                                continue;
+                            }
+                            atlas_cache.pin_texture(texture_id);
+                            if let Some(arc) = atlas_cache.texture_arc_by_id(texture_id) {
+                                batch.retained_atlases.entry(texture_id).or_insert(arc);
+                            }
+                            (
+                                UiTextureKey::Atlas {
+                                    atlas_key: normalize_path(ak),
+                                    texture_id,
+                                },
+                                uv,
+                            )
+                        }
+                        (None, None) => (
+                            UiTextureKey::SolidWhite,
+                            UiAtlasUv {
+                                u0: 0.5,
+                                v0: 0.5,
+                                u1: 0.5,
+                                v1: 0.5,
+                            },
+                        ),
+                        _ => {
+                            batch.skipped_items += 1;
+                            continue;
+                        }
+                    };
+                    let scaled_uv = apply_uv_scale(base_uv, *uv_scale);
+                    if !push_quad(
+                        &mut batch,
+                        tex_key,
+                        sc,
+                        rect,
+                        scaled_uv,
+                        *rotation_rad,
+                        col,
+                        vp_w,
+                        vp_h,
+                    ) {
+                        batch.skipped_items += 1;
+                    }
                 }
                 UiBatchItem::TextRun {
                     text,
@@ -1455,7 +1734,7 @@ impl UiBatchCompiler {
                         let Some(safe_rect) = sanitize_rect(rect) else {
                             continue;
                         };
-                        push_quad(
+                        let _ = push_quad(
                             &mut batch,
                             UiTextureKey::BitmapFont {
                                 font_key: self.font.font_key.clone(),
@@ -1464,6 +1743,7 @@ impl UiBatchCompiler {
                             sc,
                             safe_rect,
                             g.uv,
+                            0.0,
                             col,
                             vp_w,
                             vp_h,
@@ -1472,6 +1752,7 @@ impl UiBatchCompiler {
                 }
             }
         }
+        atlas_cache.end_batch_pin();
         batch
     }
 }
@@ -1480,6 +1761,7 @@ fn item_z_order(item: &UiBatchItem) -> i32 {
     match item {
         UiBatchItem::TexturedQuad { z_order, .. }
         | UiBatchItem::SolidQuad { z_order, .. }
+        | UiBatchItem::Quad { z_order, .. }
         | UiBatchItem::TextRun { z_order, .. } => *z_order,
     }
 }
@@ -1495,7 +1777,26 @@ fn sanitize_rect(rect_px: [f32; 4]) -> Option<[f32; 4]> {
     if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
         return None;
     }
+    if !(x + w).is_finite() || !(y + h).is_finite() {
+        return None;
+    }
     Some([x, y, w, h])
+}
+
+fn apply_uv_scale(uv: UiAtlasUv, uv_scale: [f32; 2]) -> UiAtlasUv {
+    if uv_scale[0] == 1.0 && uv_scale[1] == 1.0 {
+        return uv;
+    }
+    let cu = (uv.u0 + uv.u1) * 0.5;
+    let cv = (uv.v0 + uv.v1) * 0.5;
+    let hu = (uv.u1 - uv.u0) * 0.5 * uv_scale[0];
+    let hv = (uv.v1 - uv.v0) * 0.5 * uv_scale[1];
+    UiAtlasUv {
+        u0: cu - hu,
+        v0: cv - hv,
+        u1: cu + hu,
+        v1: cv + hv,
+    }
 }
 
 fn sanitize_color(c: [f32; 4]) -> [f32; 4] {
@@ -1514,30 +1815,54 @@ fn push_quad(
     scissor: UiScissorPx,
     rect_px: [f32; 4],
     uv: UiAtlasUv,
+    rotation_rad: f32,
     color: [f32; 4],
     vp_w: u32,
     vp_h: u32,
-) {
+) -> bool {
     let [x, y, w, h] = rect_px;
-    let [x0, y0] = px_to_ndc(x, y, vp_w, vp_h);
-    let [x1, y1] = px_to_ndc(x + w, y + h, vp_w, vp_h);
+    let (p_tl, p_tr, p_bl, p_br) = if rotation_rad == 0.0 {
+        (
+            px_to_ndc(x, y, vp_w, vp_h),
+            px_to_ndc(x + w, y, vp_w, vp_h),
+            px_to_ndc(x, y + h, vp_w, vp_h),
+            px_to_ndc(x + w, y + h, vp_w, vp_h),
+        )
+    } else {
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let (sin, cos) = rotation_rad.sin_cos();
+        let rot = |dx: f32, dy: f32| {
+            px_to_ndc(cx + dx * cos - dy * sin, cy + dx * sin + dy * cos, vp_w, vp_h)
+        };
+        (rot(-hw, -hh), rot(hw, -hh), rot(-hw, hh), rot(hw, hh))
+    };
+    let coords_finite = [p_tl, p_tr, p_bl, p_br]
+        .iter()
+        .all(|p| p[0].is_finite() && p[1].is_finite())
+        && [uv.u0, uv.v0, uv.u1, uv.v1].iter().all(|v| v.is_finite());
+    if !coords_finite {
+        return false;
+    }
     let tl = UiBatchVertex {
-        pos_ndc: [x0, y0],
+        pos_ndc: p_tl,
         uv: [uv.u0, uv.v0],
         color,
     };
     let tr = UiBatchVertex {
-        pos_ndc: [x1, y0],
+        pos_ndc: p_tr,
         uv: [uv.u1, uv.v0],
         color,
     };
     let bl = UiBatchVertex {
-        pos_ndc: [x0, y1],
+        pos_ndc: p_bl,
         uv: [uv.u0, uv.v1],
         color,
     };
     let br = UiBatchVertex {
-        pos_ndc: [x1, y1],
+        pos_ndc: p_br,
         uv: [uv.u1, uv.v1],
         color,
     };
@@ -1548,7 +1873,7 @@ fn push_quad(
         if last.texture_id == texture_id && last.scissor == scissor && last.vertex_range.end == start
         {
             last.vertex_range.end = end;
-            return;
+            return true;
         }
     }
     batch.draw_calls.push(UiDrawCall {
@@ -1556,6 +1881,7 @@ fn push_quad(
         scissor,
         vertex_range: start..end,
     });
+    true
 }
 
 /// Interactive screen-space region registered in [`UiPointerHitTester`].
@@ -1652,11 +1978,13 @@ impl UiSoftwareRasterizer {
                 continue;
             }
             let verts = &batch.vertices[dc.vertex_range.start..range_end];
-            // Resolve backing texture bytes for this draw call once.
             let tex_ref: Option<(u32, u32, &[u8])> = match &dc.texture_id {
                 UiTextureKey::SolidWhite => None,
-                UiTextureKey::Atlas { texture_id, .. } => atlas_cache
-                    .texture_by_id(*texture_id)
+                UiTextureKey::Atlas { texture_id, .. } => batch
+                    .retained_atlases
+                    .get(texture_id)
+                    .map(Arc::as_ref)
+                    .or_else(|| atlas_cache.texture_by_id(*texture_id))
                     .map(|t| (t.width, t.height, t.rgba.as_slice())),
                 UiTextureKey::BitmapFont { page, .. } => font
                     .page_texture(*page)
@@ -1667,37 +1995,70 @@ impl UiSoftwareRasterizer {
             {
                 continue;
             }
-            for quad in verts.chunks_exact(6) {
-                let tl = quad[0];
-                let br = quad[2];
-                let px0 = ndc_to_px_x(tl.pos_ndc[0], vp_w);
-                let py0 = ndc_to_px_y(tl.pos_ndc[1], vp_h);
-                let px1 = ndc_to_px_x(br.pos_ndc[0], vp_w);
-                let py1 = ndc_to_px_y(br.pos_ndc[1], vp_h);
-                let min_x = px0.min(px1);
-                let max_x = px0.max(px1);
-                let min_y = py0.min(py1);
-                let max_y = py0.max(py1);
-                let qw = max_x - min_x;
-                let qh = max_y - min_y;
-                if qw <= 0.0 || qh <= 0.0 {
+            let sc_x0 = i64::from(sc.x);
+            let sc_y0 = i64::from(sc.y);
+            let sc_x1 = sc_x0.saturating_add(i64::from(sc.w)).min(i64::from(vp_w));
+            let sc_y1 = sc_y0.saturating_add(i64::from(sc.h)).min(i64::from(vp_h));
+            for tri in verts.chunks_exact(3) {
+                let p0 = [
+                    ndc_to_px_x(tri[0].pos_ndc[0], vp_w),
+                    ndc_to_px_y(tri[0].pos_ndc[1], vp_h),
+                ];
+                let p1 = [
+                    ndc_to_px_x(tri[1].pos_ndc[0], vp_w),
+                    ndc_to_px_y(tri[1].pos_ndc[1], vp_h),
+                ];
+                let p2 = [
+                    ndc_to_px_x(tri[2].pos_ndc[0], vp_w),
+                    ndc_to_px_y(tri[2].pos_ndc[1], vp_h),
+                ];
+                if !p0[0].is_finite()
+                    || !p0[1].is_finite()
+                    || !p1[0].is_finite()
+                    || !p1[1].is_finite()
+                    || !p2[0].is_finite()
+                    || !p2[1].is_finite()
+                {
                     continue;
                 }
-                let start_x = (min_x.floor() as i64).max(sc.x as i64).max(0) as u32;
-                let end_x = (max_x.ceil() as i64)
-                    .min(sc.x.saturating_add(sc.w) as i64)
-                    .min(vp_w as i64) as u32;
-                let start_y = (min_y.floor() as i64).max(sc.y as i64).max(0) as u32;
-                let end_y = (max_y.ceil() as i64)
-                    .min(sc.y.saturating_add(sc.h) as i64)
-                    .min(vp_h as i64) as u32;
-                let tint = tl.color;
+                let area = edge_fn(p0, p1, p2);
+                if !area.is_finite() || area.abs() <= 1e-6 {
+                    continue;
+                }
+                let min_x = p0[0].min(p1[0]).min(p2[0]);
+                let max_x = p0[0].max(p1[0]).max(p2[0]);
+                let min_y = p0[1].min(p1[1]).min(p2[1]);
+                let max_y = p0[1].max(p1[1]).max(p2[1]);
+                // Clamp in signed i64 space first so offscreen quads never wrap to u32::MAX.
+                let ix0 = min_x.floor().clamp(sc_x0 as f32, sc_x1 as f32) as i64;
+                let ix1 = max_x.ceil().clamp(sc_x0 as f32, sc_x1 as f32) as i64;
+                let iy0 = min_y.floor().clamp(sc_y0 as f32, sc_y1 as f32) as i64;
+                let iy1 = max_y.ceil().clamp(sc_y0 as f32, sc_y1 as f32) as i64;
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    continue;
+                }
+                let start_x = ix0.max(0) as u32;
+                let end_x = ix1.min(i64::from(vp_w)) as u32;
+                let start_y = iy0.max(0) as u32;
+                let end_y = iy1.min(i64::from(vp_h)) as u32;
+                if start_x >= end_x || start_y >= end_y {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
+                let tint = tri[0].color;
                 for py in start_y..end_y {
-                    let ty = (((py as f32 + 0.5) - min_y) / qh).clamp(0.0, 1.0);
-                    let v = tl.uv[1] + (br.uv[1] - tl.uv[1]) * ty;
+                    let cy = py as f32 + 0.5;
                     for px in start_x..end_x {
-                        let tx = (((px as f32 + 0.5) - min_x) / qw).clamp(0.0, 1.0);
-                        let u = tl.uv[0] + (br.uv[0] - tl.uv[0]) * tx;
+                        let cx = px as f32 + 0.5;
+                        let p = [cx, cy];
+                        let w0 = edge_fn(p1, p2, p) * inv_area;
+                        let w1 = edge_fn(p2, p0, p) * inv_area;
+                        let w2 = edge_fn(p0, p1, p) * inv_area;
+                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                            continue;
+                        }
+                        let u = tri[0].uv[0] * w0 + tri[1].uv[0] * w1 + tri[2].uv[0] * w2;
+                        let v = tri[0].uv[1] * w0 + tri[1].uv[1] * w1 + tri[2].uv[1] * w2;
                         let sample = match tex_ref {
                             None => [1.0, 1.0, 1.0, 1.0],
                             Some((tw, th, bytes)) => sample_nearest(tw, th, bytes, u, v),
@@ -1711,10 +2072,12 @@ impl UiSoftwareRasterizer {
                         for ch in 0..3 {
                             let src = (sample[ch] * tint[ch]).clamp(0.0, 1.0);
                             let dst = dst_rgba[off + ch] as f32 / 255.0;
-                            dst_rgba[off + ch] = ((src * sa + dst * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            dst_rgba[off + ch] =
+                                ((src * sa + dst * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
                         }
                         let dst_a = dst_rgba[off + 3] as f32 / 255.0;
-                        dst_rgba[off + 3] = ((sa + dst_a * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        dst_rgba[off + 3] =
+                            ((sa + dst_a * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
                         written += 1;
                     }
                 }
@@ -1722,6 +2085,10 @@ impl UiSoftwareRasterizer {
         }
         written
     }
+}
+
+fn edge_fn(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
+    (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])
 }
 
 fn ndc_to_px_x(ndc_x: f32, vp_w: u32) -> f32 {
@@ -2306,5 +2673,180 @@ kerning first=65 second=86 amount=-2
             "expected white opaque square.tex center pixel, got {:?}",
             &rgba[center_off..center_off + 4]
         );
+    }
+
+    #[test]
+    fn offscreen_quad_rasterization_does_not_panic() {
+        let mut cache = UiAtlasCache::default();
+        let compiler = UiBatchCompiler::default();
+        let items = vec![
+            UiBatchItem::SolidQuad {
+                rect_px: [-16.0, 0.0, 8.0, 8.0],
+                color: [1.0, 0.0, 0.0, 1.0],
+                scissor: None,
+                z_order: 0,
+            },
+            UiBatchItem::SolidQuad {
+                rect_px: [40.0, 40.0, 10.0, 10.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+                scissor: None,
+                z_order: 1,
+            },
+        ];
+        let batch = compiler.compile(&items, 32, 32, &mut cache, None);
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        let written = UiSoftwareRasterizer::rasterize_into(
+            &batch,
+            32,
+            32,
+            &mut rgba,
+            &cache,
+            compiler.font(),
+        );
+        assert_eq!(written, 0);
+    }
+
+    #[test]
+    fn single_slot_cache_retains_all_batch_atlases_without_mid_batch_eviction() {
+        let mut cache = UiAtlasCache::with_limits(1, 1024, 4);
+        let mut elems_a = HashMap::new();
+        elems_a.insert("a.tex".into(), UiAtlasUv { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 });
+        let mut elems_b = HashMap::new();
+        elems_b.insert("b.tex".into(), UiAtlasUv { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 });
+        let id_a = cache.insert_decoded("images/a.xml", "a.tex", 2, 2, vec![255, 0, 0, 255].repeat(4), elems_a).unwrap();
+        let id_b = cache.insert_decoded("images/b.xml", "b.tex", 2, 2, vec![0, 255, 0, 255].repeat(4), elems_b).unwrap();
+        assert_eq!(cache.len(), 1);
+        assert!(cache.texture_by_id(id_a).is_none());
+        assert!(cache.texture_by_id(id_b).is_some());
+
+        // Simulate pinning both atlases within a batch frame (cap=1 allows temporary pin).
+        cache.pin_texture(id_b);
+        let mut elems_c = HashMap::new();
+        elems_c.insert("c.tex".into(), UiAtlasUv { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 });
+        let id_c = cache.insert_decoded("images/c.xml", "c.tex", 2, 2, vec![0, 0, 255, 255].repeat(4), elems_c).unwrap();
+        cache.pin_texture(id_c);
+        assert_eq!(cache.len(), 2, "pinned atlas B must not be evicted mid-batch");
+        let compiler = UiBatchCompiler::default();
+        let items = vec![
+            UiBatchItem::TexturedQuad {
+                atlas_key: "images/b.xml".into(),
+                texture_name: "b.tex".into(),
+                rect_px: [0.0, 0.0, 8.0, 8.0],
+                tint: [1.0; 4],
+                scissor: None,
+                z_order: 0,
+            },
+            UiBatchItem::TexturedQuad {
+                atlas_key: "images/c.xml".into(),
+                texture_name: "c.tex".into(),
+                rect_px: [8.0, 0.0, 8.0, 8.0],
+                tint: [1.0; 4],
+                scissor: None,
+                z_order: 1,
+            },
+        ];
+        let batch = compiler.compile(&items, 16, 16, &mut cache, None);
+        assert_eq!(batch.skipped_items, 0);
+        assert_eq!(cache.len(), 1, "cache trims back to max_atlases=1 after compile");
+        assert_eq!(batch.retained_atlases.len(), 2);
+
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        let written = UiSoftwareRasterizer::rasterize_into(&batch, 16, 16, &mut rgba, &cache, compiler.font());
+        assert!(written > 0);
+        assert_eq!(&rgba[(4 * 16 + 4) * 4..(4 * 16 + 4) * 4 + 4], &[0, 255, 0, 255]);
+        assert_eq!(&rgba[(4 * 16 + 12) * 4..(4 * 16 + 12) * 4 + 4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn rejects_oversized_ktex_header_before_allocation() {
+        // Synthetic KTEX header claiming 4096x4096 RGBA8 (64 MiB decoded) with empty payload.
+        let packed = (4u32 << 4) | (1u32 << 12);
+        let mut fake = b"KTEX".to_vec();
+        fake.extend_from_slice(&packed.to_le_bytes());
+        fake.extend_from_slice(&4096u16.to_le_bytes());
+        fake.extend_from_slice(&4096u16.to_le_bytes());
+        fake.extend_from_slice(&64u32.to_le_bytes());
+        fake.extend_from_slice(&0u16.to_le_bytes());
+
+        assert!(validate_ktex_budget(&fake, 1024, 64 * 1024).is_err());
+        let mut font = UiBitmapFont::builtin();
+        assert!(font.load_page_ktex_with_limit(0, &fake, 64 * 1024).is_err());
+    }
+
+    #[test]
+    fn atomic_negative_cache_and_endpoint_overflow_guards() {
+        let mut cache = UiAtlasCache::with_limits(2, 1024, 2);
+        cache.record_negative("m1.xml");
+        cache.record_negative("m2.xml");
+        assert_eq!(cache.negative_cache_len(), 2);
+        assert_eq!(cache.negative_order_len(), 2);
+
+        // Inserting m1 must atomically remove m1 from both negative_set and negative_order.
+        assert!(cache.insert_decoded("m1.xml", "m1.tex", 2, 2, vec![255; 16], HashMap::new()).is_some());
+        assert_eq!(cache.negative_cache_len(), 1);
+        assert_eq!(cache.negative_order_len(), 1);
+
+        // Recording m3 keeps m2 + m3 without stale entries.
+        cache.record_negative("m3.xml");
+        assert_eq!(cache.negative_cache_len(), 2);
+        assert_eq!(cache.negative_order_len(), 2);
+        assert!(cache.negative_set.contains("m2.xml"));
+        assert!(cache.negative_set.contains("m3.xml"));
+
+        // Huge finite floats whose endpoint overflows must be skipped cleanly.
+        let compiler = UiBatchCompiler::default();
+        let huge = [
+            UiBatchItem::SolidQuad {
+                rect_px: [f32::MAX, 0.0, f32::MAX, 10.0],
+                color: [1.0; 4],
+                scissor: None,
+                z_order: 0,
+            },
+            UiBatchItem::Quad {
+                atlas_key: None,
+                texture_name: None,
+                rect_px: [4.0, 4.0, 8.0, 8.0],
+                rotation_rad: std::f32::consts::FRAC_PI_4,
+                uv_scale: [1.0, 1.0],
+                tint: [1.0, 1.0, 0.0, 1.0],
+                scissor: None,
+                z_order: 1,
+            },
+        ];
+        let compiled = compiler.compile(&huge, 32, 32, &mut cache, None);
+        assert_eq!(compiled.skipped_items, 1);
+        assert_eq!(compiled.draw_calls.len(), 1);
+        assert!(compiled.vertices.iter().all(|v| v.pos_ndc[0].is_finite() && v.pos_ndc[1].is_finite()));
+    }
+
+    #[test]
+    fn kerning_aware_word_wrap_and_klei_anchor_alignment() {
+        let fnt_text = r#"
+info face="KernFont" size=16 bold=0
+common lineHeight=20 base=14 scaleW=128 scaleH=64 pages=1
+page id=0 file="kern_0.tex"
+chars count=2
+char id=65 x=0 y=0 width=10 height=12 xoffset=0 yoffset=0 xadvance=10 page=0 chnl=15
+char id=86 x=12 y=0 width=10 height=12 xoffset=0 yoffset=0 xadvance=10 page=0 chnl=15
+kernings count=1
+kerning first=65 second=86 amount=-2
+"#;
+        let font = UiBitmapFont::parse_bmfont_fnt(fnt_text, "kern").expect("parse kern fnt");
+        // "AV" unkerned is 20, kerned is 18, so max_width=19 MUST stay on a single line!
+        let layout = font.layout_text("AV", 16.0, TEXT_ALIGN_LEFT, Some(19.0));
+        assert_eq!(layout.lines.len(), 1);
+        assert_eq!(layout.lines[0].text, "AV");
+        assert!((layout.bounds_w - 18.0).abs() < 1e-4);
+
+        // Verify Klei anchor mapping: 0=Center, 1=Left, 2=Right.
+        assert_eq!(UiTextAlign::from_klei_anchor(0), UiTextAlign::Center);
+        assert_eq!(UiTextAlign::from_klei_anchor(1), UiTextAlign::Left);
+        assert_eq!(UiTextAlign::from_klei_anchor(2), UiTextAlign::Right);
+        let centered = font.layout_text("AV", 16.0, 0, None);
+        assert!((centered.glyphs[0].rect_px[0] - (-9.0)).abs() < 1e-4);
+        let left = font.layout_text("AV", 16.0, 1, None);
+        assert!((left.glyphs[0].rect_px[0] - 0.0).abs() < 1e-4);
+        let right = font.layout_text("AV", 16.0, 2, None);
+        assert!((right.glyphs[0].rect_px[0] - (-18.0)).abs() < 1e-4);
     }
 }

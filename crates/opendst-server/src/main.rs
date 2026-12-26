@@ -11,6 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
+
+mod hybrid_mp;
 use opendst_net::lan_discovery::{
     truncate_utf8_bytes, LanBeaconInfo, LanBeaconResponder, LAN_MAX_SCENARIO_NAME_BYTES,
     LAN_MAX_SERVER_NAME_BYTES,
@@ -165,6 +167,21 @@ struct Cli {
     /// Optional path to write --hybrid-lua-day telemetry JSON output.
     #[arg(long)]
     hybrid_json_out: Option<PathBuf>,
+    /// Run M4.5 Phase A multi-client sync + Forest<->Caves<->Forest live migration E2E.
+    #[arg(long, default_value_t = false)]
+    hybrid_mp_e2e: bool,
+    /// Run M4.5 Phase A real O(1) FlatSpatialGrid vs O(N) linear scan benchmark.
+    #[arg(long, default_value_t = false)]
+    hybrid_bench_spatial: bool,
+    /// Optional Steam DST installation directory for M4.5 hybrid commands.
+    #[arg(long)]
+    data_root: Option<PathBuf>,
+    /// Query count for --hybrid-bench-spatial.
+    #[arg(long, default_value_t = 3000)]
+    queries: usize,
+    /// Optional JSON output path for M4.5 hybrid commands.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -5309,6 +5326,36 @@ fn run_hybrid_lua_day(cli: &Cli) -> Result<(), String> {
 fn main() {
     env_logger::init();
     let cli = Cli::parse();
+    if cli.hybrid_mp_e2e {
+        let data_root = cli
+            .data_root
+            .as_deref()
+            .or(cli.steam_dst_dir.as_deref())
+            .or(cli.dst_dir.as_deref());
+        let seed = cli.hybrid_seed.unwrap_or(20261226);
+        let json_out = cli.json_out.as_deref().or(cli.hybrid_json_out.as_deref());
+        if let Err(error) = hybrid_mp::run_hybrid_mp_e2e_cli(data_root, seed, json_out) {
+            eprintln!("opendst-server hybrid-mp-e2e error: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli.hybrid_bench_spatial {
+        let data_root = cli
+            .data_root
+            .as_deref()
+            .or(cli.steam_dst_dir.as_deref())
+            .or(cli.dst_dir.as_deref());
+        let seed = cli.hybrid_seed.unwrap_or(20261226);
+        let json_out = cli.json_out.as_deref().or(cli.hybrid_json_out.as_deref());
+        if let Err(error) =
+            hybrid_mp::run_hybrid_bench_spatial_cli(data_root, seed, cli.queries, json_out)
+        {
+            eprintln!("opendst-server hybrid-bench-spatial error: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if cli.hybrid_lua_day {
         if let Err(error) = run_hybrid_lua_day(&cli) {
             eprintln!("opendst-server hybrid-lua-day error: {error}");

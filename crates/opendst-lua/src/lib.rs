@@ -7,6 +7,7 @@
 pub mod anim_sound_net;
 pub mod entity_bridge;
 pub mod entity_store;
+pub mod mp_shard;
 pub mod netvar_bindings;
 pub mod save_loader;
 pub mod server_env;

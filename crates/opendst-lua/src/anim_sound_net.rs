@@ -1956,6 +1956,51 @@ fn install_map(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
 
     let m = Arc::clone(&bridge.map);
     proto.set(
+        "SetTileNodeId",
+        lua.create_function(move |_, (_this, tx, ty, node_id): (Value, f64, f64, f64)| {
+            if !tx.is_finite()
+                || !ty.is_finite()
+                || !node_id.is_finite()
+                || tx < (i32::MIN as f64)
+                || tx > (i32::MAX as f64)
+                || ty < (i32::MIN as f64)
+                || ty > (i32::MAX as f64)
+                || node_id < 0.0
+                || node_id > (u16::MAX as f64)
+            {
+                return Ok(());
+            }
+            lock_map(&m)?.set_node_id(tx as i32, ty as i32, node_id as u16);
+            Ok(())
+        })?,
+    )?;
+
+    let m = Arc::clone(&bridge.map);
+    proto.set(
+        "GetTileNodeId",
+        lua.create_function(move |_, (_this, tx, ty): (Value, f64, f64)| {
+            if !tx.is_finite()
+                || !ty.is_finite()
+                || tx < 0.0
+                || ty < 0.0
+                || tx > (u32::MAX as f64)
+                || ty > (u32::MAX as f64)
+            {
+                return Ok(0_i64);
+            }
+            let g = lock_map(&m)?;
+            let (w, h) = g.get_size();
+            let (ux, uy) = (tx as u32, ty as u32);
+            if ux >= w || uy >= h {
+                return Ok(0_i64);
+            }
+            let (cx, cz) = g.tile_to_world_center(ux, uy);
+            Ok(g.get_node_id_at_point(cx, 0.0, cz) as i64)
+        })?,
+    )?;
+
+    let m = Arc::clone(&bridge.map);
+    proto.set(
         "GetTileAtPoint",
         lua.create_function(move |_, (_this, x, y, z): (Value, f32, f32, f32)| {
             Ok(lock_map(&m)?.get_tile_at_point(x, y, z) as i64)

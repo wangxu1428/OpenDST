@@ -2281,7 +2281,17 @@ return {
     fs::write(spin_wg.join("modinfo.lua"), "name='SpinWg'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
     fs::write(
         spin_wg.join("modworldgenmain.lua"),
-        "AddLevelPreInitAny(function() while true do end end)\n",
+        "AddLevelPreInitAny(function() pcall(function() while true do end end) end)\n",
+    )
+    .unwrap();
+
+    let fail_wg = ws3.join("940203");
+    fs::create_dir_all(fail_wg.join("scripts")).unwrap();
+    fs::write(fail_wg.join("modinfo.lua"), "name='FailWg'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=5\n").unwrap();
+    fs::write(fail_wg.join("scripts/fail_wg_priv.lua"), "return { secret = 'fail' }\n").unwrap();
+    fs::write(
+        fail_wg.join("modworldgenmain.lua"),
+        "GLOBAL.require('fail_wg_priv')\nerror('fail_wg_boom')\n",
     )
     .unwrap();
 
@@ -2296,6 +2306,8 @@ local helper = GLOBAL.require("wg_req_helper")
 assert(helper == "req_ok", "worldgen mod-aware require failed!")
 local ok_poison = pcall(GLOBAL.require, "poison_badinfo")
 assert(not ok_poison, "failed-modinfo module must not be require-able in worldgen VM!")
+local ok_failed_wg = pcall(GLOBAL.require, "fail_wg_priv")
+assert(not ok_failed_wg, "failed worldgen mod must be removed from committed_wg and evicted!")
 AddLevelPreInitAny(function(level)
     level.overrides.tag = "wg_" .. helper
 end)
@@ -2326,8 +2338,74 @@ end)
         "expected attributed worldgen budget error for workshop-940201, got: {wg_errs:?}"
     );
 
+    // 5. R9 P2-2 & P2-3: immediate modmain failure keeps BaseVfs module, treats failed consumers
+    //    as dead, and evicts ModPrivate module once its final live consumer also fails.
+    let root4 = unique_temp_dir("r9_orphan_and_base");
+    let install4 = make_minimal_install(&root4);
+    write_stored_zip(
+        &root4.join("data/databundles/scripts.zip"),
+        &[
+            ("scripts/empty.lua", b""),
+            ("scripts/main.lua", b""),
+            ("scripts/base_keep.lua", b"return { kept = true }\n"),
+        ],
+    );
+    let ws4 = root4.join("workshop");
+    let m_base = ws4.join("950001");
+    fs::create_dir_all(m_base.join("scripts")).unwrap();
+    fs::write(m_base.join("modinfo.lua"), "name='BaseKeep'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=20\n").unwrap();
+    fs::write(m_base.join("modmain.lua"), "GLOBAL.require('base_keep')\nerror('modmain_boom')\n").unwrap();
+    let m_own = ws4.join("950002");
+    fs::create_dir_all(m_own.join("scripts/prefabs")).unwrap();
+    fs::write(m_own.join("modinfo.lua"), "name='PrivOwner'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
+    fs::write(m_own.join("scripts/shared_priv_r9.lua"), "return { priv = 1 }\n").unwrap();
+    fs::write(m_own.join("modmain.lua"), "GLOBAL.require('shared_priv_r9')\nPrefabFiles = { 'bad' }\n").unwrap();
+    fs::write(m_own.join("scripts/prefabs/bad.lua"), "return Prefab('bad_r9_a', {})\n").unwrap();
+    let m_cons = ws4.join("950003");
+    fs::create_dir_all(m_cons.join("scripts/prefabs")).unwrap();
+    fs::write(m_cons.join("modinfo.lua"), "name='PrivConsumer'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=5\n").unwrap();
+    fs::write(m_cons.join("modmain.lua"), "GLOBAL.require('shared_priv_r9')\nPrefabFiles = { 'bad' }\n").unwrap();
+    fs::write(m_cons.join("scripts/prefabs/bad.lua"), "return Prefab('bad_r9_b', {})\n").unwrap();
+    let m_dead_cons = ws4.join("950004");
+    fs::create_dir_all(m_dead_cons.join("scripts")).unwrap();
+    fs::write(m_dead_cons.join("modinfo.lua"), "name='DeadConsumer'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=1\n").unwrap();
+    fs::write(m_dead_cons.join("modmain.lua"), "GLOBAL.require('shared_priv_r9')\nerror('dead_consumer_boom')\n").unwrap();
+
+    let mut vfs4 = VirtualFs::open(install4).unwrap();
+    let mut rt4 = WorkshopModRuntime::from_workshop_dir(&ws4, None).unwrap();
+    rt4.mount_into_vfs(&mut vfs4).unwrap();
+    let vfs4_arc = Arc::new(vfs4);
+    let lua4 = LuaRuntime::new(Arc::clone(&vfs4_arc) as Arc<dyn ScriptProvider>).unwrap();
+    lua4.lua().load(
+        r#"
+        ACTIONS = {}; STRINGS = { ACTIONS = {} }; ACTION_MOD_IDS = {}; MOD_ACTIONS_BY_ACTION_CODE = {}
+        TheNet = { GetServerModNames = function() return {} end }
+        TheSim = { LoadPrefabs = function() end, GetModDirectoryNames = function() return {} end }
+        local mt = {}
+        Prefab = setmetatable({
+            is_instance = function(obj) return type(obj) == "table" and getmetatable(obj) == mt end,
+        }, { __call = function(_cls, name, fn, assets, deps)
+            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {} }, mt)
+        end })
+        Prefabs = {}
+        function LoadPrefabFile(path) local fn, err = loadfile(path); assert(fn, err); return { fn() } end
+        function RegisterSinglePrefab(p) Prefabs[p.name] = p end
+        "#,
+    ).exec().unwrap();
+    rt4.load_into_lua(lua4.lua(), vfs4_arc).unwrap();
+    lua4.lua().load("ModManager.loadedprefabs = {}; ModManager:RegisterPrefabs()").exec().unwrap();
+    let r9_ok: bool = lua4.lua().load(
+        r#"
+        assert(package.loaded.base_keep ~= nil, "immediate modmain rollback must never evict BaseVfs module!")
+        assert(package.loaded.shared_priv_r9 == nil, "ModPrivate module must be evicted once owner & all consumers die (incl. failed modmain consumer)!")
+        return true
+        "#,
+    ).eval().unwrap();
+    assert!(r9_ok);
+
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(root2);
     let _ = fs::remove_dir_all(root_b);
     let _ = fs::remove_dir_all(root3);
+    let _ = fs::remove_dir_all(root4);
 }

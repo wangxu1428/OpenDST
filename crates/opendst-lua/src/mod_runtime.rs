@@ -591,10 +591,11 @@ impl ModuleProvenanceLedger {
         if let Some(users) = self.consumers.get(module) {
             for u in users {
                 if u != failing_owner {
+                    // P2-02: unknown/failed consumers MUST be treated as dead (never true).
                     let is_alive = actives
                         .get(u)
                         .map(|f| f.load(Ordering::SeqCst))
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     if is_alive {
                         return false;
                     }
@@ -602,6 +603,63 @@ impl ModuleProvenanceLedger {
             }
         }
         true
+    }
+
+    fn orphaned_mod_private_modules(
+        &self,
+        actives: &HashMap<String, Arc<AtomicBool>>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for (module, (owner_opt, source)) in &self.loaded_sources {
+            if *source != ModuleSource::ModPrivate {
+                continue;
+            }
+            let owner_alive = owner_opt
+                .as_deref()
+                .and_then(|o| actives.get(o))
+                .map(|f| f.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            if owner_alive {
+                continue;
+            }
+            let any_consumer_alive = self
+                .consumers
+                .get(module)
+                .map(|users| {
+                    users.iter().any(|u| {
+                        actives
+                            .get(u)
+                            .map(|f| f.load(Ordering::SeqCst))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if !any_consumer_alive {
+                out.push(module.clone());
+            }
+        }
+        out
+    }
+}
+
+fn evict_orphaned_mod_private_modules(
+    lua: &Lua,
+    provenance: &Arc<Mutex<ModuleProvenanceLedger>>,
+    actives: &HashMap<String, Arc<AtomicBool>>,
+) {
+    let orphans = provenance
+        .lock()
+        .map(|pl| pl.orphaned_mod_private_modules(actives))
+        .unwrap_or_default();
+    if orphans.is_empty() {
+        return;
+    }
+    if let Ok(Value::Table(pkg)) = lua.globals().raw_get::<Value>("package") {
+        if let Ok(Value::Table(loaded)) = pkg.raw_get::<Value>("loaded") {
+            for k in orphans {
+                let _ = loaded.raw_set(k.as_str(), Value::Nil);
+            }
+        }
     }
 }
 
@@ -1052,6 +1110,12 @@ impl WorkshopModRuntime {
             .collect();
         let committed_wg: Arc<Mutex<HashSet<String>>> =
             Arc::new(Mutex::new(eligible_names.iter().cloned().collect()));
+        let wg_prov: Arc<Mutex<ModuleProvenanceLedger>> =
+            Arc::new(Mutex::new(ModuleProvenanceLedger::default()));
+        let mut wg_actives: HashMap<String, Arc<AtomicBool>> = eligible_names
+            .iter()
+            .map(|n| (n.clone(), Arc::new(AtomicBool::new(true))))
+            .collect();
         let active_mod_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let budget = VmBudget::new();
 
@@ -1066,11 +1130,33 @@ impl WorkshopModRuntime {
             Arc::clone(vfs),
             base_vfs_wg,
             Arc::clone(&eligible_index),
-            committed_wg,
+            Arc::clone(&committed_wg),
             eligible_names,
             Arc::clone(&active_mod_slot),
-            None,
+            Some(Arc::clone(&wg_prov)),
         )?;
+
+        // P2-02: record worldgen `require(...)` consumers in `wg_prov`.
+        if let Value::Function(orig_req) = lua.globals().raw_get::<Value>("require")? {
+            let prov_req = Arc::clone(&wg_prov);
+            let act_req = Arc::clone(&active_mod_slot);
+            lua.globals().raw_set(
+                "require",
+                lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
+                    if let (Some(Value::String(s)), Some(mn)) = (
+                        args.front(),
+                        act_req.lock().ok().and_then(|g| g.clone()),
+                    ) {
+                        if let Ok(mname) = s.to_str() {
+                            if let Ok(mut pl) = prov_req.lock() {
+                                pl.mark_consumer(&mname, &mn);
+                            }
+                        }
+                    }
+                    orig_req.call::<MultiValue>(args)
+                })?,
+            )?;
+        }
 
         let mut wg_envs: Vec<(String, Table)> = Vec::new();
         for m in &self.mods {
@@ -1104,6 +1190,47 @@ impl WorkshopModRuntime {
             env.raw_set("worldgen", true)?;
             env.raw_set("postinitfns", lua.create_table()?)?;
             env.raw_set("postinitdata", lua.create_table()?)?;
+            // P1: install sticky-cancellation-aware `pcall`/`xpcall` wrappers in worldgen mod env.
+            if let Value::Function(orig_pcall) = lua.globals().raw_get::<Value>("pcall")? {
+                let b1 = Arc::clone(&budget);
+                env.raw_set(
+                    "pcall",
+                    lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
+                        if b1.is_cancelled() {
+                            return Err(mlua::Error::RuntimeError(
+                                "mod instruction budget exceeded".to_string(),
+                            ));
+                        }
+                        let res = orig_pcall.call::<MultiValue>(args)?;
+                        if b1.is_cancelled() {
+                            return Err(mlua::Error::RuntimeError(
+                                "mod instruction budget exceeded".to_string(),
+                            ));
+                        }
+                        Ok(res)
+                    })?,
+                )?;
+            }
+            if let Value::Function(orig_xpcall) = lua.globals().raw_get::<Value>("xpcall")? {
+                let b2 = Arc::clone(&budget);
+                env.raw_set(
+                    "xpcall",
+                    lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
+                        if b2.is_cancelled() {
+                            return Err(mlua::Error::RuntimeError(
+                                "mod instruction budget exceeded".to_string(),
+                            ));
+                        }
+                        let res = orig_xpcall.call::<MultiValue>(args)?;
+                        if b2.is_cancelled() {
+                            return Err(mlua::Error::RuntimeError(
+                                "mod instruction budget exceeded".to_string(),
+                            ));
+                        }
+                        Ok(res)
+                    })?,
+                )?;
+            }
             let mt = lua.create_table()?;
             mt.raw_set("__index", lua.globals())?;
             env.set_metatable(Some(mt));
@@ -1182,6 +1309,7 @@ impl WorkshopModRuntime {
                 install_fallback_modutil_env(lua, &env)?;
             }
 
+            let wg_loaded_before = snapshot_package_loaded_keys(lua);
             let res = read_mod_script_bytes(vfs, &mod_name, "modworldgenmain.lua", MAX_MOD_SCRIPT_BYTES)
                 .and_then(|bytes| {
                     let _guard = ModNameGuard::enter(&active_mod_slot, mod_name.clone());
@@ -1200,6 +1328,25 @@ impl WorkshopModRuntime {
                     wg_envs.push((mod_name, env));
                 }
                 Err(err) => {
+                    // P2-01: immediately de-commit failed worldgen mod and evict its private
+                    // `package.loaded` entries (including failed-load sentinels) without touching `BaseVfs`.
+                    if let Ok(mut cm) = committed_wg.lock() {
+                        cm.remove(&mod_name);
+                    }
+                    if let Some(flag) = wg_actives.get_mut(&mod_name) {
+                        flag.store(false, Ordering::SeqCst);
+                    } else {
+                        wg_actives.insert(mod_name.clone(), Arc::new(AtomicBool::new(false)));
+                    }
+                    let wg_owned = collect_owned_package_loaded_entries(lua, &wg_loaded_before);
+                    invalidate_owned_package_loaded_keys(
+                        lua,
+                        &mod_name,
+                        &wg_owned,
+                        &wg_prov,
+                        &wg_actives,
+                    );
+                    evict_orphaned_mod_private_modules(lua, &wg_prov, &wg_actives);
                     self.worldgen_reports
                         .insert(m.workshop_id.clone(), Err(err.to_string()));
                 }
@@ -1236,7 +1383,18 @@ impl WorkshopModRuntime {
                             }
                         };
                         match orig_fn.call::<MultiValue>(args) {
-                            Ok(vals) => Ok(vals),
+                            Ok(vals) => {
+                                // P1: attribute sticky cancellation even if `pcall` swallowed the hook error.
+                                if b.is_cancelled() {
+                                    if let Ok(mut g) = errs.lock() {
+                                        g.push(format!(
+                                            "{mn}:worldgen:{ftype}: mod instruction budget exceeded"
+                                        ));
+                                    }
+                                    return Ok(MultiValue::new());
+                                }
+                                Ok(vals)
+                            }
                             Err(e) => {
                                 if let Ok(mut g) = errs.lock() {
                                     g.push(format!("{mn}:worldgen:{ftype}: {e}"));
@@ -1510,11 +1668,13 @@ impl WorkshopModRuntime {
         )> = Vec::with_capacity(staged.len());
         let rollback_bundles: Arc<Mutex<HashMap<String, ModRollbackBundle>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let mut live_actives_map: HashMap<String, Arc<AtomicBool>> = HashMap::new();
 
         for (m, modinfo_tbl, rep, modinfo_ok) in staged {
             let mod_name = canonical_mod_name(&m.workshop_id);
             let cfg_override = self.config_overrides.get(&m.workshop_id).cloned();
             let mod_active = Arc::new(AtomicBool::new(modinfo_ok));
+            live_actives_map.insert(mod_name.clone(), Arc::clone(&mod_active));
             let mod_committed = Arc::new(AtomicBool::new(false));
             let mod_input_handles: Arc<Mutex<Vec<Table>>> = Arc::new(Mutex::new(Vec::new()));
             let env = create_mod_environment(
@@ -1739,7 +1899,17 @@ impl WorkshopModRuntime {
                         bad_entry.raw_set("modinfo", modinfo_tbl.clone())?;
                         km.raw_set(mod_name.as_str(), bad_entry)?;
                     }
-                    invalidate_new_package_loaded_keys(lua, &loaded_keys_before);
+                    // P2-02 & P2-03: provenance-aware eviction on immediate modmain rollback too
+                    // (never wiping `BaseVfs` modules, and evicting newly orphaned ModPrivate ones).
+                    let owned_failed = collect_owned_package_loaded_entries(lua, &loaded_keys_before);
+                    invalidate_owned_package_loaded_keys(
+                        lua,
+                        &mod_name,
+                        &owned_failed,
+                        &provenance_ledger,
+                        &live_actives_map,
+                    );
+                    evict_orphaned_mod_private_modules(lua, &provenance_ledger, &live_actives_map);
                     rollback_brain_patches(&active_brain_patches);
                     if let Ok(mut rledger) = rpc_delta_ledger.lock() {
                         rledger.rollback_owner(lua, &mod_name);
@@ -2044,25 +2214,6 @@ fn snapshot_package_loaded_keys(lua: &Lua) -> HashSet<String> {
         }
     }
     keys
-}
-
-fn invalidate_new_package_loaded_keys(lua: &Lua, before: &HashSet<String>) {
-    if let Ok(Value::Table(pkg)) = lua.globals().raw_get::<Value>("package") {
-        if let Ok(Value::Table(loaded)) = pkg.raw_get::<Value>("loaded") {
-            let mut to_clear = Vec::new();
-            for pair in loaded.pairs::<Value, Value>().flatten() {
-                if let Value::String(s) = pair.0 {
-                    let k = String::from_utf8_lossy(&s.as_bytes()).into_owned();
-                    if !before.contains(&k) {
-                        to_clear.push(k);
-                    }
-                }
-            }
-            for k in to_clear {
-                let _ = loaded.raw_set(k.as_str(), Value::Nil);
-            }
-        }
-    }
 }
 
 fn collect_owned_package_loaded_entries(
@@ -2609,6 +2760,7 @@ fn execute_mod_rollback_bundle(
         provenance_ledger,
         actives,
     );
+    evict_orphaned_mod_private_modules(lua, provenance_ledger, actives);
     rollback_brain_patch_records(bundle.brain_patches);
     if let Ok(mut rledger) = rpc_delta_ledger.lock() {
         rledger.rollback_owner(lua, &bundle.mod_name);

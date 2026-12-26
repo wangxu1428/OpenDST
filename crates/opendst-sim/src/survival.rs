@@ -1558,6 +1558,9 @@ impl Phase2WorldData {
                 return Err(format!("phase2 extended_character slot {slot} invalid"));
             }
         }
+        if self.extended_bosses.bosses.len() > 256 {
+            return Err("phase2 extended_bosses count exceeds maximum 256".into());
+        }
         for (&id, boss) in &self.extended_bosses.bosses {
             if !boss.x.is_finite()
                 || !boss.z.is_finite()
@@ -1612,10 +1615,15 @@ impl Phase2WorldData {
         }
         if !self.lunar.sim_time_s.is_finite()
             || self.lunar.sim_time_s < 0.0
+            || self.lunar.moon.day > 100_000
+            || !self.lunar.moon.elapsed_in_day_s.is_finite()
+            || self.lunar.moon.elapsed_in_day_s < 0.0
+            || self.lunar.moon.elapsed_in_day_s > crate::lunar::tuning::TOTAL_DAY_TIME
             || !self.lunar.lunacy.value.is_finite()
             || self.lunar.lunacy.value < 0.0
             || !self.lunar.lunacy.max_value.is_finite()
             || self.lunar.lunacy.max_value <= 0.0
+            || self.lunar.lunacy.max_value > 10_000.0
             || self.lunar.lunacy.value > self.lunar.lunacy.max_value
         {
             return Err("phase2 lunar state invalid".into());
@@ -13710,6 +13718,28 @@ mod tests {
         {
             let mut bad = world.phase2.clone().unwrap();
             bad.watering_can_uses.insert(0, (crate::farming_full::WATERINGCAN_USES as u8) + 1);
+            assert!(bad.validate_invariants().is_err());
+        }
+        {
+            let mut bad = world.phase2.clone().unwrap();
+            let template = bad.extended_bosses.bosses.values().next().unwrap().clone();
+            let mut next_id = bad.extended_bosses.bosses.keys().copied().max().unwrap_or(0) + 1;
+            while bad.extended_bosses.bosses.len() <= 256 {
+                let mut cloned = template.clone();
+                cloned.id = next_id;
+                bad.extended_bosses.bosses.insert(next_id, cloned);
+                next_id += 1;
+            }
+            assert!(bad.validate_invariants().is_err());
+        }
+        {
+            let mut bad = world.phase2.clone().unwrap();
+            bad.lunar.moon.day = 100_001;
+            assert!(bad.validate_invariants().is_err());
+        }
+        {
+            let mut bad = world.phase2.clone().unwrap();
+            bad.lunar.moon.elapsed_in_day_s = crate::lunar::tuning::TOTAL_DAY_TIME + 1.0;
             assert!(bad.validate_invariants().is_err());
         }
     }

@@ -9,7 +9,7 @@ use opendst_client::atlas_icons::IconAtlasCatalog;
 use opendst_client::audio::{AmbientBed, AudioEngine, FoleyKind};
 use opendst_client::camera::{fixed_camera_path, DstCamera};
 use opendst_client::colour_cube::ColourCubeManager;
-use opendst_client::input::{screen_to_world_ground, MouseInputController, MoveWaypoint, PlacementGhost};
+use opendst_client::input::{screen_to_world_ground, MouseInputController, MoveWaypoint};
 use opendst_client::minimap::MinimapFogOfWar;
 use opendst_client::network::{
     build_v07_minimap_overlay, build_v10_minimap_overlay, gameplay_hud, gameplay_hud_v07,
@@ -659,54 +659,122 @@ struct InteractiveApp {
     renderer: Option<WgpuRenderer>,
 }
 
+fn resolve_live_weather_telemetry(hud: Option<&opendst_net::PlayerHudSnapshot>) -> (u8, i16, u8, u8) {
+    hud.map(|snap| (snap.season, snap.ambient_temp_c_x10, snap.wetness_u8, snap.rain_rate_u8))
+        .unwrap_or((0, 180, 0, 0))
+}
+
 impl InteractiveApp {
+    fn current_player_xz(&self) -> (f32, f32) {
+        self.network
+            .as_ref()
+            .and_then(|n| n.last_hud.as_ref())
+            .map(|hud| opendst_net::QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16))
+            .unwrap_or((self.camera.target_x, self.camera.target_z))
+    }
+
+    fn is_water_at(&self, wx: f32, wz: f32, player_xz: (f32, f32)) -> bool {
+        self.v07_minimap
+            .as_ref()
+            .is_some_and(|(map, _)| map.is_ocean_tile_at_point(wx, 0.0, wz))
+            || (self
+                .network
+                .as_ref()
+                .and_then(|n| n.last_hud.as_ref())
+                .is_some_and(|hud| opendst_world::worldsim::is_ocean_tile(hud.current_tile_id))
+                && (wx - player_xz.0).hypot(wz - player_xz.1) < 1.5)
+    }
+
+    fn existing_structure_positions(&self, player_xz: (f32, f32)) -> Vec<(f32, f32)> {
+        self.network
+            .as_ref()
+            .map(|net| {
+                net.client_replica
+                    .values()
+                    .filter(|e| e.prefab_id != 0)
+                    .map(|e| opendst_net::QuantizedEntityNetState::to_world_pos(e.x_q16, e.z_q16))
+                    .filter(|&(ex, ez)| (ex - player_xz.0).hypot(ez - player_xz.1) >= 0.45)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn prepare_connected_scene(&mut self, character_id: u8) {
+        self.scene = WorldScene::build_day1_ground_scene(None);
+        self.scene.enable_skeleton_rendering();
+        self.scene.set_active_character(character_id, 1);
+        if let Some(ref mut r) = self.renderer {
+            let ground = self.scene.take_ground_textures();
+            r.upload_ground_textures(&ground);
+            r.upload_terrain_mesh(self.scene.terrain_vertices());
+        }
+    }
+
+    fn start_host_and_connect(&mut self, character_id: u8) {
+        match spawn_host_server(1337) {
+            Ok((address, handle)) => {
+                match NetworkClient::connect(&address.to_string(), "opendst-client", Duration::from_secs(12)) {
+                    Ok(mut cli) => {
+                        let _ = cli.send_command(opendst_net::NetCommandKind::SelectFullCharacter { character_id });
+                        self.prepare_connected_scene(character_id);
+                        self._host_server = Some(handle);
+                        self.network = Some(cli);
+                        self.ui.status_message = None;
+                        self.ui.screen = ClientScreen::InGame;
+                        self.audio.play_ui_click();
+                    }
+                    Err(e) => {
+                        eprintln!("[OpenDST] host connect failed: {e}");
+                        self.ui.status_message = Some(format!("HOST CONNECT FAILED: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[OpenDST] spawn_host_server failed: {e}");
+                self.ui.status_message = Some(format!("HOST START FAILED: {e}"));
+            }
+        }
+    }
+
     fn dispatch_ui_actions(&mut self, actions: Vec<UiAction>, event_loop: &ActiveEventLoop) {
         for action in actions {
             match action {
                 UiAction::StartHostPlay => {
                     if self.network.is_none() {
-                        match spawn_host_server(1337) {
-                            Ok((address, handle)) => {
-                                self._host_server = Some(handle);
-                                match NetworkClient::connect(&address.to_string(), "opendst-client", Duration::from_secs(12)) {
-                                    Ok(cli) => {
-                                        self.scene = WorldScene::build_day1_ground_scene(None);
-                                        self.scene.enable_skeleton_rendering();
-                                        if let Some(ref mut r) = self.renderer {
-                                            let ground = self.scene.take_ground_textures();
-                                            r.upload_ground_textures(&ground);
-                                            r.upload_terrain_mesh(self.scene.terrain_vertices());
-                                        }
-                                        self.network = Some(cli);
-                                        self.ui.screen = ClientScreen::InGame;
-                                        self.audio.play_ui_click();
-                                    }
-                                    Err(e) => eprintln!("[OpenDST] host connect failed: {e}"),
-                                }
-                            }
-                            Err(e) => eprintln!("[OpenDST] spawn_host_server failed: {e}"),
-                        }
+                        self.start_host_and_connect(self.ui.selected_character);
                     } else {
+                        self.ui.status_message = None;
                         self.ui.screen = ClientScreen::InGame;
                     }
                 }
                 UiAction::ConnectServer(addr) => {
                     match NetworkClient::connect(addr.trim(), "opendst-client", Duration::from_secs(12)) {
                         Ok(cli) => {
+                            self.prepare_connected_scene(self.ui.selected_character);
                             self.network = Some(cli);
+                            self.ui.status_message = None;
                             self.ui.screen = ClientScreen::InGame;
                             self.audio.play_ui_click();
                         }
-                        Err(e) => eprintln!("[OpenDST] connect {addr} failed: {e}"),
+                        Err(e) => {
+                            eprintln!("[OpenDST] connect {addr} failed: {e}");
+                            self.ui.status_message = Some(format!("CONNECT FAILED: {e}"));
+                        }
                     }
                 }
                 UiAction::SelectCharacter(cid) => {
                     self.ui.selected_character = cid;
-                    self.scene.set_active_character(cid, 1);
-                    if let Some(net) = &mut self.network {
-                        let _ = net.send_command(opendst_net::NetCommandKind::SelectFullCharacter { character_id: cid });
+                    if self.network.is_none() {
+                        self.start_host_and_connect(cid);
+                    } else {
+                        self.scene.set_active_character(cid, 1);
+                        if let Some(net) = &mut self.network {
+                            let _ = net.send_command(opendst_net::NetCommandKind::SelectFullCharacter { character_id: cid });
+                        }
+                        self.ui.status_message = None;
+                        self.ui.screen = ClientScreen::InGame;
+                        self.audio.play_ui_click();
                     }
-                    self.audio.play_ui_click();
                 }
                 UiAction::CraftRecipe(recipe_id) => {
                     if let Some(net) = &mut self.network {
@@ -715,13 +783,12 @@ impl InteractiveApp {
                     self.audio.play_foley(FoleyKind::Craft, (self.camera.target_x, self.camera.target_z), (self.camera.target_x, self.camera.target_z), 0.8);
                 }
                 UiAction::StartPlacement(recipe_code) => {
-                    self.ui.placement_ghost = Some(PlacementGhost {
-                        recipe_code,
-                        world_x: self.camera.target_x,
-                        world_z: self.camera.target_z,
-                        valid: true,
-                        reason: None,
-                    });
+                    let player_xz = self.current_player_xz();
+                    if self.mouse_ctrl.begin_placement_code(recipe_code, player_xz, 6.0, 1.5) {
+                        self.ui.placement_ghost = self.mouse_ctrl.placement_ghost().cloned();
+                    } else {
+                        self.ui.placement_ghost = None;
+                    }
                     self.audio.play_ui_click();
                 }
                 UiAction::DeployAt { recipe_code, x, z } => {
@@ -752,6 +819,16 @@ impl InteractiveApp {
                     self.ui.minimap_open = self.show_minimap;
                 }
                 UiAction::ReturnToMenu => {
+                    if let Some(mut net) = self.network.take() {
+                        let _ = net.disconnect();
+                    }
+                    self._host_server = None;
+                    self.mouse_ctrl = MouseInputController::new();
+                    self.ui.placement_ghost = None;
+                    self.ui.active_drag = None;
+                    self.ui.open_container = None;
+                    self.ui.status_message = None;
+                    self.last_v10_audio_emitted = 0;
                     self.ui.screen = ClientScreen::MainMenu;
                     self.audio.play_ui_click();
                 }
@@ -816,11 +893,19 @@ impl ApplicationHandler for InteractiveApp {
             WindowEvent::CursorMoved { position, .. } => {
                 let (mx, my) = (position.x as f32, position.y as f32);
                 let actions = self.ui.handle_pointer_move(mx, my, &self.last_ui_layout);
-                if self.ui.placement_ghost.is_some() {
+                if let Some(recipe_code) = self.ui.placement_ghost.as_ref().map(|g| g.recipe_code) {
                     if let Some(ref r) = self.renderer {
                         let (vw, vh) = r.size();
                         if let Some((wx, wz)) = screen_to_world_ground(mx, my, vw as f32, vh as f32, &self.camera) {
-                            self.ui.set_placement_position(wx, wz, true, None);
+                            let player_xz = self.current_player_xz();
+                            let in_water = self.is_water_at(wx, wz, player_xz);
+                            let existing = self.existing_structure_positions(player_xz);
+                            self.mouse_ctrl.begin_placement_code(recipe_code, player_xz, 6.0, 1.5);
+                            if let Some(ghost) = self.mouse_ctrl.update_placement((wx, wz), in_water, &existing) {
+                                self.ui.set_placement_position(ghost.world_x, ghost.world_z, ghost.valid, ghost.reason.clone());
+                            } else {
+                                self.ui.set_placement_position(wx, wz, false, Some("Placement is unavailable".to_string()));
+                            }
                         }
                     }
                 }
@@ -1078,9 +1163,11 @@ impl ApplicationHandler for InteractiveApp {
                     );
                     let sanity_ratio = self.ui.vitals.sanity;
                     let is_cave = self.network.as_ref().and_then(|n| n.last_cave.as_ref()).is_some_and(|c| c.shard_kind == 1);
-                    let lut = self.colour_cubes.resolve_blended(self.time_of_day, 0, is_cave, sanity_ratio, dt).clone();
+                    let (season, ambient_temp_c_x10, wetness_u8, rain_rate_u8) =
+                        resolve_live_weather_telemetry(self.network.as_ref().and_then(|n| n.last_hud.as_ref()));
+                    let lut = self.colour_cubes.resolve_blended(self.time_of_day, season, is_cave, sanity_ratio, dt).clone();
                     r.upload_colour_cube(&lut, 1.0);
-                    let w_env = WeatherEnv::from_hud(0, 180, 0, 0, is_cave, self.camera.target_x, self.camera.target_z);
+                    let w_env = WeatherEnv::from_hud(season, ambient_temp_c_x10, wetness_u8, rain_rate_u8, is_cave, self.camera.target_x, self.camera.target_z);
                     let mut w_verts = Vec::new();
                     self.weather_fx.step_and_emit(dt, &w_env, &pkt.point_lights, [self.camera.camera_right().x, 0.0, self.camera.camera_right().z], &mut w_verts);
                     WorldScene::append_particle_batch(&mut pkt, &w_verts);
@@ -1163,6 +1250,65 @@ impl ApplicationHandler for InteractiveApp {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+
+    #[test]
+    fn live_weather_telemetry_uses_defaults_offline_and_hud_online() {
+        assert_eq!(resolve_live_weather_telemetry(None), (0, 180, 0, 0));
+        let hud = opendst_net::PlayerHudSnapshot {
+            server_tick: 1,
+            player_entity_id: 2,
+            player_x_q16: 0,
+            player_z_q16: 0,
+            health: 150.0,
+            max_health: 150.0,
+            hunger: 150.0,
+            max_hunger: 150.0,
+            sanity: 200.0,
+            max_sanity: 200.0,
+            day_count: 1,
+            phase: 0,
+            phase_progress_u16: 0,
+            charlie_warning: false,
+            in_light: true,
+            alive: true,
+            hands_item: 0,
+            hands_uses: 0,
+            body_item: 0,
+            body_uses: 0,
+            tech_tier: 0,
+            charlie_hits: 0,
+            craftable_mask: 0,
+            prototyped_mask: 0,
+            prompt_kind: 0,
+            prompt_target_id: 0,
+            slots: [(0, 0); 15],
+            cookpot_slots: [0; 4],
+            cookpot_progress_u8: 0,
+            cookpot_result: 0,
+            kills: 0,
+            world_digest: [0; 16],
+            season: 1,
+            season_day: 7,
+            ambient_temp_c_x10: -65,
+            player_temp_c_x10: 215,
+            wetness_u8: 128,
+            rain_rate_u8: 200,
+            current_tile_id: 2,
+            head_item: 0,
+            head_uses: 0,
+            backpack_item_count: 0,
+            chest_item_count: 0,
+            farm_stage: 0,
+            farm_growth_u8: 0,
+            biomes_visited_mask: 1,
+        };
+        assert_eq!(resolve_live_weather_telemetry(Some(&hud)), (1, -65, 128, 200));
     }
 }
 

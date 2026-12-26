@@ -2155,10 +2155,12 @@ mod tests {
         // CVAL_01 resolves to outer global 10 (instead of nil -> 2), delta +8.
         assert_eq!(edge_sum, (1..=65).sum::<i64>() + 8);
 
-        // Unparenthesized anonymous `function(...)` on RHS must NOT mis-box outer refs,
-        // and a depth-1 named function `function NAMED_FN(self)` must NOT rewrite its name.
-        let mut fn_rhs_src =
-            String::from("FN_SELF = 42\nFN_TRAIL = 77\nlocal FN_SELF = function() return FN_SELF end\nlocal FN_TRAIL = false and function() return 1 end or FN_TRAIL\n");
+        // Unparenthesized anonymous `function(...)` on RHS must NOT mis-box outer refs
+        // (seeded via `rawset(_G, ...)` so bare LHS `=` never masks the RHS guard),
+        // and named functions must NOT rewrite their header name at depth 1 or depth 0.
+        let mut fn_rhs_src = String::from(
+            "rawset(_G, 'FN_SELF', 42)\nrawset(_G, 'FN_TRAIL', 77)\nlocal FN_SELF = function() return FN_SELF end\nlocal FN_TRAIL = false and function() return 1 end or FN_TRAIL\n",
+        );
         for i in 0..65 {
             fn_rhs_src.push_str(&format!("local FVAL_{i:02} = {}\n", i + 1));
         }
@@ -2177,6 +2179,8 @@ mod tests {
         assert_eq!(fn_trail_v, 77, "trailing `or FN_TRAIL` must read outer global");
         assert_eq!(fn_sum, (1..=65).sum::<i64>());
 
+        // Depth-1 named function: fetched via `rawget(_G, ...)` so no outer `NAMED_FN`
+        // identifier token masks `frame.start_tok = idx + 1` or `func_paren_depth == 0`.
         let mut named_src = String::from("function NAMED_FN(self)\n    local NAMED_FN = 99\n");
         for i in 0..65 {
             named_src.push_str(&format!("    local NVAL_{i:02} = {}\n", i + 1));
@@ -2185,7 +2189,7 @@ mod tests {
         for i in 0..65 {
             named_src.push_str(&format!(" + NVAL_{i:02}"));
         }
-        named_src.push_str("\n    end\nend\nreturn NAMED_FN\n");
+        named_src.push_str("\n    end\nend\nreturn rawget(_G, 'NAMED_FN')\n");
         let named_chunk =
             load_lua_bytes_with_upval_compat(lua, named_src.as_bytes(), "@test_named_fn.lua")
                 .expect("compile named depth-1 function with >60 upvalues");
@@ -2193,6 +2197,31 @@ mod tests {
         let named_inner: Function = named_outer.call(Value::Nil).expect("call NAMED_FN");
         let named_sum: i64 = named_inner.call(()).expect("call named inner");
         assert_eq!(named_sum, 99 + (1..=65).sum::<i64>());
+
+        // Depth-0 chunk with a global named `function GLOBAL_FN()` + `local GLOBAL_FN = 99`
+        // + >60 constants directly exercises `func_paren_depth == 0` when `target_depth == 0`.
+        let mut global_named_src = String::from("function GLOBAL_FN() return 11 end\nlocal GLOBAL_FN = 99\n");
+        for i in 0..65 {
+            global_named_src.push_str(&format!("local GVAL_{i:02} = {}\n", i + 1));
+        }
+        global_named_src.push_str("return function()\n    return rawget(_G, 'GLOBAL_FN')(), GLOBAL_FN, 0");
+        for i in 0..65 {
+            global_named_src.push_str(&format!(" + GVAL_{i:02}"));
+        }
+        global_named_src.push_str("\nend\n");
+        let global_named_chunk = load_lua_bytes_with_upval_compat(
+            lua,
+            global_named_src.as_bytes(),
+            "@test_global_named_fn.lua",
+        )
+        .expect("compile depth-0 chunk with global named function");
+        let global_named_inner: Function =
+            global_named_chunk.call(()).expect("load global named inner");
+        let (g_fn_v, g_loc_v, g_sum): (i64, i64, i64) =
+            global_named_inner.call(()).expect("call global named inner");
+        assert_eq!(g_fn_v, 11, "global function GLOBAL_FN must remain untouched");
+        assert_eq!(g_loc_v, 99, "local GLOBAL_FN must remain intact");
+        assert_eq!(g_sum, (1..=65).sum::<i64>());
 
         // Original compile error must be preserved when rewrite cannot fix an invalid chunk.
         let bad_err =

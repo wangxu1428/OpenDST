@@ -12,6 +12,7 @@
 
 use std::ops::Range;
 
+use crate::vorbis_dec::{decode_vorbis_packets_f32, DecodedPcm};
 use crate::FormatError;
 
 pub const FSB5_MAGIC: &[u8; 4] = b"FSB5";
@@ -82,7 +83,7 @@ impl Fsb5Codec {
                 | Self::Pcm32
                 | Self::PcmFloat
                 | Self::ImaAdpcm
-        )
+        ) || (cfg!(feature = "vorbis") && self == Self::Vorbis)
     }
 
     pub fn name(self) -> &'static str {
@@ -467,6 +468,46 @@ impl Fsb5Bank {
         self.samples.get(index).and_then(|s| s.vorbis.as_ref())
     }
 
+    /// Decode a Mode-15 Vorbis sample directly from an isolated sample payload slice.
+    ///
+    /// Allows streaming callers to seek and read only `sample.data_range` without
+    /// loading an entire FSB5 bank into memory.
+    pub fn decode_vorbis_sample_payload(
+        &self,
+        index: usize,
+        sample_payload: &[u8],
+    ) -> Result<DecodedPcm, FormatError> {
+        if self.header.codec != Fsb5Codec::Vorbis {
+            return Err(FormatError::Unsupported(format!(
+                "FSB5 codec '{}' ({}) is not Vorbis (mode 15)",
+                self.header.codec.name(),
+                self.header.codec.raw()
+            )));
+        }
+        let meta = self.vorbis_meta(index).ok_or_else(|| {
+            FormatError::Invalid(format!(
+                "FSB5 sample index {index} missing Vorbis metadata"
+            ))
+        })?;
+        decode_vorbis_packets_f32(
+            meta.crc32,
+            meta.channels,
+            meta.sample_rate,
+            meta.sample_count,
+            sample_payload,
+        )
+    }
+
+    /// Decode a Mode-15 Vorbis sample from a full FSB5 bank buffer into normalized `f32` PCM.
+    pub fn decode_sample_vorbis_f32(
+        &self,
+        bank_bytes: &[u8],
+        index: usize,
+    ) -> Result<DecodedPcm, FormatError> {
+        let raw = self.sample_bytes(bank_bytes, index)?;
+        self.decode_vorbis_sample_payload(index, raw)
+    }
+
     /// Decode sample `index` into interleaved `i16` PCM.
     pub fn decode_sample_i16(&self, bank_bytes: &[u8], index: usize) -> Result<Vec<i16>, FormatError> {
         let sample = self
@@ -539,6 +580,9 @@ impl Fsb5Bank {
                 Ok(out)
             }
             Fsb5Codec::ImaAdpcm => decode_ima_adpcm(raw, sample.channels, sample.sample_count),
+            Fsb5Codec::Vorbis => self
+                .decode_vorbis_sample_payload(index, raw)
+                .map(|decoded| decoded.to_i16()),
             other => Err(FormatError::Unsupported(format!(
                 "FSB5 codec '{}' ({}) requires metadata inspection or fallback synth",
                 other.name(),
@@ -572,6 +616,11 @@ impl Fsb5Bank {
                 out.push(if f.is_finite() { f.clamp(-1.0, 1.0) } else { 0.0 });
             }
             return Ok(out);
+        }
+        if self.header.codec == Fsb5Codec::Vorbis {
+            return self
+                .decode_sample_vorbis_f32(bank_bytes, index)
+                .map(|decoded| decoded.samples_f32);
         }
         let pcm = self.decode_sample_i16(bank_bytes, index)?;
         Ok(pcm.into_iter().map(|s| f32::from(s) / 32768.0).collect())
@@ -954,5 +1003,185 @@ mod tests {
         assert!(bank.samples.len() > 50);
         assert!(bank.vorbis_meta(0).is_some());
         assert!(bank.samples[0].name.is_some());
+    }
+
+    #[test]
+    fn vorbis_header_lookup_and_packet_unpack_safety() {
+        use crate::vorbis_headers::{
+            build_comment_packet, build_id_packet, lookup_setup_header,
+            unpack_fsb5_vorbis_packets, FSB5_VORBIS_HEADER_COUNT, KNOWN_SETUP_CRCS,
+        };
+
+        assert_eq!(KNOWN_SETUP_CRCS.len(), FSB5_VORBIS_HEADER_COUNT);
+        for &crc in &KNOWN_SETUP_CRCS {
+            let hdr = lookup_setup_header(crc).expect("known CRC must resolve");
+            assert!(hdr.starts_with(b"\x05vorbis"));
+        }
+        assert!(lookup_setup_header(0xDEAD_BEEF).is_none());
+
+        let id = build_id_packet(2, 44_100).expect("valid id packet");
+        assert_eq!(id[0], 0x01);
+        assert_eq!(&id[1..7], b"vorbis");
+        assert_eq!(id[11], 2);
+        assert_eq!(id[28], 0xB8);
+        assert_eq!(id[29], 0x01);
+        assert!(build_id_packet(0, 44_100).is_err());
+        assert!(build_id_packet(1, 0).is_err());
+
+        let comment = build_comment_packet();
+        assert_eq!(comment[0], 0x03);
+        assert_eq!(&comment[1..7], b"vorbis");
+        assert_eq!(comment[15], 0x01);
+
+        // Normal packet stream ending in zero terminator.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u16.to_le_bytes());
+        buf.extend_from_slice(&[1, 2, 3]);
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&[4, 5]);
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        let pkts = unpack_fsb5_vorbis_packets(&buf).expect("valid packets");
+        assert_eq!(pkts, vec![&[1u8, 2, 3][..], &[4u8, 5][..]]);
+
+        // 0xFFFF padding terminator and single trailing alignment byte.
+        let mut padded = Vec::new();
+        padded.extend_from_slice(&2u16.to_le_bytes());
+        padded.extend_from_slice(&[9, 8]);
+        padded.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        assert_eq!(
+            unpack_fsb5_vorbis_packets(&padded).expect("0xFFFF stop"),
+            vec![&[9u8, 8][..]]
+        );
+        assert!(unpack_fsb5_vorbis_packets(&[0x00]).expect("trailing byte").is_empty());
+
+        // Truncated payload must return Err without panicking.
+        let trunc = [10u8, 0, 1, 2, 3];
+        assert!(unpack_fsb5_vorbis_packets(&trunc).is_err());
+    }
+
+    #[cfg(feature = "vorbis")]
+    #[test]
+    fn corrupt_vorbis_payload_returns_error_without_panicking() {
+        use crate::vorbis_dec::decode_vorbis_packets_f32;
+        use crate::vorbis_headers::KNOWN_SETUP_CRCS;
+
+        let crc = KNOWN_SETUP_CRCS[0];
+        assert!(decode_vorbis_packets_f32(0x1234_5678, 1, 44_100, 100, &[]).is_err());
+        assert!(decode_vorbis_packets_f32(crc, 1, 44_100, 100, &[]).is_err());
+        assert!(decode_vorbis_packets_f32(crc, 1, 44_100, 100, &[0x00, 0x00]).is_err());
+        let bogus = [4u8, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0];
+        assert!(decode_vorbis_packets_f32(crc, 1, 44_100, 100, &bogus).is_err());
+        let trunc = [0x40u8, 0, 0x11, 0x22];
+        assert!(decode_vorbis_packets_f32(crc, 1, 44_100, 100, &trunc).is_err());
+    }
+
+    #[cfg(feature = "vorbis")]
+    #[test]
+    fn decodes_real_steam_vorbis_banks_if_present() {
+        use std::collections::{BTreeSet, HashSet};
+        use crate::vorbis_headers::lookup_setup_header;
+
+        let sound_dir = Path::new(r"D:\steam\steamapps\common\Don't Starve Together\data\sound");
+        if !sound_dir.is_dir() {
+            return;
+        }
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(sound_dir).expect("read sound dir") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("fsb")) {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+
+        let mut vorbis_banks = 0usize;
+        let mut total_vorbis_samples = 0usize;
+        let mut unique_crcs = BTreeSet::new();
+        let mut matched_crcs = BTreeSet::new();
+        let mut decoded_combos: HashSet<(u32, u16, u32)> = HashSet::new();
+        let mut all_combos: HashSet<(u32, u16, u32)> = HashSet::new();
+        let mut banks_decoded = 0usize;
+        let mut total_frames_decoded = 0usize;
+        let mut nonzero_rms_count = 0usize;
+        let mut samples_decoded = 0usize;
+        let mut max_rms = 0.0f64;
+
+        for path in paths {
+            let bytes = std::fs::read(&path).expect("read fsb");
+            let Ok(bank) = Fsb5Bank::parse(&bytes) else {
+                continue;
+            };
+            if bank.header.codec != Fsb5Codec::Vorbis {
+                continue;
+            }
+            vorbis_banks += 1;
+            let mut bank_ok = false;
+
+            for (idx, sample) in bank.samples.iter().enumerate() {
+                total_vorbis_samples += 1;
+                let meta = sample.vorbis.as_ref().expect("vorbis meta");
+                unique_crcs.insert(meta.crc32);
+                if lookup_setup_header(meta.crc32).is_some() {
+                    matched_crcs.insert(meta.crc32);
+                }
+                let combo = (meta.crc32, meta.channels, meta.sample_rate);
+                all_combos.insert(combo);
+
+                let need_combo = !decoded_combos.contains(&combo);
+                let need_bank = !bank_ok;
+                if !need_combo && !need_bank {
+                    continue;
+                }
+
+                let decoded = bank
+                    .decode_sample_vorbis_f32(&bytes, idx)
+                    .unwrap_or_else(|e| panic!("failed decoding {:?} sample {idx}: {e}", path));
+                assert!(!decoded.samples_f32.is_empty(), "empty PCM for {:?}", path);
+                assert_eq!(decoded.channels, meta.channels);
+                assert_eq!(decoded.sample_rate, meta.sample_rate);
+                assert!(
+                    decoded.samples_f32.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                    "non-finite or out-of-range PCM in {:?}",
+                    path
+                );
+                let sum_sq: f64 = decoded
+                    .samples_f32
+                    .iter()
+                    .map(|&s| {
+                        let d = f64::from(s);
+                        d * d
+                    })
+                    .sum();
+                let rms = (sum_sq / decoded.samples_f32.len() as f64).sqrt();
+                assert!(rms.is_finite());
+                if rms > max_rms {
+                    max_rms = rms;
+                }
+                if rms > 1e-5 {
+                    nonzero_rms_count += 1;
+                }
+                total_frames_decoded += decoded.frames;
+                samples_decoded += 1;
+                decoded_combos.insert(combo);
+                bank_ok = true;
+            }
+            if bank_ok {
+                banks_decoded += 1;
+            }
+        }
+
+        eprintln!(
+            "FSB5 Vorbis real-Steam report: banks={banks_decoded}/{vorbis_banks}, total_samples={total_vorbis_samples}, crcs_matched={}/{}, combos_decoded={}/{}, samples_decoded={samples_decoded}, nonzero_rms={nonzero_rms_count}/{samples_decoded}, frames={total_frames_decoded}, max_rms={max_rms:.4}",
+            matched_crcs.len(),
+            unique_crcs.len(),
+            decoded_combos.len(),
+            all_combos.len()
+        );
+        assert!(vorbis_banks >= 100);
+        assert_eq!(matched_crcs.len(), unique_crcs.len());
+        assert_eq!(banks_decoded, vorbis_banks);
+        assert_eq!(decoded_combos.len(), all_combos.len());
+        assert!(nonzero_rms_count > 0);
+        assert!(max_rms > 0.01);
     }
 }

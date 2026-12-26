@@ -8,8 +8,8 @@ use clap::{Parser, ValueEnum};
 use opendst_client::camera::{fixed_camera_path, DstCamera};
 use opendst_client::minimap::MinimapFogOfWar;
 use opendst_client::network::{
-    build_v07_minimap_overlay, gameplay_hud, gameplay_hud_v07, phase_time, spawn_host_server,
-    NetworkClient,
+    build_v07_minimap_overlay, gameplay_hud, gameplay_hud_v07, gameplay_hud_v08, phase_time,
+    spawn_host_server, NetworkClient,
 };
 use opendst_client::renderer::WgpuRenderer;
 use opendst_client::scene::WorldScene;
@@ -140,6 +140,15 @@ struct Args {
     /// Verify restored v0.7 live state after a cold server restart
     #[arg(long)]
     play_v07_reconnect_check: bool,
+    /// Run the real UDP and Vulkan v0.8 co-op raid P1 playthrough driver
+    #[arg(long)]
+    play_v08_coop_p1: bool,
+    /// Run the real UDP and Vulkan v0.8 co-op raid P2 playthrough driver
+    #[arg(long)]
+    play_v08_coop_p2: bool,
+    /// Verify restored v0.8 live co-op/boss/chest state after a cold server restart
+    #[arg(long)]
+    play_v08_reconnect_check: bool,
     /// Output directory for E2E PNG captures
     #[arg(long)]
     screenshots_dir: Option<PathBuf>,
@@ -830,7 +839,9 @@ impl ApplicationHandler for InteractiveApp {
                     }
                     let gameplay = self.network.as_ref().and_then(|network| {
                         network.last_hud.as_ref().map(|hud| {
-                            if let Some((map, fog)) = &self.v07_minimap {
+                            if let Some(raid) = &network.last_raid {
+                                gameplay_hud_v08(hud, raid, &network.client_replica, false)
+                            } else if let Some((map, fog)) = &self.v07_minimap {
                                 let minimap_verts = build_v07_minimap_overlay(
                                     map,
                                     fog,
@@ -893,7 +904,10 @@ fn main() {
         + usize::from(args.play_v06_e2e)
         + usize::from(args.play_v06_reconnect_check)
         + usize::from(args.play_v07_e2e)
-        + usize::from(args.play_v07_reconnect_check);
+        + usize::from(args.play_v07_reconnect_check)
+        + usize::from(args.play_v08_coop_p1)
+        + usize::from(args.play_v08_coop_p2)
+        + usize::from(args.play_v08_reconnect_check);
     if driver_count > 1 {
         eprintln!("[OpenDST] choose only one E2E driver mode");
         std::process::exit(2);
@@ -902,7 +916,7 @@ fn main() {
         eprintln!("[OpenDST] E2E driver modes require --connect <ADDR>");
         std::process::exit(2);
     }
-    if (args.play_day1_e2e || args.play_v06_e2e || args.play_v07_e2e) && args.screenshots_dir.is_none() {
+    if (args.play_day1_e2e || args.play_v06_e2e || args.play_v07_e2e || args.play_v08_coop_p1) && args.screenshots_dir.is_none() {
         eprintln!("[OpenDST] E2E playthrough mode requires --screenshots-dir <PATH>");
         std::process::exit(2);
     }
@@ -916,6 +930,10 @@ fn main() {
     }
     if args.play_v07_reconnect_check && args.screenshots_dir.is_none() && args.screenshot_out.is_none() {
         eprintln!("[OpenDST] --play-v07-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
+        std::process::exit(2);
+    }
+    if args.play_v08_reconnect_check && args.screenshots_dir.is_none() && args.screenshot_out.is_none() {
+        eprintln!("[OpenDST] --play-v08-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
         std::process::exit(2);
     }
     if args.host_play && args.connect.is_some() {
@@ -1005,6 +1023,45 @@ fn main() {
         }
         return;
     }
+    if args.play_v08_coop_p1 {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v08_coop_p1(address, args.screenshots_dir.as_deref().unwrap()) {
+            Ok(report) => println!("{}", report),
+            Err(error) => {
+                eprintln!("[OpenDST] v0.8 co-op P1 failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v08_coop_p2 {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v08_coop_p2(address) {
+            Ok(report) => println!("{}", report),
+            Err(error) => {
+                eprintln!("[OpenDST] v0.8 co-op P2 failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v08_reconnect_check {
+        let address = args.connect.as_deref().unwrap_or_default();
+        let shot_path = args.screenshot_out.clone().unwrap_or_else(|| {
+            args.screenshots_dir
+                .as_ref()
+                .expect("checked above")
+                .join("06_reconnected_v08.png")
+        });
+        match opendst_client::network::run_v08_reconnect_check(address, &shot_path) {
+            Ok(report) => println!("{}", report),
+            Err(error) => {
+                eprintln!("[OpenDST] v0.8 reconnect check failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
 
     let legacy_render = args.screenshot.is_some() || args.bench_frames.is_some();
     let networked_window = !legacy_render && (args.host_play || args.connect.is_some());
@@ -1026,7 +1083,9 @@ fn main() {
             eprintln!("[OpenDST] UDP connect failed: {error}");
             std::process::exit(3);
         });
-        let scene = if let Some(welcome) = client.welcome.as_ref().filter(|w| w.world_w == 128 && w.world_h == 128) {
+        let scene = if client.last_raid.is_some() {
+            WorldScene::build_v08_raid_scene(args.dst_dir.as_deref())
+        } else if let Some(welcome) = client.welcome.as_ref().filter(|w| w.world_w == 128 && w.world_h == 128) {
             let (v07_scene, server_map, (sx, sz)) = WorldScene::build_v07_world_scene(
                 welcome.world_seed,
                 welcome.world_w,

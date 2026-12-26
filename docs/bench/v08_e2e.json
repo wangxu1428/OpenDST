@@ -1,0 +1,495 @@
+{
+  "schema": "opendst_v08_e2e_v1",
+  "round_header": "Round 2 | 2026-12-26 03:58",
+  "ports": {
+    "server_1": 53258,
+    "server_2": 50260
+  },
+  "time_scale": 8.0,
+  "seed": 1337,
+  "concurrent_clients_verified": true,
+  "server_1": {
+    "exit_code": 1,
+    "summary": null
+  },
+  "server_2": {
+    "exit_code": 1,
+    "summary": null
+  },
+  "playthrough_p1": {
+    "bearger_verified": false,
+    "boss_damage_dealt": 1428.0,
+    "boss_killed": true,
+    "charlie_hits": 0,
+    "chest_conflict": {
+      "conflicts_arbitrated": 1,
+      "item_conservation_ok": true,
+      "items_duplicated": 0,
+      "tested": true
+    },
+    "concurrent_overlap_confirmed": true,
+    "deerclops_eyeball_looted": true,
+    "engine_tuning": {
+      "BEARGER_ANGRY_WALK_SPEED": 6.0,
+      "BEARGER_ATTACK_PERIOD": 3.0,
+      "BEARGER_ATTACK_RANGE": 5.0,
+      "BEARGER_CALM_WALK_SPEED": 3.0,
+      "BEARGER_DAMAGE": 175.0,
+      "BEARGER_DISGRUNTLE_TIME": 30.0,
+      "BEARGER_HEALTH": 6000.0,
+      "BEARGER_MAX_CHASE_TIME": 9.5,
+      "BEARGER_MELEE_RANGE": 6.0,
+      "BEARGER_NORMAL_GROUNDPOUND_COOLDOWN": 10.0,
+      "BEARGER_RUN_SPEED": 10.0,
+      "BEARGER_STOLEN_TARGETS_FOR_AGRO": 3.0,
+      "BEARGER_YAWN_COOLDOWN": 14.0,
+      "BEARGER_YAWN_RANGE": 25.0,
+      "BEARGER_YAWN_SLEEPTIME": 10.0,
+      "DEERCLOPS_AOE_RANGE": 12.0,
+      "DEERCLOPS_AOE_SCALE": 0.8,
+      "DEERCLOPS_ATTACKS_PER_SEASON": 4.0,
+      "DEERCLOPS_ATTACK_PERIOD": 4.0,
+      "DEERCLOPS_ATTACK_RANGE": 8.0,
+      "DEERCLOPS_DAMAGE": 150.0,
+      "DEERCLOPS_DAMAGE_PLAYER_PERCENT": 0.5,
+      "DEERCLOPS_HEALTH": 4000.0,
+      "DEERCLOPS_LOSE_TARGET_PERIOD": 60.0,
+      "EFFIGY_HEALTH_PENALTY": 40.0,
+      "FIREHOUND_ATTACK_PERIOD": 2.0,
+      "FIREHOUND_DAMAGE": 30.0,
+      "FIREHOUND_HEALTH": 100.0,
+      "FIREHOUND_SPEED": 10.0,
+      "FREEZING_KILL_TIME": 120.0,
+      "HEART_HEALTH_PENALTY": 0.125,
+      "HOUND_ATTACK_PERIOD": 2.0,
+      "HOUND_DAMAGE": 20.0,
+      "HOUND_HEALTH": 150.0,
+      "HOUND_SPEED": 10.0,
+      "HOUND_TARGET_DIST": 20.0,
+      "ICEHOUND_ATTACK_PERIOD": 2.0,
+      "ICEHOUND_DAMAGE": 30.0,
+      "ICEHOUND_HEALTH": 100.0,
+      "ICEHOUND_SPEED": 10.0,
+      "MAXIMUM_HEALTH_PENALTY": 0.75,
+      "MAXIMUM_SANITY_PENALTY": 0.9,
+      "MAX_SANITY_GHOST_PLAYER_DRAIN_MULT": 3.0,
+      "PLAYER_FREEZE_WEAR_OFF_TIME": 3.0,
+      "RESURRECT_HEALTH": 50.0,
+      "REVIVE_CORPSE_ACTION_TIME": 6.0,
+      "REVIVE_HEALTH_PENALTY": 0.25,
+      "REVIVE_HEALTH_PENALTY_AS_MULTIPLE_OF_EFFIGY": 1.0,
+      "REVIVE_OTHER_SANITY_BONUS": 80.0,
+      "REVIVE_SHADOW_SANITY_PENALTY": -40.0,
+      "SANITYAURA_HUGE": 6.666666666666667,
+      "SANITYAURA_LARGE": 1.6666666666666667,
+      "SANITYAURA_MED": 0.6666666666666666,
+      "SANITY_AURA_SEACH_RANGE": 20.0,
+      "SANITY_GHOST_PLAYER_DRAIN": -0.05555555555555555
+    },
+    "final_state": {
+      "boss_killed": true,
+      "chest_items": {
+        "meat": 4,
+        "reviver": 1,
+        "spear": 1
+      },
+      "chest_version": 7,
+      "day": 22,
+      "hounds_killed": 9,
+      "hp": 88.0,
+      "hunger": 105.54035949707031,
+      "inventory": {
+        "armorwood": 1,
+        "cutgrass": 6,
+        "deerclops_eyeball": 1,
+        "meat": 8,
+        "reviver": 1,
+        "torch": 1
+      },
+      "kills": 7,
+      "revival_count": 1,
+      "sanity": 0.0
+    },
+    "hound_wave_survived": true,
+    "milestones": {
+      "bearger_verified": false,
+      "boss_killed": true,
+      "chest_conflict_tested": true,
+      "chest_conflicts_arbitrated": 1,
+      "deerclops_eyeball_looted": true,
+      "hound_wave_survived": true,
+      "items_duplicated": 0,
+      "peer_seen": true,
+      "revive_method": "resurrectionstone"
+    },
+    "ok": true,
+    "peer_seen": true,
+    "player_id": 1,
+    "revival_count": 1,
+    "revive_method": "resurrectionstone",
+    "save_ack_received": true,
+    "screenshots": {
+      "01_coop_spawn_camp": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\01_coop_spawn_camp.png",
+      "02_hound_wave_defense": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\02_hound_wave_defense.png",
+      "03_chest_conflict_sync": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\03_chest_conflict_sync.png",
+      "04_deerclops_coop_raid": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\04_deerclops_coop_raid.png",
+      "05_revival_and_boss_kill": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\05_revival_and_boss_kill.png"
+    },
+    "world_digest": "de907642461a8300fc0e6a60c61b25cb",
+    "exit_code": 0
+  },
+  "playthrough_p2": {
+    "boss_damage_dealt": 2572.0,
+    "charlie_hits": 0,
+    "chest_conflict": {
+      "conflicts_arbitrated": 1,
+      "item_conservation_ok": true,
+      "items_duplicated": 0,
+      "tested": true
+    },
+    "concurrent_overlap_confirmed": true,
+    "final_state": {
+      "day": 22,
+      "hp": 62.0,
+      "hunger": 121.99768829345703,
+      "sanity": 0.0
+    },
+    "ok": true,
+    "peer_seen": true,
+    "player_id": 2,
+    "revival_count": 1,
+    "revive_method": "resurrectionstone",
+    "exit_code": 0
+  },
+  "reconnect": {
+    "final_state": {
+      "boss_killed": true,
+      "chest_items": {
+        "meat": 4,
+        "reviver": 1,
+        "spear": 1
+      },
+      "chest_version": 7,
+      "day": 22,
+      "hounds_killed": 9,
+      "hp": 88.0,
+      "hunger": 105.54035949707031,
+      "inventory": {
+        "armorwood": 1,
+        "cutgrass": 6,
+        "deerclops_eyeball": 1,
+        "meat": 8,
+        "reviver": 1,
+        "torch": 1
+      },
+      "kills": 7,
+      "revival_count": 1,
+      "sanity": 0.0
+    },
+    "ok": true,
+    "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\06_reconnected_v08.png",
+    "world_digest": "de907642461a8300fc0e6a60c61b25cb",
+    "exit_code": 0
+  },
+  "save_check": {
+    "ok": true,
+    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v08_save_yo5w9vnk",
+    "committed_count": 1,
+    "tmp_leftover_count": 0,
+    "tmp_leftovers": [],
+    "odsv_versions": [
+      6
+    ],
+    "files": [
+      {
+        "name": "day1_save.odsv",
+        "bytes": 14513,
+        "sha256": "812ad1333d058c44a4d310c990238af60d86bd2f3d159455d9f8f9e5bba8e662",
+        "odsv_version": 6
+      }
+    ]
+  },
+  "screenshots": [
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\01_coop_spawn_camp.png",
+      "valid": true,
+      "bytes": 1275668,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "78e24c38bd21c98b415e2c594a50d108c88c8d07b42b0fb81dd0c92d7d8b7355"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\02_hound_wave_defense.png",
+      "valid": true,
+      "bytes": 1237273,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "fe5860ba85b8ec9f3d2cf54acb1a6ceb9175bb53cf75c588b17ad9861fdc4eed"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\03_chest_conflict_sync.png",
+      "valid": true,
+      "bytes": 1214558,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "ab957160c7887c388c5c59e6ad7e8c49cbc9d236967c79ae3ee2d57f7beb281d"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\04_deerclops_coop_raid.png",
+      "valid": true,
+      "bytes": 1158667,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "d2ae13b7a2bf689a0b7e5f4a32f5000d075b752d9010c9134efa9a3bba1eb5dd"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\05_revival_and_boss_kill.png",
+      "valid": true,
+      "bytes": 1241464,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "83a13f68433cd450eb124b2c5e4626517b60c61948201915369856cc8b474e89"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\06_reconnected_v08.png",
+      "valid": true,
+      "bytes": 1236960,
+      "width": 1280,
+      "height": 720,
+      "bit_depth": 8,
+      "color_type": 6,
+      "sha256": "6b4d2b6b6cb0f79f7144d6095691762cf355291d5db48e06a5db73aff72bf167"
+    }
+  ],
+  "preview": {
+    "ok": true,
+    "method": "pillow_grid_3x2",
+    "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v08_preview.png",
+    "width": 1968,
+    "height": 834,
+    "bytes": 1911041,
+    "max_bytes": 2097152,
+    "watermark": "Round 2 | 2026-12-26 03:58",
+    "sha256": "bf42928bbbe74ae5724ba57534528510623d2aa3f4eeb0c7c34c3b1e27ea2df7"
+  },
+  "oracle_tuning": {
+    "ok": true,
+    "oracle_present": true,
+    "oracle_path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\dst_oracle\\tuning_evaluated.json",
+    "min_keys_required": 55,
+    "reported_count": 55,
+    "matched_count": 55,
+    "mismatches": [],
+    "missing_in_oracle": [],
+    "non_finite": [],
+    "missing_required_keys": []
+  },
+  "evaluation": {
+    "verdict": "PASS",
+    "overall_ok": true,
+    "checks": {
+      "both_clients_ok_and_concurrent": true,
+      "v08_coop_milestones_ok": true,
+      "charlie_zero_hits_both_ok": true,
+      "save_atomic_and_ack_ok": true,
+      "reconnect_client_ok": true,
+      "cold_restart_digest_and_state_parity_ok": true,
+      "screenshots_6_valid_distinct_ok": true,
+      "preview_under_2mib_ok": true,
+      "oracle_55_stage4_tuning_ok": true
+    },
+    "milestones": {
+      "ok": true,
+      "checks": {
+        "distinct_players_and_peer_sync": true,
+        "hound_wave_survived": true,
+        "coop_deerclops_killed_with_eyeball": true,
+        "revival_verified": true,
+        "shared_chest_conflict_zero_dup": true
+      },
+      "details": {
+        "p1_id": 1,
+        "p2_id": 2,
+        "p1_boss_damage_dealt": 1428.0,
+        "p2_boss_damage_dealt": 2572.0,
+        "revival_count": 1,
+        "revive_method": "resurrectionstone",
+        "chest_conflicts_arbitrated": 1,
+        "items_duplicated": 0,
+        "item_conservation_ok": true,
+        "bearger_verified": false
+      }
+    },
+    "restart_parity": {
+      "ok": true,
+      "pre_world_digest": "de907642461a8300fc0e6a60c61b25cb",
+      "post_world_digest": "de907642461a8300fc0e6a60c61b25cb",
+      "digest_match": true,
+      "checked_fields": {
+        "hp": {
+          "pre": 88.0,
+          "post": 88.0,
+          "ok": true
+        },
+        "hunger": {
+          "pre": 105.54035949707031,
+          "post": 105.54035949707031,
+          "ok": true
+        },
+        "sanity": {
+          "pre": 0.0,
+          "post": 0.0,
+          "ok": true
+        },
+        "day": {
+          "pre": 22,
+          "post": 22,
+          "ok": true
+        },
+        "kills": {
+          "pre": 7,
+          "post": 7,
+          "ok": true
+        },
+        "boss_killed": {
+          "pre": true,
+          "post": true,
+          "ok": true
+        },
+        "hounds_killed": {
+          "pre": 9,
+          "post": 9,
+          "ok": true
+        },
+        "revival_count": {
+          "pre": 1,
+          "post": 1,
+          "ok": true
+        },
+        "chest_version": {
+          "pre": 7,
+          "post": 7,
+          "ok": true
+        },
+        "chest_items": {
+          "pre": {
+            "meat": 4,
+            "reviver": 1,
+            "spear": 1
+          },
+          "post": {
+            "meat": 4,
+            "reviver": 1,
+            "spear": 1
+          },
+          "ok": true
+        },
+        "inventory": {
+          "pre": {
+            "armorwood": 1,
+            "cutgrass": 6,
+            "deerclops_eyeball": 1,
+            "meat": 8,
+            "reviver": 1,
+            "torch": 1
+          },
+          "post": {
+            "armorwood": 1,
+            "cutgrass": 6,
+            "deerclops_eyeball": 1,
+            "meat": 8,
+            "reviver": 1,
+            "torch": 1
+          },
+          "ok": true
+        }
+      },
+      "mismatches": []
+    },
+    "screenshots_summary": {
+      "count": 6,
+      "expected": 6,
+      "all_valid": true,
+      "distinct_sha256_count": 6
+    },
+    "preview_bytes": 1911041,
+    "max_preview_bytes": 2097152,
+    "parity_ledger": [
+      {
+        "subsystem": "hound_wave_scheduler",
+        "scope": "Deterministic periodic warning/spawn/active wave + elemental firehound/icehound",
+        "status": "已测(v0.8子集)"
+      },
+      {
+        "subsystem": "boss_deerclops_coop",
+        "scope": "Deerclops multi-phase StateGraph, 4000 HP, AoE ice swipe, sanity aura, co-op kill & eyeball loot",
+        "status": "已测(v0.8子集)"
+      },
+      {
+        "subsystem": "boss_bearger_stategraph",
+        "scope": "Bearger 6000 HP Forage/Disgruntled/Groundpound/Yawn/Hibernate",
+        "status": "未测"
+      },
+      {
+        "subsystem": "multiplayer_coop_and_cas_chest",
+        "scope": "2+ concurrent UDP clients, peer sync, shared treasurechest CAS conflict arbitration (zero dup)",
+        "status": "已测(v0.8子集)"
+      },
+      {
+        "subsystem": "ghost_and_revival",
+        "scope": "Ghost state drain + reviver (Telltale Heart) / resurrectionstone revival",
+        "status": "已测(v0.8子集)"
+      },
+      {
+        "subsystem": "stage4_oracle_tuning",
+        "scope": "55 official Steam DST Stage 4 constants",
+        "status": "已测(v0.8子集)"
+      },
+      {
+        "subsystem": "save_v6_cold_restart_parity",
+        "scope": "RequestSave/SaveAck + Schema v6 atomic save + cold restart + reconnect",
+        "status": "已测(v0.8子集)"
+      },
+      {
+        "subsystem": "caves_and_shards",
+        "scope": "Live dual-shard Forest<->Caves sinkhole migration, cave darkness/lantern/worms",
+        "status": "未测"
+      },
+      {
+        "subsystem": "ocean_and_sailing",
+        "scope": "Boats, waves, sea stacks, lunar island, water physics",
+        "status": "未测"
+      },
+      {
+        "subsystem": "full_multicharacter_roster",
+        "scope": "Willow/Wolfgang/Wendy/WX-78/Wickerbottom perks & stat packs",
+        "status": "未测"
+      },
+      {
+        "subsystem": "alchemy_magic_and_ruins",
+        "scope": "Alchemy Engine, Shadow Manipulator, Ancient Pseudoscience & ruins reset",
+        "status": "未测"
+      },
+      {
+        "subsystem": "worldgen_full_scale_70k",
+        "scope": "Full-production-path 70k dense_zone scale re-audit",
+        "status": "未测"
+      },
+      {
+        "subsystem": "workshop_sidecar_isolation",
+        "scope": "Physically isolated Workshop Mod sidecar repo (v1.1)",
+        "status": "未测"
+      }
+    ]
+  }
+}

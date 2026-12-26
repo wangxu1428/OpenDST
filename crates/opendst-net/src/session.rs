@@ -82,6 +82,17 @@ pub enum NetCommandKind {
     ContainerTransfer { container_id: u32, slot: u8, to_container: bool },
     FarmInteract { plot_id: u32, action: u8, item_slot: u8 },
     ScenarioAdvanceClimate { season: u8, season_day: u16, rain_rate_u8: u8 },
+    ContainerCasOp {
+        container_id: u32,
+        slot: u8,
+        op_kind: u8,
+        item_kind: u8,
+        count: u16,
+        expected_version: u64,
+        client_op_id: u32,
+    },
+    ReviveInteract { mode: u8, target_id: u32 },
+    ScenarioRaidTrigger { action: u8, target_slot: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +159,34 @@ impl ClientCommandPacket {
                 out.extend_from_slice(&season_day.to_le_bytes());
                 out.push(rain_rate_u8);
             }
+            NetCommandKind::ContainerCasOp {
+                container_id,
+                slot,
+                op_kind,
+                item_kind,
+                count,
+                expected_version,
+                client_op_id,
+            } => {
+                out.push(13);
+                out.extend_from_slice(&container_id.to_le_bytes());
+                out.push(slot);
+                out.push(op_kind);
+                out.push(item_kind);
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&expected_version.to_le_bytes());
+                out.extend_from_slice(&client_op_id.to_le_bytes());
+            }
+            NetCommandKind::ReviveInteract { mode, target_id } => {
+                out.push(14);
+                out.push(mode);
+                out.extend_from_slice(&target_id.to_le_bytes());
+            }
+            NetCommandKind::ScenarioRaidTrigger { action, target_slot } => {
+                out.push(15);
+                out.push(action);
+                out.push(target_slot);
+            }
         }
         out
     }
@@ -201,7 +240,24 @@ impl ClientCommandPacket {
                 season_day: u16::from_le_bytes([data[10], data[11]]),
                 rain_rate_u8: data[12],
             },
-            0..=12 => {
+            13 if data.len() == 30 => NetCommandKind::ContainerCasOp {
+                container_id: u32::from_le_bytes(data[9..13].try_into().unwrap()),
+                slot: data[13],
+                op_kind: data[14],
+                item_kind: data[15],
+                count: u16::from_le_bytes([data[16], data[17]]),
+                expected_version: u64::from_le_bytes(data[18..26].try_into().unwrap()),
+                client_op_id: u32::from_le_bytes(data[26..30].try_into().unwrap()),
+            },
+            14 if data.len() == 14 => NetCommandKind::ReviveInteract {
+                mode: data[9],
+                target_id: u32::from_le_bytes(data[10..14].try_into().unwrap()),
+            },
+            15 if data.len() == 11 => NetCommandKind::ScenarioRaidTrigger {
+                action: data[9],
+                target_slot: data[10],
+            },
+            0..=15 => {
                 return Err(NetError::BadPayload(
                     "invalid ClientCommandPacket length".into(),
                 ))
@@ -345,9 +401,12 @@ impl InputValidator {
         }
         self.commands_this_tick += 1;
         self.stats.accepted_commands += 1;
+        // Always stamp the server-authoritative execution tick; never allow client-supplied
+        // `client_tick = 0` to control cross-peer canonical command or CAS ordering priority.
+        let _ = packet.client_tick;
         Ok(ValidatedClientCommand {
             client_seq: packet.client_seq,
-            client_tick: packet.client_tick,
+            client_tick: authoritative_tick,
             kind: packet.kind,
         })
     }
@@ -404,7 +463,7 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
         NetCommandKind::SmartAction | NetCommandKind::RequestSave => true,
         NetCommandKind::AttackNearest => true,
         NetCommandKind::CookpotInsert { slot } => *slot < 15,
-        NetCommandKind::CraftRecipe { recipe_id } => (1..=21).contains(recipe_id),
+        NetCommandKind::CraftRecipe { recipe_id } => (1..=22).contains(recipe_id),
         NetCommandKind::ContainerTransfer { slot, to_container, .. } => {
             if *to_container { *slot < 23 } else { *slot < 9 }
         }
@@ -416,6 +475,24 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
                 _ => return false,
             };
             (1..=max_days).contains(season_day)
+        }
+        NetCommandKind::ContainerCasOp {
+            container_id,
+            slot,
+            op_kind,
+            item_kind,
+            count,
+            ..
+        } => {
+            *container_id != 0
+                && *slot < 9
+                && *op_kind <= 1
+                && (1..=53).contains(item_kind)
+                && (1..=40).contains(count)
+        }
+        NetCommandKind::ReviveInteract { mode, .. } => *mode <= 1,
+        NetCommandKind::ScenarioRaidTrigger { action, target_slot } => {
+            *action <= 4 && *target_slot < 4
         }
     }
 }
@@ -522,7 +599,7 @@ mod tests {
             assert!(validator.validate(packet, 12).is_ok());
         }
 
-        for (index, recipe_id) in [0, 22, 99].into_iter().enumerate() {
+        for (index, recipe_id) in [0, 23, 99].into_iter().enumerate() {
             let invalid = ClientCommandPacket {
                 client_seq: index as u32 + 5,
                 client_tick: 12,
@@ -600,6 +677,122 @@ mod tests {
             };
             assert_eq!(
                 v07_validator.validate(packet, 50),
+                Err(CommandRejectReason::InvalidBounds)
+            );
+        }
+
+        // Stage 4 (v0.8) commands roundtrip & strict bounds.
+        let mut v08_validator = InputValidator::new(16);
+        let v08_valid = [
+            NetCommandKind::CraftRecipe { recipe_id: 22 },
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: 15,
+                count: 1,
+                expected_version: 5,
+                client_op_id: 42,
+            },
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 8,
+                op_kind: 0,
+                item_kind: 51,
+                count: 1,
+                expected_version: 0,
+                client_op_id: 99,
+            },
+            NetCommandKind::ReviveInteract { mode: 0, target_id: 1 },
+            NetCommandKind::ReviveInteract { mode: 1, target_id: 0 },
+            NetCommandKind::ScenarioRaidTrigger { action: 0, target_slot: 0 },
+            NetCommandKind::ScenarioRaidTrigger { action: 4, target_slot: 3 },
+        ];
+        for (i, kind) in v08_valid.into_iter().enumerate() {
+            let packet = ClientCommandPacket {
+                client_seq: i as u32 + 1,
+                client_tick: 70,
+                kind,
+            };
+            assert_eq!(ClientCommandPacket::decode(&packet.encode()).unwrap(), packet);
+            assert!(v08_validator.validate(packet, 70).is_ok());
+        }
+        let v08_invalid = [
+            NetCommandKind::ContainerCasOp {
+                container_id: 0,
+                slot: 0,
+                op_kind: 1,
+                item_kind: 15,
+                count: 1,
+                expected_version: 5,
+                client_op_id: 1,
+            },
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 9,
+                op_kind: 1,
+                item_kind: 15,
+                count: 1,
+                expected_version: 5,
+                client_op_id: 2,
+            },
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 2,
+                item_kind: 15,
+                count: 1,
+                expected_version: 5,
+                client_op_id: 3,
+            },
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: 0,
+                count: 1,
+                expected_version: 5,
+                client_op_id: 4,
+            },
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: 54,
+                count: 1,
+                expected_version: 5,
+                client_op_id: 5,
+            },
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: 15,
+                count: 0,
+                expected_version: 5,
+                client_op_id: 6,
+            },
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: 15,
+                count: 41,
+                expected_version: 5,
+                client_op_id: 7,
+            },
+            NetCommandKind::ReviveInteract { mode: 2, target_id: 0 },
+            NetCommandKind::ScenarioRaidTrigger { action: 5, target_slot: 0 },
+            NetCommandKind::ScenarioRaidTrigger { action: 0, target_slot: 4 },
+        ];
+        for (i, kind) in v08_invalid.into_iter().enumerate() {
+            let packet = ClientCommandPacket {
+                client_seq: i as u32 + 200,
+                client_tick: 70,
+                kind,
+            };
+            assert_eq!(
+                v08_validator.validate(packet, 70),
                 Err(CommandRejectReason::InvalidBounds)
             );
         }
@@ -684,5 +877,28 @@ mod tests {
         assert_eq!(rejected.client_seq, 1);
         assert_eq!(queue.drain_tick().len(), 1);
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn validator_stamps_authoritative_tick_ignoring_forged_client_tick_zero() {
+        let mut validator = InputValidator::new(8);
+        let forged = ClientCommandPacket {
+            client_seq: 1,
+            client_tick: 0,
+            kind: NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: 15,
+                count: 1,
+                expected_version: 5,
+                client_op_id: 42,
+            },
+        };
+        let validated = validator.validate(forged, 250).unwrap();
+        assert_eq!(
+            validated.client_tick, 250,
+            "validator must stamp server authoritative_tick instead of client-supplied 0"
+        );
     }
 }

@@ -227,6 +227,71 @@ impl WorldScene {
         }
     }
 
+    /// Builds the Stage 4 (`v08_raid_coop`) winter fortified camp ground scene centered at `(0, 0)`.
+    pub fn build_v08_raid_scene(dst_dir: Option<&Path>) -> Self {
+        let installation = dst_dir
+            .and_then(|path| DstInstallation::from_root(path).ok())
+            .or_else(|| if dst_dir.is_none() { DstInstallation::discover().ok() } else { None });
+        let vfs = installation
+            .and_then(|install| VirtualFs::open(install).ok())
+            .map(Arc::new);
+        let ground_textures = vfs
+            .as_ref()
+            .map_or_else(fallback_ground_textures, |fs| load_ground_textures(fs));
+        let mut tiles = vec![0u16; 60 * 60];
+        let mut tile_id_to_name = HashMap::new();
+        tile_id_to_name.insert(0, "ROCKY".to_string());
+        tile_id_to_name.insert(1, "FOREST".to_string());
+        tile_id_to_name.insert(2, "WOODFLOOR".to_string());
+        tile_id_to_name.insert(3, "ROAD".to_string());
+        tile_id_to_name.insert(4, "GRASS".to_string());
+        for z in 0..60 {
+            for x in 0..60 {
+                let wx = (x as f32 - 30.0) * 4.0;
+                let wz = (z as f32 - 30.0) * 4.0;
+                let radius = wx.hypot(wz);
+                let tid = if radius < 10.0 {
+                    2
+                } else if radius < 18.0 {
+                    3
+                } else if radius > 42.0 || (x * 11 + z * 5) % 13 < 4 {
+                    1
+                } else if (x + z) % 3 == 0 {
+                    0
+                } else {
+                    4
+                };
+                tiles[z * 60 + x] = tid;
+            }
+        }
+        let map = WorldMapData {
+            width: 60,
+            height: 60,
+            tile_scale: 4.0,
+            tiles,
+            tile_id_to_name,
+            entities: Vec::new(),
+            seed: Some(1337),
+            world_name: "OPENDST_V08_RAID_COOP".to_string(),
+        };
+        let sprites = vfs
+            .clone()
+            .map_or_else(SpriteLibrary::fallback, SpriteLibrary::new);
+        Self {
+            world_label: "V08_RAID_COOP".to_string(),
+            world_span: 240.0,
+            default_focus: (0.0, 0.0),
+            terrain_vertices: build_terrain_mesh(&map),
+            ground_textures,
+            entities: Vec::new(),
+            spatial: SpatialGrid2D::new(8.0),
+            sprites,
+            total_raw_entities: 0,
+            query_buf: Vec::with_capacity(2048),
+            procedural_sprites: vfs.is_none(),
+        }
+    }
+
     /// Generates the deterministic Stage 3 (`v07_world`) multi-biome continent scene using
     /// pure-Rust procedural biome terrain tiles (ZERO Klei `.tex` ground assets) and returns
     /// both the renderable [`WorldScene`] and the synchronized [`opendst_world::ServerMap`] for
@@ -311,7 +376,15 @@ impl WorldScene {
             let lit = is_fire && (4..=6).contains(&anim_state);
             let cooking = key == "cookpot" && anim_state == 5;
             let render_key = if extinguished { "ash" } else { spec.key };
-            let tint = if lit {
+            let tint = if key == "ghost_player" {
+                [0.76, 0.92, 1.0, 0.68]
+            } else if key == "deerclops" && (state.hp_pct <= 50 || anim_state == 2) {
+                [0.86, 0.96, 1.18, 1.0]
+            } else if key == "firehound" {
+                [1.18, 0.86, 0.72, 1.0]
+            } else if key == "icehound" {
+                [0.80, 0.96, 1.16, 1.0]
+            } else if lit {
                 [1.3, 0.72, 0.34, 1.0]
             } else if cooking {
                 [1.22, 0.92, 0.56, 1.0]
@@ -322,22 +395,43 @@ impl WorldScene {
             } else {
                 [1.0; 4]
             };
-            let scale_mul = if depleted { 0.62 } else if extinguished { 0.78 } else { 1.0 };
+            let scale_mul = if depleted {
+                0.62
+            } else if extinguished {
+                0.78
+            } else if key == "deerclops" && state.hp_pct <= 50 {
+                1.14
+            } else if key == "deerclops" || key == "bearger" {
+                1.08
+            } else {
+                1.0
+            };
             let light = if lit {
                 let frac = (state.hp_pct as f32 / 100.0).clamp(0.15, 1.0);
                 let base_radius = if key == "firepit" { 13.5 } else { 11.0 };
                 Some((base_radius + frac * 4.5, [1.0, 0.54, 0.22], 0.48 + frac * 0.48))
             } else if cooking {
                 Some((6.5, [1.0, 0.62, 0.24], 0.55))
+            } else if key == "ghost_player" {
+                Some((5.5, [0.68, 0.88, 1.0], 0.55))
+            } else if key == "firehound" {
+                Some((5.5, [1.0, 0.42, 0.16], 0.65))
+            } else if key == "icehound" {
+                Some((5.5, [0.46, 0.84, 1.0], 0.60))
+            } else if key == "deerclops" {
+                Some((9.5, [0.58, 0.86, 1.0], 0.72))
+            } else if key == "resurrectionstone" {
+                Some((6.5, [0.62, 0.80, 1.0], 0.55))
             } else {
                 None
             };
             let index = self.entities.len() as u32;
             let is_major = matches!(
                 key,
-                "wilson" | "evergreen" | "campfire" | "firepit" | "rock1"
+                "wilson" | "ghost_player" | "evergreen" | "campfire" | "firepit" | "rock1"
                     | "researchlab" | "cookpot" | "spiderden" | "pighouse"
-                    | "spider" | "pigman" | "hound"
+                    | "spider" | "pigman" | "hound" | "firehound" | "icehound"
+                    | "deerclops" | "bearger" | "resurrectionstone"
                     | "treasurechest" | "icebox" | "farm_plot"
             );
             self.spatial.insert(index, x, z, if is_major { 1 } else { 2 });
@@ -742,6 +836,18 @@ pub fn prefab_name(prefab_id: u16) -> Option<&'static str> {
         63 => Some("treasurechest"),
         64 => Some("icebox"),
         65 => Some("farm_plot"),
+        66 => Some("houndstooth"),
+        67 => Some("deerclops_eyeball"),
+        68 => Some("bearger_fur"),
+        69 => Some("reviver"),
+        70 => Some("redgem"),
+        71 => Some("bluegem"),
+        72 => Some("firehound"),
+        73 => Some("icehound"),
+        74 => Some("deerclops"),
+        75 => Some("bearger"),
+        76 => Some("resurrectionstone"),
+        77 => Some("ghost_player"),
         _ => None,
     }
 }
@@ -789,6 +895,18 @@ fn fallback_prefab_tint(key: &str) -> [f32; 4] {
         "treasurechest" => [0.62, 0.42, 0.20, 1.0],
         "icebox" => [0.64, 0.78, 0.88, 1.0],
         "farm_plot" | "slow_farmplot" => [0.46, 0.32, 0.18, 1.0],
+        "houndstooth" => [0.92, 0.90, 0.84, 1.0],
+        "deerclops_eyeball" => [0.92, 0.96, 1.0, 1.0],
+        "bearger_fur" => [0.36, 0.32, 0.30, 1.0],
+        "reviver" => [0.92, 0.22, 0.28, 1.0],
+        "redgem" => [0.96, 0.20, 0.22, 1.0],
+        "bluegem" => [0.22, 0.60, 0.98, 1.0],
+        "firehound" => [0.94, 0.34, 0.16, 1.0],
+        "icehound" => [0.44, 0.82, 0.98, 1.0],
+        "deerclops" => [0.82, 0.90, 0.96, 1.0],
+        "bearger" => [0.34, 0.30, 0.28, 1.0],
+        "resurrectionstone" => [0.68, 0.72, 0.78, 1.0],
+        "ghost_player" => [0.76, 0.92, 1.0, 0.68],
         _ => [0.85, 0.85, 0.85, 1.0],
     }
 }

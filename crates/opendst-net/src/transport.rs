@@ -206,8 +206,9 @@ impl ServerTransport for UdpServerTransport {
                         }
                         continue;
                     }
-                    let source_accepted = self.per_source_recvs.entry(addr).or_insert(0);
-                    if *source_accepted >= MAX_ACCEPTED_PER_SOURCE_PER_POLL {
+                    if self.per_source_recvs.get(&addr).copied().unwrap_or(0)
+                        >= MAX_ACCEPTED_PER_SOURCE_PER_POLL
+                    {
                         if should_log_drop(&mut self.dropped_datagrams) {
                             eprintln!(
                                 "opendst-net: rate-limiting UDP flood from {addr} (dropped total: {})",
@@ -251,7 +252,7 @@ impl ServerTransport for UdpServerTransport {
                             peer
                         }
                     };
-                    *source_accepted += 1;
+                    *self.per_source_recvs.entry(addr).or_insert(0) += 1;
                     accepted_events += 1;
                     events.push(TransportEvent::Message {
                         peer,
@@ -759,6 +760,7 @@ mod tests {
                 .expect("send spoofed packet");
             spoof_sockets.push(sock);
         }
+        std::thread::sleep(Duration::from_millis(5));
 
         let events = server.poll_events().expect("poll spoofed burst");
         assert!(
@@ -766,10 +768,23 @@ mod tests {
             "peer_count must not exceed max_peers=4, got {}",
             server.peer_count()
         );
+        assert!(
+            server.per_source_recvs.len() <= 4,
+            "per_source_recvs must not track un-admitted spoofed sources past max_peers=4, got {}",
+            server.per_source_recvs.len()
+        );
         assert_eq!(server.peers_by_addr.len(), server.peer_count());
         assert_eq!(server.addrs_by_peer.len(), server.peer_count());
         assert_eq!(server.peer_meta.len(), server.peer_count());
         assert_eq!(server.peer_count(), 4);
+
+        // Drain any remaining late-delivered datagrams while max_peers is still saturated.
+        let _ = server.poll_events().expect("drain remaining spoofed burst");
+        assert!(
+            server.per_source_recvs.len() <= 4,
+            "per_source_recvs must remain bounded by max_peers=4, got {}",
+            server.per_source_recvs.len()
+        );
 
         let connected: Vec<PeerId> = events
             .iter()

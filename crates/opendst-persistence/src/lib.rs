@@ -27,8 +27,10 @@ pub const LEGACY_PERSISTENCE_SCHEMA_VERSION: u32 = 1;
 pub const SNAPSHOT_HEADER_SIZE: usize = 24;
 /// Magic bytes for the Day-1 survival save format.
 pub const SURVIVAL_MAGIC: [u8; 4] = *b"ODSV";
-/// Current Day-1/v0.6/v0.7 survival save schema (`ODSV` v5).
-pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 5;
+/// Current Day-1/v0.6/v0.7/v0.8 survival save schema (`ODSV` v6).
+pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 6;
+/// Previous Stage 3 (v0.7) survival save schema (`ODSV` v5).
+pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5: u32 = 5;
 /// Previous v0.6 survival save schema (`ODSV` v4).
 pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4: u32 = 4;
 /// Legacy pre-v0.6 survival save schema (`ODSV` v3).
@@ -565,6 +567,7 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
     }
     let schema_version = u32::from_le_bytes(bytes[4..8].try_into().expect("fixed header range"));
     if schema_version != SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_VERSION
     {
@@ -600,6 +603,8 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
         world.survival_digest_v3()
     } else if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V4 {
         world.survival_digest_v4()
+    } else if schema_version == LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5 {
+        world.survival_digest_v5()
     } else {
         world.survival_digest()
     };
@@ -638,7 +643,7 @@ pub fn write_day1_save_atomic(
     if path.is_file() {
         if let Ok(existing) = read_bounded_odsv(path) {
             if decode_day1_save_verified(&existing).is_ok() {
-                atomic_copy(path, &survival_backup_path(path))?;
+                atomic_write_bytes(&survival_backup_path(path), &existing)?;
             }
         }
     }
@@ -1671,7 +1676,10 @@ mod tests {
         assert_eq!(digest1, world.survival_digest());
         let raw = fs::read(&path).unwrap();
         assert_eq!(&raw[..4], &SURVIVAL_MAGIC);
-        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 5);
+        assert_eq!(
+            u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        );
 
         let loaded = load_day1_save_verified(&path).unwrap();
         assert_eq!(loaded, world);
@@ -2153,5 +2161,128 @@ mod tests {
         nan_temp.players[0].temperature_c = 35.0;
         nan_temp.players[0].wetness = f32::INFINITY;
         assert!(nan_temp.validate_invariants().is_err());
+    }
+
+    fn encode_legacy_day1_v5(world: &Day1World) -> Vec<u8> {
+        let mut json = serde_json::to_string(world).unwrap();
+        let v6_player_tail = concat!(
+            r#","life_state":"Alive""#,
+            r#","health_penalty":0.0"#,
+            r#","freeze_timer_s":0.0"#,
+            r#","sleep_timer_s":0.0"#,
+            r#","used_resurrection_stones":[]"#,
+            r#","boss_damage_dealt":0.0"#,
+        );
+        assert!(
+            json.contains(v6_player_tail),
+            "expected v6 player fields in serialized JSON"
+        );
+        json = json.replace(v6_player_tail, "");
+        assert!(!json.contains("life_state") && !json.contains("\"v08\""));
+        let payload = json.into_bytes();
+        let payload_len = u32::try_from(payload.len()).unwrap();
+        let digest = world.survival_digest_v5();
+        let mut bytes = Vec::with_capacity(SURVIVAL_HEADER_SIZE + payload.len());
+        bytes.extend_from_slice(&SURVIVAL_MAGIC);
+        bytes.extend_from_slice(&LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5.to_le_bytes());
+        bytes.extend_from_slice(&world.tick.to_le_bytes());
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(&payload_len.to_le_bytes());
+        bytes.extend_from_slice(&crc32_of(&payload).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    #[test]
+    fn day1_save_loads_real_legacy_v5_file() {
+        let path = day1_test_path("legacy-v5");
+        remove_day1_test_files(&path);
+        let mut legacy_world = Day1World::new_v07_world(1337);
+        legacy_world.step_tick(1.0 / 30.0, 8.0, &[]);
+        let bytes = encode_legacy_day1_v5(&legacy_world);
+        assert_eq!(
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5
+        );
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = load_day1_save_verified(&path).unwrap();
+        assert_eq!(loaded.tick, legacy_world.tick);
+        assert_eq!(loaded.seed, legacy_world.seed);
+        assert_eq!(loaded.survival_digest_v5(), legacy_world.survival_digest_v5());
+        remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn v08_raid_coop_schema_v6_roundtrip_and_invariant_validation() {
+        use opendst_sim::survival::{ItemKind, SurvivalCommand};
+
+        let path = day1_test_path("v08-schema-v6");
+        remove_day1_test_files(&path);
+        let mut world = Day1World::new_v08_raid_coop(1337);
+        world.ensure_player(1);
+        let ver = world.v08.as_ref().unwrap().shared_chest.version;
+        world.step_tick(
+            1.0 / 30.0,
+            8.0,
+            &[
+                SurvivalCommand::ContainerCasOp {
+                    player_slot: 0,
+                    target_tick: 1,
+                    client_seq: 1,
+                    client_op_id: 10,
+                    container_id: 1,
+                    slot: 0,
+                    op_kind: 1,
+                    item_kind: ItemKind::Spear as u8,
+                    count: 1,
+                    expected_version: ver,
+                },
+                SurvivalCommand::ContainerCasOp {
+                    player_slot: 1,
+                    target_tick: 1,
+                    client_seq: 1,
+                    client_op_id: 11,
+                    container_id: 1,
+                    slot: 0,
+                    op_kind: 1,
+                    item_kind: ItemKind::Spear as u8,
+                    count: 1,
+                    expected_version: ver,
+                },
+                SurvivalCommand::ScenarioRaidTrigger {
+                    player_slot: 0,
+                    action: 1,
+                    target_slot: 0,
+                },
+            ],
+        );
+        let expected_digest = world.survival_digest();
+        let written_digest = write_day1_save_atomic(&path, &world).unwrap();
+        assert_eq!(written_digest, expected_digest);
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(&raw[..4], b"ODSV");
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 6);
+
+        let restored = load_day1_save_verified(&path).unwrap();
+        assert_eq!(restored, world);
+        assert_eq!(restored.survival_digest(), expected_digest);
+        assert_eq!(restored.v08.as_ref().unwrap().shared_chest.version, ver + 1);
+        assert_eq!(restored.v08.as_ref().unwrap().conflicts_arbitrated, 1);
+        assert!(restored.v08.as_ref().unwrap().deerclops.is_some());
+
+        let mut broken = world.clone();
+        broken.v08 = None;
+        let (bad_bytes, _) = encode_day1_save(&broken).unwrap();
+        assert!(matches!(
+            decode_day1_save_verified(&bad_bytes),
+            Err(PersistenceError::InvalidWorldState(_))
+        ));
+
+        let mut bad_dmg = world.clone();
+        bad_dmg.players[0].boss_damage_dealt = f64::NAN;
+        assert!(bad_dmg.validate_invariants().is_err());
+
+        remove_day1_test_files(&path);
     }
 }

@@ -52,6 +52,7 @@ pub enum PacketKind {
     Disconnect = 12,
     PlayerHudSnapshot = 13,
     SaveAck = 14,
+    RaidStatusSnapshot = 15,
 }
 
 impl PacketKind {
@@ -70,6 +71,7 @@ impl PacketKind {
             12 => Ok(Self::Disconnect),
             13 => Ok(Self::PlayerHudSnapshot),
             14 => Ok(Self::SaveAck),
+            15 => Ok(Self::RaidStatusSnapshot),
             other => Err(NetError::UnknownPacketKind(other)),
         }
     }
@@ -464,6 +466,189 @@ impl SaveAck {
             server_tick: u32::from_le_bytes(data[0..4].try_into().unwrap()),
             saved_ok: data[4] == 1,
             world_digest,
+        })
+    }
+}
+
+const RAID_STATUS_SNAPSHOT_SIZE: usize = 96;
+
+/// Compact Stage 4 (`v0.8`) authoritative raid, multi-player, boss, revival, and
+/// versioned shared-chest status snapshot (`PacketKind::RaidStatusSnapshot = 15`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RaidStatusSnapshot {
+    pub server_tick: u32,
+    pub player_slot: u8,
+    pub connected_players: u8,
+    pub life_state: u8,
+    pub health_penalty_pct: u8,
+    pub freeze_timer_ds: u8,
+    pub sleep_timer_ds: u8,
+    pub reviving_progress_u8: u8,
+    pub revival_count: u16,
+    pub last_revive_method: u8,
+    pub hound_wave_state: u8,
+    pub hound_wave_index: u16,
+    pub hounds_alive: u8,
+    pub hounds_killed: u16,
+    pub waves_cleared: u16,
+    pub boss_kind: u8,
+    pub boss_entity_id: u32,
+    pub boss_hp: f32,
+    pub boss_max_hp: f32,
+    pub boss_phase: u8,
+    pub boss_state: u8,
+    pub boss_killed: bool,
+    pub deerclops_eyeball_looted: bool,
+    pub bearger_verified: bool,
+    pub own_boss_damage_dealt: f32,
+    pub chest_container_id: u32,
+    pub chest_version: u64,
+    pub chest_slots: [(u8, u16); 9],
+    pub chest_conflicts_arbitrated: u32,
+    pub chest_items_duplicated: u16,
+    pub chest_conservation_ok: bool,
+    pub last_cas_op_id: u32,
+    pub last_cas_accepted: bool,
+    pub last_cas_conflict_reason: u8,
+}
+
+impl RaidStatusSnapshot {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(RAID_STATUS_SNAPSHOT_SIZE);
+        out.extend_from_slice(&self.server_tick.to_le_bytes());
+        out.push(self.player_slot);
+        out.push(self.connected_players);
+        out.push(self.life_state);
+        out.push(self.health_penalty_pct);
+        out.push(self.freeze_timer_ds);
+        out.push(self.sleep_timer_ds);
+        out.push(self.reviving_progress_u8);
+        out.extend_from_slice(&self.revival_count.to_le_bytes());
+        out.push(self.last_revive_method);
+        out.push(self.hound_wave_state);
+        out.extend_from_slice(&self.hound_wave_index.to_le_bytes());
+        out.push(self.hounds_alive);
+        out.extend_from_slice(&self.hounds_killed.to_le_bytes());
+        out.extend_from_slice(&self.waves_cleared.to_le_bytes());
+        out.push(self.boss_kind);
+        out.extend_from_slice(&self.boss_entity_id.to_le_bytes());
+        out.extend_from_slice(&self.boss_hp.to_le_bytes());
+        out.extend_from_slice(&self.boss_max_hp.to_le_bytes());
+        out.push(self.boss_phase);
+        out.push(self.boss_state);
+        out.push(u8::from(self.boss_killed));
+        out.push(u8::from(self.deerclops_eyeball_looted));
+        out.push(u8::from(self.bearger_verified));
+        out.extend_from_slice(&self.own_boss_damage_dealt.to_le_bytes());
+        out.extend_from_slice(&self.chest_container_id.to_le_bytes());
+        out.extend_from_slice(&self.chest_version.to_le_bytes());
+        for (item_kind, count) in self.chest_slots {
+            out.push(item_kind);
+            out.extend_from_slice(&count.to_le_bytes());
+        }
+        out.extend_from_slice(&self.chest_conflicts_arbitrated.to_le_bytes());
+        out.extend_from_slice(&self.chest_items_duplicated.to_le_bytes());
+        out.push(u8::from(self.chest_conservation_ok));
+        out.extend_from_slice(&self.last_cas_op_id.to_le_bytes());
+        out.push(u8::from(self.last_cas_accepted));
+        out.push(self.last_cas_conflict_reason);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != RAID_STATUS_SNAPSHOT_SIZE {
+            return Err(NetError::BadPayload(
+                "invalid RaidStatusSnapshot length".into(),
+            ));
+        }
+        let player_slot = data[4];
+        let connected_players = data[5];
+        let life_state = data[6];
+        let health_penalty_pct = data[7];
+        let last_revive_method = data[13];
+        let hound_wave_state = data[14];
+        let boss_kind = data[22];
+        let boss_hp = f32::from_le_bytes(data[27..31].try_into().unwrap());
+        let boss_max_hp = f32::from_le_bytes(data[31..35].try_into().unwrap());
+        let boss_phase = data[35];
+        let boss_state = data[36];
+        let boss_killed_raw = data[37];
+        let eyeball_raw = data[38];
+        let bearger_raw = data[39];
+        let own_boss_damage_dealt = f32::from_le_bytes(data[40..44].try_into().unwrap());
+        let conservation_raw = data[89];
+        let last_cas_accepted_raw = data[94];
+        let last_cas_conflict_reason = data[95];
+
+        if player_slot >= 4
+            || connected_players == 0
+            || connected_players > 4
+            || life_state > 2
+            || health_penalty_pct > 75
+            || last_revive_method > 2
+            || hound_wave_state > 4
+            || boss_kind > 2
+            || boss_killed_raw > 1
+            || eyeball_raw > 1
+            || bearger_raw > 1
+            || conservation_raw > 1
+            || last_cas_accepted_raw > 1
+            || (last_cas_conflict_reason > 8 && last_cas_conflict_reason != u8::MAX)
+        {
+            return Err(NetError::BadPayload(
+                "out-of-range RaidStatusSnapshot field".into(),
+            ));
+        }
+        if ![boss_hp, boss_max_hp, own_boss_damage_dealt]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0)
+        {
+            return Err(NetError::BadPayload(
+                "non-finite or negative RaidStatusSnapshot float".into(),
+            ));
+        }
+
+        let mut chest_slots = [(0u8, 0u16); 9];
+        for (idx, slot) in chest_slots.iter_mut().enumerate() {
+            let off = 56 + idx * 3;
+            *slot = (data[off], u16::from_le_bytes([data[off + 1], data[off + 2]]));
+        }
+
+        Ok(Self {
+            server_tick: u32::from_le_bytes(data[0..4].try_into().unwrap()),
+            player_slot,
+            connected_players,
+            life_state,
+            health_penalty_pct,
+            freeze_timer_ds: data[8],
+            sleep_timer_ds: data[9],
+            reviving_progress_u8: data[10],
+            revival_count: u16::from_le_bytes([data[11], data[12]]),
+            last_revive_method,
+            hound_wave_state,
+            hound_wave_index: u16::from_le_bytes([data[15], data[16]]),
+            hounds_alive: data[17],
+            hounds_killed: u16::from_le_bytes([data[18], data[19]]),
+            waves_cleared: u16::from_le_bytes([data[20], data[21]]),
+            boss_kind,
+            boss_entity_id: u32::from_le_bytes(data[23..27].try_into().unwrap()),
+            boss_hp,
+            boss_max_hp,
+            boss_phase,
+            boss_state,
+            boss_killed: boss_killed_raw == 1,
+            deerclops_eyeball_looted: eyeball_raw == 1,
+            bearger_verified: bearger_raw == 1,
+            own_boss_damage_dealt,
+            chest_container_id: u32::from_le_bytes(data[44..48].try_into().unwrap()),
+            chest_version: u64::from_le_bytes(data[48..56].try_into().unwrap()),
+            chest_slots,
+            chest_conflicts_arbitrated: u32::from_le_bytes(data[83..87].try_into().unwrap()),
+            chest_items_duplicated: u16::from_le_bytes([data[87], data[88]]),
+            chest_conservation_ok: conservation_raw == 1,
+            last_cas_op_id: u32::from_le_bytes(data[90..94].try_into().unwrap()),
+            last_cas_accepted: last_cas_accepted_raw == 1,
+            last_cas_conflict_reason,
         })
     }
 }

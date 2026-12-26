@@ -4,6 +4,7 @@
 pub mod digest;
 pub mod data;
 pub mod ai;
+pub mod bosses;
 pub mod climate;
 pub mod scheduler;
 pub mod shard;
@@ -24,5 +25,5 @@ pub use survival::{
     craft_recipe_from_code, pack_sg_facing, CraftRecipe, Day1World, DayPhase, EntityAnimState,
     InventorySlot, ItemKind, PlayerSurvivalState, PromptKind, SurvivalCommand, SurvivalEntity,
     SurvivalEntityKind, SurvivalNetEntity, SurvivalScenario, V07HudFields, V07WorldData,
-    WorldClock,
+    V08CasOutcome, V08RaidData, V08RaidHudFields, WorldClock,
 };

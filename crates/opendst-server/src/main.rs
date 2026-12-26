@@ -14,8 +14,8 @@ use opendst_net::{
     decode_packet, encode_packet, AoiConfig, AoiDeltaFrame, AoiSelfState, BoundedOutboundQueue,
     ClientCommandPacket, ClientReconnect, ClientSessionState, ClientTransport, ClientAoiTracker,
     ClientHello, DeliveryMode, EntityNetSnapshot, InputValidator, LinkImpairmentConfig,
-    NetCommandKind, PacketKind, PeerId, QuantizedEntityNetState, ServerReconnectAck,
-    PlayerHudSnapshot, SaveAck, ServerTransport, ServerWelcome, SessionToken,
+    NetCommandKind, PacketKind, PeerId, QuantizedEntityNetState, RaidStatusSnapshot,
+    ServerReconnectAck, PlayerHudSnapshot, SaveAck, ServerTransport, ServerWelcome, SessionToken,
     SimulatedNetworkHub, TransportEvent, UdpClientTransport, UdpServerTransport,
 };
 use opendst_persistence::{
@@ -1667,7 +1667,7 @@ fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSna
         player_x_q16,
         player_z_q16,
         health: player.health,
-        max_health: opendst_sim::survival::tuning::WILSON_HEALTH,
+        max_health: player.effective_max_health(),
         hunger: player.hunger,
         max_hunger: opendst_sim::survival::tuning::WILSON_HUNGER,
         sanity: player.sanity,
@@ -1711,6 +1711,46 @@ fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSna
     })
 }
 
+fn day1_raid_status_snapshot(world: &Day1World, player_slot: u32) -> Option<RaidStatusSnapshot> {
+    let f = world.v08_hud_fields(player_slot)?;
+    Some(RaidStatusSnapshot {
+        server_tick: world.tick as u32,
+        player_slot: f.player_slot,
+        connected_players: f.connected_players,
+        life_state: f.life_state,
+        health_penalty_pct: f.health_penalty_pct,
+        freeze_timer_ds: f.freeze_timer_ds,
+        sleep_timer_ds: f.sleep_timer_ds,
+        reviving_progress_u8: f.reviving_progress_u8,
+        revival_count: f.revival_count,
+        last_revive_method: f.last_revive_method,
+        hound_wave_state: f.hound_wave_state,
+        hound_wave_index: f.hound_wave_index,
+        hounds_alive: f.hounds_alive,
+        hounds_killed: f.hounds_killed,
+        waves_cleared: f.waves_cleared,
+        boss_kind: f.boss_kind,
+        boss_entity_id: f.boss_entity_id,
+        boss_hp: f.boss_hp,
+        boss_max_hp: f.boss_max_hp,
+        boss_phase: f.boss_phase,
+        boss_state: f.boss_state,
+        boss_killed: f.boss_killed,
+        deerclops_eyeball_looted: f.deerclops_eyeball_looted,
+        bearger_verified: f.bearger_verified,
+        own_boss_damage_dealt: f.own_boss_damage_dealt,
+        chest_container_id: f.chest_container_id,
+        chest_version: f.chest_version,
+        chest_slots: f.chest_slots,
+        chest_conflicts_arbitrated: f.chest_conflicts_arbitrated,
+        chest_items_duplicated: f.chest_items_duplicated,
+        chest_conservation_ok: f.chest_conservation_ok,
+        last_cas_op_id: f.last_cas_op_id,
+        last_cas_accepted: f.last_cas_accepted,
+        last_cas_conflict_reason: f.last_cas_conflict_reason,
+    })
+}
+
 fn day1_entity_candidates(world: &Day1World) -> Vec<EntityNetSnapshot> {
     world
         .iter_net_entities()
@@ -1749,11 +1789,21 @@ fn send_day1_snapshots(
         .map_err(|error| error.to_string())?;
         queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
     }
+    if let Some(raid) = day1_raid_status_snapshot(world, peer.player_slot) {
+        let packet = encode_packet(
+            PacketKind::RaidStatusSnapshot,
+            tick as u16,
+            tick,
+            &raid.encode(),
+        )
+        .map_err(|error| error.to_string())?;
+        queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
+    }
     if let Some(player) = world.players.iter().find(|player| player.player_slot == peer.player_slot) {
         let self_state = AoiSelfState {
             x_q16: QuantizedEntityNetState::from_world_pos(player.x, player.z).0,
             z_q16: QuantizedEntityNetState::from_world_pos(player.x, player.z).1,
-            hp_pct: ((player.health / opendst_sim::survival::tuning::WILSON_HEALTH)
+            hp_pct: ((player.health / player.effective_max_health())
                 .clamp(0.0, 1.0)
                 * 100.0) as u8,
             hunger_pct: ((player.hunger / opendst_sim::survival::tuning::WILSON_HUNGER)
@@ -1824,6 +1874,8 @@ fn send_day1_welcome(
 fn map_day1_command(
     command: NetCommandKind,
     player_slot: u32,
+    target_tick: u32,
+    client_seq: u32,
     scenario: SurvivalScenario,
     allow_scenario_commands: bool,
 ) -> Option<SurvivalCommand> {
@@ -1876,6 +1928,46 @@ fn map_day1_command(
                 rain_rate_u8,
             })
         }
+        NetCommandKind::ContainerCasOp {
+            container_id,
+            slot,
+            op_kind,
+            item_kind,
+            count,
+            expected_version,
+            client_op_id,
+        } => Some(SurvivalCommand::ContainerCasOp {
+            player_slot,
+            target_tick,
+            client_seq,
+            client_op_id,
+            container_id,
+            slot,
+            op_kind,
+            item_kind,
+            count,
+            expected_version,
+        }),
+        NetCommandKind::ReviveInteract { mode, target_id } => {
+            Some(SurvivalCommand::ReviveInteract {
+                player_slot,
+                mode,
+                target_id,
+            })
+        }
+        NetCommandKind::ScenarioRaidTrigger { action, target_slot } => {
+            if scenario != SurvivalScenario::V08RaidCoop || !allow_scenario_commands {
+                log::warn!(
+                    "rejecting ScenarioRaidTrigger from player_slot={player_slot}: scenario={scenario:?}, allow_scenario_commands={allow_scenario_commands}"
+                );
+                return None;
+            }
+            Some(SurvivalCommand::ScenarioRaidTrigger {
+                player_slot,
+                action,
+                target_slot,
+            })
+        }
         NetCommandKind::HarvestResource { .. }
         | NetCommandKind::ChatPing { .. }
         | NetCommandKind::RequestSave => None,
@@ -1899,9 +1991,13 @@ fn run_live_day1_server_inner(
         .as_deref()
         .ok_or_else(|| "live server requires --serve".to_owned())?;
     let scenario = cli.scenario.as_deref().unwrap_or("day1_survival");
-    if scenario != "day1_survival" && scenario != "v06_survival" && scenario != "v07_world" {
+    if scenario != "day1_survival"
+        && scenario != "v06_survival"
+        && scenario != "v07_world"
+        && scenario != "v08_raid_coop"
+    {
         return Err(format!(
-            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, or v07_world"
+            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, or v08_raid_coop"
         ));
     }
     if cli.resume_day1 && cli.save_dir.is_none() {
@@ -1909,6 +2005,8 @@ fn run_live_day1_server_inner(
     }
     let world = if cli.resume_day1 {
         load_day1_world(cli.save_dir.as_deref().expect("checked above"))?
+    } else if scenario == "v08_raid_coop" {
+        Day1World::new_v08_raid_coop(cli.seed)
     } else if scenario == "v07_world" {
         Day1World::new_v07_world(cli.seed)
     } else if scenario == "v06_survival" {
@@ -1936,7 +2034,7 @@ fn run_live_day1_server_transport(
     let save_writer = BoundedSurvivalSaveWriter::new();
     let mut pending_save_completions: HashMap<u64, Vec<PeerId>> = HashMap::new();
     let mut peers: HashMap<PeerId, LivePeer> = HashMap::new();
-    let mut commands = Vec::new();
+    let mut commands: Vec<(u32, u32, u32, SurvivalCommand)> = Vec::new();
     let mut save_requested_by = Vec::new();
     let mut next_tick = Instant::now();
     loop {
@@ -2055,6 +2153,10 @@ fn run_live_day1_server_transport(
                             while peers.values().any(|peer| peer.player_slot == slot) {
                                 slot = slot.saturating_add(1);
                             }
+                            if world.scenario == SurvivalScenario::V08RaidCoop && slot >= 4 {
+                                let _ = server.disconnect(peer_id);
+                                continue;
+                            }
                             if !world.players.iter().any(|player| player.player_slot == slot) {
                                 world.ensure_player(slot);
                             }
@@ -2119,7 +2221,8 @@ fn run_live_day1_server_transport(
                                 let Ok(command) = ClientCommandPacket::decode(body) else {
                                     continue;
                                 };
-                                let Ok(validated) = peer.validator.validate(command, world.tick as u32) else {
+                                let authoritative_tick = world.tick as u32;
+                                let Ok(validated) = peer.validator.validate(command, authoritative_tick) else {
                                     continue;
                                 };
                                 if matches!(validated.kind, NetCommandKind::RequestSave) {
@@ -2127,13 +2230,18 @@ fn run_live_day1_server_transport(
                                         save_requested_by.push(peer_id);
                                     }
                                 } else {
+                                    // Always stamp server-authoritative tick for canonical ordering & CAS.
+                                    let target_tick = authoritative_tick;
+                                    let client_seq = validated.client_seq;
                                     if let Some(mapped) = map_day1_command(
                                         validated.kind,
                                         peer.player_slot,
+                                        target_tick,
+                                        client_seq,
                                         world.scenario,
                                         cli.allow_scenario_commands,
                                     ) {
-                                        commands.push(mapped);
+                                        commands.push((target_tick, peer.player_slot, client_seq, mapped));
                                     }
                                 }
                             }
@@ -2190,7 +2298,8 @@ fn run_live_day1_server_transport(
                             | PacketKind::ServerReconnectAck
                             | PacketKind::AoiEntityDelta
                             | PacketKind::PlayerHudSnapshot
-                            | PacketKind::SaveAck => {}
+                            | PacketKind::SaveAck
+                            | PacketKind::RaidStatusSnapshot => {}
                         }
                     }
                     if let Some(err) = peer_send_err {
@@ -2233,8 +2342,12 @@ fn run_live_day1_server_transport(
                 continue;
             }
             let requests = std::mem::take(&mut save_requested_by);
-            world.step_tick(1.0 / 30.0, cli.time_scale, &commands);
-            commands.clear();
+            commands.sort_by_key(|(target_tick, player_slot, client_seq, _)| {
+                (*target_tick, *player_slot, *client_seq)
+            });
+            let tick_commands: Vec<SurvivalCommand> =
+                commands.drain(..).map(|(_, _, _, cmd)| cmd).collect();
+            world.step_tick(1.0 / 30.0, cli.time_scale, &tick_commands);
             let save_error = if requests.is_empty() {
                 None
             } else if let Some(save_dir) = cli.save_dir.as_deref() {
@@ -2723,11 +2836,14 @@ mod live_tests {
         assert_eq!(hud1.season_day, 7);
         server_thread.join().expect("join v07 run1").expect("v07 run1 ok");
 
-        // Verify Schema v5 on disk and cold-restart with --resume-day1 on fresh port.
+        // Verify Schema v6 on disk and cold-restart with --resume-day1 on fresh port.
         let save_path = save_dir.join("day1_save.odsv");
-        let raw = fs::read(&save_path).expect("read ODSV v5 file");
+        let raw = fs::read(&save_path).expect("read ODSV v6 file");
         assert_eq!(&raw[..4], b"ODSV");
-        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 5);
+        assert_eq!(
+            u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            opendst_persistence::SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        );
 
         let mut cli2 = test_cli(save_dir.clone());
         cli2.scenario = Some("v07_world".into());
@@ -2787,30 +2903,35 @@ mod live_tests {
             rain_rate_u8: 0,
         };
         assert_eq!(
-            map_day1_command(cmd.clone(), 0, SurvivalScenario::V07World, false),
+            map_day1_command(cmd.clone(), 0, 1, 1, SurvivalScenario::V07World, false),
             None,
             "must reject ScenarioAdvanceClimate when allow_scenario_commands=false"
         );
         assert_eq!(
-            map_day1_command(cmd.clone(), 0, SurvivalScenario::Day1Survival, false),
+            map_day1_command(cmd.clone(), 0, 1, 1, SurvivalScenario::Day1Survival, false),
             None
         );
         assert_eq!(
-            map_day1_command(cmd.clone(), 0, SurvivalScenario::Day1Survival, true),
+            map_day1_command(cmd.clone(), 0, 1, 1, SurvivalScenario::Day1Survival, true),
             None,
             "must reject ScenarioAdvanceClimate in Day1Survival even with flag enabled"
         );
         assert_eq!(
-            map_day1_command(cmd.clone(), 0, SurvivalScenario::V06Survival, false),
+            map_day1_command(cmd.clone(), 0, 1, 1, SurvivalScenario::V06Survival, false),
             None
         );
         assert_eq!(
-            map_day1_command(cmd.clone(), 0, SurvivalScenario::V06Survival, true),
+            map_day1_command(cmd.clone(), 0, 1, 1, SurvivalScenario::V06Survival, true),
             None,
             "must reject ScenarioAdvanceClimate in V06Survival even with flag enabled"
         );
         assert_eq!(
-            map_day1_command(cmd, 0, SurvivalScenario::V07World, true),
+            map_day1_command(cmd.clone(), 0, 1, 1, SurvivalScenario::V08RaidCoop, true),
+            None,
+            "must reject ScenarioAdvanceClimate in V08RaidCoop even with flag enabled"
+        );
+        assert_eq!(
+            map_day1_command(cmd, 0, 1, 1, SurvivalScenario::V07World, true),
             Some(SurvivalCommand::ScenarioAdvanceClimate {
                 player_slot: 0,
                 season: 1,
@@ -2818,6 +2939,32 @@ mod live_tests {
                 rain_rate_u8: 0,
             }),
             "must accept ScenarioAdvanceClimate ONLY in V07World with allow_scenario_commands=true"
+        );
+
+        let raid_cmd = NetCommandKind::ScenarioRaidTrigger { action: 0, target_slot: 0 };
+        assert_eq!(
+            map_day1_command(raid_cmd.clone(), 0, 1, 1, SurvivalScenario::V08RaidCoop, false),
+            None,
+            "must reject ScenarioRaidTrigger when allow_scenario_commands=false"
+        );
+        for other in [
+            SurvivalScenario::Day1Survival,
+            SurvivalScenario::V06Survival,
+            SurvivalScenario::V07World,
+        ] {
+            assert_eq!(
+                map_day1_command(raid_cmd.clone(), 0, 1, 1, other, true),
+                None,
+                "must reject ScenarioRaidTrigger in {other:?} even with flag enabled"
+            );
+        }
+        assert_eq!(
+            map_day1_command(raid_cmd, 0, 1, 1, SurvivalScenario::V08RaidCoop, true),
+            Some(SurvivalCommand::ScenarioRaidTrigger {
+                player_slot: 0,
+                action: 0,
+                target_slot: 0,
+            })
         );
     }
 
@@ -2884,5 +3031,404 @@ mod live_tests {
         assert_eq!(hud.season_day, 1, "season_day must remain day 1 when ScenarioAdvanceClimate is gated");
         server_thread.join().expect("join server").expect("server exit ok");
         fs::remove_dir_all(save_dir).expect("remove gated test dir");
+    }
+
+    #[test]
+    fn live_v08_raid_coop_two_udp_clients_cas_hound_boss_revival_and_cold_restart_parity() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-v08-coop-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create v08 coop live test dir");
+        let mut cli = test_cli(save_dir.clone());
+        cli.scenario = Some("v08_raid_coop".into());
+        cli.allow_scenario_commands = true;
+        cli.time_scale = 8.0;
+        cli.max_ticks = Some(260);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server_thread = thread::spawn(move || run_live_day1_server_inner(&cli, Some(ready_tx)));
+        let address = ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("v08 live server should publish bound address");
+
+        // Connect 2 real UDP clients concurrently!
+        let mut p1 = UdpClientTransport::connect(address).expect("connect P1 UDP");
+        let mut p2 = UdpClientTransport::connect(address).expect("connect P2 UDP");
+        let mut p1_seq = 1u32;
+        let mut p2_seq = 1u32;
+        let send_hello = |c: &mut UdpClientTransport, name: &str, seq: &mut u32| {
+            let hello = ClientHello { name: name.into() };
+            c.send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientHello, *seq as u16, 0, &hello.encode()).unwrap(),
+            )
+            .unwrap();
+            *seq += 1;
+        };
+        let send_cmd = |c: &mut UdpClientTransport, seq: &mut u32, tick: u32, kind: NetCommandKind| {
+            let pkt = ClientCommandPacket { client_seq: *seq, client_tick: tick, kind };
+            c.send(
+                DeliveryMode::ReliableOrdered,
+                &encode_packet(PacketKind::ClientCommand, *seq as u16, tick, &pkt.encode()).unwrap(),
+            )
+            .unwrap();
+            *seq += 1;
+        };
+
+        send_hello(&mut p1, "coop-p1", &mut p1_seq);
+        send_hello(&mut p2, "coop-p2", &mut p2_seq);
+
+        let mut p1_welcome: Option<ServerWelcome> = None;
+        let mut p2_welcome: Option<ServerWelcome> = None;
+        let mut p1_hud: Option<PlayerHudSnapshot> = None;
+        let mut p2_hud: Option<PlayerHudSnapshot> = None;
+        let mut p1_raid: Option<RaidStatusSnapshot> = None;
+        let mut p2_raid: Option<RaidStatusSnapshot> = None;
+        let mut p1_entities: BTreeMap<u32, QuantizedEntityNetState> = BTreeMap::new();
+        let mut p2_entities: BTreeMap<u32, QuantizedEntityNetState> = BTreeMap::new();
+        let mut save_ack: Option<SaveAck> = None;
+
+        let poll_client = |c: &mut UdpClientTransport,
+                           welcome: &mut Option<ServerWelcome>,
+                           hud: &mut Option<PlayerHudSnapshot>,
+                           raid: &mut Option<RaidStatusSnapshot>,
+                           ents: &mut BTreeMap<u32, QuantizedEntityNetState>,
+                           ack: &mut Option<SaveAck>| {
+            for event in c.poll_events().expect("poll UDP client") {
+                let TransportEvent::Message { payload, .. } = event else { continue };
+                let (header, body) = decode_packet(&payload).expect("decode server packet");
+                match header.kind {
+                    PacketKind::ServerWelcome => {
+                        *welcome = Some(ServerWelcome::decode(body).expect("decode ServerWelcome"));
+                    }
+                    PacketKind::PlayerHudSnapshot => {
+                        *hud = Some(PlayerHudSnapshot::decode(body).expect("decode PlayerHudSnapshot"));
+                    }
+                    PacketKind::RaidStatusSnapshot => {
+                        *raid = Some(RaidStatusSnapshot::decode(body).expect("decode RaidStatusSnapshot"));
+                    }
+                    PacketKind::AoiEntityDelta => {
+                        let frame = AoiDeltaFrame::decode(body).expect("decode AoiDeltaFrame");
+                        for r in frame.removes {
+                            ents.remove(&r);
+                        }
+                        for u in frame.upserts {
+                            ents.insert(u.entity_id, u);
+                        }
+                    }
+                    PacketKind::SaveAck => {
+                        *ack = Some(SaveAck::decode(body).expect("decode SaveAck"));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // Wait for both welcomes, raid snapshots, and mutual peer visibility.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            poll_client(&mut p1, &mut p1_welcome, &mut p1_hud, &mut p1_raid, &mut p1_entities, &mut save_ack);
+            poll_client(&mut p2, &mut p2_welcome, &mut p2_hud, &mut p2_raid, &mut p2_entities, &mut save_ack);
+            if p1_welcome.is_some()
+                && p2_welcome.is_some()
+                && p1_raid.as_ref().is_some_and(|r| r.connected_players == 2)
+                && p2_raid.as_ref().is_some_and(|r| r.connected_players == 2)
+                && p1_hud.is_some()
+                && p2_hud.is_some()
+            {
+                let p1_eid = p1_hud.as_ref().unwrap().player_entity_id;
+                let p2_eid = p2_hud.as_ref().unwrap().player_entity_id;
+                if p1_entities.contains_key(&p2_eid) && p2_entities.contains_key(&p1_eid) {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let w1 = p1_welcome.clone().expect("P1 must receive ServerWelcome");
+        let w2 = p2_welcome.clone().expect("P2 must receive ServerWelcome");
+        assert_ne!(w1.player_slot, w2.player_slot, "P1 and P2 must receive distinct player slots");
+        assert_eq!(p1_raid.as_ref().unwrap().connected_players, 2);
+
+        // 1. Simultaneous CAS chest conflict on slot 0 using the same expected_version!
+        let chest_ver = p1_raid.as_ref().unwrap().chest_version;
+        let cas_tick = p1_raid.as_ref().unwrap().server_tick + 1;
+        send_cmd(
+            &mut p1,
+            &mut p1_seq,
+            cas_tick,
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: opendst_sim::ItemKind::Spear as u8,
+                count: 1,
+                expected_version: chest_ver,
+                client_op_id: 1001,
+            },
+        );
+        send_cmd(
+            &mut p2,
+            &mut p2_seq,
+            cas_tick,
+            NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1,
+                item_kind: opendst_sim::ItemKind::Spear as u8,
+                count: 1,
+                expected_version: chest_ver,
+                client_op_id: 2002,
+            },
+        );
+
+        // 2. Trigger Hound wave & Deerclops spawn + Bearger StateGraph verification.
+        send_cmd(&mut p1, &mut p1_seq, cas_tick, NetCommandKind::ScenarioRaidTrigger { action: 0, target_slot: 0 });
+        send_cmd(&mut p1, &mut p1_seq, cas_tick, NetCommandKind::ScenarioRaidTrigger { action: 1, target_slot: 0 });
+        send_cmd(&mut p1, &mut p1_seq, cas_tick, NetCommandKind::ScenarioRaidTrigger { action: 3, target_slot: 0 });
+
+        let mut phase_step = 0u8; // 0: fight hounds+boss, 1: down & revive P2, 2: request save
+        let loop_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < loop_deadline && save_ack.is_none() {
+            poll_client(&mut p1, &mut p1_welcome, &mut p1_hud, &mut p1_raid, &mut p1_entities, &mut save_ack);
+            poll_client(&mut p2, &mut p2_welcome, &mut p2_hud, &mut p2_raid, &mut p2_entities, &mut save_ack);
+
+            let (Some(h1), Some(h2), Some(r1), Some(r2)) =
+                (p1_hud.as_ref(), p2_hud.as_ref(), p1_raid.as_ref(), p2_raid.as_ref())
+            else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let tick = r1.server_tick;
+
+            if phase_step == 0 {
+                // Find first alive hound or Deerclops and steer both players to attack!
+                let target_hound = p1_entities
+                    .values()
+                    .find(|e| matches!(e.prefab_id, 47 | 72 | 73))
+                    .copied();
+                let target_boss = p1_entities.values().find(|e| e.prefab_id == 74).copied();
+                let steer_and_hit = |c: &mut UdpClientTransport,
+                                     seq: &mut u32,
+                                     hud: &PlayerHudSnapshot,
+                                     target: QuantizedEntityNetState| {
+                    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+                    let (tx, tz) = QuantizedEntityNetState::to_world_pos(target.x_q16, target.z_q16);
+                    let dx = tx - px;
+                    let dz = tz - pz;
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    if dist > 2.2 {
+                        send_cmd(c, seq, tick, NetCommandKind::MoveIntent { x: dx / dist, z: dz / dist });
+                    } else {
+                        send_cmd(c, seq, tick, NetCommandKind::MoveIntent { x: 0.0, z: 0.0 });
+                        send_cmd(c, seq, tick, NetCommandKind::AttackEntity { target_raw: u64::from(target.entity_id) });
+                    }
+                };
+                if r1.hounds_killed < 1 {
+                    if let Some(h) = target_hound {
+                        steer_and_hit(&mut p1, &mut p1_seq, h1, h);
+                    }
+                } else if let Some(b) = target_boss {
+                    steer_and_hit(&mut p1, &mut p1_seq, h1, b);
+                }
+                if let Some(b) = target_boss {
+                    steer_and_hit(&mut p2, &mut p2_seq, h2, b);
+                }
+                if r1.hounds_killed >= 1
+                    && r1.own_boss_damage_dealt > 0.0
+                    && r2.own_boss_damage_dealt > 0.0
+                    && r1.chest_conflicts_arbitrated >= 1
+                {
+                    // Down P2 to Ghost and move P2 to ResurrectionStone (-6.0, 4.0) to revive!
+                    send_cmd(
+                        &mut p1,
+                        &mut p1_seq,
+                        tick,
+                        NetCommandKind::ScenarioRaidTrigger { action: 4, target_slot: w2.player_slot as u8 },
+                    );
+                    phase_step = 1;
+                }
+            } else if phase_step == 1 {
+                if r2.life_state == 1 {
+                    let (px, pz) = QuantizedEntityNetState::to_world_pos(h2.player_x_q16, h2.player_z_q16);
+                    let dx = -6.0 - px;
+                    let dz = 4.0 - pz;
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    if dist > 2.0 {
+                        send_cmd(&mut p2, &mut p2_seq, tick, NetCommandKind::MoveIntent { x: dx / dist, z: dz / dist });
+                    } else {
+                        send_cmd(&mut p2, &mut p2_seq, tick, NetCommandKind::MoveIntent { x: 0.0, z: 0.0 });
+                        send_cmd(&mut p2, &mut p2_seq, tick, NetCommandKind::ReviveInteract { mode: 1, target_id: 1 });
+                    }
+                } else if r1.revival_count >= 1 && r2.life_state == 0 {
+                    send_cmd(&mut p1, &mut p1_seq, tick, NetCommandKind::MoveIntent { x: 0.0, z: 0.0 });
+                    send_cmd(&mut p2, &mut p2_seq, tick, NetCommandKind::MoveIntent { x: 0.0, z: 0.0 });
+                    send_cmd(&mut p1, &mut p1_seq, tick, NetCommandKind::RequestSave);
+                    phase_step = 2;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let ack = save_ack.expect("v08 server must acknowledge RequestSave");
+        let final_r1 = p1_raid.expect("P1 must have RaidStatusSnapshot");
+        let final_r2 = p2_raid.expect("P2 must have RaidStatusSnapshot");
+        assert!(ack.saved_ok);
+        assert!(final_r1.chest_conflicts_arbitrated >= 1, "CAS conflict must be arbitrated");
+        assert_eq!(final_r1.chest_items_duplicated, 0, "zero item duplication");
+        assert!(final_r1.chest_conservation_ok, "strict item conservation");
+        assert!(final_r1.hounds_killed >= 1, "at least one hound must be killed");
+        assert!(final_r1.own_boss_damage_dealt > 0.0, "P1 must deal boss damage");
+        assert!(final_r2.own_boss_damage_dealt > 0.0, "P2 must deal boss damage");
+        assert!(final_r1.revival_count >= 1, "revival must complete");
+        assert!(final_r1.bearger_verified, "Bearger StateGraph hook verified");
+
+        // Disconnect clients and wait for server #1 (or let it hit max_ticks if still running?
+        // Actually send Disconnect so peers become empty, wait: server #1 exits when world.tick >= max_ticks,
+        // so let's keep P1 sending nothing until server #1 finishes max_ticks? No, we already saved at ack.server_tick!).
+        // Keep P1 connected briefly until server #1 finishes or use a smaller max_ticks wait.
+        let join_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < join_deadline && !server_thread.is_finished() {
+            let _ = p1.poll_events();
+            let _ = p2.poll_events();
+            thread::sleep(Duration::from_millis(10));
+        }
+        server_thread.join().expect("join v08 server#1").expect("v08 server#1 clean exit");
+
+        // Verify Schema v6 on disk!
+        let save_path = save_dir.join("day1_save.odsv");
+        let raw = fs::read(&save_path).expect("read v08 ODSV v6 file");
+        assert_eq!(&raw[..4], b"ODSV");
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 6);
+
+        // Cold restart server #2 with --resume-day1 on a fresh port!
+        let mut cli2 = test_cli(save_dir.clone());
+        cli2.scenario = Some("v08_raid_coop".into());
+        cli2.resume_day1 = true;
+        cli2.max_ticks = Some(u64::from(ack.server_tick) + 2);
+        let (ready_tx2, ready_rx2) = mpsc::channel();
+        let server_thread2 = thread::spawn(move || run_live_day1_server_inner(&cli2, Some(ready_tx2)));
+        let address2 = ready_rx2
+            .recv_timeout(Duration::from_secs(3))
+            .expect("v08 resume server should publish bound address");
+
+        let mut reconn = UdpClientTransport::connect(address2).expect("connect v08 reconnect client");
+        let mut rseq = 1u32;
+        send_hello(&mut reconn, "coop-reconn", &mut rseq);
+        let mut reconn_hud: Option<PlayerHudSnapshot> = None;
+        let mut reconn_raid: Option<RaidStatusSnapshot> = None;
+        let r_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < r_deadline && (reconn_hud.is_none() || reconn_raid.is_none()) {
+            for event in reconn.poll_events().expect("poll reconnect client") {
+                let TransportEvent::Message { payload, .. } = event else { continue };
+                let (header, body) = decode_packet(&payload).expect("decode resumed v08 packet");
+                match header.kind {
+                    PacketKind::PlayerHudSnapshot => {
+                        let d = PlayerHudSnapshot::decode(body).expect("decode resumed HUD");
+                        if d.server_tick == ack.server_tick {
+                            reconn_hud = Some(d);
+                        }
+                    }
+                    PacketKind::RaidStatusSnapshot => {
+                        let d = RaidStatusSnapshot::decode(body).expect("decode resumed RaidStatus");
+                        if d.server_tick == ack.server_tick {
+                            reconn_raid = Some(d);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let rhud = reconn_hud.expect("resumed server must send exact-tick PlayerHudSnapshot");
+        let rraid = reconn_raid.expect("resumed server must send exact-tick RaidStatusSnapshot");
+        assert_eq!(rhud.world_digest, ack.world_digest, "bit-exact cold-restart world_digest parity");
+        assert!(rraid.chest_version > chest_ver);
+        assert!(rraid.revival_count >= 1);
+        assert!(rraid.hounds_killed >= 1);
+        assert!(rraid.own_boss_damage_dealt > 0.0);
+
+        server_thread2.join().expect("join v08 server#2").expect("v08 server#2 clean exit");
+        fs::remove_dir_all(save_dir).expect("remove v08 test save dir");
+    }
+
+    #[test]
+    fn v08_forged_client_tick_zero_cannot_preempt_peer_in_canonical_cas_ordering() {
+        // Prove that a peer sending forged client_tick = 0 cannot preempt peer slot 0
+        // under server-authoritative (server_tick, player_slot, client_seq) sorting.
+        let mut world = Day1World::new_v08_raid_coop(2086);
+        world.ensure_player(1);
+        world.tick = 120;
+        let chest_ver = world.v08.as_ref().unwrap().shared_chest.version;
+        let authoritative_tick = world.tick as u32;
+
+        let mut v0 = opendst_net::InputValidator::new(16);
+        let mut v1 = opendst_net::InputValidator::new(16);
+
+        // Peer 1 sends client_tick = 0 BEFORE Peer 0 sends client_tick = 120!
+        let p1_pkt = ClientCommandPacket {
+            client_seq: 1,
+            client_tick: 0,
+            kind: NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1, // Withdraw Spear
+                item_kind: opendst_sim::survival::ItemKind::Spear as u8,
+                count: 1,
+                expected_version: chest_ver,
+                client_op_id: 2222,
+            },
+        };
+        let p0_pkt = ClientCommandPacket {
+            client_seq: 1,
+            client_tick: authoritative_tick,
+            kind: NetCommandKind::ContainerCasOp {
+                container_id: 1,
+                slot: 0,
+                op_kind: 1, // Withdraw Spear
+                item_kind: opendst_sim::survival::ItemKind::Spear as u8,
+                count: 1,
+                expected_version: chest_ver,
+                client_op_id: 1111,
+            },
+        };
+
+        let val1 = v1.validate(p1_pkt, authoritative_tick).unwrap();
+        let val0 = v0.validate(p0_pkt, authoritative_tick).unwrap();
+        assert_eq!(val1.client_tick, authoritative_tick);
+        assert_eq!(val0.client_tick, authoritative_tick);
+
+        let mut commands = Vec::new();
+        for (slot, val) in [(1u32, val1), (0u32, val0)] {
+            let target_tick = authoritative_tick;
+            let client_seq = val.client_seq;
+            let mapped = map_day1_command(
+                val.kind,
+                slot,
+                target_tick,
+                client_seq,
+                world.scenario,
+                false,
+            )
+            .unwrap();
+            commands.push((target_tick, slot, client_seq, mapped));
+        }
+
+        commands.sort_by_key(|(target_tick, player_slot, client_seq, _)| {
+            (*target_tick, *player_slot, *client_seq)
+        });
+        let tick_commands: Vec<SurvivalCommand> =
+            commands.into_iter().map(|(_, _, _, cmd)| cmd).collect();
+        world.step_tick(1.0 / 30.0, 1.0, &tick_commands);
+
+        let v08 = world.v08.as_ref().unwrap();
+        assert!(
+            v08.last_cas_by_player.get(&0).is_some_and(|c| c.accepted && c.client_op_id == 1111),
+            "peer slot 0 must win canonical CAS order"
+        );
+        assert!(
+            v08.last_cas_by_player.get(&1).is_some_and(|c| !c.accepted && c.client_op_id == 2222),
+            "peer slot 1 with forged client_tick=0 must NOT preempt peer slot 0"
+        );
     }
 }

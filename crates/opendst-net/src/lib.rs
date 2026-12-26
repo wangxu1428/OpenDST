@@ -9,8 +9,8 @@ pub mod impairment;
 
 pub use protocol::{
     decode_packet, encode_packet, AoiDeltaSnapshot, ClientHello, ClientInput, NetError,
-    PacketHeader, PacketKind, PlayerHudSnapshot, QuantizedEntityNetState, SaveAck, ServerWelcome,
-    ENTITY_NET_SIZE,
+    PacketHeader, PacketKind, PlayerHudSnapshot, QuantizedEntityNetState, RaidStatusSnapshot,
+    SaveAck, ServerWelcome, ENTITY_NET_SIZE,
     FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE, MAX_AOI_ENTITIES_PER_SNAPSHOT,
     MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION,
 };
@@ -47,7 +47,83 @@ mod tests {
             let _ = ServerReconnectAck::decode(&bytes);
             let _ = ClientCommandPacket::decode(&bytes);
             let _ = AoiDeltaFrame::decode(&bytes);
+            let _ = RaidStatusSnapshot::decode(&bytes);
         }
+    }
+
+    #[test]
+    fn raid_status_snapshot_roundtrips_and_rejects_bad_bounds() {
+        assert!(PacketKind::from_u8(3).is_err(), "PacketKind 3 must remain strictly rejected");
+        let snapshot = RaidStatusSnapshot {
+            server_tick: 420,
+            player_slot: 1,
+            connected_players: 2,
+            life_state: 0,
+            health_penalty_pct: 13,
+            freeze_timer_ds: 15,
+            sleep_timer_ds: 0,
+            reviving_progress_u8: 128,
+            revival_count: 1,
+            last_revive_method: 1,
+            hound_wave_state: 3,
+            hound_wave_index: 1,
+            hounds_alive: 2,
+            hounds_killed: 3,
+            waves_cleared: 1,
+            boss_kind: 1,
+            boss_entity_id: 20_001,
+            boss_hp: 1950.5,
+            boss_max_hp: 4000.0,
+            boss_phase: 1,
+            boss_state: 2,
+            boss_killed: false,
+            deerclops_eyeball_looted: false,
+            bearger_verified: true,
+            own_boss_damage_dealt: 1250.0,
+            chest_container_id: 1,
+            chest_version: 7,
+            chest_slots: [
+                (15, 1),
+                (16, 1),
+                (24, 4),
+                (51, 1),
+                (18, 4),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+            chest_conflicts_arbitrated: 2,
+            chest_items_duplicated: 0,
+            chest_conservation_ok: true,
+            last_cas_op_id: 77,
+            last_cas_accepted: false,
+            last_cas_conflict_reason: 0,
+        };
+        let payload = snapshot.encode();
+        assert_eq!(payload.len(), 96);
+        let packet = encode_packet(
+            PacketKind::RaidStatusSnapshot,
+            9,
+            snapshot.server_tick,
+            &payload,
+        )
+        .unwrap();
+        let (header, body) = decode_packet(&packet).unwrap();
+        assert_eq!(header.kind, PacketKind::RaidStatusSnapshot);
+        assert_eq!(RaidStatusSnapshot::decode(body).unwrap(), snapshot);
+
+        let mut bad_nan = snapshot.clone();
+        bad_nan.boss_hp = f32::NAN;
+        assert!(RaidStatusSnapshot::decode(&bad_nan.encode()).is_err());
+
+        let mut bad_slot = snapshot.clone();
+        bad_slot.player_slot = 4;
+        assert!(RaidStatusSnapshot::decode(&bad_slot.encode()).is_err());
+
+        let mut bad_penalty = snapshot.clone();
+        bad_penalty.health_penalty_pct = 76;
+        assert!(RaidStatusSnapshot::decode(&bad_penalty.encode()).is_err());
     }
 
     #[test]

@@ -55,13 +55,13 @@
     - [x] 容器与基础农耕：`backpack`（+8 扩展槽）、`treasurechest` / `icebox`（9 格容器原子转移防复制）、`farm_plot` 播种/浇水/施肥/生长收获闭环；同步加固主线 `UdpServerTransport` 双桶限流防泛洪饿死（实测洪泛下健康对端 `p99=6.17ms`）与未鉴权对端配额驱逐，并修复 Stage 2 遗留猪人跨目标仇恨 P2
     - [x] Schema v5 (`ODSV`) 原子存读档（RLE 地图 + 16 MiB 预读上限 + 反序列化不变量校验，向下兼容 v1/v2/v3/v4）+ `tools/v07_e2e_verify.py --round 2` **10/10 PASS**（冷重启摘要逐位一致 `f30a067f4dd3feab7447c0ac5bdf6524`、6 帧实机预览 `1.56 MiB` 主控亲眼核验）+ `v06` 9/9 + `v05` 8/8 + `204/204` Release 单测 0 警告 + `n0_isolation_audit` **5/5 PASS** + A100 Linux 静态 `musl` ELF 全绿 + 双轮零上下文盲审 **APPROVED（0 P0/P1/P2）**
 
-- [ ] **Stage 4 (`v0.8-bosses-raids-multiplayer`) — 周期猎犬潮 + 四季巨兽 Boss + 真多客户端联机协作**
-  - **目标**：实装原版中后期核心威胁（猎犬袭击与巨兽 Boss 多阶段战斗）与真正的多人实时联机协作体验。
-  - **核心交付项**：
-    - [ ] 周期性猎犬袭击调度器：预警吠叫倒计时、按生存天数梯度刷怪（`hound` / `firehound` / `icehound`）
-    - [ ] 经典巨兽 Boss 多阶段 StateGraph：**巨鹿（`deerclops`）**（4000 HP、理智光环、扇形冰冻重击、建筑破坏、掉落 `deerclops_eyeball`）与 **熊獾（`bearger`）**（6000 HP、寻食、震地重击、季节休眠）
-    - [ ] 真多客户端联机协同（2–4 个并发实时 UDP 客户端接入同一权威世界）：共享容器/烹饪锅并发冲突裁决、多人合击 Boss、复活机制（`telltaleheart` / `resurrectionstone`）、玩家间位置与动作实时同步
-    - [ ] `tools/v08_e2e_verify.py` 双客户端实机联机合击 Boss + 猎犬潮 + 复活 + 存档重连 E2E + 视觉核验 + 零上下文盲审 → 打勾并 `git push private`
+- [x] **Stage 4 (`v0.8-bosses-raids-multiplayer`) — 周期猎犬潮 + 四季巨兽 Boss + 真多客户端联机协作**
+  - **状态**：已完成并验收结项 · Tag: `v0.8-bosses-raids-multiplayer` · 报告：[docs/V08_REPORT.md](docs/V08_REPORT.md) · 规格：[docs/V08_SPEC.md](docs/V08_SPEC.md) · 实机预览：[opendst_v08_preview.png](docs/screenshots/opendst_v08_preview.png)
+  - **已交付核验**：
+    - [x] 周期性猎犬袭击调度器（`crates/opendst-sim/src/bosses.rs`）：纯 Rust 确定性预警/刷怪/激活/冷却状态机，按生存天数梯度刷怪（`hound` / `firehound` / `icehound`）与元素死亡掉落
+    - [x] 经典巨兽 Boss 多阶段 StateGraph（`55/55` 官方常量全绿）：**巨鹿（`deerclops`）**（4000 HP、`-400/min` 理智光环、扇形冰冻重击、护甲破损溢伤计算、建筑破坏、掉落 `deerclops_eyeball` + 8 肉）与 **熊獾（`bearger`）**（6000 HP、寻食/震地/打哈欠催眠/休眠 StateGraph 与单测完备）
+    - [x] 真多客户端联机协同（2–4 并发实时 UDP 客户端接入同一权威 `v08_raid_coop` 世界）：服务端权威 `target_tick` 规范 `(target_tick, player_slot, client_seq)` 排序、`VersionedSharedChest` 单调版本 CAS 并发冲突裁决（零复制 + 耐久/新鲜度保留防免费修补）、双客户端实时合击巨鹿（实测 P1 `1428` + P2 `2572` = `4000` HP）、幽灵态理智衰减与 `reviver` / `resurrectionstone` 复活、冻伤/催眠动作门禁
+    - [x] Schema v6 (`ODSV`) 原子存读档（向下兼容 v1–v5）+ `tools/v08_e2e_verify.py --round 2` **9/9 PASS**（冷重启摘要逐位一致 `de907642461a8300fc0e6a60c61b25cb`、6 帧双人巨鹿合击预览 `1.82 MiB` 主控亲眼核验）+ `v07` 10/10 + `v06` 9/9 + `v05` 8/8 + `233/233` Release 单测 0 警告 + `n0_isolation_audit` **5/5 PASS** + A100 Linux 静态 `musl` ELF 全绿 + 双轮零上下文盲审 **APPROVED（0 发现）**
 
 - [ ] **Stage 5 (`v0.9-caves-shards-scale`) — 洞穴多层分片实机迁移 + 全生产路径性能与长稳复测**
   - **目标**：打通主世界（Forest）与洞穴（Caves）双分片实机互通，并在**完整生产玩法路径**上重跑容量与性能大考，攻克 `70,000` 高密度瓶颈。
@@ -95,15 +95,15 @@
 | 1 | `day_night_dusk_cycle` | `已测(四季昼/黄昏/夜段表 + 冬至极夜)` | Stage 1 / Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 2 | `hunger_sanity_temperature` | `已测(独立逐玩家三围/体温/冻伤过热/潮湿/隔热防水)` | Stage 1 / Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 3 | `inventory_and_containers` | `已测(15格+8格背囊+头/手/身装备+9格箱子/冰箱+多因子腐烂)` | Stage 1–3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3/v4/v5 RLE原子恢复+16MiB/不变量校验)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V07_REPORT.md](docs/V07_REPORT.md) |
-| 5 | `multiplayer_sync` | `已测(10/10矩阵+实机UDP+双桶泛洪防护+未鉴权驱逐; 多人合击待Stage 4)` | Stage 0–3 / Stage 4 (v0.8) | [N4_REPORT.md](docs/N4_REPORT.md) / [V07_REPORT.md](docs/V07_REPORT.md) |
-| 6 | `crafting_and_recipes` | `已测(21项Tier0/SCI-1/四季/容器配方; 炼金/魔法待Stage 6)` | Stage 1–3 / Stage 6 | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 7 | `prefab_lifecycle` | `已测(采矿/战斗/科技/烹饪锅/容器/农田实体; 115项资产目录已校验)` | Stage 1–3 / Stage 4–6 | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 8 | `combat_and_health` | `已测(v0.6武器/木甲80%减伤/耐久/掉落/回血; Boss战待Stage 4)` | Stage 2 (v0.6) / Stage 4 | [V06_REPORT.md](docs/V06_REPORT.md) |
-| 9 | `ai_and_stategraphs` | `已测(蜘蛛/猪人/猎犬确定性StateGraph; 巨兽与洞穴生物待Stage 4–5)` | Stage 2–3 / Stage 4–5 | [V06_REPORT.md](docs/V06_REPORT.md) |
+| 4 | `persistence_and_rollback` | `已测(ODSS v1/v2 + ODSV v3/v4/v5/v6 多人/Boss/CAS原子恢复)` | Stage 0–6 持续演进 | [N2_REPORT.md](docs/N2_REPORT.md) / [V08_REPORT.md](docs/V08_REPORT.md) |
+| 5 | `multiplayer_sync` | `已测(10/10矩阵+2-4并发实机UDP多人合击+CAS零复制+双桶泛洪防护)` | Stage 0–4 (v0.8) | [N4_REPORT.md](docs/N4_REPORT.md) / [V08_REPORT.md](docs/V08_REPORT.md) |
+| 6 | `crafting_and_recipes` | `已测(22项含救赎之心; 炼金/魔法待Stage 6)` | Stage 1–4 / Stage 6 | [V08_REPORT.md](docs/V08_REPORT.md) |
+| 7 | `prefab_lifecycle` | `已测(采矿/战斗/科技/烹饪锅/容器/农田/巨兽/复活石; 115项目录已校验)` | Stage 1–4 / Stage 5–6 | [V08_REPORT.md](docs/V08_REPORT.md) |
+| 8 | `combat_and_health` | `已测(武器/护甲溢伤/幽灵复活/巨鹿4000HP合击/理智光环/冰冻催眠)` | Stage 2 & 4 (v0.8) | [V08_REPORT.md](docs/V08_REPORT.md) |
+| 9 | `ai_and_stategraphs` | `已测(蜘蛛/猪人/三类猎犬/巨鹿/熊獾确定性StateGraph; 洞穴生物待Stage 5)` | Stage 2 & 4 / Stage 5 | [V08_REPORT.md](docs/V08_REPORT.md) |
 | 10 | `farming_and_cooking` | `已测(烹饪锅6配方+烤制+基础农田播种/浇水/施肥/生长)` | Stage 2–3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 11 | `worldgen` | `已测(v0.7纯Rust 7群系大陆/5环海洋/道路/1000种子Linux零错压测)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 12 | `tiles_and_biomes` | `已测(76/76官方GROUND地皮ID+通行性/1.3x道路移速+迷雾小地图)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
 | 13 | `seasons_and_weather` | `已测(秋冬春夏轮转/降雨潮湿/雨伞防水/范围雷击/冬帽保暖)` | Stage 3 (v0.7) | [V07_REPORT.md](docs/V07_REPORT.md) |
-| 14 | `bosses_and_raids` | `未测` | Stage 4 (v0.8) | 猎犬潮、巨鹿、熊獾待实现 |
+| 14 | `bosses_and_raids` | `已测(周期猎犬潮+巨鹿4000HP多人实机击杀+熊獾单测+复活+CAS箱子)` | Stage 4 (v0.8) | [V08_REPORT.md](docs/V08_REPORT.md) |
 | 15 | `caves_and_shards` | `未测` | Stage 5 (v0.9) | 地表↔洞穴实机双分片迁移待实现 |

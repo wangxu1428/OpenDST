@@ -1,6 +1,6 @@
 # OpenDST v0.5 Day-1 Survival E2E Report
 
-> **Round 7 | 2026-12-26 01:43** | Verdict: **PASS**
+> **Round 9 | 2026-12-26 04:03** | Verdict: **PASS**
 
 ## 1. Check Matrix
 
@@ -18,11 +18,11 @@
 ## 2. Live Playthrough & Cold-Restart Parity
 
 - **Charlie hits**: `0` | **In campfire light**: `True` | **SaveAck**: `True`
-- **Pre-save world digest**: `841eabc9a2c311e77c4443bacdc7fdb9`
-- **Post-reconnect world digest**: `841eabc9a2c311e77c4443bacdc7fdb9` (`match=True`)
+- **Pre-save world digest**: `dab68dbf8273f089bc7b7b5790f5e60e`
+- **Post-reconnect world digest**: `dab68dbf8273f089bc7b7b5790f5e60e` (`match=True`)
 - **State fields match**: `True`
 - **Screenshots**: `5/5` valid, `5` distinct SHA-256
-- **Preview**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v05_preview.png` (`1518450` / `2097152` bytes, method=`pillow_grid_3x2`)
+- **Preview**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v05_preview.png` (`1518643` / `2097152` bytes, method=`pillow_grid_3x2`)
 
 ## 3. Oracle Day-1 TUNING Cross-Check
 

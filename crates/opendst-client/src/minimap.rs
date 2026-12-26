@@ -668,6 +668,11 @@ pub enum MinimapMarkerKind {
     PeerPlayer,
     Campfire,
     ScienceMachine,
+    AlchemyEngine,
+    Prestihatitator,
+    Tent,
+    IceBox,
+    Abigail,
     Cookpot,
     SpiderDen,
     PigHouse,
@@ -683,6 +688,11 @@ impl MinimapMarkerKind {
             Self::PeerPlayer => [0.35, 0.88, 1.00, 1.0],
             Self::Campfire => [1.00, 0.56, 0.16, 1.0],
             Self::ScienceMachine => [0.92, 0.82, 0.34, 1.0],
+            Self::AlchemyEngine => [0.32, 0.90, 1.00, 1.0],
+            Self::Prestihatitator => [0.76, 0.42, 1.00, 1.0],
+            Self::Tent => [0.90, 0.78, 0.62, 1.0],
+            Self::IceBox => [0.58, 0.84, 0.98, 1.0],
+            Self::Abigail => [0.88, 0.78, 1.00, 1.0],
             Self::Cookpot => [0.86, 0.34, 0.24, 1.0],
             Self::SpiderDen => [0.84, 0.78, 0.94, 1.0],
             Self::PigHouse => [0.92, 0.58, 0.54, 1.0],
@@ -696,9 +706,9 @@ impl MinimapMarkerKind {
         match self {
             Self::Player => 0.032,
             Self::Boss => 0.036,
-            Self::PeerPlayer => 0.028,
-            Self::CaveEntrance => 0.028,
-            Self::Campfire | Self::ScienceMachine | Self::Cookpot | Self::PigHouse => 0.024,
+            Self::PeerPlayer | Self::Abigail => 0.028,
+            Self::CaveEntrance | Self::AlchemyEngine | Self::Prestihatitator => 0.028,
+            Self::Campfire | Self::ScienceMachine | Self::Tent | Self::IceBox | Self::Cookpot | Self::PigHouse => 0.024,
             Self::SpiderDen => 0.022,
         }
     }
@@ -707,13 +717,13 @@ impl MinimapMarkerKind {
     pub fn is_diamond(self) -> bool {
         matches!(
             self,
-            Self::Player | Self::PeerPlayer | Self::Boss | Self::CaveEntrance
+            Self::Player | Self::PeerPlayer | Self::Abigail | Self::Boss | Self::CaveEntrance
         )
     }
 
     /// Whether this marker requires its underlying tile to be explored in fog-of-war to appear.
     pub fn requires_explored(self) -> bool {
-        !matches!(self, Self::Player | Self::PeerPlayer)
+        !matches!(self, Self::Player | Self::PeerPlayer | Self::Abigail)
     }
 }
 

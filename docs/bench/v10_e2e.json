@@ -1,0 +1,637 @@
+{
+  "schema": "opendst_v10_e2e_v1",
+  "round_header": "Round 2 | 2026-12-26 06:20",
+  "ports": {
+    "server_1": 63544,
+    "server_2": 59116
+  },
+  "time_scale": 8.0,
+  "seed": 1337,
+  "server_1": {
+    "exit_code": 1,
+    "summary": null
+  },
+  "server_2": {
+    "exit_code": 1,
+    "summary": null
+  },
+  "playthrough": {
+    "anim_clips_played": [
+      "attack",
+      "chop",
+      "idle",
+      "run",
+      "sleep"
+    ],
+    "anim_state_transitions": 83,
+    "audio_hooks_emitted": 31,
+    "characters_verified": {
+      "wendy": {
+        "abigail_active": true,
+        "abigail_hp": 600.0,
+        "max_health": 150.0,
+        "max_hunger": 150.0,
+        "max_sanity": 200.0,
+        "perk_ok": true
+      },
+      "wickerbottom": {
+        "book_uses": 1,
+        "max_health": 125.0,
+        "max_hunger": 150.0,
+        "max_sanity": 250.0,
+        "perk_ok": true,
+        "tent_blocked": true
+      },
+      "willow": {
+        "lighter_fuel_s": 599.7333374023438,
+        "max_health": 150.0,
+        "max_hunger": 150.0,
+        "max_sanity": 120.0,
+        "perk_ok": true
+      },
+      "wilson": {
+        "beard_days": 4,
+        "max_health": 150.0,
+        "max_hunger": 150.0,
+        "max_sanity": 200.0,
+        "perk_ok": true
+      },
+      "wolfgang": {
+        "max_health": 200.0,
+        "max_hunger": 200.0,
+        "max_sanity": 200.0,
+        "mighty_max_health": 300.0,
+        "perk_ok": true,
+        "wolfgang_form": 2
+      },
+      "wx78": {
+        "gears_eaten": 1,
+        "max_health": 150.0,
+        "max_hunger": 150.0,
+        "max_sanity": 150.0,
+        "perk_ok": true,
+        "upgraded_max_health": 166.6666717529297
+      }
+    },
+    "charlie_hits": 0,
+    "engine_tuning": {
+      "ABIGAIL_DAMAGE_PER_SECOND": 20.0,
+      "ABIGAIL_DMG_PERIOD": 1.5,
+      "ABIGAIL_HEALTH": 600.0,
+      "ABIGAIL_SPEED": 5.0,
+      "ARMORMARBLE": 735.0,
+      "ARMORMARBLE_ABSORPTION": 0.949999988079071,
+      "ARMORMARBLE_SLOW": 0.699999988079071,
+      "ARMOR_FOOTBALLHAT": 315.0,
+      "ARMOR_FOOTBALLHAT_ABSORPTION": 0.800000011920929,
+      "ARMOR_SANITY": 525.0,
+      "ARMOR_SANITY_ABSORPTION": 0.949999988079071,
+      "ARMOR_SANITY_DMG_AS_SANITY": 0.10000000149011612,
+      "HAMBAT_DAMAGE": 59.5,
+      "HAMBAT_MIN_DAMAGE_MODIFIER": 0.5,
+      "HAMBAT_USES": 100.0,
+      "LIGHTER_DAMAGE": 17.0,
+      "LIGHTER_FUEL": 600.0,
+      "MAGIC_PROTOTYPER_SPAWN_RABBIT_CHANCE": 0.1,
+      "NIGHTSWORD_DAMAGE": 68.0,
+      "NIGHTSWORD_USES": 100.0,
+      "PANFLUTE_SLEEPRANGE": 15.0,
+      "PANFLUTE_SLEEPTIME": 20.0,
+      "PANFLUTE_USES": 10.0,
+      "PERISH_FRIDGE_MULT": 0.5,
+      "REPAIR_GEARS_HEALTH": 75.0,
+      "SANITY_HUGE": 50.0,
+      "SANITY_LARGE": 33.0,
+      "SANITY_MED": 15.0,
+      "TENT_USES": 15.0,
+      "TOPHAT_PERISHTIME": 3840.0,
+      "UMBRELLA_USES": 20.0,
+      "WENDY_DAMAGE_MULT": 0.75,
+      "WENDY_HEALTH": 150.0,
+      "WENDY_HUNGER": 150.0,
+      "WENDY_SANITY": 200.0,
+      "WENDY_SANITY_MULT": 0.75,
+      "WICKERBOTTOM_HEALTH": 125.0,
+      "WICKERBOTTOM_HUNGER": 150.0,
+      "WICKERBOTTOM_SANITY": 250.0,
+      "WICKERBOTTOM_SPOILED_FOOD_HEALTH": 0.0,
+      "WICKERBOTTOM_SPOILED_FOOD_HUNGER": 0.167,
+      "WICKERBOTTOM_STALE_FOOD_HEALTH": 0.0,
+      "WICKERBOTTOM_STALE_FOOD_HUNGER": 0.333,
+      "WILLOW_CAMPFIRE_FUEL_MULT": 1.5,
+      "WILLOW_FIRE_DAMAGE": 0.0,
+      "WILLOW_HEALTH": 150.0,
+      "WILLOW_HUNGER": 150.0,
+      "WILLOW_LIGHTFIRE_SANITY_THRESH": 0.5,
+      "WILLOW_SANITY": 120.0,
+      "WILLOW_SANITY_MODIFIER": 1.1,
+      "WILSON_ATTACK_PERIOD": 0.4,
+      "WILSON_HEALTH": 150.0,
+      "WILSON_HUNGER": 150.0,
+      "WILSON_HUNGER_RATE": 0.15625,
+      "WILSON_RUN_SPEED": 6.0,
+      "WILSON_SANITY": 200.0,
+      "WILSON_WALK_SPEED": 4.0,
+      "WOLFGANG_ATTACKMULT_MIGHTY_MAX": 2.0,
+      "WOLFGANG_ATTACKMULT_MIGHTY_MIN": 1.25,
+      "WOLFGANG_ATTACKMULT_NORMAL": 1.0,
+      "WOLFGANG_ATTACKMULT_WIMPY_MAX": 0.75,
+      "WOLFGANG_ATTACKMULT_WIMPY_MIN": 0.5,
+      "WOLFGANG_END_MIGHTY_THRESH": 220.0,
+      "WOLFGANG_END_WIMPY_THRESH": 105.0,
+      "WOLFGANG_HEALTH": 200.0,
+      "WOLFGANG_HEALTH_MIGHTY": 300.0,
+      "WOLFGANG_HEALTH_NORMAL": 200.0,
+      "WOLFGANG_HEALTH_WIMPY": 150.0,
+      "WOLFGANG_HUNGER": 200.0,
+      "WOLFGANG_HUNGER_RATE_MULT_MIGHTY": 3.0,
+      "WOLFGANG_HUNGER_RATE_MULT_NORMAL": 1.5,
+      "WOLFGANG_HUNGER_RATE_MULT_WIMPY": 1.0,
+      "WOLFGANG_SANITY": 200.0,
+      "WOLFGANG_SANITY_DRAIN": 1.1,
+      "WOLFGANG_SANITY_NIGHT_DRAIN": 1.25,
+      "WOLFGANG_SANITY_NIGHT_DRAIN_SMALL": 1.1,
+      "WOLFGANG_START_HUNGER": 200.0,
+      "WOLFGANG_START_MIGHTY_THRESH": 225.0,
+      "WOLFGANG_START_WIMPY_THRESH": 100.0,
+      "WX78_HEALTH": 100.0,
+      "WX78_HUNGER": 100.0,
+      "WX78_MAX_HEALTH": 400.0,
+      "WX78_MAX_HUNGER": 200.0,
+      "WX78_MAX_MOISTURE_DAMAGE": -0.5,
+      "WX78_MAX_SANITY": 300.0,
+      "WX78_MIN_HEALTH": 150.0,
+      "WX78_MIN_HUNGER": 150.0,
+      "WX78_MIN_MOISTURE_DAMAGE": -0.6,
+      "WX78_MIN_SANITY": 150.0,
+      "WX78_RAIN_HURT_RATE": 1.0,
+      "WX78_SANITY": 100.0
+    },
+    "final_state": {
+      "anim_state_transitions": 83,
+      "audio_events_emitted": 31,
+      "beard_days": 0,
+      "character_id": 5,
+      "characters_verified_mask": 63,
+      "charlie_hits": 0,
+      "day_count": 1,
+      "has_researchlab2": true,
+      "has_researchlab4": true,
+      "health": 124.80000305175781,
+      "hunger": 125.28915405273438,
+      "max_health": 125.0,
+      "max_hunger": 150.0,
+      "max_sanity": 250.0,
+      "panflute_used": true,
+      "phase": 0,
+      "prototyped_mask": 33269743616,
+      "revealed_chunks_count": 12,
+      "revealed_tiles": 768,
+      "sanity": 210.42283630371094,
+      "server_tick": 710,
+      "tech_tier": 3,
+      "tent_blocked_wickerbottom": true,
+      "wickerbottom_book_uses": 1,
+      "wolfgang_form": 1,
+      "world_digest": "d2741bc80c7cda33ac552fda5953527b",
+      "wx78_gears_eaten": 0
+    },
+    "ok": true,
+    "parity_subsystems": {
+      "ai_and_stategraphs": {
+        "evidence": "opendst-sim::ai + bosses + caves + opendst-client::minimap::AnimFrameClock (Spider/Pigman/Hound/Deerclops/Bearger/Bat/Worm/Monkey/Abigail + BILD/ANIM clip clock)",
+        "remaining": "Niche mob brains, herding ecosystems, ocean creatures",
+        "status": "verified_subset"
+      },
+      "bosses_and_raids": {
+        "evidence": "opendst-sim::bosses (Deerclops P1/P2 + sanity aura + ice swipe + eyeball, Bearger, Hound/FireHound/IceHound waves, Ghost/Reviver/TouchStone in v08_e2e_verify)",
+        "remaining": "Dragonfly, Moose/Goose, Antlion, Fuelweaver, Celestial Champion",
+        "status": "verified_subset"
+      },
+      "caves_and_shards": {
+        "evidence": "opendst-sim::caves + opendst-server dual-shard IPC (Master <-> Caves live UDP migration, sinkhole light beam, earthquakes, Lantern/MinerHat/Lightbulb/Bat/Worm/Monkey in v09_e2e_verify)",
+        "remaining": "Deep ruins reset cycle, Atrium, Ancient Guardian, cave monkey villages",
+        "status": "verified_subset"
+      },
+      "combat_and_health": {
+        "evidence": "opendst-sim::combat + bosses + characters (Spear/HamBat/NightSword, Grass/Wood/FootballHat/Marble/NightArmor, Wendy 0.75x, Wolfgang 0.5-2.0x, Abigail AoE)",
+        "remaining": "Planar damage/defense, shadow/lunar alignment, beefalo mount combat",
+        "status": "verified_subset"
+      },
+      "crafting_and_recipes": {
+        "evidence": "opendst-sim::survival (36 recipes across Tier0/ScienceOne/ScienceTwo/MagicOne, researchlab/researchlab2/researchlab4 + +15 SANITY_MED prototype bonus)",
+        "remaining": "Ancient Pseudoscience, Shadow/Lunar stations, skins & blueprints",
+        "status": "verified_subset"
+      },
+      "day_night_dusk_cycle": {
+        "evidence": "opendst-sim::survival::WorldClock (Day/Dusk/Night phase cycle, Campfire/Firepit/Torch/Lantern/Lighter light radius, Charlie darkness verified in v05-v10)",
+        "remaining": "Deep ruins nightmare cycle phases, moon phases & full moon transformations",
+        "status": "verified_core"
+      },
+      "farming_and_cooking": {
+        "evidence": "opendst-sim::survival + climate (Crock Pot recipes, FarmPlot nutrients/moisture/growth, Wickerbottom BookHorticulture growth boost)",
+        "remaining": "Full 70+ crockpot recipes, giant crop genetics, Warly seasoning",
+        "status": "verified_subset"
+      },
+      "hunger_sanity_temperature": {
+        "evidence": "opendst-sim::survival + climate + characters (91/91 Stage 6 oracle constants, 6 characters vitals/insulation/wetness/WX-78 gears & rain hurt)",
+        "remaining": "Full WX-78 circuit scanner tree, Wolfgang gym rework, lunar enlightenment",
+        "status": "verified_subset"
+      },
+      "inventory_and_containers": {
+        "evidence": "opendst-sim::survival + climate (15-slot inventory, equip slots, Backpack, TreasureChest CAS co-op arbitration, IceBox 0.5x perish mult)",
+        "remaining": "Skins, gift wrapping, bundle wraps, beefalo saddlebags",
+        "status": "verified_subset"
+      },
+      "multiplayer_sync": {
+        "evidence": "opendst-net + opendst-server (authoritative 30Hz UDP transport, AOI delta sync, co-op CAS chest arbitration, cross-shard transfer, 6-char live UDP sync in v08/v09/v10)",
+        "remaining": "Dedicated lobby browser, voice/chat mods, >8-player stress tuning",
+        "status": "verified_core"
+      },
+      "persistence_and_rollback": {
+        "evidence": "opendst-persistence (ODSV Schema v8 atomic temp+fsync+rename, backward-compat v1-v7, cold-restart bit-exact world_digest parity verified in v05-v10)",
+        "remaining": "Multi-slot cluster rollback UI, cloud-save adapter",
+        "status": "verified_core"
+      },
+      "prefab_lifecycle": {
+        "evidence": "opendst-sim::survival + opendst-client::catalog (117 mapped prefabs incl. 6 characters, stations, bosses, caves, Schema v8 save/load)",
+        "remaining": "Remaining ~1,500+ non-core prefabs, complex cross-entity event listeners",
+        "status": "verified_subset"
+      },
+      "seasons_and_weather": {
+        "evidence": "opendst-sim::climate (Autumn/Winter/Spring/Summer lengths, temperature curve, rain wetness, WinterHat/Umbrella verified in v07_e2e_verify)",
+        "remaining": "Sandstorms, summer wildfires, smoldering, seasonal mini-events",
+        "status": "verified_subset"
+      },
+      "tiles_and_biomes": {
+        "evidence": "opendst-world::worldsim::world_tiles (76/76 official DST GROUND tile IDs) + opendst-client::minimap 76-tile palette",
+        "remaining": "Water/ocean sailing tiles, lunar turf effects, decorative turf transition blends",
+        "status": "verified_core"
+      },
+      "worldgen": {
+        "evidence": "opendst-world::worldgen (v07_e2e_verify + v10_e2e_verify 128x128 multi-biome continent, roads, ocean shoreline)",
+        "remaining": "Ocean/sailing, lunar island, ruins layout, full vanilla setpiece library",
+        "status": "verified_subset"
+      }
+    },
+    "prototype_sanity_bonus": 15.0,
+    "prototyped_recipes": [
+      "icebox",
+      "electricaldoodad",
+      "researchlab2",
+      "researchlab4",
+      "tophat",
+      "footballhat",
+      "hambat",
+      "tent",
+      "nightsword",
+      "armorsanity",
+      "panflute"
+    ],
+    "revealed_chunks_count": 12,
+    "revealed_tiles": 768,
+    "save_ack_ok": true,
+    "screenshots": {
+      "01_multichar_select_spawn": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\01_multichar_select_spawn.png",
+      "02_character_perks_active": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\02_character_perks_active.png",
+      "03_alchemy_engine_proto": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\03_alchemy_engine_proto.png",
+      "04_magic_prestihatitator": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\04_magic_prestihatitator.png",
+      "05_minimap_and_anim_clips": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\05_minimap_and_anim_clips.png"
+    },
+    "stations_built": [
+      "researchlab",
+      "researchlab2",
+      "researchlab4",
+      "icebox",
+      "tent"
+    ],
+    "world_digest": "d2741bc80c7cda33ac552fda5953527b",
+    "exit_code": 0
+  },
+  "reconnect": {
+    "final_state": {
+      "anim_state_transitions": 83,
+      "audio_events_emitted": 31,
+      "beard_days": 0,
+      "character_id": 5,
+      "characters_verified_mask": 63,
+      "charlie_hits": 0,
+      "day_count": 1,
+      "has_researchlab2": true,
+      "has_researchlab4": true,
+      "health": 124.80000305175781,
+      "hunger": 125.28915405273438,
+      "max_health": 125.0,
+      "max_hunger": 150.0,
+      "max_sanity": 250.0,
+      "panflute_used": true,
+      "phase": 0,
+      "prototyped_mask": 33269743616,
+      "revealed_chunks_count": 12,
+      "revealed_tiles": 768,
+      "sanity": 210.42283630371094,
+      "server_tick": 710,
+      "tech_tier": 3,
+      "tent_blocked_wickerbottom": true,
+      "wickerbottom_book_uses": 1,
+      "wolfgang_form": 1,
+      "world_digest": "d2741bc80c7cda33ac552fda5953527b",
+      "wx78_gears_eaten": 0
+    },
+    "ok": true,
+    "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\06_reconnected_v10.png",
+    "world_digest": "d2741bc80c7cda33ac552fda5953527b",
+    "exit_code": 0
+  },
+  "save_check": {
+    "ok": true,
+    "files": [
+      {
+        "name": "day1_save.odsv",
+        "bytes": 24734,
+        "is_odsv": true,
+        "schema_version": 8
+      }
+    ],
+    "tmp_files": [],
+    "has_valid_odsv": true
+  },
+  "screenshots": [
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\01_multichar_select_spawn.png",
+      "name": "01_multichar_select_spawn.png",
+      "valid": true,
+      "bytes": 876533,
+      "width": 1280,
+      "height": 720,
+      "sha256": "2495e0d766dc788064a3f14bb2a2d4e1ffc97bac4315b4dc1280977b840dd083"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\02_character_perks_active.png",
+      "name": "02_character_perks_active.png",
+      "valid": true,
+      "bytes": 842750,
+      "width": 1280,
+      "height": 720,
+      "sha256": "980ff4ded8a2323602a60e5dbea8a9f8d55277c3a5fd7bc22cf42e60a9f8ee34"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\03_alchemy_engine_proto.png",
+      "name": "03_alchemy_engine_proto.png",
+      "valid": true,
+      "bytes": 897955,
+      "width": 1280,
+      "height": 720,
+      "sha256": "09ef2005f7e7998c35dd74c145ef7f9a6a8bfe9cae5530972f5c1069ecfac00c"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\04_magic_prestihatitator.png",
+      "name": "04_magic_prestihatitator.png",
+      "valid": true,
+      "bytes": 917702,
+      "width": 1280,
+      "height": 720,
+      "sha256": "e7b93f24338d84f19dd6225ef012e6186fb5278a771ede64603cde9197125d0b"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\05_minimap_and_anim_clips.png",
+      "name": "05_minimap_and_anim_clips.png",
+      "valid": true,
+      "bytes": 950106,
+      "width": 1280,
+      "height": 720,
+      "sha256": "f70127b4659f1d2f0d200f89a22312699bc903bb560bc631bc538ca9b76ad790"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v10_raw\\06_reconnected_v10.png",
+      "name": "06_reconnected_v10.png",
+      "valid": true,
+      "bytes": 871349,
+      "width": 1280,
+      "height": 720,
+      "sha256": "ab2ca2de6b0c447c13dada6e63576e64869646cd832dab4bc78607e3c6db2bcb"
+    }
+  ],
+  "preview": {
+    "ok": true,
+    "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v10_preview.png",
+    "bytes": 1701392,
+    "width": 1960,
+    "height": 794,
+    "backend": "pillow",
+    "banner": "Round 2 | 2026-12-26 06:20",
+    "sha256": "54cc71cf3c612512670ebf6c453de433b26dee41af2b4ea670e128108323619c"
+  },
+  "oracle_tuning": {
+    "ok": true,
+    "oracle_path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\dst_oracle\\tuning_evaluated.json",
+    "required_keys": 91,
+    "engine_keys": 91,
+    "matched": 91,
+    "missing_required": [],
+    "missing_in_oracle": [],
+    "mismatched": []
+  },
+  "parity_ledger": {
+    "ok": true,
+    "subsystem_count": 15,
+    "status_counts": {
+      "verified_core": 4,
+      "verified_subset": 11,
+      "unverified": 0
+    },
+    "reference_counts": {
+      "world_tiles": 76,
+      "tuning_static_constants": 4120,
+      "tuning_dynamic_entries": 1179,
+      "prefab_files": 1637,
+      "unique_components": 756
+    },
+    "bad_entries": [],
+    "checklist_mismatch": {
+      "missing": [],
+      "unexpected": []
+    },
+    "subsystems": [
+      {
+        "subsystem": "worldgen",
+        "description": "Biome/room/task generation, topology, rivers, roads, setpieces",
+        "status": "verified_subset",
+        "evidence": "opendst-world::worldgen (v07_e2e_verify + v10_e2e_verify 128x128 multi-biome continent, roads, ocean shoreline)",
+        "remaining_unported": "Ocean/sailing, lunar island, ruins layout, full vanilla setpiece library"
+      },
+      {
+        "subsystem": "tiles_and_biomes",
+        "description": "Tile IDs, turf placement, ocean boundaries, passability",
+        "status": "verified_core",
+        "evidence": "opendst-world::worldsim::world_tiles (76/76 official DST GROUND tile IDs) + opendst-client::minimap 76-tile palette",
+        "remaining_unported": "Water/ocean sailing tiles, lunar turf effects, decorative turf transition blends"
+      },
+      {
+        "subsystem": "prefab_lifecycle",
+        "description": "Spawn/remove/save/load/sleep/wake entity lifecycle",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::survival + opendst-client::catalog (117 mapped prefabs incl. 6 characters, stations, bosses, caves, Schema v8 save/load)",
+        "remaining_unported": "Remaining ~1,500+ non-core prefabs, complex cross-entity event listeners"
+      },
+      {
+        "subsystem": "crafting_and_recipes",
+        "description": "Tech trees, ingredients, prototypes, stations, skins",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::survival (36 recipes across Tier0/ScienceOne/ScienceTwo/MagicOne, researchlab/researchlab2/researchlab4 + +15 SANITY_MED prototype bonus)",
+        "remaining_unported": "Ancient Pseudoscience, Shadow/Lunar stations, skins & blueprints"
+      },
+      {
+        "subsystem": "combat_and_health",
+        "description": "Attack periods, damage types, armor, stun, death/drop",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::combat + bosses + characters (Spear/HamBat/NightSword, Grass/Wood/FootballHat/Marble/NightArmor, Wendy 0.75x, Wolfgang 0.5-2.0x, Abigail AoE)",
+        "remaining_unported": "Planar damage/defense, shadow/lunar alignment, beefalo mount combat"
+      },
+      {
+        "subsystem": "hunger_sanity_temperature",
+        "description": "Vitals drain, food values, wetness, freezing/overheating",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::survival + climate + characters (91/91 Stage 6 oracle constants, 6 characters vitals/insulation/wetness/WX-78 gears & rain hurt)",
+        "remaining_unported": "Full WX-78 circuit scanner tree, Wolfgang gym rework, lunar enlightenment"
+      },
+      {
+        "subsystem": "seasons_and_weather",
+        "description": "Autumn/Winter/Spring/Summer lengths, rain, lightning, smog",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::climate (Autumn/Winter/Spring/Summer lengths, temperature curve, rain wetness, WinterHat/Umbrella verified in v07_e2e_verify)",
+        "remaining_unported": "Sandstorms, summer wildfires, smoldering, seasonal mini-events"
+      },
+      {
+        "subsystem": "day_night_dusk_cycle",
+        "description": "Phase transitions, light radius, Charlie darkness",
+        "status": "verified_core",
+        "evidence": "opendst-sim::survival::WorldClock (Day/Dusk/Night phase cycle, Campfire/Firepit/Torch/Lantern/Lighter light radius, Charlie darkness verified in v05-v10)",
+        "remaining_unported": "Deep ruins nightmare cycle phases, moon phases & full moon transformations"
+      },
+      {
+        "subsystem": "ai_and_stategraphs",
+        "description": "Brain behaviors, locomotion, pathing, state timeouts",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::ai + bosses + caves + opendst-client::minimap::AnimFrameClock (Spider/Pigman/Hound/Deerclops/Bearger/Bat/Worm/Monkey/Abigail + BILD/ANIM clip clock)",
+        "remaining_unported": "Niche mob brains, herding ecosystems, ocean creatures"
+      },
+      {
+        "subsystem": "inventory_and_containers",
+        "description": "Stacks, spoilage, equip slots, chests, backpack",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::survival + climate (15-slot inventory, equip slots, Backpack, TreasureChest CAS co-op arbitration, IceBox 0.5x perish mult)",
+        "remaining_unported": "Skins, gift wrapping, bundle wraps, beefalo saddlebags"
+      },
+      {
+        "subsystem": "farming_and_cooking",
+        "description": "Crockpot recipes, farm nutrients, moisture, stress",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::survival + climate (Crock Pot recipes, FarmPlot nutrients/moisture/growth, Wickerbottom BookHorticulture growth boost)",
+        "remaining_unported": "Full 70+ crockpot recipes, giant crop genetics, Warly seasoning"
+      },
+      {
+        "subsystem": "bosses_and_raids",
+        "description": "Seasonal boss spawns, hound waves, phase attacks",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::bosses (Deerclops P1/P2 + sanity aura + ice swipe + eyeball, Bearger, Hound/FireHound/IceHound waves, Ghost/Reviver/TouchStone in v08_e2e_verify)",
+        "remaining_unported": "Dragonfly, Moose/Goose, Antlion, Fuelweaver, Celestial Champion"
+      },
+      {
+        "subsystem": "caves_and_shards",
+        "description": "Forest/Caves shard migration and linked world state",
+        "status": "verified_subset",
+        "evidence": "opendst-sim::caves + opendst-server dual-shard IPC (Master <-> Caves live UDP migration, sinkhole light beam, earthquakes, Lantern/MinerHat/Lightbulb/Bat/Worm/Monkey in v09_e2e_verify)",
+        "remaining_unported": "Deep ruins reset cycle, Atrium, Ancient Guardian, cave monkey villages"
+      },
+      {
+        "subsystem": "persistence_and_rollback",
+        "description": "Snapshots, atomic writes, crash recovery, rollback",
+        "status": "verified_core",
+        "evidence": "opendst-persistence (ODSV Schema v8 atomic temp+fsync+rename, backward-compat v1-v7, cold-restart bit-exact world_digest parity verified in v05-v10)",
+        "remaining_unported": "Multi-slot cluster rollback UI, cloud-save adapter"
+      },
+      {
+        "subsystem": "multiplayer_sync",
+        "description": "Interest management, deltas, RPC validation, reconnect",
+        "status": "verified_core",
+        "evidence": "opendst-net + opendst-server (authoritative 30Hz UDP transport, AOI delta sync, co-op CAS chest arbitration, cross-shard transfer, 6-char live UDP sync in v08/v09/v10)",
+        "remaining_unported": "Dedicated lobby browser, voice/chat mods, >8-player stress tuning"
+      }
+    ]
+  },
+  "evaluation": {
+    "ok": true,
+    "gates": {
+      "playthrough_ok": true,
+      "reconnect_ok": true,
+      "save_dir_atomic_ok": true,
+      "milestones_ok": true,
+      "restart_parity_ok": true,
+      "oracle_91_matched": true,
+      "parity_15_ledger_ok": true,
+      "six_valid_shots": true,
+      "six_distinct_sha256": true,
+      "preview_under_2mib": true
+    },
+    "milestones": {
+      "ok": true,
+      "checks": {
+        "all_6_characters_verified": true,
+        "alchemy_engine_built": true,
+        "science_two_prototyped": true,
+        "prestihatitator_built": true,
+        "magic_one_prototyped": true,
+        "prototype_sanity_bonus_ok": true,
+        "minimap_revealed_positive": true,
+        "anim_clips_played_ok": true,
+        "audio_hooks_emitted_ok": true,
+        "save_ack_ok": true
+      },
+      "details": {
+        "characters": {
+          "missing": [],
+          "bad_vitals": [],
+          "failed_perks": [],
+          "count": 6
+        },
+        "stations_built": [
+          "icebox",
+          "researchlab",
+          "researchlab2",
+          "researchlab4",
+          "tent"
+        ],
+        "prototyped_recipes": [
+          "armorsanity",
+          "electricaldoodad",
+          "footballhat",
+          "hambat",
+          "icebox",
+          "nightsword",
+          "panflute",
+          "researchlab2",
+          "researchlab4",
+          "tent",
+          "tophat"
+        ],
+        "revealed_tiles": 768,
+        "anim_clips_played": [
+          "attack",
+          "chop",
+          "idle",
+          "run",
+          "sleep"
+        ],
+        "audio_hooks_emitted": 31
+      }
+    },
+    "restart_parity": {
+      "ok": true,
+      "world_digest_before": "d2741bc80c7cda33ac552fda5953527b",
+      "world_digest_after": "d2741bc80c7cda33ac552fda5953527b",
+      "mismatches": []
+    },
+    "distinct_shot_hashes": 6
+  }
+}

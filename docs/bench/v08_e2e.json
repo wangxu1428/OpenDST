@@ -1,9 +1,9 @@
 {
   "schema": "opendst_v08_e2e_v1",
-  "round_header": "Round 4 | 2026-12-26 05:10",
+  "round_header": "Round 6 | 2026-12-26 06:20",
   "ports": {
-    "server_1": 54213,
-    "server_2": 51114
+    "server_1": 53549,
+    "server_2": 64683
   },
   "time_scale": 8.0,
   "seed": 1337,
@@ -96,9 +96,10 @@
       "chest_version": 7,
       "day": 22,
       "hounds_killed": 9,
-      "hp": 64.0,
-      "hunger": 101.66559600830078,
+      "hp": 79.0,
+      "hunger": 102.91551971435547,
       "inventory": {
+        "armorwood": 1,
         "cutgrass": 6,
         "deerclops_eyeball": 1,
         "meat": 8,
@@ -134,7 +135,7 @@
       "04_deerclops_coop_raid": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\04_deerclops_coop_raid.png",
       "05_revival_and_boss_kill": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\05_revival_and_boss_kill.png"
     },
-    "world_digest": "280f86af595c17b29c621820906e682e",
+    "world_digest": "9cdd7f43661c3a176c0611ec609d0def",
     "exit_code": 0
   },
   "playthrough_p2": {
@@ -150,7 +151,7 @@
     "final_state": {
       "day": 22,
       "hp": 62.0,
-      "hunger": 118.1229248046875,
+      "hunger": 118.62289428710938,
       "sanity": 0.0
     },
     "ok": true,
@@ -171,9 +172,10 @@
       "chest_version": 7,
       "day": 22,
       "hounds_killed": 9,
-      "hp": 64.0,
-      "hunger": 101.66559600830078,
+      "hp": 79.0,
+      "hunger": 102.91551971435547,
       "inventory": {
+        "armorwood": 1,
         "cutgrass": 6,
         "deerclops_eyeball": 1,
         "meat": 8,
@@ -186,24 +188,24 @@
     },
     "ok": true,
     "screenshot": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\06_reconnected_v08.png",
-    "world_digest": "280f86af595c17b29c621820906e682e",
+    "world_digest": "9cdd7f43661c3a176c0611ec609d0def",
     "exit_code": 0
   },
   "save_check": {
     "ok": true,
-    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v08_save__g016r9s",
+    "save_dir": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\opendst_v08_save_xvo2k8fe",
     "committed_count": 1,
     "tmp_leftover_count": 0,
     "tmp_leftovers": [],
     "odsv_versions": [
-      7
+      8
     ],
     "files": [
       {
         "name": "day1_save.odsv",
-        "bytes": 14505,
-        "sha256": "d9a95e48cd1e9d43992af5018367153a537e6404973c2e5238d52301b3772ddb",
-        "odsv_version": 7
+        "bytes": 15651,
+        "sha256": "bfb99d7f053b4a29ff5d963670fa89798297dc7bbef17f7d44647a77c7c63eab",
+        "odsv_version": 8
       }
     ]
   },
@@ -211,62 +213,62 @@
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\01_coop_spawn_camp.png",
       "valid": true,
-      "bytes": 1275668,
+      "bytes": 1276077,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "78e24c38bd21c98b415e2c594a50d108c88c8d07b42b0fb81dd0c92d7d8b7355"
+      "sha256": "f07c95a8676cc4709d438771c04fcc9d74b3d89952debe939c27aa53fe103548"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\02_hound_wave_defense.png",
       "valid": true,
-      "bytes": 1237273,
+      "bytes": 1240650,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "fe5860ba85b8ec9f3d2cf54acb1a6ceb9175bb53cf75c588b17ad9861fdc4eed"
+      "sha256": "6537610343b2456626f74866d9dd253083f89ed0bdf04658aefe5f72d9115d70"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\03_chest_conflict_sync.png",
       "valid": true,
-      "bytes": 1214558,
+      "bytes": 1217504,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "53ff9b16a06d7c82bd82eaed60c6d09c344235268cb49799f34b96cbb5827526"
+      "sha256": "3cccde94131d4215b7762a0efe4ee9c10b82df56e32cbf0a74b685fda74c7e76"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\04_deerclops_coop_raid.png",
       "valid": true,
-      "bytes": 1158612,
+      "bytes": 1156516,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "2dfdf5bfdb715468a5aa7b47a2ce7eb31a2e665142a4f0637d8bb3f4a1d30cb3"
+      "sha256": "557d58ebb5fbf827d8faff419aeb04fbd2a67fd4ca9e93f822a34defc830dab4"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\05_revival_and_boss_kill.png",
       "valid": true,
-      "bytes": 1240111,
+      "bytes": 1242285,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "b3fc5d0e0a04c86f2fa92fd491c844912eba55cd3a3b3f6504ff3db67e17ff8c"
+      "sha256": "d22dfaede00d75f8d5cd1e2972536e6556c09fc87248f504cbc487905890288a"
     },
     {
       "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\v08\\06_reconnected_v08.png",
       "valid": true,
-      "bytes": 1234940,
+      "bytes": 1235015,
       "width": 1280,
       "height": 720,
       "bit_depth": 8,
       "color_type": 6,
-      "sha256": "04ac53efc4dd43452e474bbf029663026ca8a66c81107a5c05a7ded208a4feae"
+      "sha256": "13199b2fcb56ebafa1ac5469343ce0b0a96a522e41a1b54ef0fa1fcb802023a7"
     }
   ],
   "preview": {
@@ -275,10 +277,10 @@
     "path": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\docs\\screenshots\\opendst_v08_preview.png",
     "width": 1968,
     "height": 834,
-    "bytes": 1910452,
+    "bytes": 1913252,
     "max_bytes": 2097152,
-    "watermark": "Round 4 | 2026-12-26 05:10",
-    "sha256": "ee7e29480e3ee5a402d24fe159dea9aa151c2756e08cb150f87560117ce4e958"
+    "watermark": "Round 6 | 2026-12-26 06:20",
+    "sha256": "660900592f73f7d4811d535d3a24039c96901a8d08552ef42d72d2d45b154db8"
   },
   "oracle_tuning": {
     "ok": true,
@@ -330,18 +332,18 @@
     },
     "restart_parity": {
       "ok": true,
-      "pre_world_digest": "280f86af595c17b29c621820906e682e",
-      "post_world_digest": "280f86af595c17b29c621820906e682e",
+      "pre_world_digest": "9cdd7f43661c3a176c0611ec609d0def",
+      "post_world_digest": "9cdd7f43661c3a176c0611ec609d0def",
       "digest_match": true,
       "checked_fields": {
         "hp": {
-          "pre": 64.0,
-          "post": 64.0,
+          "pre": 79.0,
+          "post": 79.0,
           "ok": true
         },
         "hunger": {
-          "pre": 101.66559600830078,
-          "post": 101.66559600830078,
+          "pre": 102.91551971435547,
+          "post": 102.91551971435547,
           "ok": true
         },
         "sanity": {
@@ -394,6 +396,7 @@
         },
         "inventory": {
           "pre": {
+            "armorwood": 1,
             "cutgrass": 6,
             "deerclops_eyeball": 1,
             "meat": 8,
@@ -401,6 +404,7 @@
             "torch": 1
           },
           "post": {
+            "armorwood": 1,
             "cutgrass": 6,
             "deerclops_eyeball": 1,
             "meat": 8,
@@ -418,7 +422,7 @@
       "all_valid": true,
       "distinct_sha256_count": 6
     },
-    "preview_bytes": 1910452,
+    "preview_bytes": 1913252,
     "max_preview_bytes": 2097152,
     "parity_ledger": [
       {

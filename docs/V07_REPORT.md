@@ -1,13 +1,13 @@
 # OpenDST v0.7 E2E Report — PASS
 
-- **Header**: `Round 6 | 2026-12-26 05:13`
+- **Header**: `Round 8 | 2026-12-26 06:23`
 - **Seed / Time Scale**: `1337` / `8.0x`
-- **UDP Ports (run 1 -> run 2)**: `51116` -> `51117`
-- **Save Schema Versions**: `[7]` (expected `[5]`)
-- **World Digest (pre == post)**: `True` (`6722da4c740c0cec6492aa0ae77ef7cf` vs `6722da4c740c0cec6492aa0ae77ef7cf`)
+- **UDP Ports (run 1 -> run 2)**: `64685` -> `64686`
+- **Save Schema Versions**: `[8]` (expected `[5]`)
+- **World Digest (pre == post)**: `True` (`e70860403ccf0ed364b15fb9a766e43a` vs `e70860403ccf0ed364b15fb9a766e43a`)
 - **Oracle Tuning Matched**: `167` (min `121`, status `matched`)
 - **Oracle `world_tiles.json` Matched**: `76/76` (status `matched`)
-- **Preview Contact Sheet**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v07_preview.png` (`1633193` bytes / max `2097152`)
+- **Preview Contact Sheet**: `C:\Users\Administrator\.gemini\antigravity\scratch\opendst\docs\screenshots\opendst_v07_preview.png` (`1654490` bytes / max `2097152`)
 
 ## Gate Summary
 
@@ -46,12 +46,12 @@
 
 | File | Valid | Size | SHA-256 (prefix) |
 |---|---|---:|---|
-| `01_biomes_worldgen.png` | `OK` | 887955 | `a826c5ea1fcafed5` |
+| `01_biomes_worldgen.png` | `OK` | 887677 | `053bb42d1f961a46` |
 | `02_road_and_coast.png` | `OK` | 714806 | `d59d72919cf8c198` |
-| `03_winter_freeze_warm.png` | `OK` | 843200 | `e32257ffd981f0d1` |
-| `04_spring_rain_umbrella.png` | `OK` | 842753 | `f08fc2e1624d46f4` |
-| `05_containers_and_farm.png` | `OK` | 755388 | `2890c3ce7f1b51f2` |
-| `06_reconnected_v07.png` | `OK` | 769108 | `019245fe4107d1a0` |
+| `03_winter_freeze_warm.png` | `OK` | 844303 | `09aa22b93ee55265` |
+| `04_spring_rain_umbrella.png` | `OK` | 844818 | `98a3519e15bf27c6` |
+| `05_containers_and_farm.png` | `OK` | 825812 | `5f9f41eddd52c9c6` |
+| `06_reconnected_v07.png` | `OK` | 841213 | `6fa32f1f2fda16ca` |
 
 ## Honest Parity Ledger
 

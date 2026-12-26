@@ -233,6 +233,34 @@ pub struct V09CaveHudState {
 }
 
 #[derive(Debug, Clone)]
+pub struct V10ParityHudState {
+    pub character_id: u8,
+    pub wolfgang_form: u8,
+    pub abigail_active: bool,
+    pub abigail_hp: f32,
+    pub wx78_gears_eaten: u16,
+    pub lighter_fuel_s: f32,
+    pub beard_days: u16,
+    pub prototyped_mask_u64: u64,
+    pub highest_tech_tier: u8,
+    pub has_researchlab2: bool,
+    pub has_researchlab4: bool,
+    pub audio_events_emitted: u32,
+    pub last_audio_event_kind: u8,
+    pub characters_verified_mask: u8,
+    pub anim_state_transitions: u32,
+    pub revealed_chunks_count: u16,
+    pub wickerbottom_book_uses: u16,
+    pub panflute_used: bool,
+    pub tent_blocked_wickerbottom: bool,
+    pub head_item: u8,
+    pub head_uses: u16,
+    pub minimap_vertices: Vec<HudVertex>,
+    pub show_minimap: bool,
+    pub reconnected_banner: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct GameplayHudState {
     pub hp: f32,
     pub max_hp: f32,
@@ -262,6 +290,7 @@ pub struct GameplayHudState {
     pub v07: Option<V07HudState>,
     pub v08: Option<V08RaidHudState>,
     pub v09: Option<V09CaveHudState>,
+    pub v10: Option<V10ParityHudState>,
 }
 
 /// 每帧由 Scene 构建、交给 wgpu Renderer 绘制的完整只读数据包

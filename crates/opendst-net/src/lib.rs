@@ -11,9 +11,10 @@ pub use protocol::{
     decode_packet, encode_packet, AoiDeltaSnapshot, CaveStatusSnapshot, ClientHello, ClientInput,
     ClientShardJoin, NetError, PacketHeader, PacketKind, PlayerHudSnapshot,
     QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerWelcome, ShardRedirect,
-    ShardTransferAck, CAVE_STATUS_SNAPSHOT_SIZE, CLIENT_SHARD_JOIN_SIZE, ENTITY_NET_SIZE,
-    FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE, MAX_AOI_ENTITIES_PER_SNAPSHOT,
-    MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION, SHARD_REDIRECT_SIZE, SHARD_TRANSFER_ACK_SIZE,
+    ShardTransferAck, V10ParitySnapshot, CAVE_STATUS_SNAPSHOT_SIZE, CLIENT_SHARD_JOIN_SIZE,
+    ENTITY_NET_SIZE, FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE,
+    MAX_AOI_ENTITIES_PER_SNAPSHOT, MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION,
+    SHARD_REDIRECT_SIZE, SHARD_TRANSFER_ACK_SIZE, V10_PARITY_SNAPSHOT_SIZE,
 };
 pub use transport::{
     ClientTransport, DeliveryMode, PeerId, ServerTransport, TransportError, TransportEvent,
@@ -53,7 +54,118 @@ mod tests {
             let _ = ClientShardJoin::decode(&bytes);
             let _ = ShardTransferAck::decode(&bytes);
             let _ = CaveStatusSnapshot::decode(&bytes);
+            let _ = V10ParitySnapshot::decode(&bytes);
         }
+    }
+
+    #[test]
+    fn v10_parity_snapshot_and_commands_roundtrip_and_reject_bad_bounds() {
+        assert!(PacketKind::from_u8(3).is_err(), "PacketKind 3 must stay strictly rejected");
+        let snap = V10ParitySnapshot {
+            server_tick: 640,
+            character_id: 5,
+            max_health: 125.0,
+            max_hunger: 150.0,
+            max_sanity: 250.0,
+            wolfgang_form: 1,
+            abigail_active: true,
+            abigail_hp: 600.0,
+            wx78_gears_eaten: 3,
+            lighter_fuel_s: 590.5,
+            beard_days: 8,
+            prototyped_mask_u64: (1u64 << 25) | (1u64 << 32) | 0xFF,
+            highest_tech_tier: 3,
+            has_researchlab2: true,
+            has_researchlab4: true,
+            audio_events_emitted: 17,
+            last_audio_event_kind: 5,
+            characters_verified_mask: 0x3F,
+            anim_state_transitions: 42,
+            revealed_chunks_count: 19,
+            wickerbottom_book_uses: 2,
+            panflute_used: true,
+            tent_blocked_wickerbottom: true,
+            last_prototype_sanity_bonus_x10: 150,
+        };
+        let encoded = snap.encode();
+        assert_eq!(encoded.len(), V10_PARITY_SNAPSHOT_SIZE);
+        let pkt = encode_packet(PacketKind::V10ParitySnapshot, 9, 640, &encoded).unwrap();
+        let (hdr, body) = decode_packet(&pkt).unwrap();
+        assert_eq!(hdr.kind, PacketKind::V10ParitySnapshot);
+        assert_eq!(V10ParitySnapshot::decode(body).unwrap(), snap);
+
+        let mut bad_char = snap.clone();
+        bad_char.character_id = 6;
+        assert!(V10ParitySnapshot::decode(&bad_char.encode()).is_err());
+
+        let mut bad_nan = snap.clone();
+        bad_nan.abigail_hp = f32::NAN;
+        assert!(V10ParitySnapshot::decode(&bad_nan.encode()).is_err());
+
+        let mut bad_chunks = snap.clone();
+        bad_chunks.revealed_chunks_count = 257;
+        assert!(V10ParitySnapshot::decode(&bad_chunks.encode()).is_err());
+
+        let mut bad_bonus = snap.clone();
+        bad_bonus.last_prototype_sanity_bonus_x10 = 1001;
+        assert!(V10ParitySnapshot::decode(&bad_bonus.encode()).is_err());
+
+        let sel = ClientCommandPacket {
+            client_seq: 1,
+            client_tick: 10,
+            kind: NetCommandKind::SelectCharacter { character_id: 4 },
+        };
+        assert_eq!(ClientCommandPacket::decode(&sel.encode()).unwrap(), sel);
+        let perk = ClientCommandPacket {
+            client_seq: 2,
+            client_tick: 10,
+            kind: NetCommandKind::UseCharacterPerk { action: 2, param: 1 },
+        };
+        assert_eq!(ClientCommandPacket::decode(&perk.encode()).unwrap(), perk);
+        let craft_v10 = ClientCommandPacket {
+            client_seq: 3,
+            client_tick: 10,
+            kind: NetCommandKind::CraftRecipe { recipe_id: 36 },
+        };
+        assert_eq!(ClientCommandPacket::decode(&craft_v10.encode()).unwrap(), craft_v10);
+
+        let mut validator = InputValidator::new(16);
+        assert!(validator.validate(sel, 10).is_ok());
+        assert!(validator.validate(perk, 10).is_ok());
+        assert!(validator.validate(craft_v10, 10).is_ok());
+        assert_eq!(
+            validator.validate(
+                ClientCommandPacket {
+                    client_seq: 4,
+                    client_tick: 10,
+                    kind: NetCommandKind::SelectCharacter { character_id: 6 },
+                },
+                10
+            ),
+            Err(CommandRejectReason::InvalidBounds)
+        );
+        assert_eq!(
+            validator.validate(
+                ClientCommandPacket {
+                    client_seq: 5,
+                    client_tick: 10,
+                    kind: NetCommandKind::UseCharacterPerk { action: 4, param: 0 },
+                },
+                10
+            ),
+            Err(CommandRejectReason::InvalidBounds)
+        );
+        assert_eq!(
+            validator.validate(
+                ClientCommandPacket {
+                    client_seq: 6,
+                    client_tick: 10,
+                    kind: NetCommandKind::CraftRecipe { recipe_id: 37 },
+                },
+                10
+            ),
+            Err(CommandRejectReason::InvalidBounds)
+        );
     }
 
     #[test]

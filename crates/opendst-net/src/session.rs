@@ -97,6 +97,10 @@ pub enum NetCommandKind {
     UsePortal { portal_id: u32 },
     /// Stage 5 (`v0.9`): cave light control (`0=toggle`, `1=refuel from slot/255`, `2=drop lantern`).
     CaveLightAction { action: u8, slot: u8 },
+    /// Stage 6 (`v1.0`): select playable character (`0..=5`: Wilson..Wickerbottom).
+    SelectCharacter { character_id: u8 },
+    /// Stage 6 (`v1.0`): invoke character perk / station interaction (`0=primary`, `1=tent_sleep`, `2=panflute`, `3=v10_probe`).
+    UseCharacterPerk { action: u8, param: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,6 +204,15 @@ impl ClientCommandPacket {
                 out.push(action);
                 out.push(slot);
             }
+            NetCommandKind::SelectCharacter { character_id } => {
+                out.push(18);
+                out.push(character_id);
+            }
+            NetCommandKind::UseCharacterPerk { action, param } => {
+                out.push(19);
+                out.push(action);
+                out.push(param);
+            }
         }
         out
     }
@@ -277,7 +290,14 @@ impl ClientCommandPacket {
                 action: data[9],
                 slot: data[10],
             },
-            0..=17 => {
+            18 if data.len() == 10 => NetCommandKind::SelectCharacter {
+                character_id: data[9],
+            },
+            19 if data.len() == 11 => NetCommandKind::UseCharacterPerk {
+                action: data[9],
+                param: data[10],
+            },
+            0..=19 => {
                 return Err(NetError::BadPayload(
                     "invalid ClientCommandPacket length".into(),
                 ))
@@ -483,7 +503,7 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
         NetCommandKind::SmartAction | NetCommandKind::RequestSave => true,
         NetCommandKind::AttackNearest => true,
         NetCommandKind::CookpotInsert { slot } => *slot < 15,
-        NetCommandKind::CraftRecipe { recipe_id } => (1..=24).contains(recipe_id),
+        NetCommandKind::CraftRecipe { recipe_id } => (1..=36).contains(recipe_id),
         NetCommandKind::ContainerTransfer { slot, to_container, .. } => {
             if *to_container { *slot < 23 } else { *slot < 9 }
         }
@@ -518,6 +538,8 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
         NetCommandKind::CaveLightAction { action, slot } => {
             *action <= 2 && (*slot < 23 || *slot == u8::MAX)
         }
+        NetCommandKind::SelectCharacter { character_id } => *character_id <= 5,
+        NetCommandKind::UseCharacterPerk { action, .. } => *action <= 3,
     }
 }
 
@@ -623,17 +645,17 @@ mod tests {
             assert!(validator.validate(packet, 12).is_ok());
         }
 
-        let mut v09_recipe_validator = InputValidator::new(4);
-        for (index, recipe_id) in [23u8, 24].into_iter().enumerate() {
+        let mut v10_recipe_validator = InputValidator::new(16);
+        for (index, recipe_id) in [23u8, 24, 25, 26, 27, 35, 36].into_iter().enumerate() {
             let valid = ClientCommandPacket {
                 client_seq: index as u32 + 1,
                 client_tick: 12,
                 kind: NetCommandKind::CraftRecipe { recipe_id },
             };
-            assert!(v09_recipe_validator.validate(valid, 12).is_ok());
+            assert!(v10_recipe_validator.validate(valid, 12).is_ok());
         }
 
-        for (index, recipe_id) in [0, 25, 99].into_iter().enumerate() {
+        for (index, recipe_id) in [0, 37, 99].into_iter().enumerate() {
             let invalid = ClientCommandPacket {
                 client_seq: index as u32 + 5,
                 client_tick: 12,

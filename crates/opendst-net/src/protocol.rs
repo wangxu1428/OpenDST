@@ -57,6 +57,7 @@ pub enum PacketKind {
     ClientShardJoin = 17,
     ShardTransferAck = 18,
     CaveStatusSnapshot = 19,
+    V10ParitySnapshot = 20,
 }
 
 impl PacketKind {
@@ -80,6 +81,7 @@ impl PacketKind {
             17 => Ok(Self::ClientShardJoin),
             18 => Ok(Self::ShardTransferAck),
             19 => Ok(Self::CaveStatusSnapshot),
+            20 => Ok(Self::V10ParitySnapshot),
             other => Err(NetError::UnknownPacketKind(other)),
         }
     }
@@ -967,6 +969,141 @@ impl CaveStatusSnapshot {
             peer_world_digest,
             peer_save_ack_ok: data[99] == 1,
             peer_connected: data[100] == 1,
+        })
+    }
+}
+
+pub const V10_PARITY_SNAPSHOT_SIZE: usize = 60;
+
+/// Stage 6 (`v1.0`) compact multi-character, tech prototyper, minimap & audio hook parity snapshot
+/// (`PacketKind::V10ParitySnapshot = 20`). Leaves `PlayerHudSnapshot` (153B), `RaidStatusSnapshot`
+/// (96B), and `CaveStatusSnapshot` (101B) strictly untouched for full backward compatibility.
+#[derive(Debug, Clone, PartialEq)]
+pub struct V10ParitySnapshot {
+    pub server_tick: u32,
+    pub character_id: u8,
+    pub max_health: f32,
+    pub max_hunger: f32,
+    pub max_sanity: f32,
+    pub wolfgang_form: u8,
+    pub abigail_active: bool,
+    pub abigail_hp: f32,
+    pub wx78_gears_eaten: u16,
+    pub lighter_fuel_s: f32,
+    pub beard_days: u16,
+    pub prototyped_mask_u64: u64,
+    pub highest_tech_tier: u8,
+    pub has_researchlab2: bool,
+    pub has_researchlab4: bool,
+    pub audio_events_emitted: u32,
+    pub last_audio_event_kind: u8,
+    pub characters_verified_mask: u8,
+    pub anim_state_transitions: u32,
+    pub revealed_chunks_count: u16,
+    pub wickerbottom_book_uses: u16,
+    pub panflute_used: bool,
+    pub tent_blocked_wickerbottom: bool,
+    pub last_prototype_sanity_bonus_x10: u16,
+}
+
+impl V10ParitySnapshot {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(V10_PARITY_SNAPSHOT_SIZE);
+        out.extend_from_slice(&self.server_tick.to_le_bytes());
+        out.push(self.character_id);
+        out.extend_from_slice(&self.max_health.to_le_bytes());
+        out.extend_from_slice(&self.max_hunger.to_le_bytes());
+        out.extend_from_slice(&self.max_sanity.to_le_bytes());
+        out.push(self.wolfgang_form);
+        out.push(u8::from(self.abigail_active));
+        out.extend_from_slice(&self.abigail_hp.to_le_bytes());
+        out.extend_from_slice(&self.wx78_gears_eaten.to_le_bytes());
+        out.extend_from_slice(&self.lighter_fuel_s.to_le_bytes());
+        out.extend_from_slice(&self.beard_days.to_le_bytes());
+        out.extend_from_slice(&self.prototyped_mask_u64.to_le_bytes());
+        out.push(self.highest_tech_tier);
+        out.push(u8::from(self.has_researchlab2));
+        out.push(u8::from(self.has_researchlab4));
+        out.extend_from_slice(&self.audio_events_emitted.to_le_bytes());
+        out.push(self.last_audio_event_kind);
+        out.push(self.characters_verified_mask);
+        out.extend_from_slice(&self.anim_state_transitions.to_le_bytes());
+        out.extend_from_slice(&self.revealed_chunks_count.to_le_bytes());
+        out.extend_from_slice(&self.wickerbottom_book_uses.to_le_bytes());
+        out.push(u8::from(self.panflute_used));
+        out.push(u8::from(self.tent_blocked_wickerbottom));
+        out.extend_from_slice(&self.last_prototype_sanity_bonus_x10.to_le_bytes());
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != V10_PARITY_SNAPSHOT_SIZE {
+            return Err(NetError::BadPayload(
+                "invalid V10ParitySnapshot length".into(),
+            ));
+        }
+        let character_id = data[4];
+        let wolfgang_form = data[17];
+        let highest_tech_tier = data[39];
+        let last_audio_event_kind = data[46];
+        let characters_verified_mask = data[47];
+        let revealed_chunks_count = u16::from_le_bytes([data[52], data[53]]);
+        let last_prototype_sanity_bonus_x10 = u16::from_le_bytes([data[58], data[59]]);
+        let bool_flags = [data[18], data[40], data[41], data[56], data[57]];
+        if character_id > 5
+            || wolfgang_form > 2
+            || highest_tech_tier > 3
+            || last_audio_event_kind > 10
+            || characters_verified_mask > 0x3F
+            || revealed_chunks_count > 256
+            || last_prototype_sanity_bonus_x10 > 1000
+            || bool_flags.into_iter().any(|b| b > 1)
+        {
+            return Err(NetError::BadPayload(
+                "invalid V10ParitySnapshot enum or flag field".into(),
+            ));
+        }
+        let max_health = f32::from_le_bytes(data[5..9].try_into().unwrap());
+        let max_hunger = f32::from_le_bytes(data[9..13].try_into().unwrap());
+        let max_sanity = f32::from_le_bytes(data[13..17].try_into().unwrap());
+        let abigail_hp = f32::from_le_bytes(data[19..23].try_into().unwrap());
+        let lighter_fuel_s = f32::from_le_bytes(data[25..29].try_into().unwrap());
+        if ![max_health, max_hunger, max_sanity]
+            .into_iter()
+            .all(|v| v.is_finite() && v > 0.0 && v <= 2000.0)
+            || ![abigail_hp, lighter_fuel_s]
+                .into_iter()
+                .all(|v| v.is_finite() && v >= 0.0 && v <= 2000.0)
+        {
+            return Err(NetError::BadPayload(
+                "out-of-range V10ParitySnapshot float field".into(),
+            ));
+        }
+        Ok(Self {
+            server_tick: u32::from_le_bytes(data[0..4].try_into().unwrap()),
+            character_id,
+            max_health,
+            max_hunger,
+            max_sanity,
+            wolfgang_form,
+            abigail_active: data[18] == 1,
+            abigail_hp,
+            wx78_gears_eaten: u16::from_le_bytes([data[23], data[24]]),
+            lighter_fuel_s,
+            beard_days: u16::from_le_bytes([data[29], data[30]]),
+            prototyped_mask_u64: u64::from_le_bytes(data[31..39].try_into().unwrap()),
+            highest_tech_tier,
+            has_researchlab2: data[40] == 1,
+            has_researchlab4: data[41] == 1,
+            audio_events_emitted: u32::from_le_bytes(data[42..46].try_into().unwrap()),
+            last_audio_event_kind,
+            characters_verified_mask,
+            anim_state_transitions: u32::from_le_bytes(data[48..52].try_into().unwrap()),
+            revealed_chunks_count,
+            wickerbottom_book_uses: u16::from_le_bytes([data[54], data[55]]),
+            panflute_used: data[56] == 1,
+            tent_blocked_wickerbottom: data[57] == 1,
+            last_prototype_sanity_bonus_x10,
         })
     }
 }

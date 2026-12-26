@@ -1,8 +1,8 @@
 # OpenDST — 100% 原生 Rust 重写《饥荒联机版》
 
 > **许可证：** `LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
-> **当前里程碑：** **Stage 5 (`v0.9-caves-shards-scale`) 已验收通过** — 双进程 `Master ↔ Caves` 两阶段 WAL 原子迁移（72 项洞穴官方常量）、Windows `70k dense_zone` 30.28ms 达标（10.6× 提速）与 Windows/A100 Linux `9/9` 跨端逐位一致全绿交付；完整阶段打勾总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)**
-> **历史归档：** `archive/v0.2-prototype`（v0.2 原型）、`archive/v0.3-m1-lua`（v0.3 M1 LuaJIT 双轨基线）、`v0.4-n5`（纯 Rust 引擎基线）、`v0.5-slice`（Day-1 生存纵切）、`v0.6-combat-ai-tech`（战斗/AI/科技/烹饪锅）、`v0.7-worldgen-seasons`（世界生成/四季温湿/容器农耕）、`v0.8-bosses-raids-multiplayer`（猎犬潮/巨兽Boss/多人协同）、`v0.9-caves-shards-scale`（双分片洞穴迁徙/70k性能再审）
+> **当前里程碑：** **Stage 6 (`v1.0-vanilla-parity-release`) 已验收通过** — 6 大经典角色专属机制（91/91 常量）、炼金引擎/灵子分解器 36 项配方、真实服务端复制动画/迷雾小地图/音效环、15/15 子系统诚实总审与干净跨端复建全绿交付；完整总账见 **[docs/ROADMAP.md](docs/ROADMAP.md)**
+> **历史归档：** `archive/v0.2-prototype`、`archive/v0.3-m1-lua`、`v0.4-n5`、`v0.5-slice`、`v0.6-combat-ai-tech`、`v0.7-worldgen-seasons`、`v0.8-bosses-raids-multiplayer`、`v0.9-caves-shards-scale`、`v1.0-vanilla-parity-release`
 
 ## 项目目标与工程边界
 
@@ -31,7 +31,7 @@
 - [x] **Stage 3 (`v0.7-worldgen-seasons`)**：7 群系原生世界生成（76/76 地皮 + 实时迷雾小地图）+ 四季独立温湿（167 项官方常量）+ 容器农耕 + 双轮盲审（[V07_REPORT.md](docs/V07_REPORT.md)）
 - [x] **Stage 4 (`v0.8-bosses-raids-multiplayer`)**：周期猎犬潮 + 巨鹿/熊獾 Boss（55/55 官方常量）+ 真多客户端 UDP 合击 + CAS 共享箱子 + 复活 + 双轮盲审（[V08_REPORT.md](docs/V08_REPORT.md)）
 - [x] **Stage 5 (`v0.9-caves-shards-scale`)**：双进程 `Master ↔ Caves` WAL 原子迁徙（72 项官方常量）+ `70k dense_zone` 30.28ms 达标 + `9/9` 跨 OS 逐位一致 + 双轮盲审（[V09_REPORT.md](docs/V09_REPORT.md)）
-- [ ] **Stage 6 (`v1.0-vanilla-parity-release`)**：多角色特性、核心玩法收官与 15 大子系统一致性总审
+- [x] **Stage 6 (`v1.0-vanilla-parity-release`)**：6 大经典角色（91/91 常量）+ 炼金/灵子科技台 + 15/15 诚实一致性总审 + 干净跨端复建 + 双轮盲审（[V10_PARITY_REPORT.md](docs/V10_PARITY_REPORT.md)）
 - [ ] **Stage 7 (`v1.1-workshop-sidecar`)**：物理隔离创意工坊 Mod 兼容副仓（独立仓库与进程）
 
 ## 快速启动与常用命令
@@ -49,6 +49,6 @@
 # 运行五门禁零 Lua / 零工坊隔离审计
 python tools/n0_isolation_audit.py --repo . --run-cargo-tree --win-bins target/release/opendst-server.exe,target/release/opendst-client.exe,target/release/opendst-bench.exe --linux-bin target/x86_64-unknown-linux-musl/release/opendst-server,target/x86_64-unknown-linux-musl/release/opendst-bench --win-server target/release/opendst-server.exe
 
-# 运行 v0.9 双进程 Master<->Caves 实机迁移 + 70k 容量审计与双分片冷重启验证
-python tools/v09_e2e_verify.py --repo . --round 2 --perf-matrix-json docs/bench/v09_scale_windows.json
+# 运行 v1.0 6 角色/炼金与魔法科技台/小地图与实机动画/15 子系统总审验证
+python tools/v10_e2e_verify.py --repo . --round 2
 ```

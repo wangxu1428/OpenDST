@@ -4,7 +4,7 @@
 //! or mandatory Steam DST installation. Passing `--dst-dir` additionally verifies
 //! read-only VFS asset mounting.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -18,7 +18,7 @@ use opendst_net::{
     InputValidator, LinkImpairmentConfig, NetCommandKind, PacketKind, PeerId, PlayerHudSnapshot,
     QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerReconnectAck, ServerTransport,
     ServerWelcome, SessionToken, ShardRedirect, ShardTransferAck, SimulatedNetworkHub,
-    TransportEvent, UdpClientTransport, UdpServerTransport,
+    TransportEvent, UdpClientTransport, UdpServerTransport, V10ParitySnapshot,
 };
 use opendst_persistence::{
     capture_snapshot, combined_snapshot_digest, encode_snapshot, load_day1_save_verified,
@@ -2080,10 +2080,16 @@ impl ShardIpcLink {
                 (s, None)
             }
             ShardRole::Caves => {
-                let bind_ip: IpAddr = if ipc_addr.is_ipv6() {
-                    IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                let bind_ip: IpAddr = if local_only {
+                    if ipc_addr.is_ipv6() {
+                        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                    } else {
+                        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    }
+                } else if ipc_addr.is_ipv6() {
+                    IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
                 } else {
-                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
                 };
                 let s = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
                     .map_err(|e| format!("failed to bind caves ephemeral IPC socket: {e}"))?;
@@ -2222,6 +2228,9 @@ struct PendingCoordinatedSave {
     started_at: Instant,
 }
 
+const SHARD_STAGING_INBOUND_TTL: Duration = Duration::from_secs(30);
+const MAX_PEER_SAVE_CACHE: usize = 16;
+
 struct LiveShardRuntime {
     local_serve_port: u16,
     ipc: Option<ShardIpcLink>,
@@ -2232,13 +2241,13 @@ struct LiveShardRuntime {
     next_transfer_id: u64,
     next_save_req_id: u64,
     outbound: HashMap<u64, OutboundTransfer>,
-    staging_inbound: HashMap<u64, opendst_sim::caves::PlayerMigrationPayload>,
+    staging_inbound: HashMap<u64, (opendst_sim::caves::PlayerMigrationPayload, Instant)>,
     committed_inbound: HashMap<u64, CommittedInboundTransfer>,
     pending_commit_acks: HashMap<u64, PendingCommitAck>,
     pending_wal_reconcile: HashMap<u64, (ShardWalRecord, Instant)>,
     pending_peer_save_ack: Option<(u64, Vec<u64>)>, // (save_tick, coalesced request_ids)
-    last_completed_peer_save: Option<(u64, bool, u64, [u8; 16])>, // (request_id, saved_ok, server_tick, digest)
-    in_flight_peer_save_req: Option<(u64, Instant)>,
+    completed_peer_saves: VecDeque<(u64, bool, u64, [u8; 16])>, // bounded cap 16: (request_id, saved_ok, server_tick, digest)
+    in_flight_peer_save_reqs: BTreeMap<u64, Instant>, // bounded cap 16: request_id -> last_sent
 }
 
 impl LiveShardRuntime {
@@ -2294,9 +2303,41 @@ impl LiveShardRuntime {
             pending_commit_acks: HashMap::new(),
             pending_wal_reconcile,
             pending_peer_save_ack: None,
-            last_completed_peer_save: None,
-            in_flight_peer_save_req: None,
+            completed_peer_saves: VecDeque::with_capacity(MAX_PEER_SAVE_CACHE),
+            in_flight_peer_save_reqs: BTreeMap::new(),
         })
+    }
+
+    fn record_completed_peer_save(&mut self, request_id: u64, saved_ok: bool, server_tick: u64, digest: [u8; 16]) {
+        if let Some(existing) = self.completed_peer_saves.iter_mut().find(|(id, ..)| *id == request_id) {
+            *existing = (request_id, saved_ok, server_tick, digest);
+            return;
+        }
+        while self.completed_peer_saves.len() >= MAX_PEER_SAVE_CACHE {
+            self.completed_peer_saves.pop_front();
+        }
+        self.completed_peer_saves.push_back((request_id, saved_ok, server_tick, digest));
+    }
+
+    fn lookup_completed_peer_save(&self, request_id: u64) -> Option<(bool, u64, [u8; 16])> {
+        self.completed_peer_saves
+            .iter()
+            .rev()
+            .find(|(id, ..)| *id == request_id)
+            .map(|&(_, saved_ok, server_tick, digest)| (saved_ok, server_tick, digest))
+    }
+
+    fn track_in_flight_peer_save(&mut self, request_id: u64, sent_at: Instant) {
+        while self.in_flight_peer_save_reqs.len() >= MAX_PEER_SAVE_CACHE
+            && !self.in_flight_peer_save_reqs.contains_key(&request_id)
+        {
+            if let Some(&oldest_key) = self.in_flight_peer_save_reqs.keys().next() {
+                self.in_flight_peer_save_reqs.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        self.in_flight_peer_save_reqs.insert(request_id, sent_at);
     }
 
     fn allocate_transfer_id(&mut self) -> u64 {
@@ -2409,6 +2450,36 @@ fn day1_cave_status_snapshot(
     })
 }
 
+fn day1_v10_parity_snapshot(world: &Day1World, player_slot: u32) -> Option<V10ParitySnapshot> {
+    let f = world.v10_hud_fields(player_slot)?;
+    Some(V10ParitySnapshot {
+        server_tick: world.tick as u32,
+        character_id: f.character_id,
+        max_health: f.max_health,
+        max_hunger: f.max_hunger,
+        max_sanity: f.max_sanity,
+        wolfgang_form: f.wolfgang_form,
+        abigail_active: f.abigail_active,
+        abigail_hp: f.abigail_hp,
+        wx78_gears_eaten: f.wx78_gears_eaten,
+        lighter_fuel_s: f.lighter_fuel_s,
+        beard_days: f.beard_days,
+        prototyped_mask_u64: f.prototyped_mask_u64,
+        highest_tech_tier: f.highest_tech_tier,
+        has_researchlab2: f.has_researchlab2,
+        has_researchlab4: f.has_researchlab4,
+        audio_events_emitted: f.audio_events_emitted,
+        last_audio_event_kind: f.last_audio_event_kind,
+        characters_verified_mask: f.characters_verified_mask,
+        anim_state_transitions: f.anim_state_transitions,
+        revealed_chunks_count: f.revealed_chunks_count,
+        wickerbottom_book_uses: f.wickerbottom_book_uses,
+        panflute_used: f.panflute_used,
+        tent_blocked_wickerbottom: f.tent_blocked_wickerbottom,
+        last_prototype_sanity_bonus_x10: f.last_prototype_sanity_bonus_x10,
+    })
+}
+
 fn day1_entity_candidates(world: &Day1World) -> Vec<EntityNetSnapshot> {
     world
         .iter_net_entities()
@@ -2468,6 +2539,16 @@ fn send_day1_snapshots(
         .map_err(|error| error.to_string())?;
         queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
     }
+    if let Some(v10) = day1_v10_parity_snapshot(world, peer.player_slot) {
+        let packet = encode_packet(
+            PacketKind::V10ParitySnapshot,
+            tick as u16,
+            tick,
+            &v10.encode(),
+        )
+        .map_err(|error| error.to_string())?;
+        queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
+    }
     if let Some(player) = world.players.iter().find(|player| player.player_slot == peer.player_slot) {
         let self_state = AoiSelfState {
             x_q16: QuantizedEntityNetState::from_world_pos(player.x, player.z).0,
@@ -2475,10 +2556,10 @@ fn send_day1_snapshots(
             hp_pct: ((player.health / player.effective_max_health())
                 .clamp(0.0, 1.0)
                 * 100.0) as u8,
-            hunger_pct: ((player.hunger / opendst_sim::survival::tuning::WILSON_HUNGER)
+            hunger_pct: ((player.hunger / player.effective_max_hunger())
                 .clamp(0.0, 1.0)
                 * 100.0) as u8,
-            sanity_pct: ((player.sanity / opendst_sim::survival::tuning::WILSON_SANITY)
+            sanity_pct: ((player.sanity / player.effective_max_sanity())
                 .clamp(0.0, 1.0)
                 * 100.0) as u8,
             temp_c_i8: player.temperature_c.round().clamp(-128.0, 127.0) as i8,
@@ -2644,6 +2725,32 @@ fn map_day1_command(
         NetCommandKind::CaveLightAction { action, slot } => {
             Some(SurvivalCommand::CaveLightAction { player_slot, action, slot })
         }
+        NetCommandKind::SelectCharacter { character_id } => {
+            if character_id > 5 {
+                log::warn!("rejecting out-of-range SelectCharacter({character_id}) from player_slot={player_slot}");
+                return None;
+            }
+            if target_tick > 1 && (scenario != SurvivalScenario::V10Parity || !allow_scenario_commands) {
+                log::warn!(
+                    "rejecting mid-session SelectCharacter({character_id}) from player_slot={player_slot}: scenario={scenario:?}, tick={target_tick}, allow_scenario_commands={allow_scenario_commands}"
+                );
+                return None;
+            }
+            Some(SurvivalCommand::SelectCharacter { player_slot, character_id })
+        }
+        NetCommandKind::UseCharacterPerk { action, param } => {
+            if action > 3 {
+                log::warn!("rejecting out-of-range UseCharacterPerk(action={action}) from player_slot={player_slot}");
+                return None;
+            }
+            if action == 3 && (scenario != SurvivalScenario::V10Parity || !allow_scenario_commands) {
+                log::warn!(
+                    "rejecting gated UseCharacterPerk(action=3) from player_slot={player_slot}: scenario={scenario:?}, allow_scenario_commands={allow_scenario_commands}"
+                );
+                return None;
+            }
+            Some(SurvivalCommand::UseCharacterPerk { player_slot, action, param })
+        }
         NetCommandKind::HarvestResource { .. }
         | NetCommandKind::ChatPing { .. }
         | NetCommandKind::RequestSave => None,
@@ -2681,9 +2788,10 @@ fn run_live_day1_server_with_stop(
         && scenario != "v08_raid_coop"
         && scenario != "v09_caves_master"
         && scenario != "v09_caves_under"
+        && scenario != "v10_parity"
     {
         return Err(format!(
-            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, v08_raid_coop, v09_caves_master, or v09_caves_under"
+            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, v08_raid_coop, v09_caves_master, v09_caves_under, or v10_parity"
         ));
     }
     if cli.resume_day1 && cli.save_dir.is_none() {
@@ -2706,6 +2814,8 @@ fn run_live_day1_server_with_stop(
                 .map_err(|e| format!("failed to persist boot WAL recovery save: {e}"))?;
         }
         loaded
+    } else if scenario == "v10_parity" {
+        Day1World::new_v10_parity(cli.seed)
     } else if scenario == "v09_caves_master" {
         Day1World::new_v09_caves_master(cli.seed)
     } else if scenario == "v09_caves_under" {
@@ -2753,13 +2863,13 @@ fn run_live_day1_server_transport(
             if let Some((save_tick, req_ids)) = shard_rt.pending_peer_save_ack.take() {
                 if completion.server_tick == save_tick {
                     persist_wal_logged(cli.save_dir.as_deref(), &world, "peer_save_completion");
-                    if let Some(&last_rid) = req_ids.last() {
-                        shard_rt.last_completed_peer_save = Some((
-                            last_rid,
+                    for &req_id in &req_ids {
+                        shard_rt.record_completed_peer_save(
+                            req_id,
                             completion.saved_ok,
                             completion.server_tick,
                             completion.world_digest,
-                        ));
+                        );
                     }
                     if let Some(ipc) = shard_rt.ipc.as_ref() {
                         for req_id in req_ids {
@@ -2819,11 +2929,8 @@ fn run_live_day1_server_transport(
                     "coordinated dual-shard save at tick {save_tick} timed out waiting for PeerSaveAck"
                 );
                 entry.peer_done = Some(false);
-                if entry
-                    .peer_req_id
-                    .is_some_and(|rid| shard_rt.in_flight_peer_save_req.is_some_and(|(r, _)| r == rid))
-                {
-                    shard_rt.in_flight_peer_save_req = None;
+                if let Some(rid) = entry.peer_req_id {
+                    shard_rt.in_flight_peer_save_reqs.remove(&rid);
                 }
                 shard_rt.peer_save_ack_ok = false;
                 if entry.local_done.is_some() {
@@ -2935,8 +3042,33 @@ fn run_live_day1_server_transport(
                 .committed_inbound
                 .retain(|_, rec| rec.committed_at.elapsed() < SHARD_COMMITTED_INBOUND_TTL);
 
-            // Retransmit in-flight PeerSaveRequest if needed.
-            if let Some((req_id, last_sent)) = shard_rt.in_flight_peer_save_req {
+            // Evict stale uncommitted staging_inbound entries past bounded 30s TTL so staged slots cannot leak.
+            let expired_staging: Vec<u64> = shard_rt
+                .staging_inbound
+                .iter()
+                .filter_map(|(&tid, (_, staged_at))| {
+                    (staged_at.elapsed() >= SHARD_STAGING_INBOUND_TTL).then_some(tid)
+                })
+                .collect();
+            for tid in expired_staging {
+                if let Some((staged, _)) = shard_rt.staging_inbound.remove(&tid) {
+                    world.v09_record_wal(ShardWalRecord {
+                        transfer_id: tid,
+                        player_id: staged.player_id,
+                        migration_epoch: staged.migration_epoch,
+                        source_shard: opendst_sim::caves::shard_kind_code(staged.source_shard) as u16,
+                        target_shard: my_shard_id,
+                        state: ShardWalState::RolledBack,
+                        item_conservation_hash: staged.item_conservation_hash.to_hex(),
+                        tick: world.tick,
+                        payload: None,
+                    });
+                    persist_wal_logged(cli.save_dir.as_deref(), &world, "staging_ttl_eviction");
+                }
+            }
+
+            // Retransmit all in-flight PeerSaveRequest entries if needed.
+            for (&req_id, last_sent) in &mut shard_rt.in_flight_peer_save_reqs {
                 if last_sent.elapsed() >= Duration::from_millis(120) {
                     if let Some(ipc) = shard_rt.ipc.as_ref() {
                         log_ipc_err(
@@ -2946,7 +3078,7 @@ fn run_live_day1_server_transport(
                             "PeerSaveRequest retry",
                         );
                     }
-                    shard_rt.in_flight_peer_save_req = Some((req_id, now));
+                    *last_sent = now;
                 }
             }
 
@@ -3002,6 +3134,15 @@ fn run_live_day1_server_transport(
             }
             for tid in timed_out_transfers {
                 if let Some(ob) = shard_rt.outbound.remove(&tid) {
+                    if let Some(ipc) = shard_rt.ipc.as_ref() {
+                        log_ipc_err(
+                            ipc.send_peer(&ShardIpcMessage::TransferRollback {
+                                transfer_id: tid,
+                                reason: "source prepare timeout".into(),
+                            }),
+                            "TransferRollback on source prepare timeout",
+                        );
+                    }
                     if let Err(err) = world.v09_rollback_pending_out_player(
                         ob.payload.player_id,
                         Some(&ob.payload),
@@ -3104,7 +3245,7 @@ fn run_live_day1_server_transport(
                                     payload: Some(payload.clone()),
                                 });
                                 persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_prepare_staging");
-                                shard_rt.staging_inbound.insert(transfer_id, payload);
+                                shard_rt.staging_inbound.insert(transfer_id, (payload, Instant::now()));
                                 Ok(())
                             }
                         } else {
@@ -3268,7 +3409,7 @@ fn run_live_day1_server_transport(
                         shard_rt.pending_commit_acks.remove(&transfer_id);
                     }
                     ShardIpcMessage::TransferRollback { transfer_id, reason } => {
-                        if let Some(staged) = shard_rt.staging_inbound.remove(&transfer_id) {
+                        if let Some((staged, _)) = shard_rt.staging_inbound.remove(&transfer_id) {
                             world.v09_record_wal(ShardWalRecord {
                                 transfer_id,
                                 player_id: staged.player_id,
@@ -3355,7 +3496,7 @@ fn run_live_day1_server_transport(
                         if !committed_in {
                             // Purge any uncommitted Staging entry so a late client cannot promote it
                             // after source rolls back!
-                            if let Some(staged) = shard_rt.staging_inbound.remove(&transfer_id) {
+                            if let Some((staged, _)) = shard_rt.staging_inbound.remove(&transfer_id) {
                                 world.v09_record_wal(ShardWalRecord {
                                     transfer_id,
                                     player_id: staged.player_id,
@@ -3453,26 +3594,24 @@ fn run_live_day1_server_transport(
                         }
                     }
                     ShardIpcMessage::PeerSaveRequest { request_id } => {
-                        if let Some((done_id, saved_ok, server_tick, digest)) =
-                            shard_rt.last_completed_peer_save
+                        if let Some((saved_ok, server_tick, digest)) =
+                            shard_rt.lookup_completed_peer_save(request_id)
                         {
-                            if done_id == request_id {
-                                if let Some(ipc) = shard_rt.ipc.as_ref() {
-                                    log_ipc_err(
-                                        ipc.send_to(
-                                            src_addr,
-                                            &ShardIpcMessage::PeerSaveAck {
-                                                request_id,
-                                                saved_ok,
-                                                server_tick,
-                                                world_digest: digest,
-                                            },
-                                        ),
-                                        "PeerSaveAck cached duplicate",
-                                    );
-                                }
-                                continue;
+                            if let Some(ipc) = shard_rt.ipc.as_ref() {
+                                log_ipc_err(
+                                    ipc.send_to(
+                                        src_addr,
+                                        &ShardIpcMessage::PeerSaveAck {
+                                            request_id,
+                                            saved_ok,
+                                            server_tick,
+                                            world_digest: digest,
+                                        },
+                                    ),
+                                    "PeerSaveAck cached duplicate",
+                                );
                             }
+                            continue;
                         }
                         if let Some(save_dir) = cli.save_dir.as_deref() {
                             if let Some((_, ref mut req_ids)) = shard_rt.pending_peer_save_ack {
@@ -3526,12 +3665,7 @@ fn run_live_day1_server_transport(
                         world_digest,
                         ..
                     } => {
-                        if shard_rt
-                            .in_flight_peer_save_req
-                            .is_some_and(|(rid, _)| rid == request_id)
-                        {
-                            shard_rt.in_flight_peer_save_req = None;
-                        }
+                        shard_rt.in_flight_peer_save_reqs.remove(&request_id);
                         shard_rt.peer_save_ack_ok = saved_ok;
                         shard_rt.peer_world_digest = world_digest;
                         for (&pid, peer) in &mut peers {
@@ -3715,7 +3849,7 @@ fn run_live_day1_server_transport(
                             continue;
                         }
                         let valid_staged = shard_rt.staging_inbound.get(&join.transfer_id).is_some_and(
-                            |p| {
+                            |(p, _)| {
                                 p.player_id == join.player_id
                                     && p.migration_epoch == join.migration_epoch
                                     && p.one_time_ticket == join.one_time_ticket
@@ -3744,7 +3878,7 @@ fn run_live_day1_server_transport(
                             let _ = server.disconnect(peer_id);
                             continue;
                         }
-                        let payload = shard_rt
+                        let (payload, _) = shard_rt
                             .staging_inbound
                             .remove(&join.transfer_id)
                             .expect("validated above");
@@ -4103,7 +4237,8 @@ fn run_live_day1_server_transport(
                             | PacketKind::ShardRedirect
                             | PacketKind::ClientShardJoin
                             | PacketKind::ShardTransferAck
-                            | PacketKind::CaveStatusSnapshot => {}
+                            | PacketKind::CaveStatusSnapshot
+                            | PacketKind::V10ParitySnapshot => {}
                         }
                     }
                     if let Some(err) = peer_send_err {
@@ -4244,7 +4379,7 @@ fn run_live_day1_server_transport(
                         let req_id = shard_rt.next_save_req_id;
                         shard_rt.next_save_req_id = shard_rt.next_save_req_id.saturating_add(1);
                         shard_rt.peer_save_ack_ok = false;
-                        shard_rt.in_flight_peer_save_req = Some((req_id, Instant::now()));
+                        shard_rt.track_in_flight_peer_save(req_id, Instant::now());
                         peer_req_id = Some(req_id);
                         if let Some(ipc) = shard_rt.ipc.as_ref() {
                             log_ipc_err(
@@ -5606,11 +5741,14 @@ mod live_tests {
         m1_thread.join().unwrap().unwrap();
         c1_thread.join().unwrap().unwrap();
 
-        // Verify persisted Schema v7 ODSV files and clean WAL files on disk right away.
+        // Verify persisted Schema v8 (current) ODSV files and clean WAL files on disk right away.
         for dir in [&master_dir, &caves_dir] {
             let odsv = fs::read(day1_save_path(dir)).expect("odsv file exists");
             assert_eq!(&odsv[..4], b"ODSV");
-            assert_eq!(u32::from_le_bytes(odsv[4..8].try_into().unwrap()), 7);
+            assert_eq!(
+                u32::from_le_bytes(odsv[4..8].try_into().unwrap()),
+                opendst_persistence::SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+            );
             let wal_txt = fs::read_to_string(dir.join("migration_wal.json")).expect("wal json exists");
             assert!(!wal_txt.contains("PendingOut"), "no stuck PendingOut in {dir:?}");
             assert!(!wal_txt.contains("Staging"), "no stuck Staging in {dir:?}");
@@ -6567,5 +6705,300 @@ mod live_tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         ct.join().unwrap().unwrap();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v09_r2_polish_caves_unspecified_bind_and_bounded_peer_save_maps() {
+        // 1. Non-loopback Caves IPC link binds UNSPECIFIED (0.0.0.0) when !local_only.
+        let mut cli = test_cli(std::env::temp_dir().join("opendst-r2-polish-dummy"));
+        cli.shard_token = Some("r2-polish-secret".into());
+        let link = ShardIpcLink::open(ShardRole::Caves, "192.0.2.10:42999", &cli)
+            .expect("non-loopback caves IPC link must open on UNSPECIFIED");
+        assert!(!link.local_only);
+        assert_eq!(
+            link.socket.local_addr().unwrap().ip(),
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        );
+        // Loopback Caves IPC link still binds LOCALHOST.
+        let link_local = ShardIpcLink::open(ShardRole::Caves, "127.0.0.1:42998", &cli)
+            .expect("loopback caves IPC link must open on LOCALHOST");
+        assert!(link_local.local_only);
+        assert_eq!(
+            link_local.socket.local_addr().unwrap().ip(),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+
+        // 2. Bounded completed_peer_saves & in_flight_peer_save_reqs maps (cap 16).
+        let mut rt = LiveShardRuntime::new(&cli, 20000, SurvivalScenario::V09CavesMaster, Vec::new()).unwrap();
+        for id in 1u64..=24 {
+            rt.record_completed_peer_save(id, true, id * 10, [id as u8; 16]);
+            rt.track_in_flight_peer_save(id, Instant::now());
+        }
+        assert_eq!(rt.completed_peer_saves.len(), MAX_PEER_SAVE_CACHE);
+        assert_eq!(rt.in_flight_peer_save_reqs.len(), MAX_PEER_SAVE_CACHE);
+        assert!(rt.lookup_completed_peer_save(1).is_none());
+        assert_eq!(rt.lookup_completed_peer_save(24), Some((true, 240, [24u8; 16])));
+    }
+
+    #[test]
+    fn v10_parity_live_udp_six_characters_stations_audio_and_cold_restart_parity() {
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Arc};
+
+        let base = std::env::temp_dir().join(format!("opendst-v10-parity-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut cli1 = test_cli(base.clone());
+        cli1.serve = Some("127.0.0.1:0".into());
+        cli1.scenario = Some("v10_parity".into());
+        cli1.allow_scenario_commands = true;
+        cli1.max_ticks = None;
+        cli1.seed = 1337;
+        cli1.time_scale = 8.0;
+
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let (tx1, rx1) = mpsc::channel();
+        let stop1_t = Arc::clone(&stop1);
+        let t1 = thread::spawn(move || run_live_day1_server_with_stop(&cli1, Some(tx1), Some(stop1_t)));
+        let addr1 = rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut client = UdpClientTransport::connect(addr1).unwrap();
+        let hello = encode_packet(
+            PacketKind::ClientHello,
+            1,
+            0,
+            &ClientHello { name: "v10-parity-1".into() }.encode(),
+        ).unwrap();
+        client.send(DeliveryMode::ReliableOrdered, &hello).unwrap();
+
+        let mut seq = 1u32;
+        let send_cmd = |cli: &mut UdpClientTransport, seq: &mut u32, kind: NetCommandKind| {
+            let s = *seq;
+            *seq += 1;
+            let pkt = encode_packet(
+                PacketKind::ClientCommand,
+                s as u16,
+                s,
+                &ClientCommandPacket { client_seq: s, client_tick: s, kind }.encode(),
+            ).unwrap();
+            cli.send(DeliveryMode::ReliableOrdered, &pkt).unwrap();
+        };
+
+        let pump = |cli: &mut UdpClientTransport, wait: Duration| -> (Option<V10ParitySnapshot>, Option<SaveAck>) {
+            let dl = Instant::now() + wait;
+            let mut v10: Option<V10ParitySnapshot> = None;
+            let mut ack: Option<SaveAck> = None;
+            while Instant::now() < dl {
+                for ev in cli.poll_events().unwrap() {
+                    if let TransportEvent::Message { payload, .. } = ev {
+                        if let Ok((hdr, body)) = decode_packet(&payload) {
+                            match hdr.kind {
+                                PacketKind::V10ParitySnapshot => {
+                                    if let Ok(s) = V10ParitySnapshot::decode(body) {
+                                        if v10.as_ref().is_none_or(|c| s.server_tick >= c.server_tick) {
+                                            v10 = Some(s);
+                                        }
+                                    }
+                                }
+                                PacketKind::SaveAck => ack = SaveAck::decode(body).ok(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(12));
+            }
+            (v10, ack)
+        };
+
+        let (initial, _) = pump(&mut client, Duration::from_millis(250));
+        let init_v10 = initial.expect("server must send V10ParitySnapshot");
+        assert!(init_v10.revealed_chunks_count > 0);
+
+        // Pick up Zone A starter clearing materials (12 stacks, leaving 3 open inventory slots)
+        // in clean bursts, then build ResearchLab2 (Alchemy Engine), prototype SCIENCE_TWO,
+        // build ResearchLab4 (Prestihatitator), and prototype MAGIC_ONE (NightSword) over live UDP!
+        for _ in 0..4 {
+            for _ in 0..3 {
+                send_cmd(&mut client, &mut seq, NetCommandKind::SmartAction);
+            }
+            let _ = pump(&mut client, Duration::from_millis(80));
+        }
+        // Craft ElectricalDoodad x2 -> ResearchLab2 (26) -> TopHat (28) -> ResearchLab4 (27) -> NightSword (33)
+        for rid in [25u8, 25, 26] {
+            send_cmd(&mut client, &mut seq, NetCommandKind::CraftRecipe { recipe_id: rid });
+        }
+        let _ = pump(&mut client, Duration::from_millis(120));
+        for rid in [28u8, 27, 32] {
+            send_cmd(&mut client, &mut seq, NetCommandKind::CraftRecipe { recipe_id: rid });
+        }
+        let _ = pump(&mut client, Duration::from_millis(120));
+        send_cmd(&mut client, &mut seq, NetCommandKind::CraftRecipe { recipe_id: 33 });
+        let _ = pump(&mut client, Duration::from_millis(120));
+
+        // Cycle through all 6 playable characters + perks over live UDP (batched cleanly per tick).
+        for (cid, action, param) in [
+            (0u8, 3u8, 3u8), // Wilson gated day-skip beard growth probe
+            (1, 0, 0),       // Willow authentic Lighter + fire immunity
+            (2, 3, 4),       // Wolfgang gated Mighty form probe
+            (3, 0, 0),       // Wendy authentic Abigail summon
+            (4, 0, 0),       // WX-78 authentic eat Gears from inventory
+            (5, 0, 0),       // Wickerbottom authentic BookHorticulture read
+        ] {
+            send_cmd(&mut client, &mut seq, NetCommandKind::SelectCharacter { character_id: cid });
+            send_cmd(&mut client, &mut seq, NetCommandKind::UseCharacterPerk { action, param });
+            let _ = pump(&mut client, Duration::from_millis(80));
+        }
+        // Trigger movement for anim_state transitions + minimap chunk reveal.
+        send_cmd(&mut client, &mut seq, NetCommandKind::MoveIntent { x: 1.0, z: 0.0 });
+        let (mid_v10, _) = pump(&mut client, Duration::from_millis(250));
+        send_cmd(&mut client, &mut seq, NetCommandKind::MoveIntent { x: 0.0, z: 0.0 });
+        let mid = mid_v10.expect("mid V10ParitySnapshot");
+        assert!(mid.has_researchlab2, "Alchemy Engine (researchlab2) must be built over live UDP");
+        assert!(mid.has_researchlab4, "Prestihatitator (researchlab4) must be built over live UDP");
+        assert_eq!(mid.highest_tech_tier, 3, "highest tech tier must reach MagicOne (3)");
+        assert_eq!(mid.characters_verified_mask, 0x3F, "all 6 characters verified over live UDP");
+        assert!(mid.audio_events_emitted >= 8, "audio events must be emitted");
+        assert!(mid.wickerbottom_book_uses >= 1, "Wickerbottom book perk active");
+        assert!(mid.anim_state_transitions >= 1, "anim state transitions tracked");
+
+        // Request atomic Schema v8 save & capture SaveAck digest.
+        send_cmd(&mut client, &mut seq, NetCommandKind::RequestSave);
+        let (pre_v10, save_ack) = pump(&mut client, Duration::from_millis(450));
+        let ack = save_ack.expect("SaveAck must arrive");
+        assert!(ack.saved_ok);
+        let pre_snap = pre_v10.expect("pre-save V10ParitySnapshot");
+
+        let _ = client.disconnect();
+        stop1.store(true, std::sync::atomic::Ordering::Relaxed);
+        t1.join().unwrap().unwrap();
+
+        // Verify Schema v8 header on disk.
+        let save_bytes = fs::read(day1_save_path(&base)).unwrap();
+        assert_eq!(&save_bytes[..4], b"ODSV");
+        assert_eq!(u32::from_le_bytes(save_bytes[4..8].try_into().unwrap()), 8);
+
+        // Cold restart Server #2 with --resume-day1 and verify bit-exact world_digest + V10ParitySnapshot parity!
+        let mut cli2 = test_cli(base.clone());
+        cli2.serve = Some("127.0.0.1:0".into());
+        cli2.scenario = Some("v10_parity".into());
+        cli2.max_ticks = None;
+        cli2.resume_day1 = true;
+        cli2.seed = 1337;
+        cli2.time_scale = 8.0;
+
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let (tx2, rx2) = mpsc::channel();
+        let stop2_t = Arc::clone(&stop2);
+        let t2 = thread::spawn(move || run_live_day1_server_with_stop(&cli2, Some(tx2), Some(stop2_t)));
+        let addr2 = rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut client2 = UdpClientTransport::connect(addr2).unwrap();
+        let hello2 = encode_packet(
+            PacketKind::ClientHello,
+            1,
+            0,
+            &ClientHello { name: "v10-parity-2".into() }.encode(),
+        ).unwrap();
+        client2.send(DeliveryMode::ReliableOrdered, &hello2).unwrap();
+        let mut seq2 = 1u32;
+        let (reconn_v10, _) = pump(&mut client2, Duration::from_millis(250));
+        let post_snap = reconn_v10.expect("Server #2 must send V10ParitySnapshot");
+        assert_eq!(post_snap.character_id, pre_snap.character_id);
+        assert!(post_snap.has_researchlab2);
+        assert!(post_snap.has_researchlab4);
+        assert_eq!(post_snap.characters_verified_mask, 0x3F);
+        assert_eq!(post_snap.wickerbottom_book_uses, pre_snap.wickerbottom_book_uses);
+        assert_eq!(post_snap.revealed_chunks_count, pre_snap.revealed_chunks_count);
+        assert_eq!(post_snap.prototyped_mask_u64, pre_snap.prototyped_mask_u64);
+
+        // Verify disk reload digest matches SaveAck digest bit-for-bit.
+        let reloaded = load_day1_save_verified(day1_save_path(&base)).unwrap();
+        assert_eq!(reloaded.survival_digest(), ack.world_digest);
+
+        send_cmd(&mut client2, &mut seq2, NetCommandKind::RequestSave);
+        let (_, ack2) = pump(&mut client2, Duration::from_millis(350));
+        assert!(ack2.expect("Server #2 SaveAck").saved_ok);
+
+        let _ = client2.disconnect();
+        stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+        t2.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v10_mid_session_select_character_and_probe_perk_are_strictly_gated() {
+        let sel = NetCommandKind::SelectCharacter { character_id: 2 };
+        // Initial selection at tick <= 1 is allowed even without --allow-scenario-commands.
+        assert_eq!(
+            map_day1_command(sel.clone(), 0, 1, 1, SurvivalScenario::V10Parity, false),
+            Some(SurvivalCommand::SelectCharacter { player_slot: 0, character_id: 2 })
+        );
+        // Mid-session SelectCharacter (target_tick > 1) MUST be rejected when allow_scenario_commands=false,
+        // even inside V10Parity!
+        assert_eq!(
+            map_day1_command(sel.clone(), 0, 2, 2, SurvivalScenario::V10Parity, false),
+            None,
+            "mid-session SelectCharacter must be rejected in V10Parity when allow_scenario_commands=false"
+        );
+        for other in [
+            SurvivalScenario::Day1Survival,
+            SurvivalScenario::V06Survival,
+            SurvivalScenario::V07World,
+            SurvivalScenario::V08RaidCoop,
+            SurvivalScenario::V09CavesMaster,
+            SurvivalScenario::V09CavesUnder,
+        ] {
+            assert_eq!(
+                map_day1_command(sel.clone(), 0, 2, 2, other, true),
+                None,
+                "mid-session SelectCharacter must be rejected in {other:?} even with allow_scenario_commands=true"
+            );
+        }
+        assert_eq!(
+            map_day1_command(sel, 0, 2, 2, SurvivalScenario::V10Parity, true),
+            Some(SurvivalCommand::SelectCharacter { player_slot: 0, character_id: 2 }),
+            "mid-session SelectCharacter must be accepted ONLY in V10Parity with allow_scenario_commands=true"
+        );
+
+        // UseCharacterPerk(action=3) synthetic probes MUST require V10Parity && allow_scenario_commands.
+        let probe = NetCommandKind::UseCharacterPerk { action: 3, param: 4 };
+        assert_eq!(
+            map_day1_command(probe.clone(), 0, 1, 1, SurvivalScenario::V10Parity, false),
+            None,
+            "UseCharacterPerk(action=3) must be rejected when allow_scenario_commands=false"
+        );
+        for other in [
+            SurvivalScenario::Day1Survival,
+            SurvivalScenario::V06Survival,
+            SurvivalScenario::V07World,
+            SurvivalScenario::V08RaidCoop,
+            SurvivalScenario::V09CavesMaster,
+            SurvivalScenario::V09CavesUnder,
+        ] {
+            assert_eq!(
+                map_day1_command(probe.clone(), 0, 1, 1, other, true),
+                None,
+                "UseCharacterPerk(action=3) must be rejected in {other:?} even with allow_scenario_commands=true"
+            );
+        }
+        assert_eq!(
+            map_day1_command(probe, 0, 1, 1, SurvivalScenario::V10Parity, true),
+            Some(SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 3, param: 4 })
+        );
+        // Out-of-range action (> 3) is rejected.
+        assert_eq!(
+            map_day1_command(
+                NetCommandKind::UseCharacterPerk { action: 4, param: 0 },
+                0,
+                1,
+                1,
+                SurvivalScenario::V10Parity,
+                true
+            ),
+            None
+        );
     }
 }

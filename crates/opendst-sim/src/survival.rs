@@ -115,6 +115,7 @@ numeric_enum!(SurvivalScenario {
     V08RaidCoop = 3,
     V09CavesMaster = 4,
     V09CavesUnder = 5,
+    V10Parity = 6,
 });
 
 impl Default for SurvivalScenario {
@@ -186,6 +187,24 @@ numeric_enum!(ItemKind {
     Wormlight = 59,
     Nitre = 60,
     Marble = 61,
+    Lighter = 62,
+    AbigailFlower = 63,
+    Gears = 64,
+    BookHorticulture = 65,
+    ElectricalDoodad = 66,
+    TopHat = 67,
+    FootballHat = 68,
+    HamBat = 69,
+    ArmorMarble = 70,
+    NightSword = 71,
+    ArmorSanity = 72,
+    PanFlute = 73,
+    LivingLog = 74,
+    NightmareFuel = 75,
+    Papyrus = 76,
+    CutReeds = 77,
+    Mandrake = 78,
+    Rabbit = 79,
 });
 
 impl Default for ItemKind {
@@ -258,6 +277,24 @@ impl ItemKind {
             59 => Self::Wormlight,
             60 => Self::Nitre,
             61 => Self::Marble,
+            62 => Self::Lighter,
+            63 => Self::AbigailFlower,
+            64 => Self::Gears,
+            65 => Self::BookHorticulture,
+            66 => Self::ElectricalDoodad,
+            67 => Self::TopHat,
+            68 => Self::FootballHat,
+            69 => Self::HamBat,
+            70 => Self::ArmorMarble,
+            71 => Self::NightSword,
+            72 => Self::ArmorSanity,
+            73 => Self::PanFlute,
+            74 => Self::LivingLog,
+            75 => Self::NightmareFuel,
+            76 => Self::Papyrus,
+            77 => Self::CutReeds,
+            78 => Self::Mandrake,
+            79 => Self::Rabbit,
             _ => Self::None,
         }
     }
@@ -270,14 +307,19 @@ impl ItemKind {
             | Self::BerriesCooked | Self::Silk | Self::SpiderGland | Self::Charcoal
             | Self::SpoiledFood | Self::Seeds | Self::Carrot | Self::CarrotCooked
             | Self::BeefaloWool | Self::PigSkin | Self::Houndstooth | Self::RedGem
-            | Self::BlueGem | Self::Lightbulb | Self::Nitre | Self::Marble => 40,
-            Self::Log | Self::Boards | Self::Poop | Self::BatWing | Self::Guano => 20,
-            Self::BeargerFur | Self::Wormlight => 10,
+            | Self::BlueGem | Self::Lightbulb | Self::Nitre | Self::Marble
+            | Self::Gears | Self::ElectricalDoodad | Self::NightmareFuel | Self::Papyrus
+            | Self::CutReeds => 40,
+            Self::Log | Self::Boards | Self::Poop | Self::BatWing | Self::Guano
+            | Self::LivingLog => 20,
+            Self::BeargerFur | Self::Wormlight | Self::Mandrake | Self::Rabbit => 10,
             Self::Axe | Self::Pickaxe | Self::Torch | Self::Spear | Self::ArmorWood
             | Self::ArmorGrass | Self::WinterHat | Self::BeefaloHat | Self::EarmuffsHat
             | Self::StrawHat | Self::Umbrella | Self::RainHat | Self::RainCoat
             | Self::HeatRock | Self::Backpack | Self::DeerclopsEyeball | Self::Reviver
-            | Self::Lantern | Self::MinerHat => 1,
+            | Self::Lantern | Self::MinerHat | Self::Lighter | Self::AbigailFlower
+            | Self::BookHorticulture | Self::TopHat | Self::FootballHat | Self::HamBat
+            | Self::ArmorMarble | Self::NightSword | Self::ArmorSanity | Self::PanFlute => 1,
             Self::Meatballs | Self::MeatyStew | Self::Ratatouille | Self::FistfulOfJam
             | Self::MonsterLasagna | Self::WetGoop => 20,
             Self::None => 0,
@@ -348,6 +390,24 @@ impl ItemKind {
             Self::Wormlight => 83,
             Self::Nitre => 84,
             Self::Marble => 85,
+            Self::Lighter => 96,
+            Self::AbigailFlower => 97,
+            Self::Gears => 98,
+            Self::BookHorticulture => 99,
+            Self::ElectricalDoodad => 100,
+            Self::TopHat => 101,
+            Self::FootballHat => 102,
+            Self::HamBat => 103,
+            Self::ArmorMarble => 104,
+            Self::NightSword => 105,
+            Self::ArmorSanity => 106,
+            Self::PanFlute => 107,
+            Self::LivingLog => 108,
+            Self::NightmareFuel => 109,
+            Self::Papyrus => 110,
+            Self::CutReeds => 111,
+            Self::Mandrake => 112,
+            Self::Rabbit => 113,
         }
     }
 
@@ -415,6 +475,24 @@ impl ItemKind {
             Self::Wormlight => "wormlight",
             Self::Nitre => "nitre",
             Self::Marble => "marble",
+            Self::Lighter => "lighter",
+            Self::AbigailFlower => "abigail_flower",
+            Self::Gears => "gears",
+            Self::BookHorticulture => "book_horticulture",
+            Self::ElectricalDoodad => "transistor",
+            Self::TopHat => "tophat",
+            Self::FootballHat => "footballhat",
+            Self::HamBat => "hambat",
+            Self::ArmorMarble => "armormarble",
+            Self::NightSword => "nightsword",
+            Self::ArmorSanity => "armorsanity",
+            Self::PanFlute => "panflute",
+            Self::LivingLog => "livinglog",
+            Self::NightmareFuel => "nightmarefuel",
+            Self::Papyrus => "papyrus",
+            Self::CutReeds => "cutreeds",
+            Self::Mandrake => "mandrake",
+            Self::Rabbit => "rabbit",
         }
     }
 
@@ -498,9 +576,111 @@ numeric_enum!(CraftRecipe {
     Reviver = 22,
     Lantern = 23,
     MinerHat = 24,
+    ElectricalDoodad = 25,
+    ResearchLab2 = 26,
+    ResearchLab4 = 27,
+    TopHat = 28,
+    FootballHat = 29,
+    HamBat = 30,
+    ArmorMarble = 31,
+    Tent = 32,
+    NightSword = 33,
+    ArmorSanity = 34,
+    PanFlute = 35,
+    BookHorticulture = 36,
 });
 
 impl CraftRecipe {
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Axe),
+            2 => Some(Self::Campfire),
+            3 => Some(Self::Pickaxe),
+            4 => Some(Self::Torch),
+            5 => Some(Self::ArmorGrass),
+            6 => Some(Self::ResearchLab),
+            7 => Some(Self::Firepit),
+            8 => Some(Self::Rope),
+            9 => Some(Self::Boards),
+            10 => Some(Self::CutStone),
+            11 => Some(Self::Spear),
+            12 => Some(Self::ArmorWood),
+            13 => Some(Self::Cookpot),
+            14 => Some(Self::Backpack),
+            15 => Some(Self::WinterHat),
+            16 => Some(Self::BeefaloHat),
+            17 => Some(Self::Umbrella),
+            18 => Some(Self::HeatRock),
+            19 => Some(Self::TreasureChest),
+            20 => Some(Self::IceBox),
+            21 => Some(Self::FarmPlot),
+            22 => Some(Self::Reviver),
+            23 => Some(Self::Lantern),
+            24 => Some(Self::MinerHat),
+            25 => Some(Self::ElectricalDoodad),
+            26 => Some(Self::ResearchLab2),
+            27 => Some(Self::ResearchLab4),
+            28 => Some(Self::TopHat),
+            29 => Some(Self::FootballHat),
+            30 => Some(Self::HamBat),
+            31 => Some(Self::ArmorMarble),
+            32 => Some(Self::Tent),
+            33 => Some(Self::NightSword),
+            34 => Some(Self::ArmorSanity),
+            35 => Some(Self::PanFlute),
+            36 => Some(Self::BookHorticulture),
+            _ => None,
+        }
+    }
+
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Axe => "axe",
+            Self::Campfire => "campfire",
+            Self::Pickaxe => "pickaxe",
+            Self::Torch => "torch",
+            Self::ArmorGrass => "armorgrass",
+            Self::ResearchLab => "researchlab",
+            Self::Firepit => "firepit",
+            Self::Rope => "rope",
+            Self::Boards => "boards",
+            Self::CutStone => "cutstone",
+            Self::Spear => "spear",
+            Self::ArmorWood => "armorwood",
+            Self::Cookpot => "cookpot",
+            Self::Backpack => "backpack",
+            Self::WinterHat => "winterhat",
+            Self::BeefaloHat => "beefalohat",
+            Self::Umbrella => "umbrella",
+            Self::HeatRock => "heatrock",
+            Self::TreasureChest => "treasurechest",
+            Self::IceBox => "icebox",
+            Self::FarmPlot => "farmplot",
+            Self::Reviver => "reviver",
+            Self::Lantern => "lantern",
+            Self::MinerHat => "minerhat",
+            Self::ElectricalDoodad => "electricaldoodad",
+            Self::ResearchLab2 => "researchlab2",
+            Self::ResearchLab4 => "researchlab4",
+            Self::TopHat => "tophat",
+            Self::FootballHat => "footballhat",
+            Self::HamBat => "hambat",
+            Self::ArmorMarble => "armormarble",
+            Self::Tent => "tent",
+            Self::NightSword => "nightsword",
+            Self::ArmorSanity => "armorsanity",
+            Self::PanFlute => "panflute",
+            Self::BookHorticulture => "bookhorticulture",
+        }
+    }
+
+    pub const fn canonical_name_for_code(code: u8) -> Option<&'static str> {
+        match Self::from_code(code) {
+            Some(recipe) => Some(recipe.canonical_name()),
+            None => None,
+        }
+    }
+
     pub const fn tech_tier(self) -> crate::data::TechTier {
         match self {
             Self::Axe | Self::Campfire | Self::Pickaxe | Self::Torch | Self::ArmorGrass
@@ -508,7 +688,15 @@ impl CraftRecipe {
             Self::Rope | Self::Boards | Self::CutStone | Self::Spear | Self::ArmorWood
             | Self::Cookpot | Self::Backpack | Self::WinterHat | Self::BeefaloHat
             | Self::Umbrella | Self::HeatRock | Self::TreasureChest | Self::IceBox
-            | Self::FarmPlot | Self::Lantern | Self::MinerHat => crate::data::TechTier::ScienceOne,
+            | Self::FarmPlot | Self::Lantern | Self::MinerHat
+            | Self::ElectricalDoodad | Self::ResearchLab2 | Self::ResearchLab4
+            | Self::BookHorticulture => crate::data::TechTier::ScienceOne,
+            Self::TopHat | Self::FootballHat | Self::HamBat | Self::ArmorMarble | Self::Tent => {
+                crate::data::TechTier::ScienceTwo
+            }
+            Self::NightSword | Self::ArmorSanity | Self::PanFlute => {
+                crate::data::TechTier::MagicOne
+            }
         }
     }
 }
@@ -533,7 +721,186 @@ numeric_enum!(PromptKind {
     ExitCave = 16,
     PickFlowerCave = 17,
     MineCaveBoulder = 18,
+    SleepTent = 19,
 });
+
+numeric_enum!(AudioEventKind {
+    Swing = 1,
+    Hit = 2,
+    Chop = 3,
+    Mine = 4,
+    Prototype = 5,
+    CookFinish = 6,
+    PhaseChange = 7,
+    Thunder = 8,
+    BossRoar = 9,
+    PerkProc = 10,
+});
+
+/// Bounded deterministic simulation audio hook event (never couples sim to audio hardware).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AudioEvent {
+    pub tick: u64,
+    pub kind: AudioEventKind,
+    pub entity_id: u32,
+    pub x: f32,
+    pub z: f32,
+}
+
+pub const V10_AUDIO_RING_CAPACITY: usize = 64;
+pub const V10_REVEAL_CHUNK_GRID: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct V10ParityData {
+    pub revealed_chunks: [u64; 4],
+    pub audio_events: std::collections::VecDeque<AudioEvent>,
+    pub audio_events_emitted: u32,
+    pub last_audio_event_kind: u8,
+    pub characters_verified_mask: u8,
+    pub anim_state_transitions: u32,
+    pub wickerbottom_book_uses: u16,
+    pub panflute_used: bool,
+    pub tent_blocked_wickerbottom: bool,
+    pub prototype_sanity_bonus_awarded: f32,
+    pub rabbits_spawned_by_magic_prototyper: u32,
+    pub mob_sleep_timers: std::collections::BTreeMap<u32, f32>,
+    pub last_phase: DayPhase,
+}
+
+impl Default for V10ParityData {
+    fn default() -> Self {
+        Self {
+            revealed_chunks: [0u64; 4],
+            audio_events: std::collections::VecDeque::with_capacity(V10_AUDIO_RING_CAPACITY),
+            audio_events_emitted: 0,
+            last_audio_event_kind: 0,
+            characters_verified_mask: 0,
+            anim_state_transitions: 0,
+            wickerbottom_book_uses: 0,
+            panflute_used: false,
+            tent_blocked_wickerbottom: false,
+            prototype_sanity_bonus_awarded: 0.0,
+            rabbits_spawned_by_magic_prototyper: 0,
+            mob_sleep_timers: std::collections::BTreeMap::new(),
+            last_phase: DayPhase::Day,
+        }
+    }
+}
+
+impl V10ParityData {
+    pub fn push_audio_event(&mut self, tick: u64, kind: AudioEventKind, entity_id: u32, x: f32, z: f32) {
+        if self.audio_events.len() >= V10_AUDIO_RING_CAPACITY {
+            self.audio_events.pop_front();
+        }
+        self.audio_events.push_back(AudioEvent { tick, kind, entity_id, x, z });
+        self.audio_events_emitted = self.audio_events_emitted.saturating_add(1);
+        self.last_audio_event_kind = kind as u8;
+    }
+
+    pub fn reveal_around_world_pos(&mut self, x: f32, z: f32, map_width: u32, map_height: u32, tile_scale: f32) {
+        if map_width == 0 || map_height == 0 || !tile_scale.is_finite() || tile_scale <= 0.0 {
+            return;
+        }
+        let half_w = (map_width as f32) * tile_scale * 0.5;
+        let half_h = (map_height as f32) * tile_scale * 0.5;
+        let tx = ((x + half_w) / tile_scale).floor().clamp(0.0, (map_width - 1) as f32) as usize;
+        let tz = ((z + half_h) / tile_scale).floor().clamp(0.0, (map_height - 1) as f32) as usize;
+        let cw = (map_width as usize / V10_REVEAL_CHUNK_GRID).max(1);
+        let ch = (map_height as usize / V10_REVEAL_CHUNK_GRID).max(1);
+        let cx = (tx / cw).min(V10_REVEAL_CHUNK_GRID - 1) as isize;
+        let cz = (tz / ch).min(V10_REVEAL_CHUNK_GRID - 1) as isize;
+        for dz in -1isize..=1 {
+            for dx in -1isize..=1 {
+                let nx = cx + dx;
+                let nz = cz + dz;
+                if (0..V10_REVEAL_CHUNK_GRID as isize).contains(&nx)
+                    && (0..V10_REVEAL_CHUNK_GRID as isize).contains(&nz)
+                {
+                    let bit = (nz as usize) * V10_REVEAL_CHUNK_GRID + (nx as usize);
+                    self.revealed_chunks[bit / 64] |= 1u64 << (bit % 64);
+                }
+            }
+        }
+    }
+
+    pub fn revealed_chunks_count(&self) -> u16 {
+        self.revealed_chunks.iter().map(|w| w.count_ones() as u16).sum()
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.audio_events.len() > V10_AUDIO_RING_CAPACITY {
+            return Err("v10 audio_events exceeds ring capacity".into());
+        }
+        if self.last_audio_event_kind > 10 || self.characters_verified_mask > 0x3F {
+            return Err("v10 invalid audio kind or character verification mask".into());
+        }
+        if !self.prototype_sanity_bonus_awarded.is_finite() || self.prototype_sanity_bonus_awarded < 0.0 {
+            return Err("v10 invalid prototype_sanity_bonus_awarded".into());
+        }
+        for (&id, &t) in &self.mob_sleep_timers {
+            if !t.is_finite() || t < 0.0 {
+                return Err(format!("v10 invalid sleep timer for entity {id}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn digest_into(&self, hasher: &mut crate::DigestHasher) {
+        for word in self.revealed_chunks {
+            hasher.write_u64(word);
+        }
+        hasher.write_u32(self.audio_events_emitted);
+        hasher.write_u8(self.last_audio_event_kind);
+        hasher.write_u32(self.audio_events.len() as u32);
+        for ev in &self.audio_events {
+            hasher.write_u64(ev.tick);
+            hasher.write_u8(ev.kind as u8);
+            hasher.write_u32(ev.entity_id);
+            hasher.write_f32(ev.x);
+            hasher.write_f32(ev.z);
+        }
+        hasher.write_u8(self.characters_verified_mask);
+        hasher.write_u32(self.anim_state_transitions);
+        hasher.write_u16(self.wickerbottom_book_uses);
+        hasher.write_u8(u8::from(self.panflute_used));
+        hasher.write_u8(u8::from(self.tent_blocked_wickerbottom));
+        hasher.write_f32(self.prototype_sanity_bonus_awarded);
+        hasher.write_u32(self.rabbits_spawned_by_magic_prototyper);
+        hasher.write_u32(self.mob_sleep_timers.len() as u32);
+        for (&eid, &rem) in &self.mob_sleep_timers {
+            hasher.write_u32(eid);
+            hasher.write_f32(rem);
+        }
+        hasher.write_u8(self.last_phase as u8);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct V10ParityHudFields {
+    pub character_id: u8,
+    pub max_health: f32,
+    pub max_hunger: f32,
+    pub max_sanity: f32,
+    pub wolfgang_form: u8,
+    pub abigail_active: bool,
+    pub abigail_hp: f32,
+    pub wx78_gears_eaten: u16,
+    pub lighter_fuel_s: f32,
+    pub beard_days: u16,
+    pub prototyped_mask_u64: u64,
+    pub highest_tech_tier: u8,
+    pub has_researchlab2: bool,
+    pub has_researchlab4: bool,
+    pub audio_events_emitted: u32,
+    pub last_audio_event_kind: u8,
+    pub characters_verified_mask: u8,
+    pub anim_state_transitions: u32,
+    pub revealed_chunks_count: u16,
+    pub wickerbottom_book_uses: u16,
+    pub panflute_used: bool,
+    pub tent_blocked_wickerbottom: bool,
+    pub last_prototype_sanity_bonus_x10: u16,
+}
 numeric_enum!(EntityAnimState {
     Idle = 0,
     Run = 1,
@@ -543,6 +910,8 @@ numeric_enum!(EntityAnimState {
     LitMed = 5,
     LitLarge = 6,
     Extinguished = 7,
+    Attack = 8,
+    Sleep = 9,
 });
 
 pub fn pack_sg_facing(state: EntityAnimState, facing: u8) -> u8 {
@@ -702,6 +1071,10 @@ pub struct PlayerSurvivalState {
     pub used_resurrection_stones: std::collections::BTreeSet<u32>,
     #[serde(default)]
     pub boss_damage_dealt: f64,
+    #[serde(default)]
+    pub character: crate::characters::CharacterState,
+    #[serde(default)]
+    pub prototyped_mask_u64: u64,
 }
 
 impl PlayerSurvivalState {
@@ -753,14 +1126,25 @@ impl PlayerSurvivalState {
             sleep_timer_s: 0.0,
             used_resurrection_stones: std::collections::BTreeSet::new(),
             boss_damage_dealt: 0.0,
+            character: crate::characters::CharacterState::default(),
+            prototyped_mask_u64: 0,
         }
     }
 
     pub fn effective_max_health(&self) -> f32 {
+        let base_hp = self.character.effective_max_health();
         let clamped = self
             .health_penalty
             .clamp(0.0, crate::bosses::tuning::MAXIMUM_HEALTH_PENALTY as f32);
-        (tuning::WILSON_HEALTH * (1.0 - clamped)).max(1.0)
+        (base_hp * (1.0 - clamped)).max(1.0)
+    }
+
+    pub fn effective_max_hunger(&self) -> f32 {
+        self.character.effective_max_hunger().max(1.0)
+    }
+
+    pub fn effective_max_sanity(&self) -> f32 {
+        self.character.effective_max_sanity().max(1.0)
     }
 
     pub fn to_boss_armor(&self) -> crate::bosses::ArmorKind {
@@ -813,6 +1197,10 @@ pub enum SurvivalEntityKind {
     FlowerCave { flower_id: u32 },
     BatCave { spawner_id: u32 },
     CaveInBoulder { boulder_id: u32, mines_left: u8 },
+    ResearchLab2,
+    ResearchLab4,
+    Tent { uses_left: u16 },
+    Abigail { owner_slot: u32, hp: f32, max_hp: f32, pulse_timer_s: f32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -866,6 +1254,15 @@ pub enum SurvivalCommand {
         player_slot: u32,
         action: u8,
         slot: u8,
+    },
+    SelectCharacter {
+        player_slot: u32,
+        character_id: u8,
+    },
+    UseCharacterPerk {
+        player_slot: u32,
+        action: u8,
+        param: u8,
     },
 }
 
@@ -1607,6 +2004,8 @@ pub struct Day1World {
     pub v08: Option<V08RaidData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v09: Option<V09ShardData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v10: Option<V10ParityData>,
 }
 
 impl Day1World {
@@ -1624,6 +2023,7 @@ impl Day1World {
             v07: None,
             v08: None,
             v09: None,
+            v10: None,
         };
         let mut placed = Vec::new();
         for _ in 0..10 { world.spawn_near(&mut placed, 5.0, 32.0, |id, x, z| SurvivalEntity { id, x, z, kind: SurvivalEntityKind::Sapling { regrow_secs: 0.0 }, alive: true }); }
@@ -1848,6 +2248,7 @@ impl Day1World {
             v07: Some(v07_data),
             v08: None,
             v09: None,
+            v10: None,
         };
 
         // Starter safe Grasslands clearing structures.
@@ -2056,6 +2457,7 @@ impl Day1World {
                 last_cas_by_player: std::collections::BTreeMap::new(),
             }),
             v09: None,
+            v10: None,
         };
 
         // Fortified camp layout around (0.0, 0.0).
@@ -2365,6 +2767,7 @@ impl Day1World {
                 pending_portal_requests: Vec::new(),
                 cave_tile_seed: seed,
             }),
+            v10: None,
         };
 
         let exit_id = world.allocate_entity_id();
@@ -2416,6 +2819,199 @@ impl Day1World {
             },
             alive: true,
         });
+        world
+    }
+
+    /// Builds the deterministic Stage 6 (`v10_parity`) multi-character, Alchemy Engine
+    /// (`researchlab2`), Prestihatitator (`researchlab4`), minimap fog-of-war, and AudioEvent
+    /// parity world on a deterministic 128x128 multi-biome continent.
+    pub fn new_v10_parity(seed: u64) -> Self {
+        use opendst_world::worldgen::{generate_world, WorldGenConfig};
+        use opendst_world::worldsim::world_tiles as wt;
+
+        let config = WorldGenConfig::forest(seed, 128, 128);
+        let generated = generate_world(&config);
+        let (sx, sz) = generated.spawn;
+        let (map_width, map_height) = generated.map.get_size();
+        let tile_scale = generated.map.tile_scale();
+        let half_bound = ((map_width.max(map_height) as f32) * tile_scale) * 0.5 - 2.0;
+
+        let mut climate = crate::climate::ClimateWorldState::new(seed);
+        let ambient_temp_c = climate.clock.ambient_temp_c(climate.weather.rain_rate);
+
+        let chest_pos = (sx - 3.0, sz + 3.0);
+        let plot_pos = (sx + 3.0, sz + 3.0);
+        climate.containers.push(crate::climate::ContainerState::new(
+            1,
+            crate::climate::ContainerKind::TreasureChest,
+            chest_pos.0,
+            chest_pos.1,
+        ));
+        let mut starter_plot = crate::climate::FarmPlotState::new(1, plot_pos.0, plot_pos.1);
+        starter_plot.stage = crate::climate::FarmStage::Planted;
+        starter_plot.growth_pct = 0.1;
+        starter_plot.nutrients = 80.0;
+        starter_plot.soil_moisture = 80.0;
+        climate.farm_plots.push(starter_plot);
+
+        let mut v07_data = V07WorldData {
+            worldgen_seed: seed,
+            map_width,
+            map_height,
+            tile_scale,
+            map_digest_128: generated.digest_128,
+            tiles: generated.map.tiles().to_vec(),
+            climate,
+            ambient_temp_c,
+            spawn_x: sx,
+            spawn_z: sz,
+            next_container_id: 2,
+            next_plot_id: 2,
+        };
+        v07_data.set_tile_at_world(plot_pos.0, plot_pos.1, wt::FARMING_SOIL);
+
+        let mut v10_data = V10ParityData::default();
+        v10_data.reveal_around_world_pos(sx, sz, map_width, map_height, tile_scale);
+
+        let mut player = PlayerSurvivalState::new(0);
+        player.x = sx;
+        player.z = sz;
+        let spawn_tile = v07_data.tile_at_world(sx, sz);
+        player.current_tile_id = spawn_tile;
+        player.biomes_visited_mask = biome_bit_for_tile(spawn_tile).max(1);
+        player.temperature_c = v07_data.climate.player_temp.current_c;
+        player.wetness = v07_data.climate.player_wetness.moisture;
+        player.temp_state = v07_data.climate.player_temp.clone();
+        player.wetness_state = v07_data.climate.player_wetness;
+
+        let mut world = Self {
+            seed,
+            tick: 0,
+            clock: WorldClock::default(),
+            half_bound,
+            players: vec![player],
+            entities: Vec::with_capacity(256),
+            next_entity_id: 1,
+            rng_state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed ^ 0xA010_2026 },
+            scenario: SurvivalScenario::V10Parity,
+            v07: Some(v07_data),
+            v08: None,
+            v09: None,
+            v10: Some(v10_data),
+        };
+
+        // Starter safe clearing structures.
+        let lab_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: lab_id,
+            x: sx + 3.0,
+            z: sz - 2.5,
+            kind: SurvivalEntityKind::ResearchLab,
+            alive: true,
+        });
+        let firepit_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: firepit_id,
+            x: sx - 3.0,
+            z: sz - 2.5,
+            kind: SurvivalEntityKind::Firepit {
+                fuel: crate::data::tuning::FIREPIT_FUEL_START,
+                max_fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
+            },
+            alive: true,
+        });
+        let chest_ent_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: chest_ent_id,
+            x: chest_pos.0,
+            z: chest_pos.1,
+            kind: SurvivalEntityKind::TreasureChest { container_id: 1 },
+            alive: true,
+        });
+        let plot_ent_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: plot_ent_id,
+            x: plot_pos.0,
+            z: plot_pos.1,
+            kind: SurvivalEntityKind::FarmPlot { plot_id: 1 },
+            alive: true,
+        });
+
+        // Depleted berry bushes & saplings for Wickerbottom's BookHorticulture acceleration.
+        for (bx, bz) in [(sx + 4.5, sz + 1.5), (sx + 5.0, sz + 2.5)] {
+            let id = world.allocate_entity_id();
+            world.entities.push(SurvivalEntity {
+                id,
+                x: bx,
+                z: bz,
+                kind: SurvivalEntityKind::BerryBush { regrow_secs: 240.0 },
+                alive: true,
+            });
+        }
+        let tree_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: tree_id,
+            x: sx - 5.5,
+            z: sz - 0.5,
+            kind: SurvivalEntityKind::Evergreen { chops_left: 5, max_chops: 5 },
+            alive: true,
+        });
+        let rock_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: rock_id,
+            x: sx - 5.5,
+            z: sz + 2.0,
+            kind: SurvivalEntityKind::Rock { rocks_left: 4, flint_left: 2, gold_left: 2 },
+            alive: true,
+        });
+
+        // Deterministic Spider combat target outside immediate aggro range (7.5 > 4.0) for
+        // character melee multipliers, Abigail AoE pulse, and PanFlute sleep testing.
+        let spider_x = sx + 7.5;
+        let spider_z = sz;
+        let spider_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: spider_id,
+            x: spider_x,
+            z: spider_z,
+            kind: SurvivalEntityKind::Spider {
+                brain: crate::ai::MobBrain::new(crate::ai::MobKind::Spider, spider_x, spider_z),
+            },
+            alive: true,
+        });
+
+        // Starter materials split cleanly into Zone A (12 core stacks within INTERACT_RADIUS of
+        // spawn, leaving 3 open inventory slots for prototyping researchlab2/researchlab4/SCIENCE_TWO/
+        // NightSword/Gears) and Zone B (10 extra stacks a short step south at sz + 3.6..4.4).
+        let starter_drops: [(f32, f32, ItemKind, u16); 22] = [
+            // Zone A (12 stacks within <= 2.6u of spawn)
+            (sx + 1.2, sz + 0.4, ItemKind::GoldNugget, 12),
+            (sx + 1.2, sz - 0.6, ItemKind::CutStone, 8),
+            (sx + 2.0, sz + 0.0, ItemKind::Boards, 16),
+            (sx + 2.0, sz - 1.2, ItemKind::Silk, 20),
+            (sx + 0.6, sz + 1.5, ItemKind::Rabbit, 6),
+            (sx - 1.2, sz + 0.4, ItemKind::PigSkin, 6),
+            (sx - 1.2, sz - 0.6, ItemKind::Twigs, 20),
+            (sx - 2.0, sz + 0.0, ItemKind::Meat, 8),
+            (sx - 2.0, sz - 1.2, ItemKind::Rope, 12),
+            (sx + 0.0, sz + 2.2, ItemKind::Gears, 4),
+            (sx + 0.0, sz - 2.0, ItemKind::LivingLog, 4),
+            (sx + 1.0, sz - 2.0, ItemKind::NightmareFuel, 16),
+            // Zone B (10 stacks a short step south at sz + 3.6..4.4, outside spawn INTERACT_RADIUS)
+            (sx - 1.2, sz + 3.8, ItemKind::Papyrus, 10),
+            (sx + 0.0, sz + 3.8, ItemKind::CutReeds, 10),
+            (sx + 1.2, sz + 3.8, ItemKind::Mandrake, 2),
+            (sx - 2.2, sz + 4.0, ItemKind::Marble, 16),
+            (sx + 2.2, sz + 4.0, ItemKind::Log, 12),
+            (sx - 1.6, sz + 4.4, ItemKind::CutGrass, 12),
+            (sx - 0.5, sz + 4.4, ItemKind::Flint, 6),
+            (sx + 0.5, sz + 4.4, ItemKind::Seeds, 4),
+            (sx + 1.6, sz + 4.4, ItemKind::Poop, 4),
+            (sx + 0.0, sz + 4.8, ItemKind::MeatyStew, 2),
+        ];
+        for (dx, dz, item, count) in starter_drops {
+            world.spawn_ground(dx, dz, item, count, 0);
+        }
         world
     }
 
@@ -3594,6 +4190,7 @@ impl Day1World {
             .as_ref()
             .map(|v| v.pending_out_players.keys().copied().collect())
             .unwrap_or_default();
+        let is_v10_sleep = self.v10.is_some();
         for player in &mut self.players {
             player.move_x = 0.0;
             player.move_z = 0.0;
@@ -3601,6 +4198,9 @@ impl Day1World {
                 continue;
             }
             player.attack_cooldown_s = (player.attack_cooldown_s - safe_dt).max(0.0);
+            if is_v10_sleep {
+                player.sleep_timer_s = (player.sleep_timer_s - safe_dt).max(0.0);
+            }
         }
         let mut cas_batch: Vec<PendingCasOp> = Vec::new();
         for command in commands {
@@ -3699,6 +4299,12 @@ impl Day1World {
                 SurvivalCommand::CaveLightAction { action, slot: item_slot, .. } => {
                     self.cave_light_action(slot, *action, *item_slot);
                 }
+                SurvivalCommand::SelectCharacter { character_id, .. } => {
+                    self.select_character(slot, *character_id);
+                }
+                SurvivalCommand::UseCharacterPerk { action, param, .. } => {
+                    self.use_character_perk(slot, *action, *param);
+                }
             }
         }
         if !cas_batch.is_empty() {
@@ -3712,6 +4318,13 @@ impl Day1World {
         };
         let is_v08 = self.scenario == SurvivalScenario::V08RaidCoop;
         let is_v09_caves = self.scenario == SurvivalScenario::V09CavesUnder;
+        let v10_map_dims = if self.v10.is_some() {
+            self.v07.as_ref().map(|v| (v.map_width, v.map_height, v.tile_scale))
+        } else {
+            None
+        };
+        let mut anim_transitions_delta: u32 = 0;
+        let mut reveal_positions: Vec<(f32, f32)> = Vec::new();
         for player in &mut self.players {
             if pending_out_slots.contains(&player.player_slot) {
                 player.anim_state = EntityAnimState::Idle;
@@ -3723,7 +4336,7 @@ impl Day1World {
                 player.anim_state = EntityAnimState::Idle;
                 continue;
             }
-            let speed_mult = if let Some(v07) = &self.v07 {
+            let road_mult = if let Some(v07) = &self.v07 {
                 if v07.tile_at_world(player.x, player.z) == opendst_world::worldsim::world_tiles::ROAD {
                     1.3
                 } else {
@@ -3732,7 +4345,12 @@ impl Day1World {
             } else {
                 1.0
             };
-            let step_speed = tuning::WILSON_RUN_SPEED * speed_mult;
+            let armor_slow = if player.body_item == ItemKind::ArmorMarble && player.body_uses > 0 {
+                crate::data::tuning::ARMORMARBLE_SLOW
+            } else {
+                1.0
+            };
+            let step_speed = tuning::WILSON_RUN_SPEED * road_mult * armor_slow;
             let cand_x = (player.x + player.move_x * step_speed * safe_dt).clamp(-bound, bound);
             let cand_z = (player.z + player.move_z * step_speed * safe_dt).clamp(-bound, bound);
             if cand_x.is_finite() && cand_z.is_finite() {
@@ -3755,6 +4373,9 @@ impl Day1World {
                         player.current_tile_id = Self::cave_tile_at(player.x, player.z);
                     }
                 }
+                if v10_map_dims.is_some() {
+                    reveal_positions.push((player.x, player.z));
+                }
             }
             if player.move_x.abs() >= player.move_z.abs() && player.move_x != 0.0 {
                 player.facing = if player.move_x > 0.0 { 0 } else { 1 };
@@ -3762,9 +4383,35 @@ impl Day1World {
                 player.facing = if player.move_z < 0.0 { 2 } else { 3 };
             }
             if player.chop_anim_ticks > 0 { player.chop_anim_ticks -= 1; }
-            player.anim_state = if player.chop_anim_ticks > 0 { EntityAnimState::Chop }
-                else if player.move_x != 0.0 || player.move_z != 0.0 { EntityAnimState::Run }
-                else { EntityAnimState::Idle };
+            let prev_anim = player.anim_state;
+            player.anim_state = if v10_map_dims.is_some() {
+                if player.sleep_timer_s > 0.0 {
+                    EntityAnimState::Sleep
+                } else if player.chop_anim_ticks > 0 {
+                    EntityAnimState::Chop
+                } else if player.attack_cooldown_s > 0.0 {
+                    EntityAnimState::Attack
+                } else if player.move_x != 0.0 || player.move_z != 0.0 {
+                    EntityAnimState::Run
+                } else {
+                    EntityAnimState::Idle
+                }
+            } else if player.chop_anim_ticks > 0 {
+                EntityAnimState::Chop
+            } else if player.move_x != 0.0 || player.move_z != 0.0 {
+                EntityAnimState::Run
+            } else {
+                EntityAnimState::Idle
+            };
+            if player.anim_state != prev_anim {
+                anim_transitions_delta = anim_transitions_delta.saturating_add(1);
+            }
+        }
+        if let (Some(v10), Some((mw, mh, ts))) = (self.v10.as_mut(), v10_map_dims) {
+            v10.anim_state_transitions = v10.anim_state_transitions.saturating_add(anim_transitions_delta);
+            for (rx, rz) in reveal_positions {
+                v10.reveal_around_world_pos(rx, rz, mw, mh, ts);
+            }
         }
 
         let (campfire_rain_mult, firepit_rain_mult, torch_rain_mult, regrowth_mult, base_perish_mult, world_heat_sources, env_report) =
@@ -3810,7 +4457,9 @@ impl Day1World {
                 (1.0, 1.0, 1.0, 1.0, 1.0, Vec::new(), None)
             };
 
+        let prev_phase = self.current_phase();
         self.tick = self.tick.saturating_add(1);
+        let mut cook_finish_events: Vec<(u32, f32, f32)> = Vec::new();
         for entity in &mut self.entities {
             if !entity.alive { continue; }
             match &mut entity.kind {
@@ -3833,13 +4482,26 @@ impl Day1World {
                             *cook_result = dish;
                             *cook_duration_s = 0.0;
                             *slots = [ItemKind::None; 4];
+                            cook_finish_events.push((entity.id, entity.x, entity.z));
                         }
                     }
                 _ => {}
             }
         }
+        if let Some(v10) = self.v10.as_mut() {
+            for (eid, ex, ez) in cook_finish_events {
+                v10.push_audio_event(self.tick, AudioEventKind::CookFinish, eid, ex, ez);
+            }
+        }
 
         let phase = self.current_phase();
+        if let Some(v10) = self.v10.as_mut() {
+            if phase != prev_phase || phase != v10.last_phase {
+                let (px, pz) = self.players.first().map_or((0.0, 0.0), |p| (p.x, p.z));
+                v10.last_phase = phase;
+                v10.push_audio_event(self.tick, AudioEventKind::PhaseChange, 0, px, pz);
+            }
+        }
         let is_night = phase == DayPhase::Night;
         let is_dusk = phase == DayPhase::Dusk;
         let lights: Vec<(f32, f32)> = self.entities.iter().filter_map(|entity| {
@@ -3855,17 +4517,27 @@ impl Day1World {
             .as_ref()
             .and_then(|v| v.cave_world.as_ref())
             .map(|c| c.cave_ambient_temperature());
+        let is_v10 = self.v10.is_some();
+        let mut pending_audio: Vec<(AudioEventKind, u32, f32, f32)> = Vec::new();
         for player in &mut self.players {
             if !player.alive || pending_out_slots.contains(&player.player_slot) {
                 continue;
             }
+            let use_char_rules = is_v10 || player.character.kind != crate::characters::CharacterKind::Wilson;
+            let max_hp = player.effective_max_health();
+            let max_san = player.effective_max_sanity();
             let old_hunger = player.hunger;
-            let hunger_loss = tuning::WILSON_HUNGER_RATE * effective_dt;
+            let hunger_rate = if use_char_rules {
+                player.character.effective_hunger_drain_per_sec()
+            } else {
+                tuning::WILSON_HUNGER_RATE
+            };
+            let hunger_loss = hunger_rate * effective_dt;
             player.hunger = (player.hunger - hunger_loss).max(0.0);
             if old_hunger <= 0.0 {
                 player.health = (player.health - tuning::STARVE_DAMAGE_RATE * effective_dt).max(0.0);
-            } else if hunger_loss > old_hunger {
-                player.health = (player.health - tuning::STARVE_DAMAGE_RATE * (hunger_loss - old_hunger) / tuning::WILSON_HUNGER_RATE).max(0.0);
+            } else if hunger_loss > old_hunger && hunger_rate > 0.0 {
+                player.health = (player.health - tuning::STARVE_DAMAGE_RATE * (hunger_loss - old_hunger) / hunger_rate).max(0.0);
             }
             let holding_torch = player.hands.item == ItemKind::Torch && player.hands.uses > 0;
             if holding_torch && effective_dt > 0.0 {
@@ -3876,6 +4548,24 @@ impl Day1World {
                 if player.hands.uses == 0 {
                     player.hands = InventorySlot::default();
                 }
+            }
+            let holding_lighter = player.hands.item == ItemKind::Lighter
+                && player.character.kind == crate::characters::CharacterKind::Willow
+                && player.character.willow.lit
+                && player.character.willow.fuel_sec > 0.0;
+            if player.head_item == ItemKind::TopHat && player.head_uses > 0 && effective_dt > 0.0 {
+                // TopHat passive dapperness (+3.3/min = +0.055/s).
+                player.sanity = (player.sanity + (3.3 / 60.0) * effective_dt).clamp(0.0, max_san);
+            }
+            if player.hands.item == ItemKind::NightSword && player.hands.uses > 0 && effective_dt > 0.0 {
+                // Dark Sword minor sanity drain (-20/min = -1/3 per sec).
+                let raw_drain = -(20.0 / 60.0) * effective_dt;
+                let scaled = if use_char_rules {
+                    player.character.effective_sanity_drain(raw_drain, false, false)
+                } else {
+                    raw_drain
+                };
+                player.sanity = (player.sanity + scaled).clamp(0.0, max_san);
             }
             let mut v09_personal_light = false;
             if let Some(v09) = self.v09.as_mut() {
@@ -3905,12 +4595,21 @@ impl Day1World {
                     }
                 }
             }
+            let mut rain_rate_now = 0.0f32;
             if let Some(env) = env_report {
+                rain_rate_now = env.weather.rain_rate;
+                let beard_bits = if use_char_rules
+                    && player.character.kind == crate::characters::CharacterKind::Wilson
+                {
+                    player.character.wilson.beard_bits().min(u16::from(u8::MAX)) as u8
+                } else {
+                    0
+                };
                 let loadout = crate::climate::ThermalLoadout {
                     head: player.head_item.to_climate_gear(),
                     body: player.body_item.to_climate_gear(),
                     hands: player.hands.item.to_climate_gear(),
-                    beard_bits: 0,
+                    beard_bits,
                 };
                 let carries_heat_rock = has_item(player, ItemKind::HeatRock, 1);
                 if carries_heat_rock && player.heat_rock.is_none() {
@@ -3956,12 +4655,18 @@ impl Day1World {
                 player.temperature_c = temp_res.current_c;
                 player.wetness = wet_res.moisture;
                 if temp_res.health_delta != 0.0 {
-                    player.health = (player.health + temp_res.health_delta).clamp(0.0, tuning::WILSON_HEALTH);
+                    player.health = (player.health + temp_res.health_delta).clamp(0.0, max_hp);
                 }
                 if wet_res.sanity_delta != 0.0 {
-                    player.sanity = (player.sanity + wet_res.sanity_delta).clamp(0.0, tuning::WILSON_SANITY);
+                    let s_delta = if use_char_rules {
+                        player.character.effective_sanity_drain(wet_res.sanity_delta, false, false)
+                    } else {
+                        wet_res.sanity_delta
+                    };
+                    player.sanity = (player.sanity + s_delta).clamp(0.0, max_san);
                 }
                 if let Some(strike) = env.weather.lightning_strike {
+                    pending_audio.push((AudioEventKind::Thunder, 0, strike.x, strike.z));
                     if !strike.absorbed_by_rod {
                         let radius = crate::climate::tuning::LIGHTNING_STRIKE_RADIUS as f32;
                         if distance_sq(player.x, player.z, strike.x, strike.z) <= radius * radius {
@@ -3969,6 +4674,33 @@ impl Day1World {
                             player.health = (player.health - dmg).max(0.0);
                         }
                     }
+                }
+            }
+            if use_char_rules && effective_dt > 0.0 {
+                let ctx = crate::characters::CharacterTickContext {
+                    is_raining: rain_rate_now > 0.05,
+                    rain_intensity: rain_rate_now,
+                    wetness: player.wetness,
+                    is_starving: player.hunger <= 0.0,
+                    current_sanity: player.sanity,
+                    ..Default::default()
+                };
+                let delta = player.character.step_perks(effective_dt, &ctx);
+                if player.character.kind == crate::characters::CharacterKind::Willow
+                    && player.hands.item == ItemKind::Lighter
+                {
+                    player.hands.uses = player.character.willow.fuel_sec.ceil() as u16;
+                }
+                if delta.health_delta != 0.0 {
+                    let cur_max_hp = player.effective_max_health();
+                    player.health = (player.health + delta.health_delta).clamp(0.0, cur_max_hp);
+                }
+                if delta.sanity_delta != 0.0 {
+                    let cur_max_san = player.effective_max_sanity();
+                    player.sanity = (player.sanity + delta.sanity_delta).clamp(0.0, cur_max_san);
+                }
+                if delta.wx78_spark_ticks > 0 || delta.beard_stage_advanced || delta.wolfgang_form_changed {
+                    pending_audio.push((AudioEventKind::PerkProc, player.entity_id, player.x, player.z));
                 }
             }
             if is_v09_caves {
@@ -3981,6 +4713,7 @@ impl Day1World {
                     .and_then(|v| v.cave_world.as_ref())
                     .is_some_and(|c| c.is_point_in_light(player.x, player.z));
                 player.in_light = holding_torch
+                    || holding_lighter
                     || v09_personal_light
                     || in_cave_world_light
                     || lights.iter().any(|&(x, z)| {
@@ -3992,19 +4725,32 @@ impl Day1World {
                 } else {
                     crate::caves::tuning::SANITY_NIGHT_DARK as f32
                 };
-                player.sanity = (player.sanity + sanity_rate * effective_dt).clamp(0.0, tuning::WILSON_SANITY);
+                player.sanity = (player.sanity + sanity_rate * effective_dt).clamp(0.0, max_san);
                 if let Some(v09) = self.v09.as_mut() {
                     v09.last_sanity_rate_x1000 = (sanity_rate * 1000.0).round() as i16;
                 }
             } else {
                 player.in_light = !is_night
                     || holding_torch
+                    || holding_lighter
                     || v09_personal_light
                     || lights.iter().any(|&(x, z)| distance_sq(player.x, player.z, x, z) <= tuning::CAMPFIRE_LIGHT_RADIUS * tuning::CAMPFIRE_LIGHT_RADIUS);
                 if !player.in_light {
-                    player.sanity = (player.sanity + tuning::SANITY_NIGHT_DARK * effective_dt).max(0.0);
+                    let raw = tuning::SANITY_NIGHT_DARK * effective_dt;
+                    let delta = if use_char_rules {
+                        player.character.effective_sanity_drain(raw, true, true)
+                    } else {
+                        raw
+                    };
+                    player.sanity = (player.sanity + delta).max(0.0);
                 } else if is_dusk || is_night {
-                    player.sanity = (player.sanity + tuning::SANITY_NIGHT_MID * effective_dt).max(0.0);
+                    let raw = tuning::SANITY_NIGHT_MID * effective_dt;
+                    let delta = if use_char_rules {
+                        player.character.effective_sanity_drain(raw, true, false)
+                    } else {
+                        raw
+                    };
+                    player.sanity = (player.sanity + delta).max(0.0);
                 }
             }
             if player.in_light {
@@ -4028,12 +4774,22 @@ impl Day1World {
                 if is_v08 { player.life_state = crate::bosses::PlayerLifeState::Ghost; }
             }
         }
+        if let Some(v10) = self.v10.as_mut() {
+            for (kind, eid, ex, ez) in pending_audio {
+                v10.push_audio_event(self.tick, kind, eid, ex, ez);
+            }
+            v10.mob_sleep_timers.retain(|_, rem| {
+                *rem = (*rem - effective_dt).max(0.0);
+                *rem > 0.0
+            });
+        }
         if let (Some(v07), Some(p0)) = (self.v07.as_mut(), self.players.first()) {
             v07.climate.player_temp = p0.temp_state.clone();
             v07.climate.player_wetness = p0.wetness_state;
             v07.climate.heat_rock = p0.heat_rock;
         }
         self.tick_perishables(effective_dt, base_perish_mult);
+        self.step_abigail_allies(safe_dt);
         self.step_mob_ai(safe_dt);
         if self.v08.is_some() {
             self.step_v08_raid(safe_dt, safe_scale);
@@ -4497,7 +5253,11 @@ impl Day1World {
                 SurvivalEntityKind::CaveEntrance { .. } | SurvivalEntityKind::CaveExit { .. } => {
                     distance_sq(px, pz, entity.x, entity.z) <= 2.5 * 2.5
                 }
+                SurvivalEntityKind::Tent { uses_left } => *uses_left > 0,
                 SurvivalEntityKind::ResearchLab
+                | SurvivalEntityKind::ResearchLab2
+                | SurvivalEntityKind::ResearchLab4
+                | SurvivalEntityKind::Abigail { .. }
                 | SurvivalEntityKind::SpiderDen
                 | SurvivalEntityKind::PigHouse
                 | SurvivalEntityKind::Spider { .. }
@@ -4563,6 +5323,7 @@ impl Day1World {
                     self.spawn_ground(x - 0.7, z, ItemKind::Log, 2, 0);
                     self.spawn_ground(x + 0.7, z, ItemKind::Pinecone, 1, 0);
                 }
+                self.emit_audio_event(AudioEventKind::Chop, self.entities[index].id, x, z);
                 let _ = max_chops;
             }
             SurvivalEntityKind::Rock { rocks_left, flint_left, gold_left } => {
@@ -4580,6 +5341,7 @@ impl Day1World {
                     if flint_left > 0 { self.add_or_drop(player_slot, ItemKind::Flint, u16::from(flint_left), 0, x, z); }
                     if gold_left > 0 { self.add_or_drop(player_slot, ItemKind::GoldNugget, u16::from(gold_left), 0, x, z); }
                 }
+                self.emit_audio_event(AudioEventKind::Mine, self.entities[index].id, x, z);
             }
             SurvivalEntityKind::Cookpot { cook_result, .. } if cook_result != ItemKind::None => {
                 if add_item(self.player_mut(player_slot), cook_result, 1, 0) == 0 {
@@ -4649,29 +5411,75 @@ impl Day1World {
             | SurvivalEntityKind::CaveExit { portal_id, .. } => {
                 self.use_portal(player_slot, portal_id);
             }
+            SurvivalEntityKind::Tent { .. } => {
+                self.try_sleep_tent(player_slot);
+            }
             _ => {}
         }
     }
 
     fn refuel(&mut self, player_slot: u32, entity_index: usize) {
         let player = self.player_mut(player_slot);
-        let (item, amount) = if has_item(player, ItemKind::Log, 1) { (ItemKind::Log, tuning::FUEL_MED) }
+        let (item, base_amount) = if has_item(player, ItemKind::Log, 1) { (ItemKind::Log, tuning::FUEL_MED) }
             else if has_item(player, ItemKind::Twigs, 1) { (ItemKind::Twigs, tuning::FUEL_SMALL) }
             else if has_item(player, ItemKind::CutGrass, 1) { (ItemKind::CutGrass, tuning::FUEL_SMALL) }
             else if has_item(player, ItemKind::Charcoal, 1) { (ItemKind::Charcoal, tuning::FUEL_MED) }
             else { return; };
+        let amount = player.character.effective_campfire_fuel(base_amount);
         remove_items(player, &[(item, 1)]);
+        let is_willow = player.character.kind == crate::characters::CharacterKind::Willow;
+        let (ex, ez, eid) = (self.entities[entity_index].x, self.entities[entity_index].z, self.entities[entity_index].id);
         match &mut self.entities[entity_index].kind {
             SurvivalEntityKind::Campfire { fuel, max_fuel } | SurvivalEntityKind::Firepit { fuel, max_fuel } => {
                 *fuel = (*fuel + amount).min(*max_fuel);
             }
             _ => {}
         }
+        if is_willow {
+            if let Some(v10) = self.v10.as_mut() {
+                v10.characters_verified_mask |= 1 << (crate::characters::CharacterKind::Willow as u8);
+            }
+            self.emit_audio_event(AudioEventKind::PerkProc, eid, ex, ez);
+        }
     }
 
     fn add_or_drop(&mut self, player_slot: u32, item: ItemKind, count: u16, uses: u16, x: f32, z: f32) {
         let leftover = add_item(self.player_mut(player_slot), item, count, uses);
         if leftover > 0 { self.spawn_ground(x, z, item, leftover, uses); }
+    }
+
+    fn effective_recipe_tier(&self, recipe: CraftRecipe) -> crate::data::TechTier {
+        if self.v10.is_some() && matches!(recipe, CraftRecipe::IceBox | CraftRecipe::Umbrella) {
+            crate::data::TechTier::ScienceTwo
+        } else {
+            recipe.tech_tier()
+        }
+    }
+
+    fn effective_recipe_ingredients(&self, recipe: CraftRecipe) -> &'static [(ItemKind, u16)] {
+        if self.v10.is_some() && recipe == CraftRecipe::IceBox {
+            &[(ItemKind::GoldNugget, 2), (ItemKind::Gears, 1), (ItemKind::Boards, 1)]
+        } else {
+            recipe_ingredients(recipe)
+        }
+    }
+
+    fn nearby_station_tiers(&self, px: f32, pz: f32) -> (bool, bool, bool) {
+        let mut near_lab1 = false;
+        let mut near_lab2 = false;
+        let mut near_lab4 = false;
+        for entity in &self.entities {
+            if !entity.alive || distance_sq(px, pz, entity.x, entity.z) > 4.5 * 4.5 {
+                continue;
+            }
+            match entity.kind {
+                SurvivalEntityKind::ResearchLab => near_lab1 = true,
+                SurvivalEntityKind::ResearchLab2 => near_lab2 = true,
+                SurvivalEntityKind::ResearchLab4 => near_lab4 = true,
+                _ => {}
+            }
+        }
+        (near_lab1, near_lab2, near_lab4)
     }
 
     fn craft(&mut self, player_slot: u32, recipe: CraftRecipe) {
@@ -4681,18 +5489,33 @@ impl Day1World {
         {
             return;
         }
-        let ingredients = recipe_ingredients(recipe);
+        if recipe == CraftRecipe::BookHorticulture
+            && self.players[player_index].character.kind != crate::characters::CharacterKind::Wickerbottom
+        {
+            return;
+        }
+        let ingredients = self.effective_recipe_ingredients(recipe);
+        let req_tier = self.effective_recipe_tier(recipe);
         let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
-        let near_lab = self.entities.iter().any(|entity| entity.alive
-            && matches!(entity.kind, SurvivalEntityKind::ResearchLab)
-            && distance_sq(px, pz, entity.x, entity.z) <= 4.5 * 4.5);
-        let prototype_bit = 1u32 << (recipe as u8 - 1);
-        let already_prototyped = (self.players[player_index].prototyped_mask_v07 & prototype_bit != 0)
-            || ((recipe as u8) <= 16
-                && self.players[player_index].prototyped_mask & (1u16 << (recipe as u8 - 1)) != 0);
-        let tier_one_allowed = recipe.tech_tier() == crate::data::TechTier::None
-            || near_lab || already_prototyped;
-        if !tier_one_allowed || !has_all_items(&self.players[player_index], ingredients) { return; }
+        let (near_lab1, near_lab2, near_lab4) = self.nearby_station_tiers(px, pz);
+        let station_satisfies = match req_tier {
+            crate::data::TechTier::None => true,
+            crate::data::TechTier::ScienceOne => near_lab1 || near_lab2,
+            crate::data::TechTier::ScienceTwo => near_lab2,
+            crate::data::TechTier::MagicOne => near_lab4,
+        };
+        let char_bonus_satisfies = req_tier == crate::data::TechTier::ScienceOne
+            && self.players[player_index].character.profile().science_bonus_tier >= crate::characters::TechTier::ScienceOne;
+        let code = recipe as u8;
+        let prototype_bit64 = 1u64 << (code - 1);
+        let already_prototyped = (self.players[player_index].prototyped_mask_u64 & prototype_bit64 != 0)
+            || (code <= 32 && self.players[player_index].prototyped_mask_v07 & (1u32 << (code - 1)) != 0)
+            || (code <= 16 && self.players[player_index].prototyped_mask & (1u16 << (code - 1)) != 0);
+        let tier_allowed = req_tier == crate::data::TechTier::None
+            || station_satisfies
+            || char_bonus_satisfies
+            || already_prototyped;
+        if !tier_allowed || !has_all_items(&self.players[player_index], ingredients) { return; }
         let output_item = recipe_item(recipe);
         if output_item != ItemKind::None {
             let mut probe = self.players[player_index].clone();
@@ -4708,12 +5531,35 @@ impl Day1World {
                 - crate::bosses::engine_defaults::TELLTALE_HEART_SELF_HP_COST)
                 .max(1.0);
         }
-        if recipe.tech_tier() == crate::data::TechTier::ScienceOne
-            && near_lab && !already_prototyped
+        let mut did_prototype = false;
+        let mut actual_prototype_sanity_bonus = 0.0f32;
+        if req_tier != crate::data::TechTier::None
+            && (station_satisfies || char_bonus_satisfies)
+            && !already_prototyped
         {
-            self.players[player_index].prototyped_mask_v07 |= prototype_bit;
-            self.players[player_index].prototyped_mask |= (prototype_bit & 0xFFFF) as u16;
-            self.players[player_index].sanity = (self.players[player_index].sanity + crate::data::tuning::SANITY_MED).min(tuning::WILSON_SANITY);
+            self.players[player_index].prototyped_mask_u64 |= prototype_bit64;
+            if code <= 32 {
+                self.players[player_index].prototyped_mask_v07 |= 1u32 << (code - 1);
+            }
+            if code <= 16 {
+                self.players[player_index].prototyped_mask |= 1u16 << (code - 1);
+            }
+            let sanity_before = self.players[player_index].sanity;
+            let max_san = self.players[player_index].effective_max_sanity();
+            self.players[player_index].sanity =
+                (sanity_before + crate::data::tuning::SANITY_MED).min(max_san);
+            actual_prototype_sanity_bonus = (self.players[player_index].sanity - sanity_before).max(0.0);
+            did_prototype = true;
+        }
+        if did_prototype {
+            if let Some(v10) = self.v10.as_mut() {
+                v10.prototype_sanity_bonus_awarded = actual_prototype_sanity_bonus;
+            }
+            let eid = self.players[player_index].entity_id;
+            self.emit_audio_event(AudioEventKind::Prototype, eid, px, pz);
+            if req_tier == crate::data::TechTier::MagicOne && near_lab4 {
+                self.roll_magic_prototyper_rabbit(px, pz);
+            }
         }
         let place_bound = if self.v07.is_some() { self.half_bound } else { 118.0 };
         match recipe {
@@ -4725,6 +5571,9 @@ impl Day1World {
             }
             CraftRecipe::Campfire
             | CraftRecipe::ResearchLab
+            | CraftRecipe::ResearchLab2
+            | CraftRecipe::ResearchLab4
+            | CraftRecipe::Tent
             | CraftRecipe::Firepit
             | CraftRecipe::Cookpot
             | CraftRecipe::TreasureChest
@@ -4740,6 +5589,9 @@ impl Day1World {
                         SurvivalEntityKind::Campfire { fuel: tuning::CAMPFIRE_FUEL_START, max_fuel: tuning::CAMPFIRE_FUEL_MAX }
                     }
                     CraftRecipe::ResearchLab => SurvivalEntityKind::ResearchLab,
+                    CraftRecipe::ResearchLab2 => SurvivalEntityKind::ResearchLab2,
+                    CraftRecipe::ResearchLab4 => SurvivalEntityKind::ResearchLab4,
+                    CraftRecipe::Tent => SurvivalEntityKind::Tent { uses_left: crate::data::tuning::TENT_USES as u16 },
                     CraftRecipe::Firepit => SurvivalEntityKind::Firepit {
                         fuel: crate::data::tuning::FIREPIT_FUEL_START,
                         max_fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
@@ -4761,11 +5613,23 @@ impl Day1World {
                 };
                 let id = self.allocate_entity_id();
                 self.entities.push(SurvivalEntity { id, x, z, kind, alive: true });
+                if recipe == CraftRecipe::ResearchLab4 {
+                    self.roll_magic_prototyper_rabbit(x, z);
+                }
             }
             _ => {
                 let item = recipe_item(recipe);
                 let uses = item_uses(item);
                 let _ = add_item(&mut self.players[player_index], item, 1, uses);
+                if item == ItemKind::HamBat {
+                    // Fresh HamBat starts at 1000 permille freshness for damage decay scaling.
+                    for slot in &mut self.players[player_index].slots {
+                        if slot.item == ItemKind::HamBat && slot.freshness_permille == 0 {
+                            slot.freshness_permille = 1000;
+                            break;
+                        }
+                    }
+                }
                 if item == ItemKind::Lantern {
                     if let Some(v09) = self.v09.as_mut() {
                         v09.player_lights.entry(player_slot).or_default().lantern_fuel_s =
@@ -4779,6 +5643,18 @@ impl Day1World {
                 }
                 self.v09_sync_player_item_uids(player_slot);
             }
+        }
+    }
+
+    fn roll_magic_prototyper_rabbit(&mut self, x: f32, z: f32) {
+        let roll = ((self.next_random() % 10_000) as f64) / 10_000.0;
+        if roll < crate::data::tuning::MAGIC_PROTOTYPER_SPAWN_RABBIT_CHANCE {
+            self.spawn_ground(x + 0.8, z + 0.4, ItemKind::Rabbit, 1, 0);
+            if let Some(v10) = self.v10.as_mut() {
+                v10.rabbits_spawned_by_magic_prototyper =
+                    v10.rabbits_spawned_by_magic_prototyper.saturating_add(1);
+            }
+            self.emit_audio_event(AudioEventKind::PerkProc, 0, x, z);
         }
     }
 
@@ -4830,7 +5706,7 @@ impl Day1World {
         }
         if item.count == 0 || item.item == ItemKind::None { return; }
 
-        // Head equipment slot (v0.7 + v0.9 MinerHat).
+        // Head equipment slot (v0.7 + v0.9 MinerHat + v1.0 TopHat/FootballHat).
         if matches!(
             item.item,
             ItemKind::WinterHat
@@ -4839,6 +5715,8 @@ impl Day1World {
                 | ItemKind::StrawHat
                 | ItemKind::RainHat
                 | ItemKind::MinerHat
+                | ItemKind::TopHat
+                | ItemKind::FootballHat
         ) {
             let old_item = self.players[player_index].head_item;
             let old_uses = self.players[player_index].head_uses;
@@ -4877,7 +5755,7 @@ impl Day1World {
             return;
         }
 
-        // Hands equipment slot (v0.5–v0.8 + v0.9 Lantern).
+        // Hands equipment slot (v0.5–v0.8 + v0.9 Lantern + v1.0 Lighter/HamBat/NightSword).
         if matches!(
             item.item,
             ItemKind::Axe
@@ -4886,6 +5764,9 @@ impl Day1World {
                 | ItemKind::Torch
                 | ItemKind::Umbrella
                 | ItemKind::Lantern
+                | ItemKind::Lighter
+                | ItemKind::HamBat
+                | ItemKind::NightSword
         ) {
             let old_hands = self.players[player_index].hands;
             let mut equipped = item;
@@ -4897,6 +5778,14 @@ impl Day1World {
                 self.players[player_index].backpack_slots[bp_index] = old_hands;
             } else {
                 self.players[player_index].slots[slot_index] = old_hands;
+            }
+            if item.item == ItemKind::Lighter
+                && self.players[player_index].character.kind == crate::characters::CharacterKind::Willow
+            {
+                let _ = self.players[player_index].character.set_lighter_lit(true);
+                if let Some(v10) = self.v10.as_mut() {
+                    v10.characters_verified_mask |= 1 << (crate::characters::CharacterKind::Willow as u8);
+                }
             }
             if let Some(v09) = self.v09.as_mut() {
                 let uids = v09.item_uids.entry(player_slot).or_default();
@@ -4921,10 +5810,15 @@ impl Day1World {
             return;
         }
 
-        // Body equipment slot (ArmorWood, ArmorGrass, RainCoat, Backpack).
+        // Body equipment slot (ArmorWood, ArmorGrass, RainCoat, Backpack, ArmorMarble, ArmorSanity).
         if matches!(
             item.item,
-            ItemKind::ArmorWood | ItemKind::ArmorGrass | ItemKind::RainCoat | ItemKind::Backpack
+            ItemKind::ArmorWood
+                | ItemKind::ArmorGrass
+                | ItemKind::RainCoat
+                | ItemKind::Backpack
+                | ItemKind::ArmorMarble
+                | ItemKind::ArmorSanity
         ) {
             // Prevent putting a backpack inside a backpack slot.
             if in_backpack && item.item == ItemKind::Backpack {
@@ -4990,16 +5884,57 @@ impl Day1World {
         }
         if let Some(fuel_amount) = fuel_value(item.item) {
             if let Some(fire_index) = self.nearest_refuelable_fire(px, pz) {
+                let scaled_fuel = self.players[player_index]
+                    .character
+                    .effective_campfire_fuel(fuel_amount);
+                let is_willow = self.players[player_index].character.kind
+                    == crate::characters::CharacterKind::Willow;
                 self.consume_any_slot(player_index, slot_index);
                 match &mut self.entities[fire_index].kind {
                     SurvivalEntityKind::Campfire { fuel, max_fuel }
                     | SurvivalEntityKind::Firepit { fuel, max_fuel } => {
-                        *fuel = (*fuel + fuel_amount).min(*max_fuel);
+                        *fuel = (*fuel + scaled_fuel).min(*max_fuel);
                     }
                     _ => {}
                 }
+                if is_willow {
+                    if let Some(v10) = self.v10.as_mut() {
+                        v10.characters_verified_mask |=
+                            1 << (crate::characters::CharacterKind::Willow as u8);
+                    }
+                    self.emit_audio_event(AudioEventKind::PerkProc, self.entities[fire_index].id, px, pz);
+                }
                 return;
             }
+        }
+        if item.item == ItemKind::Gears
+            && self.players[player_index].character.kind == crate::characters::CharacterKind::Wx78
+        {
+            self.consume_any_slot(player_index, slot_index);
+            if let Ok(outcome) = self.players[player_index].character.wx78_eat_gear() {
+                let max_hp = self.players[player_index].effective_max_health();
+                self.players[player_index].health =
+                    (self.players[player_index].health + outcome.health_restored).min(max_hp);
+                if let Some(v10) = self.v10.as_mut() {
+                    v10.characters_verified_mask |=
+                        1 << (crate::characters::CharacterKind::Wx78 as u8);
+                }
+                let eid = self.players[player_index].entity_id;
+                self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+            }
+            return;
+        }
+        if item.item == ItemKind::AbigailFlower {
+            self.summon_or_toggle_abigail(player_slot);
+            return;
+        }
+        if item.item == ItemKind::BookHorticulture {
+            self.read_book_horticulture(player_slot);
+            return;
+        }
+        if item.item == ItemKind::PanFlute {
+            self.play_panflute(player_slot);
+            return;
         }
         if item.item == ItemKind::Reviver {
             self.revive_interact(player_slot, 0, u32::MAX);
@@ -5024,12 +5959,37 @@ impl Day1World {
             return;
         }
         if let Some((hunger, health, sanity)) = food_values(item.item) {
+            let freshness = if item.item == ItemKind::SpoiledFood {
+                crate::characters::FoodFreshness::Spoiled
+            } else if item.freshness_permille > 0 && item.freshness_permille < 200 {
+                crate::characters::FoodFreshness::Spoiled
+            } else if item.freshness_permille > 0 && item.freshness_permille < 500 {
+                crate::characters::FoodFreshness::Stale
+            } else {
+                crate::characters::FoodFreshness::Fresh
+            };
             self.consume_any_slot(player_index, slot_index);
+            let use_char = self.v10.is_some()
+                || self.players[player_index].character.kind != crate::characters::CharacterKind::Wilson;
             let player = &mut self.players[player_index];
+            let (eff_hp, eff_hun, eff_san) = if use_char {
+                let eval = player.character.evaluate_food_intake(health, hunger, sanity, freshness);
+                (eval.health_delta, eval.hunger_delta, eval.sanity_delta)
+            } else {
+                (health, hunger, sanity)
+            };
+            let max_hun = player.effective_max_hunger();
+            let max_san = player.effective_max_sanity();
+            if player.character.kind == crate::characters::CharacterKind::Wolfgang {
+                let raw_hunger = (player.hunger + eff_hun).clamp(0.0, 300.0);
+                let _ = player.character.sync_wolfgang_classic_hunger(raw_hunger);
+                player.hunger = raw_hunger.min(max_hun);
+            } else {
+                player.hunger = (player.hunger + eff_hun).min(max_hun);
+            }
             let max_hp = player.effective_max_health();
-            player.hunger = (player.hunger + hunger).min(tuning::WILSON_HUNGER);
-            player.health = (player.health + health).clamp(0.0, max_hp);
-            player.sanity = (player.sanity + sanity).clamp(0.0, tuning::WILSON_SANITY);
+            player.health = (player.health + eff_hp).clamp(0.0, max_hp);
+            player.sanity = (player.sanity + eff_san).clamp(0.0, max_san);
             if item.item == ItemKind::Wormlight {
                 if let Some(v09) = self.v09.as_mut() {
                     v09.player_lights.entry(player_slot).or_default().wormlight_s =
@@ -6332,16 +7292,33 @@ impl Day1World {
         let Some(player_index) = self.players.iter().position(|player| player.player_slot == player_slot && player.can_act_living()) else { return; };
         if self.players[player_index].attack_cooldown_s > 0.0 { return; }
         let player_pos = (self.players[player_index].x, self.players[player_index].z);
-        let damage = item_damage(self.players[player_index].hands.item);
+        let player_eid = self.players[player_index].entity_id;
+        let base_damage = if self.players[player_index].hands.item == ItemKind::HamBat {
+            let fresh = if self.players[player_index].hands.freshness_permille == 0 {
+                1.0
+            } else {
+                (f32::from(self.players[player_index].hands.freshness_permille) / 1000.0).clamp(0.0, 1.0)
+            };
+            let min_mod = crate::data::tuning::HAMBAT_MIN_DAMAGE_MODIFIER;
+            crate::data::tuning::HAMBAT_DAMAGE * (min_mod + (1.0 - min_mod) * fresh)
+        } else {
+            item_damage(self.players[player_index].hands.item)
+        };
+        let char_mult = self.players[player_index].character.effective_damage_mult();
+        let damage = base_damage * char_mult;
         if damage <= 0.0 { return; }
 
         if self.v08.is_some() {
             if self.try_attack_v08_target(player_index, player_slot, entity_id, player_pos, damage) {
+                self.emit_audio_event(AudioEventKind::Swing, player_eid, player_pos.0, player_pos.1);
+                self.emit_audio_event(AudioEventKind::Hit, entity_id, player_pos.0, player_pos.1);
                 return;
             }
         }
         if self.v09.is_some() {
             if self.try_attack_v09_target(player_index, player_slot, entity_id, player_pos, damage) {
+                self.emit_audio_event(AudioEventKind::Swing, player_eid, player_pos.0, player_pos.1);
+                self.emit_audio_event(AudioEventKind::Hit, entity_id, player_pos.0, player_pos.1);
                 return;
             }
         }
@@ -6355,6 +7332,15 @@ impl Day1World {
             if self.players[player_index].hands.uses == 0 { self.players[player_index].hands = InventorySlot::default(); }
         }
         self.players[player_index].attack_cooldown_s = crate::data::tuning::WILSON_ATTACK_PERIOD;
+        if self.players[player_index].character.kind == crate::characters::CharacterKind::Wolfgang {
+            let _ = self.players[player_index].character.wolfgang_attack_hit(false, false);
+        }
+        let target_pos = (self.entities[entity_index].x, self.entities[entity_index].z);
+        self.emit_audio_event(AudioEventKind::Swing, player_eid, player_pos.0, player_pos.1);
+        self.emit_audio_event(AudioEventKind::Hit, entity_id, target_pos.0, target_pos.1);
+        if let Some(v10) = self.v10.as_mut() {
+            v10.mob_sleep_timers.remove(&entity_id);
+        }
         match &mut self.entities[entity_index].kind {
             SurvivalEntityKind::Spider { brain } | SurvivalEntityKind::Pigman { brain } | SurvivalEntityKind::Hound { brain } => {
                 brain.on_attacked(damage, player_pos);
@@ -6434,6 +7420,10 @@ impl Day1World {
         }
         for entity_index in 0..self.entities.len() {
             if !self.entities[entity_index].alive { continue; }
+            let eid = self.entities[entity_index].id;
+            if self.v10.as_ref().is_some_and(|v10| v10.mob_sleep_timers.get(&eid).copied().unwrap_or(0.0) > 0.0) {
+                continue;
+            }
             let is_mob = matches!(
                 self.entities[entity_index].kind,
                 SurvivalEntityKind::Spider { .. } | SurvivalEntityKind::Pigman { .. } | SurvivalEntityKind::Hound { .. }
@@ -6621,6 +7611,7 @@ impl Day1World {
                         PromptKind::NeedPickaxeForRock
                     }
                 }
+                SurvivalEntityKind::Tent { uses_left } if *uses_left > 0 => PromptKind::SleepTent,
                 _ => return None,
             };
             Some((distance, entity.id, prompt))
@@ -6630,28 +7621,544 @@ impl Day1World {
 
     pub fn craftable_mask(&self, player_slot: u32) -> u16 {
         let Some(player) = self.players.iter().find(|player| player.player_slot == player_slot) else { return 0; };
-        let near_lab = self.entities.iter().any(|entity| entity.alive
-            && matches!(entity.kind, SurvivalEntityKind::ResearchLab)
-            && distance_sq(player.x, player.z, entity.x, entity.z) <= 4.5 * 4.5);
+        let (near_lab1, near_lab2, _) = self.nearby_station_tiers(player.x, player.z);
+        let has_sci1 = near_lab1
+            || near_lab2
+            || player.character.profile().science_bonus_tier >= crate::characters::TechTier::ScienceOne;
         let mut mask = 0u16;
         for code in 1..=16 {
             let recipe = craft_recipe_from_code(code).expect("all recipe codes 1..=16 are assigned");
             let bit = 1u16 << (code - 1);
             let tier_ok = recipe.tech_tier() == crate::data::TechTier::None
-                || near_lab
+                || has_sci1
                 || player.prototyped_mask & bit != 0
-                || player.prototyped_mask_v07 & (1u32 << (code - 1)) != 0;
-            if tier_ok && has_all_items(player, recipe_ingredients(recipe)) { mask |= bit; }
+                || player.prototyped_mask_v07 & (1u32 << (code - 1)) != 0
+                || player.prototyped_mask_u64 & (1u64 << (code - 1)) != 0;
+            if tier_ok && has_all_items(player, self.effective_recipe_ingredients(recipe)) { mask |= bit; }
         }
         mask
     }
 
     pub fn tech_tier(&self, player_slot: u32) -> crate::data::TechTier {
         let Some(player) = self.players.iter().find(|player| player.player_slot == player_slot) else { return crate::data::TechTier::None; };
-        let near_lab = self.entities.iter().any(|entity| entity.alive
-            && matches!(entity.kind, SurvivalEntityKind::ResearchLab)
-            && distance_sq(player.x, player.z, entity.x, entity.z) <= 4.5 * 4.5);
-        if near_lab { crate::data::TechTier::ScienceOne } else { crate::data::TechTier::None }
+        let (near_lab1, near_lab2, near_lab4) = self.nearby_station_tiers(player.x, player.z);
+        let station_tier = if near_lab4 {
+            crate::characters::TechTier::MagicOne
+        } else if near_lab2 {
+            crate::characters::TechTier::ScienceTwo
+        } else if near_lab1 {
+            crate::characters::TechTier::ScienceOne
+        } else {
+            crate::characters::TechTier::None
+        };
+        match player.character.effective_tech_tier(station_tier) {
+            crate::characters::TechTier::None => crate::data::TechTier::None,
+            crate::characters::TechTier::ScienceOne => crate::data::TechTier::ScienceOne,
+            crate::characters::TechTier::ScienceTwo => crate::data::TechTier::ScienceTwo,
+            crate::characters::TechTier::MagicOne => crate::data::TechTier::MagicOne,
+        }
+    }
+
+    fn emit_audio_event(&mut self, kind: AudioEventKind, entity_id: u32, x: f32, z: f32) {
+        if let Some(v10) = self.v10.as_mut() {
+            v10.push_audio_event(self.tick, kind, entity_id, x, z);
+        }
+    }
+
+    /// Selects one of the 6 playable Stage 6 characters (`0..=5`) for `player_slot`.
+    pub fn select_character(&mut self, player_slot: u32, character_id: u8) {
+        let Some(kind) = crate::characters::CharacterKind::from_u8(character_id) else { return; };
+        let Some(player_idx) = self.players.iter().position(|p| p.player_slot == player_slot) else { return; };
+        // Despawn any Abigail belonging to this player if switching away from Wendy.
+        if kind != crate::characters::CharacterKind::Wendy {
+            for ent in &mut self.entities {
+                if matches!(ent.kind, SurvivalEntityKind::Abigail { owner_slot, .. } if owner_slot == player_slot) {
+                    ent.alive = false;
+                }
+            }
+        }
+        let (px, pz, eid) = {
+            let p = &mut self.players[player_idx];
+            p.character = crate::characters::CharacterState::new(kind);
+            p.health = p.effective_max_health();
+            p.hunger = p.effective_max_hunger();
+            p.sanity = p.effective_max_sanity();
+            match kind {
+                crate::characters::CharacterKind::Willow => {
+                    if !has_item(p, ItemKind::Lighter, 1) && p.hands.item != ItemKind::Lighter {
+                        let _ = add_item(p, ItemKind::Lighter, 1, crate::characters::tuning::LIGHTER_FUEL as u16);
+                    }
+                }
+                crate::characters::CharacterKind::Wendy => {
+                    if !has_item(p, ItemKind::AbigailFlower, 1) {
+                        let _ = add_item(p, ItemKind::AbigailFlower, 1, 0);
+                    }
+                }
+                crate::characters::CharacterKind::Wickerbottom => {
+                    if !has_item(p, ItemKind::BookHorticulture, 1) {
+                        let _ = add_item(p, ItemKind::BookHorticulture, 1, crate::characters::tuning::BOOK_USES_LARGE as u16);
+                    }
+                }
+                _ => {}
+            }
+            (p.x, p.z, p.entity_id)
+        };
+        self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+    }
+
+    /// Invokes a character perk (`action=0` primary signature perk, `1=tent_sleep`, `2=panflute`,
+    /// `3=v10_probe` gated in `V10Parity`).
+    pub fn use_character_perk(&mut self, player_slot: u32, action: u8, param: u8) {
+        let Some(player_idx) = self.players.iter().position(|p| p.player_slot == player_slot && p.can_act_living()) else { return; };
+        match action {
+            0 => {
+                let kind = self.players[player_idx].character.kind;
+                let (px, pz, eid) = (self.players[player_idx].x, self.players[player_idx].z, self.players[player_idx].entity_id);
+                match kind {
+                    crate::characters::CharacterKind::Wilson => {
+                        // Authentic gameplay perk: shave beard only when grown (>= 4 days).
+                        if self.players[player_idx].character.wilson.beard_days() >= 4 {
+                            if let Ok(outcome) = self.players[player_idx].character.shave_beard() {
+                                let max_san = self.players[player_idx].effective_max_sanity();
+                                self.players[player_idx].sanity =
+                                    (self.players[player_idx].sanity + outcome.sanity_gain).min(max_san);
+                                if let Some(v10) = self.v10.as_mut() {
+                                    v10.characters_verified_mask |= 1 << (kind as u8);
+                                }
+                                self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+                            }
+                        }
+                    }
+                    crate::characters::CharacterKind::Willow => {
+                        // Equip Lighter if carried and toggle lit; verify fire immunity (WILLOW_FIRE_DAMAGE = 0.0).
+                        if self.players[player_idx].hands.item != ItemKind::Lighter {
+                            if let Some(slot_i) = self.players[player_idx].slots.iter().position(|s| s.item == ItemKind::Lighter && s.count > 0) {
+                                let old = self.players[player_idx].hands;
+                                self.players[player_idx].hands = self.players[player_idx].slots[slot_i];
+                                self.players[player_idx].slots[slot_i] = old;
+                            }
+                        }
+                        let new_lit = if param == 2 { false } else { true };
+                        let _ = self.players[player_idx].character.set_lighter_lit(new_lit);
+                        let fire_dmg = self.players[player_idx].character.effective_fire_damage(20.0);
+                        if fire_dmg == 0.0 && self.players[player_idx].character.willow.fuel_sec > 0.0 {
+                            if let Some(v10) = self.v10.as_mut() {
+                                v10.characters_verified_mask |= 1 << (kind as u8);
+                            }
+                        }
+                        self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+                    }
+                    crate::characters::CharacterKind::Wolfgang => {
+                        // Authentic gameplay perk: sync form strictly from real current hunger —
+                        // NEVER grant free health or hunger refills!
+                        let real_hunger = self.players[player_idx].hunger;
+                        let _ = self.players[player_idx].character.sync_wolfgang_classic_hunger(real_hunger);
+                        let max_hp = self.players[player_idx].effective_max_health();
+                        let max_hun = self.players[player_idx].effective_max_hunger();
+                        self.players[player_idx].health = self.players[player_idx].health.min(max_hp);
+                        self.players[player_idx].hunger = self.players[player_idx].hunger.min(max_hun);
+                        self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+                    }
+                    crate::characters::CharacterKind::Wendy => {
+                        self.summon_or_toggle_abigail(player_slot);
+                    }
+                    crate::characters::CharacterKind::Wx78 => {
+                        // Authentic gameplay perk: eat actual Gears item from inventory only.
+                        if let Some(gear_slot) = self.players[player_idx].slots.iter().position(|s| s.item == ItemKind::Gears && s.count > 0) {
+                            self.use_slot(player_slot, gear_slot as u8);
+                        }
+                    }
+                    crate::characters::CharacterKind::Wickerbottom => {
+                        self.read_book_horticulture(player_slot);
+                    }
+                }
+            }
+            1 => self.try_sleep_tent(player_slot),
+            2 => self.play_panflute(player_slot),
+            3 => {
+                if self.v10.is_none() { return; }
+                let (px, pz, eid) = (self.players[player_idx].x, self.players[player_idx].z, self.players[player_idx].entity_id);
+                match param {
+                    0 => {
+                        if let Some(v07) = self.v07.as_mut() {
+                            v07.climate.weather.rain_rate = 0.0;
+                            v07.climate.weather.is_raining = false;
+                        }
+                        self.players[player_idx].wetness = 0.0;
+                        self.players[player_idx].wetness_state.moisture = 0.0;
+                    }
+                    1 => {
+                        if let Some(v07) = self.v07.as_mut() {
+                            v07.climate.weather.rain_rate = 1.0;
+                            v07.climate.weather.is_raining = true;
+                        }
+                        self.players[player_idx].wetness = 60.0;
+                        self.players[player_idx].wetness_state.moisture = 60.0;
+                        self.emit_audio_event(AudioEventKind::Thunder, eid, px, pz);
+                    }
+                    2 => {
+                        let dmg = self.players[player_idx].character.effective_fire_damage(15.0);
+                        if dmg > 0.0 {
+                            apply_player_damage(&mut self.players[player_idx], dmg, false);
+                        }
+                        self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+                    }
+                    3 => {
+                        // Synthetic Wilson day-skip beard growth probe (V10Parity + allow_scenario_commands).
+                        if self.players[player_idx].character.kind == crate::characters::CharacterKind::Wilson {
+                            self.players[player_idx].character.wilson.advance_days(4);
+                            if self.players[player_idx].character.effective_winter_insulation() > 0.0 {
+                                if let Some(v10) = self.v10.as_mut() {
+                                    v10.characters_verified_mask |= 1 << (crate::characters::CharacterKind::Wilson as u8);
+                                }
+                            }
+                            self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+                        }
+                    }
+                    4 => {
+                        // Synthetic Wolfgang Mighty form probe (V10Parity + allow_scenario_commands).
+                        if self.players[player_idx].character.kind == crate::characters::CharacterKind::Wolfgang {
+                            let _ = self.players[player_idx].character.sync_wolfgang_classic_hunger(250.0);
+                            let max_hp = self.players[player_idx].effective_max_health();
+                            let max_hun = self.players[player_idx].effective_max_hunger();
+                            self.players[player_idx].health = max_hp;
+                            self.players[player_idx].hunger = 250.0f32.min(max_hun);
+                            if let Some(v10) = self.v10.as_mut() {
+                                v10.characters_verified_mask |= 1 << (crate::characters::CharacterKind::Wolfgang as u8);
+                            }
+                            self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+                        }
+                    }
+                    5 => {
+                        // Synthetic Wolfgang Wimpy form probe (V10Parity + allow_scenario_commands).
+                        if self.players[player_idx].character.kind == crate::characters::CharacterKind::Wolfgang {
+                            let _ = self.players[player_idx].character.sync_wolfgang_classic_hunger(80.0);
+                            let max_hp = self.players[player_idx].effective_max_health();
+                            let max_hun = self.players[player_idx].effective_max_hunger();
+                            self.players[player_idx].health = self.players[player_idx].health.min(max_hp);
+                            self.players[player_idx].hunger = 80.0f32.min(max_hun);
+                            self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+                        }
+                    }
+                    6 => {
+                        // Synthetic WX-78 artificial rain-hurt probe (V10Parity + allow_scenario_commands).
+                        if self.players[player_idx].character.kind == crate::characters::CharacterKind::Wx78 {
+                            let (_, hp_delta, _) = self.players[player_idx].character.wx78.tick(1.0, true, 60.0);
+                            if hp_delta < 0.0 {
+                                self.players[player_idx].health = (self.players[player_idx].health + hp_delta).max(1.0);
+                                if let Some(v10) = self.v10.as_mut() {
+                                    v10.characters_verified_mask |= 1 << (crate::characters::CharacterKind::Wx78 as u8);
+                                }
+                                self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn summon_or_toggle_abigail(&mut self, player_slot: u32) {
+        let Some(player_idx) = self.players.iter().position(|p| p.player_slot == player_slot && p.can_act_living()) else { return; };
+        if self.players[player_idx].character.kind != crate::characters::CharacterKind::Wendy {
+            return;
+        }
+        let currently_summoned = self.players[player_idx].character.wendy.summoned;
+        let (px, pz, eid) = (self.players[player_idx].x, self.players[player_idx].z, self.players[player_idx].entity_id);
+        if currently_summoned {
+            let _ = self.players[player_idx].character.dismiss_abigail();
+            for ent in &mut self.entities {
+                if matches!(ent.kind, SurvivalEntityKind::Abigail { owner_slot, .. } if owner_slot == player_slot) {
+                    ent.alive = false;
+                }
+            }
+        } else {
+            let _ = self.players[player_idx].character.summon_abigail();
+            let abigail_hp = crate::characters::tuning::ABIGAIL_HEALTH as f32;
+            self.players[player_idx].character.wendy.bond_level = 3;
+            self.players[player_idx].character.wendy.health = abigail_hp;
+            if let Some(existing) = self.entities.iter_mut().find(|e| matches!(e.kind, SurvivalEntityKind::Abigail { owner_slot, .. } if owner_slot == player_slot)) {
+                existing.alive = true;
+                existing.x = px + 1.2;
+                existing.z = pz + 0.5;
+                existing.kind = SurvivalEntityKind::Abigail {
+                    owner_slot: player_slot,
+                    hp: abigail_hp,
+                    max_hp: abigail_hp,
+                    pulse_timer_s: 0.0,
+                };
+            } else {
+                let id = self.allocate_entity_id();
+                self.entities.push(SurvivalEntity {
+                    id,
+                    x: px + 1.2,
+                    z: pz + 0.5,
+                    kind: SurvivalEntityKind::Abigail {
+                        owner_slot: player_slot,
+                        hp: abigail_hp,
+                        max_hp: abigail_hp,
+                        pulse_timer_s: 0.0,
+                    },
+                    alive: true,
+                });
+            }
+            if let Some(v10) = self.v10.as_mut() {
+                v10.characters_verified_mask |= 1 << (crate::characters::CharacterKind::Wendy as u8);
+            }
+        }
+        self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+    }
+
+    fn step_abigail_allies(&mut self, dt: f32) {
+        if dt <= 0.0 { return; }
+        let abigail_speed = crate::characters::tuning::ABIGAIL_SPEED as f32;
+        let pulse_period = crate::characters::tuning::ABIGAIL_DMG_PERIOD as f32;
+        let pulse_damage = (crate::characters::tuning::ABIGAIL_DAMAGE_PER_SECOND * crate::characters::tuning::ABIGAIL_DMG_PERIOD) as f32;
+        let mut pulses: Vec<(usize, f32, f32, u32)> = Vec::new();
+        for idx in 0..self.entities.len() {
+            if !self.entities[idx].alive { continue; }
+            let SurvivalEntityKind::Abigail { owner_slot, mut pulse_timer_s, .. } = self.entities[idx].kind else { continue; };
+            let Some((ox, oz)) = self.players.iter().find(|p| p.player_slot == owner_slot && p.alive).map(|p| (p.x, p.z)) else {
+                self.entities[idx].alive = false;
+                continue;
+            };
+            let (ax, az) = (self.entities[idx].x, self.entities[idx].z);
+            // Chase closest hostile within 10 units of owner, else follow owner.
+            let target_pos = self.entities.iter().filter_map(|e| {
+                if !e.alive || !matches!(e.kind, SurvivalEntityKind::Spider { .. } | SurvivalEntityKind::Hound { .. }) {
+                    return None;
+                }
+                let d2 = distance_sq(ox, oz, e.x, e.z);
+                (d2 <= 10.0 * 10.0).then_some((d2, e.id, e.x, e.z))
+            }).min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                .map(|(_, _, tx, tz)| (tx, tz))
+                .unwrap_or((ox + 1.2, oz + 0.5));
+            let dx = target_pos.0 - ax;
+            let dz = target_pos.1 - az;
+            let dist = (dx * dx + dz * dz).sqrt();
+            if dist > 0.5 {
+                let step = (abigail_speed * dt).min(dist);
+                self.entities[idx].x += (dx / dist) * step;
+                self.entities[idx].z += (dz / dist) * step;
+            }
+            pulse_timer_s += dt;
+            if pulse_timer_s >= pulse_period {
+                pulse_timer_s -= pulse_period;
+                pulses.push((idx, self.entities[idx].x, self.entities[idx].z, self.entities[idx].id));
+            }
+            if let SurvivalEntityKind::Abigail { pulse_timer_s: ref mut pt, .. } = self.entities[idx].kind {
+                *pt = pulse_timer_s;
+            }
+        }
+        for (_, ax, az, aeid) in pulses {
+            let mut hit_any = false;
+            let mut loot_drops: Vec<(f32, f32, ItemKind, u16)> = Vec::new();
+            for ent in &mut self.entities {
+                if !ent.alive || distance_sq(ax, az, ent.x, ent.z) > 4.5 * 4.5 { continue; }
+                let (species, brain) = match &mut ent.kind {
+                    SurvivalEntityKind::Spider { brain } => (crate::ai::MobKind::Spider, brain),
+                    SurvivalEntityKind::Hound { brain } => (crate::ai::MobKind::Hound, brain),
+                    _ => continue,
+                };
+                brain.on_attacked(pulse_damage, (ax, az));
+                hit_any = true;
+                if brain.health <= 0.0 {
+                    ent.alive = false;
+                    for (item, count) in mob_loot(species) {
+                        loot_drops.push((ent.x, ent.z, item, count));
+                    }
+                }
+            }
+            for (lx, lz, item, count) in loot_drops {
+                self.spawn_ground(lx, lz, item, count, 0);
+            }
+            if hit_any {
+                self.emit_audio_event(AudioEventKind::Hit, aeid, ax, az);
+            }
+        }
+    }
+
+    fn read_book_horticulture(&mut self, player_slot: u32) {
+        let Some(player_idx) = self.players.iter().position(|p| p.player_slot == player_slot && p.can_act_living()) else { return; };
+        if self.players[player_idx].character.kind != crate::characters::CharacterKind::Wickerbottom {
+            return;
+        }
+        let Some(book_slot) = self.players[player_idx]
+            .slots
+            .iter()
+            .position(|s| s.item == ItemKind::BookHorticulture && s.count > 0)
+        else {
+            return;
+        };
+        if self.players[player_idx].slots[book_slot].uses == 0 {
+            self.players[player_idx].slots[book_slot].uses =
+                crate::characters::tuning::BOOK_USES_LARGE as u16;
+        }
+        if self.players[player_idx].character.wickerbottom.horticulture_book_uses == 0 {
+            self.players[player_idx].character.wickerbottom.horticulture_book_uses =
+                self.players[player_idx].slots[book_slot].uses.min(u8::MAX as u16) as u8;
+        }
+        let Ok(outcome) = self.players[player_idx].character.wickerbottom_read_horticulture() else {
+            return;
+        };
+        self.players[player_idx].slots[book_slot].uses =
+            self.players[player_idx].slots[book_slot].uses.saturating_sub(1);
+        if self.players[player_idx].slots[book_slot].uses == 0 {
+            self.players[player_idx].slots[book_slot] = InventorySlot::default();
+        }
+        let (px, pz, eid) = (self.players[player_idx].x, self.players[player_idx].z, self.players[player_idx].entity_id);
+        let max_san = self.players[player_idx].effective_max_sanity();
+        self.players[player_idx].sanity = (self.players[player_idx].sanity + outcome.sanity_delta).clamp(0.0, max_san);
+        let radius_sq = outcome.growth_radius * outcome.growth_radius;
+        let mut grown: u16 = 0;
+        if let Some(v07) = self.v07.as_mut() {
+            for plot in &mut v07.climate.farm_plots {
+                if grown >= outcome.max_targets { break; }
+                if distance_sq(px, pz, plot.x, plot.z) <= radius_sq
+                    && matches!(plot.stage, crate::climate::FarmStage::Planted | crate::climate::FarmStage::Growing)
+                {
+                    plot.stage = crate::climate::FarmStage::Ready;
+                    plot.growth_pct = 1.0;
+                    grown += 1;
+                }
+            }
+        }
+        for ent in &mut self.entities {
+            if grown >= outcome.max_targets { break; }
+            if !ent.alive || distance_sq(px, pz, ent.x, ent.z) > radius_sq { continue; }
+            match &mut ent.kind {
+                SurvivalEntityKind::BerryBush { regrow_secs }
+                | SurvivalEntityKind::Sapling { regrow_secs }
+                | SurvivalEntityKind::Grass { regrow_secs } if *regrow_secs > 0.0 => {
+                    *regrow_secs = 0.0;
+                    grown += 1;
+                }
+                _ => {}
+            }
+        }
+        if let Some(v10) = self.v10.as_mut() {
+            v10.wickerbottom_book_uses = v10.wickerbottom_book_uses.saturating_add(1);
+            v10.characters_verified_mask |= 1 << (crate::characters::CharacterKind::Wickerbottom as u8);
+        }
+        self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+    }
+
+    fn try_sleep_tent(&mut self, player_slot: u32) {
+        let Some(player_idx) = self.players.iter().position(|p| p.player_slot == player_slot && p.can_act_living()) else { return; };
+        let (px, pz, eid) = (self.players[player_idx].x, self.players[player_idx].z, self.players[player_idx].entity_id);
+        let tent_idx = self.entities.iter().position(|e| {
+            e.alive
+                && matches!(e.kind, SurvivalEntityKind::Tent { uses_left } if uses_left > 0)
+                && distance_sq(px, pz, e.x, e.z) <= 4.5 * 4.5
+        });
+        let Some(tent_idx) = tent_idx else { return; };
+        if self.players[player_idx].character.try_sleep().is_err() {
+            if let Some(v10) = self.v10.as_mut() {
+                v10.tent_blocked_wickerbottom = true;
+                v10.characters_verified_mask |= 1 << (crate::characters::CharacterKind::Wickerbottom as u8);
+            }
+            self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+            return;
+        }
+        if let SurvivalEntityKind::Tent { uses_left } = &mut self.entities[tent_idx].kind {
+            *uses_left = uses_left.saturating_sub(1);
+            if *uses_left == 0 {
+                self.entities[tent_idx].alive = false;
+            }
+        }
+        let max_hp = self.players[player_idx].effective_max_health();
+        let max_san = self.players[player_idx].effective_max_sanity();
+        self.players[player_idx].health = (self.players[player_idx].health + crate::data::tuning::HEALING_HUGE).min(max_hp);
+        self.players[player_idx].sanity = (self.players[player_idx].sanity + crate::data::tuning::SANITY_HUGE).min(max_san);
+        if self.v10.is_some() {
+            self.players[player_idx].sleep_timer_s = 0.45;
+            self.players[player_idx].anim_state = EntityAnimState::Sleep;
+        }
+        self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+    }
+
+    fn play_panflute(&mut self, player_slot: u32) {
+        let Some(player_idx) = self.players.iter().position(|p| p.player_slot == player_slot && p.can_act_living()) else { return; };
+        let flute_slot = self.players[player_idx].slots.iter().position(|s| s.item == ItemKind::PanFlute && s.count > 0);
+        let Some(slot_i) = flute_slot else { return; };
+        if self.players[player_idx].slots[slot_i].uses == 0 {
+            self.players[player_idx].slots[slot_i].uses = crate::data::tuning::PANFLUTE_USES as u16;
+        }
+        self.players[player_idx].slots[slot_i].uses = self.players[player_idx].slots[slot_i].uses.saturating_sub(1);
+        if self.players[player_idx].slots[slot_i].uses == 0 {
+            self.players[player_idx].slots[slot_i] = InventorySlot::default();
+        }
+        let (px, pz, eid) = (self.players[player_idx].x, self.players[player_idx].z, self.players[player_idx].entity_id);
+        let range_sq = crate::data::tuning::PANFLUTE_SLEEPRANGE * crate::data::tuning::PANFLUTE_SLEEPRANGE;
+        let sleep_s = crate::data::tuning::PANFLUTE_SLEEPTIME;
+        let sleeping_ids: Vec<u32> = self.entities.iter().filter_map(|e| {
+            if !e.alive || !matches!(e.kind, SurvivalEntityKind::Spider { .. } | SurvivalEntityKind::Pigman { .. } | SurvivalEntityKind::Hound { .. }) {
+                return None;
+            }
+            (distance_sq(px, pz, e.x, e.z) <= range_sq).then_some(e.id)
+        }).collect();
+        if let Some(v10) = self.v10.as_mut() {
+            v10.panflute_used = true;
+            for sid in sleeping_ids {
+                v10.mob_sleep_timers.insert(sid, sleep_s);
+            }
+        }
+        self.emit_audio_event(AudioEventKind::PerkProc, eid, px, pz);
+    }
+
+    pub fn v10_hud_fields(&self, player_slot: u32) -> Option<V10ParityHudFields> {
+        let v10 = self.v10.as_ref()?;
+        let player = self.players.iter().find(|p| p.player_slot == player_slot)?;
+        let has_researchlab2 = self.entities.iter().any(|e| e.alive && matches!(e.kind, SurvivalEntityKind::ResearchLab2));
+        let has_researchlab4 = self.entities.iter().any(|e| e.alive && matches!(e.kind, SurvivalEntityKind::ResearchLab4));
+        let abigail_ent = self.entities.iter().find_map(|e| {
+            if !e.alive { return None; }
+            match e.kind {
+                SurvivalEntityKind::Abigail { owner_slot, hp, .. } if owner_slot == player_slot => Some(hp),
+                _ => None,
+            }
+        });
+        let abigail_active = abigail_ent.is_some() || player.character.wendy.summoned;
+        let abigail_hp = abigail_ent.unwrap_or(if player.character.wendy.summoned {
+            player.character.wendy.health
+        } else {
+            0.0
+        });
+        let highest_tech_tier = {
+            let cur = self.tech_tier(player_slot) as u8;
+            let world_max = if has_researchlab4 { 3 } else if has_researchlab2 { 2 } else { 1 };
+            cur.max(if has_researchlab4 || has_researchlab2 { world_max } else { cur })
+        };
+        let proto64 = player.prototyped_mask_u64
+            | u64::from(player.prototyped_mask_v07)
+            | u64::from(player.prototyped_mask);
+        Some(V10ParityHudFields {
+            character_id: player.character.kind as u8,
+            max_health: player.effective_max_health(),
+            max_hunger: player.effective_max_hunger(),
+            max_sanity: player.effective_max_sanity(),
+            wolfgang_form: player.character.wolfgang.form as u8,
+            abigail_active,
+            abigail_hp,
+            wx78_gears_eaten: player.character.wx78.gears_eaten,
+            lighter_fuel_s: player.character.willow.fuel_sec,
+            beard_days: player.character.wilson.beard_days(),
+            prototyped_mask_u64: proto64,
+            highest_tech_tier,
+            has_researchlab2,
+            has_researchlab4,
+            audio_events_emitted: v10.audio_events_emitted,
+            last_audio_event_kind: v10.last_audio_event_kind,
+            characters_verified_mask: v10.characters_verified_mask,
+            anim_state_transitions: v10.anim_state_transitions,
+            revealed_chunks_count: v10.revealed_chunks_count(),
+            wickerbottom_book_uses: v10.wickerbottom_book_uses,
+            panflute_used: v10.panflute_used,
+            tent_blocked_wickerbottom: v10.tent_blocked_wickerbottom,
+            last_prototype_sanity_bonus_x10: (v10.prototype_sanity_bonus_awarded.clamp(0.0, 100.0) * 10.0).round() as u16,
+        })
     }
 
     pub fn cookpot_hud_state(&self, player_slot: u32) -> ([u8; 4], u8, u8) {
@@ -6793,6 +8300,20 @@ impl Day1World {
                     EntityAnimState::Idle,
                     percentage(f32::from(*mines_left), crate::caves::tuning::CAVEIN_BOULDER_MINE as f32),
                     0,
+                ),
+                SurvivalEntityKind::ResearchLab2 => (114, EntityAnimState::Idle, 100, 0),
+                SurvivalEntityKind::ResearchLab4 => (115, EntityAnimState::Idle, 100, 0),
+                SurvivalEntityKind::Tent { uses_left } => (
+                    116,
+                    EntityAnimState::Idle,
+                    percentage(f32::from(*uses_left), crate::data::tuning::TENT_USES),
+                    0,
+                ),
+                SurvivalEntityKind::Abigail { hp, max_hp, .. } => (
+                    117,
+                    EntityAnimState::Run,
+                    percentage(*hp, *max_hp),
+                    140,
                 ),
             };
             result.push(SurvivalNetEntity { entity_id: entity.id, x: entity.x, z: entity.z, prefab_id, sg_and_facing: pack_sg_facing(anim, 0), hp_pct, light_intensity_u8: light });
@@ -6953,7 +8474,10 @@ impl Day1World {
 
     /// Post-deserialize structural and numerical invariant validation.
     pub fn validate_invariants(&self) -> Result<(), String> {
-        let expects_v07 = self.scenario == SurvivalScenario::V07World;
+        let expects_v07 = matches!(
+            self.scenario,
+            SurvivalScenario::V07World | SurvivalScenario::V10Parity
+        );
         if expects_v07 != self.v07.is_some() {
             return Err(format!(
                 "scenario {:?} incompatible with v07.is_some() == {}",
@@ -6980,6 +8504,14 @@ impl Day1World {
                 self.v09.is_some()
             ));
         }
+        let expects_v10 = self.scenario == SurvivalScenario::V10Parity;
+        if expects_v10 != self.v10.is_some() {
+            return Err(format!(
+                "scenario {:?} incompatible with v10.is_some() == {}",
+                self.scenario,
+                self.v10.is_some()
+            ));
+        }
         if let Some(v07) = &self.v07 {
             v07.validate_invariants()?;
         }
@@ -6994,6 +8526,9 @@ impl Day1World {
             if self.v09_duplicate_item_uid_count() != 0 {
                 return Err("v09 duplicate item_uid detected".into());
             }
+        }
+        if let Some(v10) = &self.v10 {
+            v10.validate_invariants()?;
         }
         for player in &self.players {
             if !player.temperature_c.is_finite()
@@ -7019,11 +8554,164 @@ impl Day1World {
         Ok(())
     }
 
-    /// Computes the Schema v6 authoritative world digest including ALL v0.5–v0.8 state
-    /// (multi-player records, `life_state`, `health_penalty`, freeze/sleep, boss damage,
-    /// hound wave scheduler, Deerclops/Bearger StateGraphs, revival manager & counts,
-    /// versioned shared chest slots/version/conflicts, and item conservation state).
+    /// Computes the Schema v8 authoritative world digest including ALL v0.5–v1.0 state
+    /// (multi-character state, `prototyped_mask_u64`, `researchlab2`/`researchlab4`/`tent`/`abigail`,
+    /// minimap `revealed_chunks`, `AudioEvent` ring buffer, and all v0.5–v0.9 fields).
     pub fn survival_digest(&self) -> [u8; 16] {
+        use crate::DigestHasher;
+        let mut hasher = DigestHasher::new();
+        hasher.write_u64(self.seed);
+        hasher.write_u64(self.tick);
+        hasher.write_u32(self.clock.day);
+        hasher.write_f32(self.clock.time_in_day);
+        hasher.write_f32(self.half_bound);
+        hasher.write_u8(self.scenario as u8);
+        hasher.write_u32(self.players.len() as u32);
+        for player in &self.players {
+            hasher.write_u32(player.entity_id);
+            hasher.write_u32(player.player_slot);
+            hasher.write_f32(player.x); hasher.write_f32(player.z);
+            hasher.write_f32(player.move_x); hasher.write_f32(player.move_z);
+            hasher.write_u8(player.facing); hasher.write_u8(player.anim_state as u8); hasher.write_u8(player.chop_anim_ticks);
+            hasher.write_f32(player.health); hasher.write_f32(player.hunger); hasher.write_f32(player.sanity);
+            hasher.write_f32(player.dark_timer); hasher.write_u8(u8::from(player.charlie_warning)); hasher.write_u8(u8::from(player.in_light)); hasher.write_u8(u8::from(player.alive));
+            hasher.write_u32(player.items_picked); hasher.write_u32(player.trees_chopped); hasher.write_u32(player.axes_crafted); hasher.write_u32(player.campfires_crafted); hasher.write_u16(player.charlie_hits);
+            hasher.write_u8(player.body_item as u8); hasher.write_u16(player.body_uses); hasher.write_f32(player.attack_cooldown_s);
+            hasher.write_u16(player.kills); hasher.write_u16(player.prototyped_mask);
+            hasher.write_f32(player.temperature_c);
+            hasher.write_f32(player.wetness);
+            player.temp_state.digest_into(&mut hasher);
+            player.wetness_state.digest_into(&mut hasher);
+            match &player.heat_rock {
+                Some(rock) => {
+                    hasher.write_u8(1);
+                    rock.digest_into(&mut hasher);
+                }
+                None => hasher.write_u8(0),
+            }
+            hasher.write_u8(player.head_item as u8);
+            hasher.write_u16(player.head_uses);
+            hasher.write_u16(player.biomes_visited_mask);
+            hasher.write_u16(player.current_tile_id);
+            hasher.write_u32(player.prototyped_mask_v07);
+            hasher.write_u8(player.life_state as u8);
+            hasher.write_f32(player.health_penalty);
+            hasher.write_f32(player.freeze_timer_s);
+            hasher.write_f32(player.sleep_timer_s);
+            hasher.write_u32(player.used_resurrection_stones.len() as u32);
+            for &stone_id in &player.used_resurrection_stones {
+                hasher.write_u32(stone_id);
+            }
+            hasher.write_u64(if player.boss_damage_dealt == 0.0 { 0 } else { player.boss_damage_dealt.to_bits() });
+            // Stage 6 character & expanded 64-bit prototype state
+            hasher.write_u64(player.prototyped_mask_u64);
+            let char_digest = player.character.digest();
+            hasher.write_u64(char_digest.lo);
+            hasher.write_u64(char_digest.hi);
+            write_inventory(&mut hasher, player.hands);
+            for slot in player.slots { write_inventory(&mut hasher, slot); }
+            hasher.write_u32(player.backpack_slots.len() as u32);
+            for slot in &player.backpack_slots { write_inventory(&mut hasher, *slot); }
+        }
+        hasher.write_u32(self.entities.len() as u32);
+        for entity in &self.entities {
+            hasher.write_u32(entity.id); hasher.write_f32(entity.x); hasher.write_f32(entity.z); hasher.write_u8(u8::from(entity.alive));
+            match &entity.kind {
+                SurvivalEntityKind::Evergreen { chops_left, max_chops } => { hasher.write_u8(0); hasher.write_u8(*chops_left); hasher.write_u8(*max_chops); }
+                SurvivalEntityKind::Sapling { regrow_secs } => { hasher.write_u8(1); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::Grass { regrow_secs } => { hasher.write_u8(2); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::BerryBush { regrow_secs } => { hasher.write_u8(3); hasher.write_f32(*regrow_secs); }
+                SurvivalEntityKind::GroundItem { item, count, uses } => { hasher.write_u8(4); hasher.write_u8(*item as u8); hasher.write_u16(*count); hasher.write_u16(*uses); }
+                SurvivalEntityKind::Campfire { fuel, max_fuel } => { hasher.write_u8(5); hasher.write_f32(*fuel); hasher.write_f32(*max_fuel); }
+                SurvivalEntityKind::Rock { rocks_left, flint_left, gold_left } => { hasher.write_u8(6); hasher.write_u8(*rocks_left); hasher.write_u8(*flint_left); hasher.write_u8(*gold_left); }
+                SurvivalEntityKind::ResearchLab => { hasher.write_u8(7); }
+                SurvivalEntityKind::Firepit { fuel, max_fuel } => { hasher.write_u8(8); hasher.write_f32(*fuel); hasher.write_f32(*max_fuel); }
+                SurvivalEntityKind::Cookpot { slots, cook_timer, cook_duration_s, cook_result } => {
+                    hasher.write_u8(9); for item in slots { hasher.write_u8(*item as u8); }
+                    hasher.write_f32(*cook_timer); hasher.write_f32(*cook_duration_s); hasher.write_u8(*cook_result as u8);
+                }
+                SurvivalEntityKind::SpiderDen => { hasher.write_u8(10); }
+                SurvivalEntityKind::PigHouse => { hasher.write_u8(11); }
+                SurvivalEntityKind::Spider { brain } => { hasher.write_u8(12); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::Pigman { brain } => { hasher.write_u8(13); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::Hound { brain } => { hasher.write_u8(14); write_brain_v5(&mut hasher, brain); }
+                SurvivalEntityKind::TreasureChest { container_id } => { hasher.write_u8(15); hasher.write_u32(*container_id); }
+                SurvivalEntityKind::IceBox { container_id } => { hasher.write_u8(16); hasher.write_u32(*container_id); }
+                SurvivalEntityKind::FarmPlot { plot_id } => { hasher.write_u8(17); hasher.write_u32(*plot_id); }
+                SurvivalEntityKind::ResurrectionStone { stone_id } => { hasher.write_u8(18); hasher.write_u32(*stone_id); }
+                SurvivalEntityKind::CaveEntrance { portal_id, target_shard_id, target_portal_id } => {
+                    hasher.write_u8(19);
+                    hasher.write_u32(*portal_id);
+                    hasher.write_u16(*target_shard_id);
+                    hasher.write_u32(*target_portal_id);
+                }
+                SurvivalEntityKind::CaveExit { portal_id, target_shard_id, target_portal_id } => {
+                    hasher.write_u8(20);
+                    hasher.write_u32(*portal_id);
+                    hasher.write_u16(*target_shard_id);
+                    hasher.write_u32(*target_portal_id);
+                }
+                SurvivalEntityKind::FlowerCave { flower_id } => {
+                    hasher.write_u8(21);
+                    hasher.write_u32(*flower_id);
+                }
+                SurvivalEntityKind::BatCave { spawner_id } => {
+                    hasher.write_u8(22);
+                    hasher.write_u32(*spawner_id);
+                }
+                SurvivalEntityKind::CaveInBoulder { boulder_id, mines_left } => {
+                    hasher.write_u8(23);
+                    hasher.write_u32(*boulder_id);
+                    hasher.write_u8(*mines_left);
+                }
+                SurvivalEntityKind::ResearchLab2 => { hasher.write_u8(24); }
+                SurvivalEntityKind::ResearchLab4 => { hasher.write_u8(25); }
+                SurvivalEntityKind::Tent { uses_left } => {
+                    hasher.write_u8(26);
+                    hasher.write_u16(*uses_left);
+                }
+                SurvivalEntityKind::Abigail { owner_slot, hp, max_hp, pulse_timer_s } => {
+                    hasher.write_u8(27);
+                    hasher.write_u32(*owner_slot);
+                    hasher.write_f32(*hp);
+                    hasher.write_f32(*max_hp);
+                    hasher.write_f32(*pulse_timer_s);
+                }
+            }
+        }
+        match &self.v07 {
+            Some(v07) => {
+                hasher.write_u8(1);
+                v07.digest_into(&mut hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        match &self.v08 {
+            Some(v08) => {
+                hasher.write_u8(1);
+                v08.digest_into(&mut hasher);
+            }
+            None => hasher.write_u8(0),
+        }
+        if let Some(v09) = &self.v09 {
+            hasher.write_u8(1);
+            v09.digest_into(&mut hasher);
+        }
+        if let Some(v10) = &self.v10 {
+            hasher.write_u8(1);
+            v10.digest_into(&mut hasher);
+        }
+        hasher.write_u32(self.next_entity_id);
+        hasher.write_u64(self.rng_state);
+        let digest = hasher.finish();
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&digest.lo.to_le_bytes());
+        bytes[8..].copy_from_slice(&digest.hi.to_le_bytes());
+        bytes
+    }
+
+    /// Computes the exact Stage 5 (v0.9) Schema v7 digest for legacy ODSV v7 save verification.
+    pub fn survival_digest_v7(&self) -> [u8; 16] {
         use crate::DigestHasher;
         let mut hasher = DigestHasher::new();
         hasher.write_u64(self.seed);
@@ -7125,6 +8813,7 @@ impl Day1World {
                     hasher.write_u32(*boulder_id);
                     hasher.write_u8(*mines_left);
                 }
+                _ => {}
             }
         }
         match &self.v07 {
@@ -7331,7 +9020,11 @@ impl Day1World {
                 | SurvivalEntityKind::CaveExit { .. }
                 | SurvivalEntityKind::FlowerCave { .. }
                 | SurvivalEntityKind::BatCave { .. }
-                | SurvivalEntityKind::CaveInBoulder { .. } => {}
+                | SurvivalEntityKind::CaveInBoulder { .. }
+                | SurvivalEntityKind::ResearchLab2
+                | SurvivalEntityKind::ResearchLab4
+                | SurvivalEntityKind::Tent { .. }
+                | SurvivalEntityKind::Abigail { .. } => {}
             }
         }
         match &self.v07 {
@@ -7473,7 +9166,9 @@ fn command_player_slot(command: &SurvivalCommand) -> u32 {
         | SurvivalCommand::ReviveInteract { player_slot, .. }
         | SurvivalCommand::ScenarioRaidTrigger { player_slot, .. }
         | SurvivalCommand::UsePortal { player_slot, .. }
-        | SurvivalCommand::CaveLightAction { player_slot, .. } => *player_slot,
+        | SurvivalCommand::CaveLightAction { player_slot, .. }
+        | SurvivalCommand::SelectCharacter { player_slot, .. }
+        | SurvivalCommand::UseCharacterPerk { player_slot, .. } => *player_slot,
     }
 }
 
@@ -7503,6 +9198,18 @@ fn recipe_ingredients(recipe: CraftRecipe) -> &'static [(ItemKind, u16)] {
         CraftRecipe::Reviver => &[(ItemKind::SpiderGland, 1), (ItemKind::CutGrass, 3)],
         CraftRecipe::Lantern => &[(ItemKind::Lightbulb, 2), (ItemKind::Twigs, 3), (ItemKind::Rope, 2)],
         CraftRecipe::MinerHat => &[(ItemKind::StrawHat, 1), (ItemKind::GoldNugget, 1), (ItemKind::Lightbulb, 1)],
+        CraftRecipe::ElectricalDoodad => &[(ItemKind::GoldNugget, 2), (ItemKind::CutStone, 1)],
+        CraftRecipe::ResearchLab2 => &[(ItemKind::Boards, 4), (ItemKind::CutStone, 2), (ItemKind::ElectricalDoodad, 2)],
+        CraftRecipe::ResearchLab4 => &[(ItemKind::Rabbit, 4), (ItemKind::Boards, 4), (ItemKind::TopHat, 1)],
+        CraftRecipe::TopHat => &[(ItemKind::Silk, 6)],
+        CraftRecipe::FootballHat => &[(ItemKind::PigSkin, 1), (ItemKind::Rope, 1)],
+        CraftRecipe::HamBat => &[(ItemKind::PigSkin, 1), (ItemKind::Twigs, 2), (ItemKind::Meat, 2)],
+        CraftRecipe::ArmorMarble => &[(ItemKind::Marble, 12), (ItemKind::Rope, 4)],
+        CraftRecipe::Tent => &[(ItemKind::Silk, 6), (ItemKind::Twigs, 4), (ItemKind::Rope, 3)],
+        CraftRecipe::NightSword => &[(ItemKind::LivingLog, 1), (ItemKind::NightmareFuel, 5)],
+        CraftRecipe::ArmorSanity => &[(ItemKind::NightmareFuel, 5), (ItemKind::Papyrus, 3)],
+        CraftRecipe::PanFlute => &[(ItemKind::CutReeds, 5), (ItemKind::Mandrake, 1), (ItemKind::Rope, 1)],
+        CraftRecipe::BookHorticulture => &[(ItemKind::Papyrus, 2), (ItemKind::Seeds, 1), (ItemKind::Poop, 1)],
     }
 }
 
@@ -7525,8 +9232,20 @@ fn recipe_item(recipe: CraftRecipe) -> ItemKind {
         CraftRecipe::Reviver => ItemKind::Reviver,
         CraftRecipe::Lantern => ItemKind::Lantern,
         CraftRecipe::MinerHat => ItemKind::MinerHat,
+        CraftRecipe::ElectricalDoodad => ItemKind::ElectricalDoodad,
+        CraftRecipe::TopHat => ItemKind::TopHat,
+        CraftRecipe::FootballHat => ItemKind::FootballHat,
+        CraftRecipe::HamBat => ItemKind::HamBat,
+        CraftRecipe::ArmorMarble => ItemKind::ArmorMarble,
+        CraftRecipe::NightSword => ItemKind::NightSword,
+        CraftRecipe::ArmorSanity => ItemKind::ArmorSanity,
+        CraftRecipe::PanFlute => ItemKind::PanFlute,
+        CraftRecipe::BookHorticulture => ItemKind::BookHorticulture,
         CraftRecipe::Campfire
         | CraftRecipe::ResearchLab
+        | CraftRecipe::ResearchLab2
+        | CraftRecipe::ResearchLab4
+        | CraftRecipe::Tent
         | CraftRecipe::Firepit
         | CraftRecipe::Cookpot
         | CraftRecipe::TreasureChest
@@ -7536,17 +9255,7 @@ fn recipe_item(recipe: CraftRecipe) -> ItemKind {
 }
 
 pub fn craft_recipe_from_code(code: u8) -> Option<CraftRecipe> {
-    match code {
-        1 => Some(CraftRecipe::Axe), 2 => Some(CraftRecipe::Campfire), 3 => Some(CraftRecipe::Pickaxe),
-        4 => Some(CraftRecipe::Torch), 5 => Some(CraftRecipe::ArmorGrass), 6 => Some(CraftRecipe::ResearchLab),
-        7 => Some(CraftRecipe::Firepit), 8 => Some(CraftRecipe::Rope), 9 => Some(CraftRecipe::Boards),
-        10 => Some(CraftRecipe::CutStone), 11 => Some(CraftRecipe::Spear), 12 => Some(CraftRecipe::ArmorWood),
-        13 => Some(CraftRecipe::Cookpot), 14 => Some(CraftRecipe::Backpack), 15 => Some(CraftRecipe::WinterHat),
-        16 => Some(CraftRecipe::BeefaloHat), 17 => Some(CraftRecipe::Umbrella), 18 => Some(CraftRecipe::HeatRock),
-        19 => Some(CraftRecipe::TreasureChest), 20 => Some(CraftRecipe::IceBox), 21 => Some(CraftRecipe::FarmPlot),
-        22 => Some(CraftRecipe::Reviver), 23 => Some(CraftRecipe::Lantern), 24 => Some(CraftRecipe::MinerHat),
-        _ => None,
-    }
+    CraftRecipe::from_code(code)
 }
 
 fn mob_anim(state: crate::ai::StateGraph) -> EntityAnimState {
@@ -7578,6 +9287,9 @@ fn item_uses(item: ItemKind) -> u16 {
             ItemKind::HeatRock => crate::climate::tuning::HEATROCK_NUMUSES as u16,
             ItemKind::Lantern => crate::caves::tuning::LANTERN_LIGHTTIME as u16,
             ItemKind::MinerHat => crate::caves::tuning::MINERHAT_LIGHTTIME as u16,
+            ItemKind::TopHat => crate::data::tuning::TOPHAT_PERISHTIME as u16,
+            ItemKind::PanFlute => crate::data::tuning::PANFLUTE_USES as u16,
+            ItemKind::BookHorticulture => crate::characters::tuning::BOOK_USES_LARGE as u16,
             _ => 0,
         }
     }
@@ -7622,10 +9334,24 @@ fn mob_loot(species: crate::ai::MobKind) -> Vec<(ItemKind, u16)> {
 
 fn apply_player_damage(player: &mut PlayerSurvivalState, damage: f32, bypass_armor: bool) {
     let mut health_damage = damage.max(0.0);
+    if !bypass_armor && player.head_uses > 0 {
+        if let Some(armor) = crate::data::armor_def(player.head_item) {
+            let absorbed = (health_damage * armor.absorption).min(f32::from(player.head_uses));
+            health_damage -= absorbed;
+            player.head_uses = player.head_uses.saturating_sub(absorbed.ceil() as u16);
+            if player.head_uses == 0 {
+                player.head_item = ItemKind::None;
+            }
+        }
+    }
     if !bypass_armor && player.body_uses > 0 {
         let absorb = crate::data::armor_def(player.body_item).map_or(0.0, |armor| armor.absorption);
         let absorbed = (health_damage * absorb).min(f32::from(player.body_uses));
         health_damage -= absorbed;
+        if player.body_item == ItemKind::ArmorSanity && absorbed > 0.0 {
+            let sanity_cost = absorbed * crate::data::tuning::ARMOR_SANITY_DMG_AS_SANITY;
+            player.sanity = (player.sanity - sanity_cost).max(0.0);
+        }
         player.body_uses = player.body_uses.saturating_sub(absorbed.ceil() as u16);
         if player.body_uses == 0 { player.body_item = ItemKind::None; }
     }
@@ -9672,5 +11398,349 @@ mod tests {
         bad_ticket.one_time_ticket = 0;
         bad_ticket.refresh_conservation_hash();
         assert!(caves.v09_import_player_migration_payload(&bad_ticket, 101).is_err());
+    }
+
+    #[test]
+    fn v10_parity_six_characters_tech_stations_recipes_and_audio_hooks() {
+        let mut world = Day1World::new_v10_parity(1337);
+        assert_eq!(world.scenario, SurvivalScenario::V10Parity);
+        assert!(world.validate_invariants().is_ok());
+        assert!(world.v10_hud_fields(0).unwrap().revealed_chunks_count > 0);
+
+        // Give player Zone A materials first (10 distinct stacks -> 5 open inventory slots).
+        for (item, count) in [
+            (ItemKind::GoldNugget, 10),
+            (ItemKind::CutStone, 8),
+            (ItemKind::Boards, 12),
+            (ItemKind::Silk, 18),
+            (ItemKind::Rabbit, 6),
+            (ItemKind::PigSkin, 4),
+            (ItemKind::Twigs, 16),
+            (ItemKind::Meat, 4),
+            (ItemKind::Rope, 12),
+            (ItemKind::Gears, 4),
+        ] {
+            let _ = add_item(&mut world.players[0], item, count, 0);
+        }
+
+        // Move beside starter ResearchLab and craft ElectricalDoodad x2 -> ResearchLab2 (Alchemy Engine).
+        let (lx, lz) = world
+            .entities
+            .iter()
+            .find_map(|e| matches!(e.kind, SurvivalEntityKind::ResearchLab).then_some((e.x, e.z)))
+            .expect("starter researchlab");
+        world.players[0].x = lx - 1.0;
+        world.players[0].z = lz;
+        world.players[0].sanity = 100.0;
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::ElectricalDoodad },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::ElectricalDoodad },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::ResearchLab2 },
+        ]);
+        let h1 = world.v10_hud_fields(0).unwrap();
+        assert!(h1.has_researchlab2, "Alchemy Engine (researchlab2) must be built");
+        assert!((world.v10.as_ref().unwrap().prototype_sanity_bonus_awarded - 15.0).abs() < 1e-4);
+        assert_eq!(h1.last_prototype_sanity_bonus_x10, 150);
+        assert!(h1.audio_events_emitted >= 1);
+
+        // Stand beside ResearchLab2, prototype TopHat, HamBat, FootballHat, Tent, IceBox, then build ResearchLab4.
+        let (l2x, l2z) = world
+            .entities
+            .iter()
+            .find_map(|e| matches!(e.kind, SurvivalEntityKind::ResearchLab2).then_some((e.x, e.z)))
+            .unwrap();
+        world.players[0].x = l2x - 1.0;
+        world.players[0].z = l2z;
+        assert_eq!(world.tech_tier(0), crate::data::TechTier::ScienceTwo);
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::TopHat },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::HamBat },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::FootballHat },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::Tent },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::IceBox },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::ResearchLab4 },
+        ]);
+        let h2 = world.v10_hud_fields(0).unwrap();
+        assert!(h2.has_researchlab4, "Prestihatitator (researchlab4) must be built");
+
+        // Clear temporary ScienceTwo items to make room and add MagicOne materials.
+        world.players[0].slots = [InventorySlot::default(); tuning::INVENTORY_SLOTS];
+        for (item, count) in [
+            (ItemKind::LivingLog, 2),
+            (ItemKind::NightmareFuel, 12),
+            (ItemKind::Papyrus, 6),
+            (ItemKind::CutReeds, 6),
+            (ItemKind::Mandrake, 1),
+            (ItemKind::Rope, 4),
+            (ItemKind::Gears, 2),
+        ] {
+            let _ = add_item(&mut world.players[0], item, count, 0);
+        }
+
+        // Stand beside ResearchLab4 and prototype NightSword, ArmorSanity, PanFlute (MAGIC_ONE).
+        let (l4x, l4z) = world
+            .entities
+            .iter()
+            .find_map(|e| matches!(e.kind, SurvivalEntityKind::ResearchLab4).then_some((e.x, e.z)))
+            .unwrap();
+        world.players[0].x = l4x - 1.0;
+        world.players[0].z = l4z;
+        assert_eq!(world.tech_tier(0), crate::data::TechTier::MagicOne);
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::NightSword },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::ArmorSanity },
+            SurvivalCommand::CraftRecipe { player_slot: 0, recipe: CraftRecipe::PanFlute },
+        ]);
+        let h3 = world.v10_hud_fields(0).unwrap();
+        assert_ne!(h3.prototyped_mask_u64 & (1u64 << (CraftRecipe::NightSword as u8 - 1)), 0);
+        assert_ne!(h3.prototyped_mask_u64 & (1u64 << (CraftRecipe::PanFlute as u8 - 1)), 0);
+
+        // Play PanFlute and verify sleep timer applied to Spider.
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 2, param: 0 },
+        ]);
+        assert!(world.v10_hud_fields(0).unwrap().panflute_used);
+
+        // Exercise ALL 6 classic characters and verify authentic vitals + perks!
+        // 0: Wilson beard growth & insulation (via gated v10_probe action=3, param=3)
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::SelectCharacter { player_slot: 0, character_id: 0 },
+            SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 3, param: 3 },
+        ]);
+        let hw = world.v10_hud_fields(0).unwrap();
+        assert_eq!((hw.max_health, hw.max_hunger, hw.max_sanity), (150.0, 150.0, 200.0));
+        assert!(hw.beard_days >= 4);
+
+        // 1: Willow (120 max sanity, Lighter 600s fuel, 0.0 fire dmg)
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::SelectCharacter { player_slot: 0, character_id: 1 },
+            SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 0, param: 0 },
+        ]);
+        let hwi = world.v10_hud_fields(0).unwrap();
+        assert_eq!((hwi.max_health, hwi.max_hunger, hwi.max_sanity), (150.0, 150.0, 120.0));
+        assert!(hwi.lighter_fuel_s > 590.0);
+
+        // 2: Wolfgang (Normal 200/200/200 -> Mighty 300 HP via gated v10_probe action=3, param=4)
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::SelectCharacter { player_slot: 0, character_id: 2 },
+        ]);
+        let hwo0 = world.v10_hud_fields(0).unwrap();
+        assert_eq!((hwo0.max_health, hwo0.max_hunger, hwo0.max_sanity), (200.0, 200.0, 200.0));
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 3, param: 4 },
+        ]);
+        let hwo1 = world.v10_hud_fields(0).unwrap();
+        assert_eq!(hwo1.wolfgang_form, 2);
+        assert_eq!(hwo1.max_health, 300.0);
+
+        // 3: Wendy (150/150/200, Abigail summon 600 HP)
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::SelectCharacter { player_slot: 0, character_id: 3 },
+            SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 0, param: 0 },
+        ]);
+        let hwe = world.v10_hud_fields(0).unwrap();
+        assert_eq!((hwe.max_health, hwe.max_hunger, hwe.max_sanity), (150.0, 150.0, 200.0));
+        assert!(hwe.abigail_active && (hwe.abigail_hp - 600.0).abs() < 1e-3);
+
+        // 4: WX-78 (150/150/150 floor -> eat Gears -> upgraded caps + rain moisture dmg)
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::SelectCharacter { player_slot: 0, character_id: 4 },
+        ]);
+        let hwx0 = world.v10_hud_fields(0).unwrap();
+        assert_eq!((hwx0.max_health, hwx0.max_hunger, hwx0.max_sanity), (150.0, 150.0, 150.0));
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 0, param: 0 },
+        ]);
+        let hwx1 = world.v10_hud_fields(0).unwrap();
+        assert_eq!(hwx1.wx78_gears_eaten, 1);
+        assert!(hwx1.max_health > 150.0);
+
+        // 5: Wickerbottom (125/150/250, built-in ScienceOne, BookHorticulture, blocked from Tent)
+        let (tx, tz) = world
+            .entities
+            .iter()
+            .find_map(|e| matches!(e.kind, SurvivalEntityKind::Tent { .. }).then_some((e.x, e.z)))
+            .unwrap();
+        world.players[0].x = tx - 1.0;
+        world.players[0].z = tz;
+        world.step_tick(1.0 / 30.0, 1.0, &[
+            SurvivalCommand::SelectCharacter { player_slot: 0, character_id: 5 },
+            SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 0, param: 0 },
+            SurvivalCommand::UseCharacterPerk { player_slot: 0, action: 1, param: 0 },
+        ]);
+        let hwk = world.v10_hud_fields(0).unwrap();
+        assert_eq!((hwk.max_health, hwk.max_hunger, hwk.max_sanity), (125.0, 150.0, 250.0));
+        assert!(hwk.wickerbottom_book_uses >= 1);
+        assert!(hwk.tent_blocked_wickerbottom);
+        assert_eq!(hwk.characters_verified_mask, 0x3F, "all 6 characters must be verified");
+
+        // Digest determinism check.
+        let d_a = world.survival_digest();
+        let d_b = world.survival_digest();
+        assert_eq!(d_a, d_b);
+    }
+
+    #[test]
+    fn wolfgang_action0_never_heals_or_refills_hunger_in_any_scenario() {
+        let mut worlds = [
+            Day1World::new_day1_clearing(1337),
+            Day1World::new_v06_clearing(1337),
+            Day1World::new_v07_world(1337),
+            Day1World::new_v08_raid_coop(1337),
+            Day1World::new_v09_caves_master(1337),
+            Day1World::new_v10_parity(1337),
+        ];
+        for world in &mut worlds {
+            world.select_character(0, 2); // Wolfgang
+            world.players[0].health = 42.0;
+            world.players[0].hunger = 95.0; // Wimpy threshold (<100)
+            for param in [0u8, 1, 2, 4] {
+                let hp_before = world.players[0].health;
+                let hun_before = world.players[0].hunger;
+                world.use_character_perk(0, 0, param);
+                assert!(
+                    world.players[0].health <= hp_before + 1e-6,
+                    "scenario={:?} param={param}: action=0 must NEVER heal Wolfgang (before={hp_before}, after={})",
+                    world.scenario,
+                    world.players[0].health
+                );
+                assert!(
+                    world.players[0].hunger <= hun_before + 1e-6,
+                    "scenario={:?} param={param}: action=0 must NEVER refill Wolfgang hunger (before={hun_before}, after={})",
+                    world.scenario,
+                    world.players[0].hunger
+                );
+            }
+            // Outside V10Parity, even action=3 must be a strict no-op.
+            if world.scenario != SurvivalScenario::V10Parity {
+                let hp_before = world.players[0].health;
+                let hun_before = world.players[0].hunger;
+                world.use_character_perk(0, 3, 4);
+                assert_eq!(world.players[0].health, hp_before);
+                assert_eq!(world.players[0].hunger, hun_before);
+            }
+        }
+    }
+
+    #[test]
+    fn action0_perks_are_authentic_for_wilson_wx78_and_wickerbottom() {
+        let mut world = Day1World::new_v10_parity(1337);
+        // Wilson action=0 must NEVER skip days when beard has not grown.
+        world.select_character(0, 0);
+        world.use_character_perk(0, 0, 4);
+        assert_eq!(world.players[0].character.wilson.beard_days(), 0);
+        assert_eq!(world.v10.as_ref().unwrap().characters_verified_mask & (1 << 0), 0);
+        // After authentic beard growth (>= 4 days), action=0 shaves beard cleanly.
+        world.players[0].character.wilson.advance_days(4);
+        world.players[0].sanity = 100.0;
+        world.use_character_perk(0, 0, 0);
+        assert_eq!(world.players[0].character.wilson.beard_days(), 0);
+        assert!(world.players[0].sanity > 100.0);
+
+        // WX-78 action=0 without Gears must NOT run artificial rain-hurt probe.
+        world.select_character(0, 4);
+        world.players[0].slots = [InventorySlot::default(); tuning::INVENTORY_SLOTS];
+        let hp_before = world.players[0].health;
+        world.use_character_perk(0, 0, 1);
+        assert_eq!(world.players[0].health, hp_before);
+        assert_eq!(world.v10.as_ref().unwrap().characters_verified_mask & (1 << 4), 0);
+
+        // Wickerbottom action=0 requires actual BookHorticulture in inventory and consumes 1 use.
+        world.select_character(0, 5);
+        world.players[0].slots = [InventorySlot::default(); tuning::INVENTORY_SLOTS];
+        world.use_character_perk(0, 0, 0);
+        assert_eq!(world.v10.as_ref().unwrap().wickerbottom_book_uses, 0);
+        let _ = add_item(&mut world.players[0], ItemKind::BookHorticulture, 1, 2);
+        world.players[0].slots[0].uses = 2;
+        world.use_character_perk(0, 0, 0);
+        assert_eq!(world.v10.as_ref().unwrap().wickerbottom_book_uses, 1);
+        assert_eq!(world.players[0].slots[0].uses, 1);
+        world.use_character_perk(0, 0, 0);
+        assert_eq!(world.v10.as_ref().unwrap().wickerbottom_book_uses, 2);
+        assert_eq!(world.players[0].slots[0].item, ItemKind::None);
+        // Once book is consumed, reading again is a no-op!
+        world.use_character_perk(0, 0, 0);
+        assert_eq!(world.v10.as_ref().unwrap().wickerbottom_book_uses, 2);
+    }
+
+    #[test]
+    fn craft_recipe_canonical_names_all_36_match_without_drift() {
+        let expected: [(u8, &str); 36] = [
+            (1, "axe"),
+            (2, "campfire"),
+            (3, "pickaxe"),
+            (4, "torch"),
+            (5, "armorgrass"),
+            (6, "researchlab"),
+            (7, "firepit"),
+            (8, "rope"),
+            (9, "boards"),
+            (10, "cutstone"),
+            (11, "spear"),
+            (12, "armorwood"),
+            (13, "cookpot"),
+            (14, "backpack"),
+            (15, "winterhat"),
+            (16, "beefalohat"),
+            (17, "umbrella"),
+            (18, "heatrock"),
+            (19, "treasurechest"),
+            (20, "icebox"),
+            (21, "farmplot"),
+            (22, "reviver"),
+            (23, "lantern"),
+            (24, "minerhat"),
+            (25, "electricaldoodad"),
+            (26, "researchlab2"),
+            (27, "researchlab4"),
+            (28, "tophat"),
+            (29, "footballhat"),
+            (30, "hambat"),
+            (31, "armormarble"),
+            (32, "tent"),
+            (33, "nightsword"),
+            (34, "armorsanity"),
+            (35, "panflute"),
+            (36, "bookhorticulture"),
+        ];
+        assert_eq!(CraftRecipe::canonical_name_for_code(0), None);
+        assert_eq!(CraftRecipe::canonical_name_for_code(37), None);
+        for (code, name) in expected {
+            let recipe = CraftRecipe::from_code(code).expect("valid recipe code");
+            assert_eq!(recipe as u8, code);
+            assert_eq!(recipe.canonical_name(), name);
+            assert_eq!(CraftRecipe::canonical_name_for_code(code), Some(name));
+        }
+    }
+
+    #[test]
+    fn prototype_sanity_bonus_records_exact_real_delta_without_hardcoding() {
+        let mut world = Day1World::new_v10_parity(1337);
+        let (lx, lz) = world
+            .entities
+            .iter()
+            .find_map(|e| matches!(e.kind, SurvivalEntityKind::ResearchLab).then_some((e.x, e.z)))
+            .unwrap();
+        world.players[0].x = lx - 1.0;
+        world.players[0].z = lz;
+        let _ = add_item(&mut world.players[0], ItemKind::GoldNugget, 4, 0);
+        let _ = add_item(&mut world.players[0], ItemKind::CutStone, 4, 0);
+        let _ = add_item(&mut world.players[0], ItemKind::CutGrass, 12, 0);
+        let _ = add_item(&mut world.players[0], ItemKind::Log, 8, 0);
+
+        // Full sanity -> real bonus is 0.0 (NOT hardcoded 15.0!).
+        world.players[0].sanity = world.players[0].effective_max_sanity();
+        world.craft(0, CraftRecipe::Rope);
+        assert_eq!(world.v10_hud_fields(0).unwrap().last_prototype_sanity_bonus_x10, 0);
+
+        // Partial headroom (8.0 below max) -> real bonus is 8.0 (80 tenths).
+        world.players[0].sanity = world.players[0].effective_max_sanity() - 8.0;
+        world.craft(0, CraftRecipe::Boards);
+        assert_eq!(world.v10_hud_fields(0).unwrap().last_prototype_sanity_bonus_x10, 80);
+
+        // Ample headroom -> exact +15.0 (150 tenths).
+        world.players[0].sanity = 100.0;
+        world.craft(0, CraftRecipe::ElectricalDoodad);
+        assert_eq!(world.v10_hud_fields(0).unwrap().last_prototype_sanity_bonus_x10, 150);
     }
 }

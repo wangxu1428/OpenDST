@@ -535,7 +535,8 @@ def inspect_shard_save_dir(save_dir: Path, shard_name: str) -> Dict[str, Any]:
             if len(data) >= 8 and data[:4] == b"ODSV":
                 res["save_version"] = struct.unpack("<I", data[4:8])[0]
     committed = [p for p in files if not p.name.endswith(".tmp")]
-    res["ok"] = bool(committed) and not res["tmp_leftovers"] and not res["stuck_wal_entries"]
+    schema_ok = res["save_version"] is None or int(res["save_version"]) >= 7
+    res["ok"] = bool(committed) and not res["tmp_leftovers"] and not res["stuck_wal_entries"] and schema_ok
     return res
 
 

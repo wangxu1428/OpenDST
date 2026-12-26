@@ -11,6 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
+use opendst_net::lan_discovery::{
+    truncate_utf8_bytes, LanBeaconInfo, LanBeaconResponder, LAN_MAX_SCENARIO_NAME_BYTES,
+    LAN_MAX_SERVER_NAME_BYTES,
+};
 use opendst_net::{
     decode_packet, encode_packet, AoiConfig, AoiDeltaFrame, AoiSelfState, BoundedOutboundQueue,
     CaveStatusSnapshot, ClientAoiTracker, ClientCommandPacket, ClientHello, ClientReconnect,
@@ -22,10 +26,11 @@ use opendst_net::{
 };
 use opendst_persistence::{
     capture_snapshot, combined_snapshot_digest, encode_snapshot, load_day1_save_verified,
-    load_multi_shard_verified, migrate_v1_to_v2, restore_snapshot, rollback_v2_to_v1_metadata,
-    verify_and_recover_dir, write_multi_shard_atomic,
-    BoundedSnapshotWriter, BoundedSurvivalSaveWriter, MultiShardSnapshot,
-    LEGACY_PERSISTENCE_SCHEMA_VERSION, PERSISTENCE_SCHEMA_VERSION,
+    load_day1_save_verified_with_status, load_multi_shard_verified, migrate_v1_to_v2,
+    restore_snapshot, rollback_v2_to_v1_metadata, verify_and_recover_dir,
+    write_multi_shard_atomic, BoundedSnapshotWriter, BoundedSurvivalSaveWriter,
+    MultiShardSnapshot, LEGACY_PERSISTENCE_SCHEMA_VERSION, MAX_ODSV_SAVE_BYTES,
+    PERSISTENCE_SCHEMA_VERSION,
 };
 use opendst_sim::{
     build_thread_pool, compute_world_digest, v09_player_id_to_slot, CraftRecipe, Day1World,
@@ -34,8 +39,8 @@ use opendst_sim::{
 };
 use opendst_vfs::{DstInstallation, VirtualFs};
 use opendst_world::{
-    EntityId, NativeComponentKind, NativeComponentMask, ShardKind, WorldConfig, WorldId,
-    WorldState,
+    generate_world, EntityId, GeneratedWorld, NativeComponentKind, NativeComponentMask, ShardKind,
+    WorldConfig, WorldGenConfig, WorldId, WorldState,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -131,6 +136,21 @@ struct Cli {
     /// Verify persistence schema v1->v2 migration and v2->v1 rollback parity.
     #[arg(long)]
     verify_schema_migration: bool,
+    /// Enable non-blocking UDP LAN discovery beacon responder during --serve.
+    #[arg(long, default_value_t = false)]
+    lan_beacon: bool,
+    /// UDP bind address for the LAN discovery beacon responder.
+    #[arg(long, default_value = "0.0.0.0:11009")]
+    lan_bind: String,
+    /// Human-readable server name advertised in LAN discovery beacons.
+    #[arg(long, default_value = "OpenDST Server")]
+    server_name: String,
+    /// Periodic verified auto-save interval in seconds during --serve (0 disables).
+    #[arg(long, default_value_t = 0.0)]
+    auto_save_secs: f32,
+    /// Roll back day1_save.odsv from verified backup slot 1..=3 and print JSON report.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
+    rollback_save: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1622,8 +1642,229 @@ fn new_live_peer(player_slot: u32) -> LivePeer {
     }
 }
 
+const DAY1_BACKUP_SLOTS: u8 = 3;
+const ARCHIPELAGO_MAP_DIM: u32 = 160;
+static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize)]
+struct RollbackSaveReport {
+    ok: bool,
+    rolled_back_from: String,
+    slot: u8,
+    world_tick: u64,
+    world_digest: String,
+}
+
 fn day1_save_path(save_dir: &Path) -> PathBuf {
     save_dir.join("day1_save.odsv")
+}
+
+fn day1_backup_slot_path(save_path: &Path, slot: u8) -> PathBuf {
+    let name = save_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("day1_save.odsv");
+    save_path.with_file_name(format!("{name}.bak{slot}"))
+}
+
+fn read_bounded_save_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_ODSV_SAVE_BYTES {
+        return Err(format!(
+            "save file {} exceeds max size {} bytes ({} bytes)",
+            path.display(),
+            MAX_ODSV_SAVE_BYTES,
+            meta.len()
+        ));
+    }
+    std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))
+}
+
+fn atomic_write_file_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("save.tmp");
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create temp file {}: {e}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("failed to write temp file {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to sync temp file {}: {e}", tmp_path.display()))?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("failed to atomically replace {}: {e}", path.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn rotate_verified_day1_backups(save_dir: &Path) -> Result<(), String> {
+    let save_path = day1_save_path(save_dir);
+    if !save_path.is_file() {
+        return Ok(());
+    }
+    // Verify the primary file directly without accepting `.bak` fallback so a corrupt
+    // primary can never overwrite valid rotating backup slots.
+    match load_day1_save_verified_with_status(&save_path) {
+        Ok((_, false)) => {}
+        Ok((_, true)) => {
+            log::warn!(
+                "skipping backup rotation: primary {} failed direct verification (used .bak fallback)",
+                save_path.display()
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            log::warn!(
+                "skipping backup rotation: primary {} failed verification ({err})",
+                save_path.display()
+            );
+            return Ok(());
+        }
+    }
+    let current_bytes = read_bounded_save_file(&save_path)?;
+    for src_slot in (1..DAY1_BACKUP_SLOTS).rev() {
+        let src_path = day1_backup_slot_path(&save_path, src_slot);
+        if src_path.is_file() {
+            let dst_path = day1_backup_slot_path(&save_path, src_slot + 1);
+            let bytes = read_bounded_save_file(&src_path)?;
+            atomic_write_file_synced(&dst_path, &bytes)?;
+        }
+    }
+    let bak1_path = day1_backup_slot_path(&save_path, 1);
+    atomic_write_file_synced(&bak1_path, &current_bytes)?;
+    Ok(())
+}
+
+fn rollback_day1_save(save_dir: &Path, slot: u8) -> Result<RollbackSaveReport, String> {
+    if !(1..=DAY1_BACKUP_SLOTS).contains(&slot) {
+        return Err(format!(
+            "invalid rollback slot {slot}; expected 1..={DAY1_BACKUP_SLOTS}"
+        ));
+    }
+    let save_path = day1_save_path(save_dir);
+    let backup_path = day1_backup_slot_path(&save_path, slot);
+    if !backup_path.is_file() {
+        return Err(format!(
+            "backup slot {slot} not found: {}",
+            backup_path.display()
+        ));
+    }
+    let backup_bytes = read_bounded_save_file(&backup_path)?;
+    let (world, used_backup) = load_day1_save_verified_with_status(&backup_path).map_err(|e| {
+        format!(
+            "backup slot {slot} ({}) failed verification: {e}",
+            backup_path.display()
+        )
+    })?;
+    if used_backup {
+        return Err(format!(
+            "backup slot {slot} ({}) failed direct verification (refusing secondary .bak fallback)",
+            backup_path.display()
+        ));
+    }
+    atomic_write_file_synced(&save_path, &backup_bytes)?;
+    Ok(RollbackSaveReport {
+        ok: true,
+        rolled_back_from: backup_path.display().to_string(),
+        slot,
+        world_tick: world.tick,
+        world_digest: world.survival_digest_hex(),
+    })
+}
+
+fn is_supported_live_scenario(scenario: &str) -> bool {
+    matches!(
+        scenario,
+        "day1_survival"
+            | "v06_survival"
+            | "v07_world"
+            | "v08_raid_coop"
+            | "v09_caves_master"
+            | "v09_caves_under"
+            | "v10_parity"
+            | "v21_roster_bosses"
+            | "v22_eco_ruins"
+            | "v23_ocean_lunar"
+            | "full_dst"
+            | "archipelago"
+    )
+}
+
+fn build_live_world(scenario: &str, seed: u64) -> (Day1World, Option<GeneratedWorld>) {
+    match scenario {
+        "archipelago" => {
+            let generated = generate_world(&WorldGenConfig::archipelago(
+                seed,
+                ARCHIPELAGO_MAP_DIM,
+                ARCHIPELAGO_MAP_DIM,
+            ));
+            (Day1World::new_full_dst(seed), Some(generated))
+        }
+        "full_dst" => (Day1World::new_full_dst(seed), None),
+        "v23_ocean_lunar" => (Day1World::new_v23_ocean_lunar(seed), None),
+        "v22_eco_ruins" => (Day1World::new_v22_eco_ruins(seed), None),
+        "v21_roster_bosses" => (Day1World::new_v21_roster_bosses(seed), None),
+        "v10_parity" => (Day1World::new_v10_parity(seed), None),
+        "v09_caves_master" => (Day1World::new_v09_caves_master(seed), None),
+        "v09_caves_under" => (Day1World::new_v09_caves_under(seed), None),
+        "v08_raid_coop" => (Day1World::new_v08_raid_coop(seed), None),
+        "v07_world" => (Day1World::new_v07_world(seed), None),
+        "v06_survival" => (Day1World::new_v06_clearing(seed), None),
+        _ => (Day1World::new_day1_clearing(seed), None),
+    }
+}
+
+fn build_lan_beacon_info(
+    cli: &Cli,
+    game_port: u16,
+    scenario_name: &str,
+    world: &Day1World,
+    peers_online: usize,
+    caves_linked: bool,
+) -> LanBeaconInfo {
+    let max_players = if world.scenario == SurvivalScenario::V08RaidCoop {
+        4
+    } else {
+        16
+    };
+    let season_id = if world.v07.is_some() {
+        world.v07_hud_fields(0).season
+    } else {
+        0
+    };
+    LanBeaconInfo {
+        game_port,
+        server_name: truncate_utf8_bytes(&cli.server_name, LAN_MAX_SERVER_NAME_BYTES).to_owned(),
+        scenario_name: truncate_utf8_bytes(scenario_name, LAN_MAX_SCENARIO_NAME_BYTES).to_owned(),
+        players_online: u16::try_from(peers_online).unwrap_or(u16::MAX),
+        max_players,
+        world_day: world.clock.day,
+        season_id,
+        caves_linked,
+        has_password: false,
+    }
 }
 
 fn load_day1_world(save_dir: &Path) -> Result<Day1World, String> {
@@ -2885,32 +3126,39 @@ fn run_live_day1_server_with_stop(
     ready: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
     stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
+    run_live_day1_server_with_options(cli, ready, None, stop_flag)
+}
+
+fn run_live_day1_server_with_options(
+    cli: &Cli,
+    ready: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
+    beacon_ready: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
+    stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), String> {
     let address = cli
         .serve
         .as_deref()
         .ok_or_else(|| "live server requires --serve".to_owned())?;
     let scenario = cli.scenario.as_deref().unwrap_or("day1_survival");
-    if scenario != "day1_survival"
-        && scenario != "v06_survival"
-        && scenario != "v07_world"
-        && scenario != "v08_raid_coop"
-        && scenario != "v09_caves_master"
-        && scenario != "v09_caves_under"
-        && scenario != "v10_parity"
-        && scenario != "v21_roster_bosses"
-        && scenario != "v22_eco_ruins"
-        && scenario != "v23_ocean_lunar"
-        && scenario != "full_dst"
-    {
+    if !is_supported_live_scenario(scenario) {
         return Err(format!(
-            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, v08_raid_coop, v09_caves_master, v09_caves_under, v10_parity, v21_roster_bosses, v22_eco_ruins, v23_ocean_lunar, or full_dst"
+            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, v08_raid_coop, v09_caves_master, v09_caves_under, v10_parity, v21_roster_bosses, v22_eco_ruins, v23_ocean_lunar, full_dst, or archipelago"
         ));
+    }
+    if !cli.auto_save_secs.is_finite() || cli.auto_save_secs < 0.0 {
+        return Err(format!(
+            "--auto-save-secs must be finite and >= 0.0 (got {})",
+            cli.auto_save_secs
+        ));
+    }
+    if cli.auto_save_secs > 0.0 && cli.save_dir.is_none() {
+        return Err("--auto-save-secs > 0 requires --save-dir".into());
     }
     if cli.resume_day1 && cli.save_dir.is_none() {
         return Err("--resume-day1 requires --save-dir".into());
     }
     let mut pending_reconcile = Vec::new();
-    let mut world = if cli.resume_day1 {
+    let (mut world, archipelago_meta) = if cli.resume_day1 {
         let dir = cli.save_dir.as_deref().expect("checked above");
         let mut loaded = load_day1_world(dir)?;
         let wal_replayed = match read_migration_wal_json(dir)? {
@@ -2922,33 +3170,36 @@ fn run_live_day1_server_with_stop(
         pending_reconcile = reconcile;
         if recovered > 0 || wal_replayed > 0 {
             write_migration_wal_json(dir, &loaded)?;
+            if let Err(err) = rotate_verified_day1_backups(dir) {
+                log::warn!("backup rotation warning before boot WAL save: {err}");
+            }
             opendst_persistence::write_day1_save_atomic(day1_save_path(dir), &loaded)
                 .map_err(|e| format!("failed to persist boot WAL recovery save: {e}"))?;
         }
-        loaded
-    } else if scenario == "full_dst" {
-        Day1World::new_full_dst(cli.seed)
-    } else if scenario == "v23_ocean_lunar" {
-        Day1World::new_v23_ocean_lunar(cli.seed)
-    } else if scenario == "v22_eco_ruins" {
-        Day1World::new_v22_eco_ruins(cli.seed)
-    } else if scenario == "v21_roster_bosses" {
-        Day1World::new_v21_roster_bosses(cli.seed)
-    } else if scenario == "v10_parity" {
-        Day1World::new_v10_parity(cli.seed)
-    } else if scenario == "v09_caves_master" {
-        Day1World::new_v09_caves_master(cli.seed)
-    } else if scenario == "v09_caves_under" {
-        Day1World::new_v09_caves_under(cli.seed)
-    } else if scenario == "v08_raid_coop" {
-        Day1World::new_v08_raid_coop(cli.seed)
-    } else if scenario == "v07_world" {
-        Day1World::new_v07_world(cli.seed)
-    } else if scenario == "v06_survival" {
-        Day1World::new_v06_clearing(cli.seed)
+        let gen = (scenario == "archipelago").then(|| {
+            generate_world(&WorldGenConfig::archipelago(
+                loaded.seed,
+                ARCHIPELAGO_MAP_DIM,
+                ARCHIPELAGO_MAP_DIM,
+            ))
+        });
+        (loaded, gen)
     } else {
-        Day1World::new_day1_clearing(cli.seed)
+        build_live_world(scenario, cli.seed)
     };
+    if let Some(ref gen) = archipelago_meta {
+        let (w, h) = gen.map.get_size();
+        let poi_count = gen.ocean_pois.bullkelp_beds.len()
+            + gen.ocean_pois.salt_formations.len()
+            + gen.ocean_pois.sea_stacks.len()
+            + gen.ocean_pois.driftwood.len();
+        eprintln!(
+            "opendst-server archipelago generated: {w}x{h} digest={:032x} sinkholes={} lunar_island={} ocean_pois={poi_count}",
+            gen.digest_128,
+            gen.sinkholes.len(),
+            gen.lunar_island.is_some(),
+        );
+    }
     if let (Some(sid), Some(v09)) = (cli.shard_id, world.v09.as_mut()) {
         v09.shard_id = sid;
     }
@@ -2956,20 +3207,52 @@ fn run_live_day1_server_with_stop(
         .map_err(|error| format!("failed to bind UDP server at {address}: {error}"))?;
     let local_addr = server.local_addr().map_err(|error| error.to_string())?;
     let shard_rt = LiveShardRuntime::new(cli, local_addr.port(), world.scenario, pending_reconcile)?;
+    let lan_beacon = if cli.lan_beacon {
+        let caves_linked = world.v09.is_some() && shard_rt.ipc.is_some() && shard_rt.peer_connected;
+        let info = build_lan_beacon_info(cli, local_addr.port(), scenario, &world, 0, caves_linked);
+        let responder = LanBeaconResponder::bind(&cli.lan_bind, info).map_err(|err| {
+            format!(
+                "failed to bind LAN discovery beacon at {}: {err}",
+                cli.lan_bind
+            )
+        })?;
+        let beacon_addr = responder.local_addr().map_err(|err| err.to_string())?;
+        eprintln!("opendst-server LAN beacon listening on {beacon_addr}");
+        if let Some(beacon_tx) = beacon_ready {
+            beacon_tx
+                .send(beacon_addr)
+                .map_err(|err| format!("failed to publish LAN beacon address: {err}"))?;
+        }
+        Some(responder)
+    } else {
+        None
+    };
     eprintln!("opendst-server listening on {local_addr}");
     if let Some(ready) = ready {
         ready
             .send(local_addr)
             .map_err(|error| format!("failed to publish live UDP address: {error}"))?;
     }
-    run_live_day1_server_transport(cli, server, world, shard_rt, stop_flag)
+    run_live_day1_server_transport(
+        cli,
+        scenario,
+        local_addr.port(),
+        server,
+        world,
+        shard_rt,
+        lan_beacon,
+        stop_flag,
+    )
 }
 
 fn run_live_day1_server_transport(
     cli: &Cli,
+    scenario_name: &str,
+    local_port: u16,
     mut server: UdpServerTransport,
     mut world: Day1World,
     mut shard_rt: LiveShardRuntime,
+    mut lan_beacon: Option<LanBeaconResponder>,
     stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
     let save_writer = BoundedSurvivalSaveWriter::new();
@@ -2978,7 +3261,36 @@ fn run_live_day1_server_transport(
     let mut commands: Vec<(u32, u32, u32, SurvivalCommand)> = Vec::new();
     let mut save_requested_by = Vec::new();
     let mut next_tick = Instant::now();
+    let auto_save_interval = (cli.auto_save_secs > 0.0)
+        .then(|| Duration::from_secs_f32(cli.auto_save_secs));
+    let mut last_auto_save = Instant::now();
+    let mut last_auto_saved_tick: Option<u64> = None;
+    let mut last_beacon_state: Option<(usize, u32, u8, bool)> = None;
     loop {
+        if let Some(beacon) = lan_beacon.as_mut() {
+            let season_id = if world.v07.is_some() {
+                world.v07_hud_fields(0).season
+            } else {
+                0
+            };
+            let caves_linked =
+                world.v09.is_some() && shard_rt.ipc.is_some() && shard_rt.peer_connected;
+            let state_key = (peers.len(), world.clock.day, season_id, caves_linked);
+            if last_beacon_state != Some(state_key) {
+                beacon.set_info(build_lan_beacon_info(
+                    cli,
+                    local_port,
+                    scenario_name,
+                    &world,
+                    peers.len(),
+                    caves_linked,
+                ));
+                last_beacon_state = Some(state_key);
+            }
+            if let Err(err) = beacon.poll_and_respond() {
+                log::warn!("LAN beacon poll error: {err}");
+            }
+        }
         for completion in save_writer.drain_completions() {
             if let Some((save_tick, req_ids)) = shard_rt.pending_peer_save_ack.take() {
                 if completion.server_tick == save_tick {
@@ -3702,6 +4014,9 @@ fn run_live_day1_server_transport(
                             }
                             if let Some(dir) = cli.save_dir.as_deref() {
                                 persist_wal_logged(Some(dir), &world, "wal_reconcile_reply");
+                                if let Err(err) = rotate_verified_day1_backups(dir) {
+                                    log::warn!("backup rotation warning before WAL reconcile save: {err}");
+                                }
                                 if let Err(err) = opendst_persistence::write_day1_save_atomic(
                                     day1_save_path(dir),
                                     &world,
@@ -3740,6 +4055,9 @@ fn run_live_day1_server_transport(
                                 }
                             } else {
                                 persist_wal_logged(Some(save_dir), &world, "peer_save_request");
+                                if let Err(err) = rotate_verified_day1_backups(save_dir) {
+                                    log::warn!("backup rotation warning before peer save: {err}");
+                                }
                                 match save_writer.enqueue(day1_save_path(save_dir), &world) {
                                     Ok(()) => {
                                         shard_rt.pending_peer_save_ack =
@@ -4028,6 +4346,9 @@ fn run_live_day1_server_transport(
                                 });
                                 persist_wal_logged(cli.save_dir.as_deref(), &world, "transfer_committed_in");
                                 if let Some(dir) = cli.save_dir.as_deref() {
+                                    if let Err(err) = rotate_verified_day1_backups(dir) {
+                                        log::warn!("backup rotation warning before CommittedIn save: {err}");
+                                    }
                                     if let Err(err) = opendst_persistence::write_day1_save_atomic(
                                         day1_save_path(dir),
                                         &world,
@@ -4488,11 +4809,29 @@ fn run_live_day1_server_transport(
                 }
             }
 
-            let save_error = if requests.is_empty() {
+            let is_peer_save_request = !requests.is_empty();
+            let auto_save_due = !is_peer_save_request
+                && auto_save_interval.is_some_and(|interval| {
+                    last_auto_save.elapsed() >= interval
+                        && last_auto_saved_tick != Some(world.tick)
+                        && pending_save_completions.is_empty()
+                        && shard_rt.pending_peer_save_ack.is_none()
+                });
+            let save_error = if !is_peer_save_request && !auto_save_due {
                 None
             } else if let Some(save_dir) = cli.save_dir.as_deref() {
-                persist_wal_logged(Some(save_dir), &world, "request_save");
-                let dual_shard_mode = world.v09.is_some() && shard_rt.ipc.is_some();
+                last_auto_save = Instant::now();
+                last_auto_saved_tick = Some(world.tick);
+                persist_wal_logged(
+                    Some(save_dir),
+                    &world,
+                    if auto_save_due { "auto_save" } else { "request_save" },
+                );
+                if let Err(err) = rotate_verified_day1_backups(save_dir) {
+                    log::warn!("backup rotation warning before save: {err}");
+                }
+                let dual_shard_mode =
+                    is_peer_save_request && world.v09.is_some() && shard_rt.ipc.is_some();
                 let mut peer_req_id = None;
                 let mut peer_done = None;
                 if dual_shard_mode {
@@ -4565,6 +4904,30 @@ fn run_live_day1_server_transport(
 fn main() {
     env_logger::init();
     let cli = Cli::parse();
+    if let Some(slot) = cli.rollback_save {
+        if cli.serve.is_some() {
+            eprintln!("opendst-server error: --rollback-save cannot be combined with --serve");
+            std::process::exit(1);
+        }
+        let Some(save_dir) = cli.save_dir.as_deref() else {
+            eprintln!("opendst-server error: --rollback-save requires --save-dir");
+            std::process::exit(1);
+        };
+        match rollback_day1_save(save_dir, slot) {
+            Ok(report) => match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{json}"),
+                Err(error) => {
+                    eprintln!("opendst-server serialization error: {error}");
+                    std::process::exit(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("opendst-server error: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if cli.serve.is_some() {
         if let Err(error) = run_live_day1_server(&cli) {
             eprintln!("opendst-server error: {error}");
@@ -4766,6 +5129,11 @@ mod live_tests {
             profile: Profile::Clean,
             json: false,
             verify_schema_migration: false,
+            lan_beacon: false,
+            lan_bind: "0.0.0.0:11009".into(),
+            server_name: "OpenDST Server".into(),
+            auto_save_secs: 0.0,
+            rollback_save: None,
         }
     }
 
@@ -7246,5 +7614,257 @@ mod live_tests {
         let res = handle.join().unwrap();
         assert!(res.is_ok(), "server exited with error: {res:?}");
         let _ = std::fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn live_lan_beacon_discovery_roundtrip() {
+        use opendst_net::lan_discovery::LanServerBrowser;
+
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-lan-beacon-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create LAN test save dir");
+        let mut cli = test_cli(save_dir.clone());
+        cli.scenario = Some("archipelago".into());
+        cli.max_ticks = None;
+        cli.lan_beacon = true;
+        cli.lan_bind = "127.0.0.1:0".into();
+        cli.server_name = "OpenDST LAN Test".into();
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (beacon_tx, beacon_rx) = mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            run_live_day1_server_with_options(&cli, Some(ready_tx), Some(beacon_tx), Some(stop_clone))
+        });
+
+        let game_addr = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("live server should publish game addr");
+        let beacon_addr = beacon_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("live server should publish LAN beacon addr");
+
+        let mut browser = LanServerBrowser::bind("127.0.0.1:0").expect("bind browser");
+        let _nonce = browser.send_probe_to(beacon_addr).expect("send LAN probe");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut discovered = Vec::new();
+        while Instant::now() < deadline {
+            let _ = browser.poll();
+            discovered = browser.servers();
+            if !discovered.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(discovered.len(), 1, "expected exactly 1 LAN server reply");
+        let server = &discovered[0];
+        assert_eq!(server.info.server_name, "OpenDST LAN Test");
+        assert_eq!(server.info.scenario_name, "archipelago");
+        assert_eq!(server.info.game_port, game_addr.port());
+        assert_eq!(server.info.world_day, 1);
+        assert_eq!(server.info.players_online, 0);
+        assert_eq!(server.info.max_players, 16);
+        assert!(!server.info.has_password);
+        assert!(browser.stats().announces_received >= 1);
+
+        let info_populated = build_lan_beacon_info(
+            &Cli {
+                server_name: "Populated".into(),
+                ..test_cli(save_dir.clone())
+            },
+            game_addr.port(),
+            "v08_raid_coop",
+            &Day1World::new_v08_raid_coop(42),
+            3,
+            false,
+        );
+        assert_eq!(info_populated.players_online, 3);
+        assert_eq!(info_populated.max_players, 4);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let res = handle.join().expect("server thread join");
+        assert!(res.is_ok(), "server exited with error: {res:?}");
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn autosave_rotation_and_verified_rollback_and_corrupt_rejection() {
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-rollback-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&save_dir).expect("create rollback test save dir");
+        let save_path = day1_save_path(&save_dir);
+
+        // Save 4 sequential world checkpoints -> primary=40, bak1=30, bak2=20, bak3=10.
+        let mut digests = BTreeMap::new();
+        for target_tick in [10u64, 20, 30, 40] {
+            let mut world = Day1World::new_day1_clearing(777);
+            for _ in 0..target_tick {
+                world.step_tick(1.0 / 30.0, 1.0, &[]);
+            }
+            digests.insert(target_tick, world.survival_digest_hex());
+            rotate_verified_day1_backups(&save_dir).expect("rotate verified backups");
+            opendst_persistence::write_day1_save_atomic(&save_path, &world)
+                .expect("write primary save");
+        }
+
+        let primary = load_day1_save_verified_with_status(&save_path).expect("load primary");
+        assert!(!primary.1);
+        assert_eq!(primary.0.tick, 40);
+        for (slot, expected_tick) in [(1u8, 30u64), (2, 20), (3, 10)] {
+            let bak = day1_backup_slot_path(&save_path, slot);
+            let (w, used_bak) =
+                load_day1_save_verified_with_status(&bak).expect("load rotating backup");
+            assert!(!used_bak);
+            assert_eq!(w.tick, expected_tick, "slot {slot} tick mismatch");
+            assert_eq!(w.survival_digest_hex(), digests[&expected_tick]);
+        }
+
+        // Rollback slot 1 -> restores tick 30 bit-exact.
+        let report = rollback_day1_save(&save_dir, 1).expect("rollback slot 1");
+        assert!(report.ok);
+        assert_eq!(report.slot, 1);
+        assert_eq!(report.world_tick, 30);
+        assert_eq!(report.world_digest, digests[&30]);
+        let restored = load_day1_save_verified_with_status(&save_path).expect("load restored");
+        assert!(!restored.1);
+        assert_eq!(restored.0.tick, 30);
+        assert_eq!(restored.0.survival_digest_hex(), digests[&30]);
+        let intact_primary_bytes = fs::read(&save_path).expect("read intact primary");
+
+        // Corrupt bak2 -> rollback must reject and leave primary save completely untouched.
+        let bak2 = day1_backup_slot_path(&save_path, 2);
+        let mut corrupt = fs::read(&bak2).expect("read bak2");
+        corrupt[0] ^= 0xFF;
+        fs::write(&bak2, &corrupt).expect("write corrupt bak2");
+        assert!(rollback_day1_save(&save_dir, 2).is_err());
+        assert_eq!(fs::read(&save_path).expect("re-read primary"), intact_primary_bytes);
+
+        // Missing bak3 -> rollback must reject and leave primary save untouched.
+        let bak3 = day1_backup_slot_path(&save_path, 3);
+        fs::remove_file(&bak3).expect("remove bak3");
+        assert!(rollback_day1_save(&save_dir, 3).is_err());
+        assert_eq!(fs::read(&save_path).expect("re-read primary"), intact_primary_bytes);
+
+        // Corrupt primary must NOT overwrite good bak1 on rotation.
+        let bak1 = day1_backup_slot_path(&save_path, 1);
+        let good_bak1_bytes = fs::read(&bak1).expect("read good bak1");
+        let mut corrupt_primary = intact_primary_bytes.clone();
+        corrupt_primary[1] ^= 0xAA;
+        fs::write(&save_path, &corrupt_primary).expect("write corrupt primary");
+        rotate_verified_day1_backups(&save_dir).expect("rotation skips corrupt primary safely");
+        assert_eq!(fs::read(&bak1).expect("re-read bak1"), good_bak1_bytes);
+
+        // CLI range validation rejects slot 0 and 4.
+        assert!(Cli::try_parse_from(["opendst-server", "--save-dir", "x", "--rollback-save", "0"]).is_err());
+        assert!(Cli::try_parse_from(["opendst-server", "--save-dir", "x", "--rollback-save", "4"]).is_err());
+
+        // Live periodic --auto-save-secs produces primary + rotated bak1 on disk.
+        let live_dir = save_dir.join("live_auto");
+        fs::create_dir_all(&live_dir).expect("create live auto save dir");
+        let mut live_cli = test_cli(live_dir.clone());
+        live_cli.auto_save_secs = 0.05;
+        live_cli.max_ticks = None;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            run_live_day1_server_with_options(&live_cli, Some(ready_tx), None, Some(stop_clone))
+        });
+        let addr = ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("live autosave server ready");
+        let mut client = UdpClientTransport::connect(addr).expect("connect autosave client");
+        let hello = encode_packet(
+            PacketKind::ClientHello,
+            1,
+            0,
+            &ClientHello {
+                name: "autosave-client".into(),
+            }
+            .encode(),
+        )
+        .expect("encode ClientHello");
+        client
+            .send(DeliveryMode::ReliableOrdered, &hello)
+            .expect("send ClientHello");
+        let live_save = day1_save_path(&live_dir);
+        let live_bak1 = day1_backup_slot_path(&live_save, 1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !(live_save.is_file() && live_bak1.is_file()) {
+            let _ = client.poll_events();
+            thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(handle.join().expect("autosave thread join").is_ok());
+        assert!(live_save.is_file(), "expected live auto-save primary file");
+        assert!(live_bak1.is_file(), "expected live auto-save rotated bak1 file");
+        let (auto_p, used_bak_p) = load_day1_save_verified_with_status(&live_save).expect("verify live primary");
+        let (auto_b1, used_bak_b1) = load_day1_save_verified_with_status(&live_bak1).expect("verify live bak1");
+        assert!(!used_bak_p && !used_bak_b1);
+        assert!(auto_p.tick > auto_b1.tick, "expected live auto-save tick progression");
+
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn archipelago_scenario_boot_metadata_and_deterministic_soak() {
+        use opendst_world::BiomeKind;
+
+        assert!(is_supported_live_scenario("archipelago"));
+        let (mut w1, g1) = build_live_world("archipelago", 2026);
+        let (mut w2, g2) = build_live_world("archipelago", 2026);
+        let g1 = g1.expect("archipelago must generate worldgen metadata");
+        let g2 = g2.expect("archipelago must generate worldgen metadata");
+
+        assert_eq!(g1.digest_128, g2.digest_128);
+        assert_eq!(g1.spawn, g2.spawn);
+        assert_eq!(g1.sinkholes, g2.sinkholes);
+        assert_eq!(g1.lunar_island, g2.lunar_island);
+        assert_eq!(g1.ocean_pois, g2.ocean_pois);
+
+        assert!(g1.lunar_island.is_some(), "expected Lunar Island metadata");
+        assert!(!g1.sinkholes.is_empty(), "expected cave sinkhole metadata");
+        assert!(g1.biome_counts.get(&BiomeKind::LunarIsland).copied().unwrap_or(0) > 0);
+        for ocean_biome in [
+            BiomeKind::Ocean,
+            BiomeKind::OceanSwell,
+            BiomeKind::OceanRough,
+            BiomeKind::OceanHazardous,
+        ] {
+            assert!(
+                g1.biome_counts.get(&ocean_biome).copied().unwrap_or(0) > 0,
+                "missing ocean biome {ocean_biome:?}"
+            );
+        }
+
+        assert_eq!(w1.scenario, SurvivalScenario::FullDst);
+        assert_eq!(w1.survival_digest(), w2.survival_digest());
+        for _ in 0..30 {
+            w1.step_tick(1.0 / 30.0, 1.0, &[]);
+            w2.step_tick(1.0 / 30.0, 1.0, &[]);
+        }
+        assert_eq!(w1.survival_digest(), w2.survival_digest());
+        assert!(w1.validate_invariants().is_ok());
+
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-server-archipelago-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let save_path = day1_save_path(&save_dir);
+        opendst_persistence::write_day1_save_atomic(&save_path, &w1).expect("save archipelago");
+        let (reloaded, used_bak) =
+            load_day1_save_verified_with_status(&save_path).expect("reload archipelago");
+        assert!(!used_bak);
+        assert_eq!(reloaded.survival_digest(), w1.survival_digest());
+        let _ = fs::remove_dir_all(&save_dir);
     }
 }

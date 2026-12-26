@@ -1827,7 +1827,7 @@ impl ExtendedBossManager {
             } else {
                 boss.kind.aggro_dist()
             };
-            if d > max_d {
+            if !(d <= max_d) {
                 boss.target_player_id = None;
                 return;
             }
@@ -2065,7 +2065,11 @@ impl ExtendedBossManager {
                             spawn_lavae_positions.push(pos);
                         }
                     }
+                } else {
+                    boss.target_player_id = None;
                 }
+            } else {
+                boss.target_player_id = None;
             }
         }
 
@@ -2141,32 +2145,34 @@ impl ExtendedBossManager {
                 } else {
                     boss.kind.aggro_dist()
                 };
-                if d > max_d {
+                if d <= max_d {
+                    boss.target_player_id = Some(target.player_id);
+                    if !mg.egg_laid && boss.hp <= boss.max_hp * 0.85 {
+                        mg.egg_laid = true;
+                        mg.egg_pos = Some((boss.x + 3.0, boss.z));
+                    }
+                    if d <= engine_defaults::MOOSE_HONK_RADIUS && mg.honk_cooldown_s <= 0.0 {
+                        mg.phase = MoosePhase::HonkWindup;
+                        mg.honk_windup_s = engine_defaults::MOOSE_HONK_WINDUP_S;
+                        queue_honk = Some((boss.x, boss.z));
+                    } else if d > tuning::MOOSE_ATTACK_RANGE as f32 {
+                        let speed = if boss.hp < boss.max_hp {
+                            tuning::MOOSE_RUN_SPEED as f32
+                        } else {
+                            tuning::MOOSE_WALK_SPEED as f32
+                        };
+                        let (nx, nz) = move_towards(boss.x, boss.z, target.x, target.z, speed * dt);
+                        boss.x = nx;
+                        boss.z = nz;
+                    } else if boss.attack_cooldown_s <= 0.0 {
+                        boss.attack_cooldown_s = tuning::MOOSE_ATTACK_PERIOD as f32;
+                        out.add_hit(target, tuning::MOOSE_DAMAGE as f32);
+                    }
+                } else {
                     boss.target_player_id = None;
-                    return;
                 }
-                boss.target_player_id = Some(target.player_id);
-                if !mg.egg_laid && boss.hp <= boss.max_hp * 0.85 {
-                    mg.egg_laid = true;
-                    mg.egg_pos = Some((boss.x + 3.0, boss.z));
-                }
-                if d <= engine_defaults::MOOSE_HONK_RADIUS && mg.honk_cooldown_s <= 0.0 {
-                    mg.phase = MoosePhase::HonkWindup;
-                    mg.honk_windup_s = engine_defaults::MOOSE_HONK_WINDUP_S;
-                    queue_honk = Some((boss.x, boss.z));
-                } else if d > tuning::MOOSE_ATTACK_RANGE as f32 {
-                    let speed = if boss.hp < boss.max_hp {
-                        tuning::MOOSE_RUN_SPEED as f32
-                    } else {
-                        tuning::MOOSE_WALK_SPEED as f32
-                    };
-                    let (nx, nz) = move_towards(boss.x, boss.z, target.x, target.z, speed * dt);
-                    boss.x = nx;
-                    boss.z = nz;
-                } else if boss.attack_cooldown_s <= 0.0 {
-                    boss.attack_cooldown_s = tuning::MOOSE_ATTACK_PERIOD as f32;
-                    out.add_hit(target, tuning::MOOSE_DAMAGE as f32);
-                }
+            } else {
+                boss.target_player_id = None;
             }
         }
 
@@ -2356,52 +2362,54 @@ impl ExtendedBossManager {
                 } else {
                     tuning::BEEQUEEN_AGGRO_DIST as f32
                 };
-                if d > max_d {
+                if d <= max_d {
+                    boss.target_player_id = Some(target.player_id);
+                    if bq.honey_trail_timer_s <= 0.0 {
+                        bq.honey_trail_timer_s = engine_defaults::BEEQUEEN_HONEY_TRAIL_INTERVAL_S;
+                        drop_honey = true;
+                    }
+                    if alive_guards < tuning::BEEQUEEN_TOTAL_GUARDS && bq.spawn_guards_cd_s <= 0.0 {
+                        let room = tuning::BEEQUEEN_TOTAL_GUARDS - alive_guards;
+                        let desired = if self.rng.next_f64() < 0.5 {
+                            tuning::BEEQUEEN_MIN_GUARDS_PER_SPAWN
+                        } else {
+                            tuning::BEEQUEEN_MAX_GUARDS_PER_SPAWN
+                        };
+                        spawn_guard_count = desired.min(room);
+                        bq.spawn_guards_cd_s = tuning::BEEQUEEN_SPAWNGUARDS_CD[phase_idx] as f32;
+                        bq.chain_pending = tuning::BEEQUEEN_SPAWNGUARDS_CHAIN[phase_idx] > 0;
+                        out.audio_events.push(BossAudioEvent::BeeQueenSpawnGuards);
+                    }
+                    if bq.phase >= 3
+                        && bq.focus_target_cd_s <= 0.0
+                        && bq.screech_windup_s <= 0.0
+                        && d <= tuning::BEEQUEEN_FOCUSTARGET_RANGE as f32
+                    {
+                        bq.focus_target_cd_s = tuning::BEEQUEEN_FOCUSTARGET_CD[phase_idx] as f32;
+                        bq.focus_target_player_id = Some(target.player_id);
+                        bq.screech_windup_s = engine_defaults::BEEQUEEN_SCREECH_WINDUP_S;
+                        queue_screech = true;
+                    }
+                    if d > tuning::BEEQUEEN_ATTACK_RANGE as f32 {
+                        let (nx, nz) = move_towards(
+                            boss.x,
+                            boss.z,
+                            target.x,
+                            target.z,
+                            tuning::BEEQUEEN_SPEED as f32 * dt,
+                        );
+                        boss.x = nx;
+                        boss.z = nz;
+                        boss_pos = (nx, nz);
+                    } else if boss.attack_cooldown_s <= 0.0 {
+                        boss.attack_cooldown_s = tuning::BEEQUEEN_ATTACK_PERIOD as f32;
+                        out.add_hit(target, tuning::BEEQUEEN_DAMAGE as f32);
+                    }
+                } else {
                     boss.target_player_id = None;
-                    return;
                 }
-                boss.target_player_id = Some(target.player_id);
-                if bq.honey_trail_timer_s <= 0.0 {
-                    bq.honey_trail_timer_s = engine_defaults::BEEQUEEN_HONEY_TRAIL_INTERVAL_S;
-                    drop_honey = true;
-                }
-                if alive_guards < tuning::BEEQUEEN_TOTAL_GUARDS && bq.spawn_guards_cd_s <= 0.0 {
-                    let room = tuning::BEEQUEEN_TOTAL_GUARDS - alive_guards;
-                    let desired = if self.rng.next_f64() < 0.5 {
-                        tuning::BEEQUEEN_MIN_GUARDS_PER_SPAWN
-                    } else {
-                        tuning::BEEQUEEN_MAX_GUARDS_PER_SPAWN
-                    };
-                    spawn_guard_count = desired.min(room);
-                    bq.spawn_guards_cd_s = tuning::BEEQUEEN_SPAWNGUARDS_CD[phase_idx] as f32;
-                    bq.chain_pending = tuning::BEEQUEEN_SPAWNGUARDS_CHAIN[phase_idx] > 0;
-                    out.audio_events.push(BossAudioEvent::BeeQueenSpawnGuards);
-                }
-                if bq.phase >= 3
-                    && bq.focus_target_cd_s <= 0.0
-                    && bq.screech_windup_s <= 0.0
-                    && d <= tuning::BEEQUEEN_FOCUSTARGET_RANGE as f32
-                {
-                    bq.focus_target_cd_s = tuning::BEEQUEEN_FOCUSTARGET_CD[phase_idx] as f32;
-                    bq.focus_target_player_id = Some(target.player_id);
-                    bq.screech_windup_s = engine_defaults::BEEQUEEN_SCREECH_WINDUP_S;
-                    queue_screech = true;
-                }
-                if d > tuning::BEEQUEEN_ATTACK_RANGE as f32 {
-                    let (nx, nz) = move_towards(
-                        boss.x,
-                        boss.z,
-                        target.x,
-                        target.z,
-                        tuning::BEEQUEEN_SPEED as f32 * dt,
-                    );
-                    boss.x = nx;
-                    boss.z = nz;
-                    boss_pos = (nx, nz);
-                } else if boss.attack_cooldown_s <= 0.0 {
-                    boss.attack_cooldown_s = tuning::BEEQUEEN_ATTACK_PERIOD as f32;
-                    out.add_hit(target, tuning::BEEQUEEN_DAMAGE as f32);
-                }
+            } else {
+                boss.target_player_id = None;
             }
         }
 
@@ -2758,7 +2766,11 @@ impl ExtendedBossManager {
                         boss.attack_cooldown_s = tuning::KLAUS_ATTACK_PERIOD as f32;
                         out.add_hit(target, tuning::KLAUS_DAMAGE as f32 * dmg_mult);
                     }
+                } else {
+                    boss.target_player_id = None;
                 }
+            } else {
+                boss.target_player_id = None;
             }
         }
 
@@ -3711,5 +3723,43 @@ mod tests {
         let d2 = run();
         assert_eq!(d1, d2);
         assert_ne!(d1, 0);
+    }
+
+    #[test]
+    fn r3_aggro_gates_reject_nan_clear_deaggro_and_preserve_moose_hatching() {
+        let mut mgr = ExtendedBossManager::new(9001);
+        let df_id = mgr.spawn_boss(ExtendedBossKind::Dragonfly, 0.0, 0.0);
+        let mg_id = mgr.spawn_boss(ExtendedBossKind::MooseGoose, 100.0, 0.0);
+        let bq_id = mgr.spawn_boss(ExtendedBossKind::BeeQueen, 200.0, 0.0);
+        let kl_id = mgr.spawn_boss(ExtendedBossKind::Klaus, 300.0, 0.0);
+        let td_id = mgr.spawn_boss(ExtendedBossKind::Toadstool, 400.0, 0.0);
+
+        // NaN target coordinates must never trigger aggro on any boss.
+        let nan_target = [player(9, f32::NAN, f32::NAN, false)];
+        mgr.step(0.1, &nan_target);
+        for id in [df_id, mg_id, bq_id, kl_id, td_id] {
+            assert_eq!(mgr.bosses[&id].target_player_id, None);
+        }
+
+        // Dragonfly & Klaus acquire within aggro_dist and clear target_player_id once player leaves reset/deaggro leash.
+        mgr.step(0.1, &[player(1, 5.0, 0.0, false), player(2, 305.0, 0.0, false)]);
+        assert_eq!(mgr.bosses[&df_id].target_player_id, Some(1));
+        assert_eq!(mgr.bosses[&kl_id].target_player_id, Some(2));
+        mgr.step(0.1, &[player(1, 500.0, 500.0, false), player(2, 500.0, 500.0, false)]);
+        assert_eq!(mgr.bosses[&df_id].target_player_id, None);
+        assert_eq!(mgr.bosses[&kl_id].target_player_id, None);
+
+        // MooseGoose egg must still hatch when timer expires even if player is far out of aggro range.
+        mgr.damage_boss(mg_id, 1500.0, false);
+        mgr.step(0.1, &[player(3, 105.0, 0.0, false)]);
+        if let BossSpecificState::MooseGoose(ref mut mg) = mgr.bosses.get_mut(&mg_id).unwrap().state {
+            assert!(mg.egg_laid);
+            mg.egg_hatch_timer_s = 0.05;
+        }
+        mgr.step(0.2, &[player(3, 999.0, 999.0, false)]);
+        if let BossSpecificState::MooseGoose(ref mg) = mgr.bosses[&mg_id].state {
+            assert!(mg.egg_hatched, "Moose egg must hatch even out of aggro range");
+        }
+        assert_eq!(mgr.bosses[&mg_id].target_player_id, None);
     }
 }

@@ -328,14 +328,22 @@ pub fn parse_modinfo_metadata(src: &[u8]) -> ParsedModInfo {
                     if matches!(tokens.get(i), Some(Token::Ident(s)) if s == "function") {
                         continue;
                     }
-                    // Consume `local a, b = ...` identifier list and its `=` so it cannot be
-                    // mistaken for a global top-level assignment.
+                    // Consume strictly comma-separated `local a, b [= ...]` declarations so an
+                    // uninitialized `local label` on one line never swallows `name = "..."` next.
                     while i < tokens.len() {
                         match &tokens[i] {
-                            Token::Ident(_) | Token::Comma => i += 1,
-                            Token::Eq => {
+                            Token::Ident(_) => {
                                 i += 1;
-                                break;
+                                match tokens.get(i) {
+                                    Some(Token::Comma) => {
+                                        i += 1;
+                                    }
+                                    Some(Token::Eq) => {
+                                        i += 1;
+                                        break;
+                                    }
+                                    _ => break,
+                                }
                             }
                             _ => break,
                         }
@@ -912,4 +920,34 @@ fn read_number(text: &str, start: usize) -> (Option<f64>, usize) {
         }
     }
     (text[start..i].parse::<f64>().ok(), i)
+}
+
+#[cfg(test)]
+mod r3_tests {
+    use super::*;
+
+    #[test]
+    fn uninitialized_local_does_not_swallow_next_top_level_field() {
+        let src = b"local label\nname = \"Forest\"\nlocal a, b\nauthor = \"Klei\"\npriority = 7\n";
+        let parsed = parse_modinfo_metadata(src);
+        assert_eq!(parsed.name.as_deref(), Some("Forest"));
+        assert_eq!(parsed.author.as_deref(), Some("Klei"));
+        assert_eq!(parsed.priority, Some(7.0));
+    }
+
+    #[test]
+    fn registry_rejects_duplicate_canonical_workshop_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "opendst_ws_dup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("12345")).unwrap();
+        fs::create_dir_all(tmp.join("workshop-12345")).unwrap();
+        fs::write(tmp.join("12345/modinfo.lua"), b"name = 'A'").unwrap();
+        fs::write(tmp.join("workshop-12345/modinfo.lua"), b"name = 'B'").unwrap();
+        let err = WorkshopModRegistry::scan(&tmp).unwrap_err();
+        assert!(err.to_string().contains("duplicate canonical workshop mod id"), "{err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

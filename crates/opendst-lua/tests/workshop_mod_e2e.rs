@@ -483,6 +483,162 @@ GLOBAL.SHOULD_NEVER_REACH = true
 }
 
 #[test]
+fn r3_regression_callback_errors_ctor_rollback_action_rollback_client_exclusion_and_resolvefilepath() {
+    let root = unique_temp_dir("r3_reg");
+    let workshop_dir = root.join("workshop/content/322330");
+
+    // 1. Failing mod registering AddClassPostConstruct, AddAction, AddComponentAction -> MUST rollback all!
+    let fail_mod = workshop_dir.join("300001");
+    fs::create_dir_all(&fail_mod).unwrap();
+    fs::write(
+        fail_mod.join("modinfo.lua"),
+        "name='Fail Rollback'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n",
+    )
+    .unwrap();
+    fs::write(
+        fail_mod.join("modmain.lua"),
+        r#"
+AddClassPostConstruct("fake_cls", function(self)
+    GLOBAL.FAILED_CTOR_FIRED = true
+end)
+AddAction("FAIL_ACT", "Fail Action", function() return true end)
+AddComponentAction("SCENE", "inspectable", function()
+    GLOBAL.FAILED_CA_FIRED = true
+end)
+error("boom_after_registrations")
+"#,
+    )
+    .unwrap();
+
+    // 2. Healthy mod whose callback throws -> MUST show up immediately in `runtime.report()`!
+    let cb_err_mod = workshop_dir.join("300002");
+    fs::create_dir_all(&cb_err_mod).unwrap();
+    fs::write(
+        cb_err_mod.join("modinfo.lua"),
+        "name='Callback Err Mod'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=5\n",
+    )
+    .unwrap();
+    fs::write(
+        cb_err_mod.join("modmain.lua"),
+        r#"
+AddClassPostConstruct("fake_cls", function(self)
+    self.surviving_ctor_ok = true
+end)
+AddSimPostInit(function()
+    error("live_callback_boom")
+end)
+"#,
+    )
+    .unwrap();
+
+    // 3. Client-only mod -> excluded when `with_client_only_mods(false)`.
+    let client_mod = workshop_dir.join("300003");
+    fs::create_dir_all(&client_mod).unwrap();
+    fs::write(
+        client_mod.join("modinfo.lua"),
+        "name='Client Only Mod'\nversion='1'\napi_version_dst=10\ndst_compatible=true\nclient_only_mod=true\npriority=1\n",
+    )
+    .unwrap();
+    fs::write(
+        client_mod.join("modmain.lua"),
+        "GLOBAL.CLIENT_MOD_RAN = true\n",
+    )
+    .unwrap();
+
+    let install = make_minimal_install(&root);
+    let mut vfs = VirtualFs::open(install).unwrap();
+    let mut mod_rt = WorkshopModRuntime::from_workshop_dir(&workshop_dir, None)
+        .unwrap()
+        .with_client_only_mods(false);
+    mod_rt.mount_into_vfs(&mut vfs).unwrap();
+    let vfs = Arc::new(vfs);
+    let provider: Arc<dyn ScriptProvider> = Arc::clone(&vfs) as Arc<dyn ScriptProvider>;
+    let lua_rt = LuaRuntime::new(provider).unwrap();
+    let lua = lua_rt.lua();
+
+    // Seed fake class table, official-like `modutil` marker, action registries, and AddComponentAction recorder.
+    lua.load(
+        r#"
+        ACTIONS = {}
+        ACTION_MOD_IDS = {}
+        MOD_ACTIONS_BY_ACTION_CODE = {}
+        STRINGS = { ACTIONS = {} }
+        COMMITTED_COMP_ACTIONS = {}
+        function AddComponentAction(atype, comp, fn, mn)
+            table.insert(COMMITTED_COMP_ACTIONS, { atype = atype, comp = comp, mn = mn })
+        end
+        FAKE_CLS = { _ctor = function(self) self.base_init = true end }
+        package.loaded.fake_cls = FAKE_CLS
+        package.loaded.modutil = { InsertPostInitFunctions = function(env)
+            env.postinitfns = { GamePostInit = {}, SimPostInit = {}, PrefabPostInit = {}, PrefabPostInitAny = {}, ComponentPostInit = {}, ClassPostConstruct = {} }
+            env.postinitdata = {}
+            env.AddAction = function(id, str, fn)
+                ACTIONS[id] = { id = id, str = str, fn = fn, mod_name = env.modname }
+                ACTION_MOD_IDS[env.modname] = { id }
+                MOD_ACTIONS_BY_ACTION_CODE[env.modname] = { [1] = ACTIONS[id] }
+                STRINGS.ACTIONS[id] = str
+            end
+            env.AddClassPostConstruct = function() end
+            env.AddGlobalClassPostConstruct = function() end
+            env.AddPrefabPostInit = function() end
+            env.AddPrefabPostInitAny = function() end
+            env.AddPlayerPostInit = function() end
+            env.AddComponentPostInit = function() end
+            env.AddSimPostInit = function(fn) table.insert(env.postinitfns.SimPostInit, fn) end
+            env.AddGamePostInit = function(fn) table.insert(env.postinitfns.GamePostInit, fn) end
+        end }
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    mod_rt.load_into_lua(lua, vfs).unwrap();
+    let _ = mod_rt.fire_post_inits(lua, None);
+
+    // P1-02: live callback error MUST be present in `mod_rt.report()`.
+    let rep_cb = mod_rt.report().find("300002").expect("cb err mod report");
+    assert!(
+        rep_cb.callback_errors.iter().any(|e| e.contains("live_callback_boom")),
+        "expected live_callback_boom in report(), got {rep_cb:?}"
+    );
+    assert!(mod_rt.report().total_errors >= 2);
+
+    // P1-03, P1-04, P2-04, P2-05 assertions.
+    let ok: bool = lua
+        .load(
+            r#"
+            -- Instantiate FAKE_CLS: failed mod ctor MUST NOT fire, surviving mod MUST fire!
+            local inst = {}
+            FAKE_CLS._ctor(inst)
+            assert(inst.base_init == true)
+            assert(inst.surviving_ctor_ok == true)
+            assert(FAILED_CTOR_FIRED == nil, "failed mod ctor hook leaked!")
+
+            -- ALL action & component-action registries rolled back!
+            assert(ACTIONS.FAIL_ACT == nil, "ACTIONS.FAIL_ACT leaked!")
+            assert(STRINGS.ACTIONS.FAIL_ACT == nil, "STRINGS.ACTIONS.FAIL_ACT leaked!")
+            assert(ACTION_MOD_IDS["workshop-300001"] == nil, "ACTION_MOD_IDS leaked!")
+            assert(MOD_ACTIONS_BY_ACTION_CODE["workshop-300001"] == nil, "MOD_ACTIONS_BY_ACTION_CODE leaked!")
+            assert(#COMMITTED_COMP_ACTIONS == 0, "failed mod AddComponentAction leaked!")
+
+            -- Client-only mod excluded!
+            assert(CLIENT_MOD_RAN == nil, "client-only mod must not run when disabled!")
+            assert(#ModManager:GetServerModsNames() == 1 and ModManager:GetServerModsNames()[1] == "workshop-300002")
+
+            -- resolvefilepath must NOT fabricate missing paths!
+            local r_ok, r_err = pcall(function() resolvefilepath("does/not/exist.tex") end)
+            assert(not r_ok and tostring(r_err):find("Could not find", 1), "resolvefilepath fabricated fake path!")
+            assert(softresolvefilepath("does/not/exist.tex") == nil)
+            return true
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn real_steam_workshop_five_popular_mods_e2e() {
     let require_steam = std::env::var("OPENDST_REQUIRE_STEAM_MODS").as_deref() == Ok("1");
     let Ok(install) = DstInstallation::discover() else {
@@ -515,6 +671,12 @@ fn real_steam_workshop_five_popular_mods_e2e() {
     ];
     for id in target_ids {
         if !workshop_root.join(id).join("modinfo.lua").is_file() {
+            if require_steam {
+                panic!(
+                    "OPENDST_REQUIRE_STEAM_MODS=1 but target workshop mod {id} missing under {}",
+                    workshop_root.display()
+                );
+            }
             eprintln!("SKIP: target workshop mod {id} missing under {}", workshop_root.display());
             return;
         }
@@ -593,10 +755,86 @@ fn real_steam_workshop_five_popular_mods_e2e() {
     let tm = report.find("1365141672").expect("Too Many Items Plus");
     assert!(tm.class_postconstructs >= 1 && tm.assets_registered >= 8, "{tm:?}");
 
+    // P1-01: verify real Workshop prefabs registered via official `LoadPrefabFile` + `loadfile`.
+    let mod_prefabs_ok: String = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local missing = {}
+            for _, name in ipairs({ "epichealth_proxy", "buildgridplacer", "till_actiongridplacer", "lhr_range_indicator", "ocep_range_indicator" }) do
+                if Prefabs[name] == nil then
+                    table.insert(missing, name)
+                end
+            end
+            if #missing == 0 then
+                local proxy = SpawnPrefab("epichealth_proxy")
+                if proxy == nil then return "spawn_failed:epichealth_proxy" end
+                proxy:Remove()
+                return "ok"
+            end
+            return "missing:" .. table.concat(missing, ",")
+            "#,
+        )
+        .eval()
+        .expect("check registered Workshop prefabs");
+    assert_eq!(mod_prefabs_ok, "ok", "Workshop prefab check failed: {mod_prefabs_ok}");
+
+    // P2-03: verify `ms_playerspawn` is emitted strictly ONCE during official `spawn_player`.
+    host.runtime()
+        .lua()
+        .load(
+            r#"
+            _G._M44_SPAWN_COUNT = 0
+            TheWorld:ListenForEvent("ms_playerspawn", function(_src, _data)
+                _G._M44_SPAWN_COUNT = _G._M44_SPAWN_COUNT + 1
+            end)
+            "#,
+        )
+        .exec()
+        .expect("install ms_playerspawn counter");
+
     // Spawn Wilson + a boss entity (deerclops) to exercise real prefab/component/player postinits.
     let wilson_guid = host
         .spawn_player("wilson", "KU_M44_WILSON", "Wilson")
         .expect("spawn Wilson with 5 mods active");
+    let spawn_count: i64 = host
+        .runtime()
+        .lua()
+        .load("return _G._M44_SPAWN_COUNT")
+        .eval()
+        .expect("read _M44_SPAWN_COUNT");
+    assert_eq!(spawn_count, 1, "ms_playerspawn must fire strictly once, got {spawn_count}");
+
+    // P1-05: force a mid-constructor failure AFTER inserting into `AllPlayers` and verify rollback!
+    let (pre_all, pre_ents): (i64, i64) = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            RegisterPrefabs(Prefab("m44_fail_player", function()
+                local inst = CreateEntity()
+                inst.entity:AddTransform()
+                table.insert(AllPlayers, inst)
+                error("m44_mid_ctor_boom")
+            end))
+            local n = 0; for _ in pairs(Ents) do n = n + 1 end
+            return #AllPlayers, n
+            "#,
+        )
+        .eval()
+        .expect("register m44_fail_player");
+    let pre_clients = host.bridge().state.lock().unwrap().connected_clients.len();
+    let fail_res = host.spawn_player("m44_fail_player", "KU_M44_FAIL", "FailPlayer");
+    assert!(fail_res.is_err(), "expected mid-constructor spawn failure");
+    let (post_all, post_ents): (i64, i64) = host
+        .runtime()
+        .lua()
+        .load("local n = 0; for _ in pairs(Ents) do n = n + 1 end; return #AllPlayers, n")
+        .eval()
+        .expect("read post-rollback counts");
+    let post_clients = host.bridge().state.lock().unwrap().connected_clients.len();
+    assert_eq!((post_all, post_ents, post_clients), (pre_all, pre_ents, pre_clients), "orphaned player left after mid-constructor failure!");
     let boss_ok: bool = host
         .runtime()
         .lua()
@@ -614,6 +852,12 @@ fn real_steam_workshop_five_popular_mods_e2e() {
     let tel = host
         .step_ticks(30, Some(wilson_guid))
         .expect("step 30 ticks with 5 real Workshop mods");
+    // P1-02: re-check live report AFTER boot + spawn + ticks!
+    let live_after = host.mod_report();
+    assert_eq!(live_after.total_errors, 0, "callback errors after ticks: {live_after:?}");
+    for m in &live_after.mods {
+        assert!(m.callback_errors.is_empty(), "mod {} callback_errors: {:?}", m.workshop_id, m.callback_errors);
+    }
     println!(
         "M44_SIM_TELEMETRY ticks={} ents={} rust_ents={} phase={} season={}",
         tel.ticks_executed, tel.num_ents_lua, tel.live_entities_rust, tel.world_phase, tel.world_season

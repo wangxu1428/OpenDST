@@ -14,18 +14,19 @@
 //! - Host VM `os` is unconditionally replaced with a locked read-only `{clock,time,difftime,date}`
 //!   table (`os.date` format whitelisted); `io`, `dofile`, `package.loadlib`, `package.searchpath`
 //!   are stripped, `package.cpath = ""`, `package.loaders` holds only our VFS loader, `loadfile`
-//!   is read-only VFS text-only, `load`/`loadstring` enforce `ChunkMode::Text` + reject `\x1b`,
+//!   routes strictly through read-only VFS (mod-aware for `LoadPrefabFile` / Workshop prefabs,
+//!   text-only, traversal/`\0`/`\x1b` blocked), `load`/`loadstring` enforce `ChunkMode::Text`,
 //!   and `TheSim:SetPersistentString` is capped at 4 MiB.
 //! - Reentrant VM-wide instruction budgeting (`VmBudget`) shares remaining ops across nested
 //!   `modimport` calls so inner exits never clear the outer hook or re-enable JIT early;
 //!   `env.pcall` and `env.xpcall` immediately re-raise when the sticky `cancelled` flag is set.
-//! - Registered mod postinit/class callbacks run wrapped in per-callback `pcall` + instruction
-//!   budget + originating-mod error attribution.
+//! - Registered mod callbacks (postinits & class postconstructs) are gated by per-mod
+//!   `mod_active: Arc<AtomicBool>`, wrapped in `pcall` + instruction budget + originating-mod
+//!   error attribution, and synced live into `WorkshopModRuntime::report()`.
 //! - Failed mods immediately roll back `KnownModIndex`, `ModManager`, committed module set,
-//!   `package.loaded` entries introduced during load, fallback `ACTIONS`, and `TheInput` handlers.
-//! - Note: `modworldgenmain.lua` runs during `load_into_lua` for registration/postinit visibility;
-//!   worldgen-phase task/level mutation requires calling `load_into_lua` on the worldgen VM prior
-//!   to `scripts/worldgen_main.lua`.
+//!   `package.loaded` entries, class `_ctor` patches, `ACTIONS`/`ACTION_MOD_IDS`/
+//!   `MOD_ACTIONS_BY_ACTION_CODE`/`STRINGS.ACTIONS`, staged `AddComponentAction` registrations
+//!   (flushed only on commit), and `TheInput` handlers (using metatable-aware `.get(...)`).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -34,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mlua::{ChunkMode, Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
+use mlua::{ChunkMode, Function, Lua, LuaOptions, MultiValue, ObjectLike, StdLib, Table, Value};
 use opendst_vfs::workshop::WorkshopModRegistry;
 use opendst_vfs::{VirtualFs, WorkshopModInfo, MAX_MODINFO_BYTES, MAX_MOD_SCRIPT_BYTES};
 use opendst_world::map_grid::{Pathfinder, ServerMap};
@@ -177,12 +178,19 @@ impl ModRuntimeReport {
             .map(|m| m.mod_name.clone())
             .collect();
         let cb_errs: usize = self.mods.iter().map(|m| m.callback_errors.len()).sum();
-        self.total_errors =
-            self.mods.iter().filter(|m| m.error.is_some()).count() + self.postinit_errors.len() + cb_errs;
+        self.total_errors = self.mods.iter().filter(|m| m.error.is_some()).count()
+            + self.postinit_errors.len()
+            + cb_errs;
         let ok = |m: &&ModLoadReport| m.error.is_none();
         self.total_prefab_postinits = self.mods.iter().filter(ok).map(|m| m.prefab_postinits).sum();
-        self.total_component_postinits = self.mods.iter().filter(ok).map(|m| m.component_postinits).sum();
-        self.total_class_postconstructs = self.mods.iter().filter(ok).map(|m| m.class_postconstructs).sum();
+        self.total_component_postinits =
+            self.mods.iter().filter(ok).map(|m| m.component_postinits).sum();
+        self.total_class_postconstructs = self
+            .mods
+            .iter()
+            .filter(ok)
+            .map(|m| m.class_postconstructs)
+            .sum();
         self.total_sim_postinits = self.mods.iter().filter(ok).map(|m| m.sim_postinits).sum();
         self.total_game_postinits = self.mods.iter().filter(ok).map(|m| m.game_postinits).sum();
         self.total_player_postinits = self.mods.iter().filter(ok).map(|m| m.player_postinits).sum();
@@ -279,7 +287,6 @@ fn take_bounded_string(s: &mlua::String, used_bytes: &mut usize) -> Option<Strin
     Some(String::from_utf8_lossy(&raw[..capped_len]).into_owned())
 }
 
-/// Shared reentrant VM-wide instruction budget state (one per Lua VM).
 struct VmBudgetInner {
     depth: usize,
     remaining_ops: u64,
@@ -351,10 +358,9 @@ impl VmBudget {
                             "mod instruction budget exceeded".to_string(),
                         ));
                     }
-                    let mut g = b
-                        .inner
-                        .lock()
-                        .map_err(|_| mlua::Error::RuntimeError("vm budget mutex poisoned".to_string()))?;
+                    let mut g = b.inner.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("vm budget mutex poisoned".to_string())
+                    })?;
                     if g.remaining_ops <= step as u64 {
                         g.remaining_ops = 0;
                         b.cancelled.store(true, Ordering::SeqCst);
@@ -367,7 +373,6 @@ impl VmBudget {
                 },
             );
         } else {
-            // Nested call: preserve parent hook and share remaining budget (never widen).
             if self.cancelled.load(Ordering::SeqCst) || st.remaining_ops == 0 {
                 self.cancelled.store(true, Ordering::SeqCst);
                 return Err(mlua::Error::RuntimeError(
@@ -415,9 +420,23 @@ impl Drop for VmBudgetGuard<'_> {
     }
 }
 
+struct CtorPatchRecord {
+    classdef: Table,
+    wrapped_ctor: Function,
+    prior_ctor: Value,
+}
+
+struct StagedComponentAction {
+    actiontype: Value,
+    component: Value,
+    fn_val: Value,
+    mod_name: String,
+}
+
 pub struct WorkshopModRuntime {
     mods: Vec<WorkshopModInfo>,
     evaluated_infos: HashMap<String, Result<EvaluatedModInfo, String>>,
+    live_reports: Vec<Arc<Mutex<ModLoadReport>>>,
     config_overrides: HashMap<String, ModConfigOverride>,
     locale: String,
     allow_client_only_in_headless: bool,
@@ -428,8 +447,6 @@ pub struct WorkshopModRuntime {
 }
 
 impl WorkshopModRuntime {
-    /// Builds a runtime from an explicit deterministic list of mod descriptors,
-    /// deduplicating canonical Workshop IDs and sorting by `(priority desc, workshop_id asc)`.
     pub fn from_mods(mods: Vec<WorkshopModInfo>) -> Self {
         let mut seen = HashSet::new();
         let mut deduped = Vec::with_capacity(mods.len());
@@ -447,6 +464,7 @@ impl WorkshopModRuntime {
         Self {
             mods: deduped,
             evaluated_infos: HashMap::new(),
+            live_reports: Vec::new(),
             config_overrides: HashMap::new(),
             locale: "en".to_string(),
             allow_client_only_in_headless: true,
@@ -526,6 +544,40 @@ impl WorkshopModRuntime {
         &self.report
     }
 
+    /// Synchronizes `self.report` from the live `Arc<Mutex<ModLoadReport>>` backing handles
+    /// so callback errors recorded during boot, spawn, or ticks are immediately visible.
+    pub fn sync_report(&mut self) -> &ModRuntimeReport {
+        if !self.live_reports.is_empty() {
+            let mut mods = Vec::with_capacity(self.live_reports.len());
+            for handle in &self.live_reports {
+                if let Ok(guard) = handle.lock() {
+                    mods.push(guard.clone());
+                }
+            }
+            self.report.mods = mods;
+            self.report.recompute_totals();
+        }
+        &self.report
+    }
+
+    /// Returns an up-to-date snapshot straight from the live per-mod report handles.
+    pub fn report_live(&self) -> ModRuntimeReport {
+        if self.live_reports.is_empty() {
+            return self.report.clone();
+        }
+        let mut snap = ModRuntimeReport {
+            postinit_errors: self.report.postinit_errors.clone(),
+            ..ModRuntimeReport::default()
+        };
+        for handle in &self.live_reports {
+            if let Ok(guard) = handle.lock() {
+                snap.mods.push(guard.clone());
+            }
+        }
+        snap.recompute_totals();
+        snap
+    }
+
     pub fn evaluate_and_sort_modinfos(&mut self) {
         self.evaluated_infos.clear();
         for m in &mut self.mods {
@@ -568,6 +620,10 @@ impl WorkshopModRuntime {
             }
             self.evaluated_infos.insert(m.workshop_id.clone(), res);
         }
+        // P2-05: When client-only mods are disabled, exclude them before mounting/loading.
+        if !self.allow_client_only_in_headless {
+            self.mods.retain(|m| !m.client_only_mod);
+        }
         sort_mods_deterministic(&mut self.mods);
     }
 
@@ -601,13 +657,11 @@ impl WorkshopModRuntime {
             self.evaluate_and_sort_modinfos();
         }
 
-        // Propagate real memory-limit errors; only tolerate platforms/builds where control is absent.
         match lua.set_memory_limit(HOST_MOD_MEMORY_LIMIT_BYTES) {
             Ok(_) | Err(mlua::Error::MemoryControlNotAvailable) => {}
             Err(e) => return Err(LuaError::Lua(e)),
         }
 
-        // Build per-mod file index propagating real directory/I/O errors.
         let mod_file_index = Arc::new(build_mod_file_index(&self.mods)?);
         let ordered_mod_names: Vec<String> = self
             .mods
@@ -618,13 +672,15 @@ impl WorkshopModRuntime {
         let active_report_slot: Arc<Mutex<Option<Arc<Mutex<ModLoadReport>>>>> =
             Arc::new(Mutex::new(None));
         let active_input_handles: Arc<Mutex<Vec<Table>>> = Arc::new(Mutex::new(Vec::new()));
-        let active_added_actions: Arc<Mutex<Vec<(String, Value)>>> =
+        let active_added_actions: Arc<Mutex<Vec<(String, Value, Option<Value>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let active_ctor_patches: Arc<Mutex<Vec<CtorPatchRecord>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let active_comp_actions: Arc<Mutex<Vec<StagedComponentAction>>> =
             Arc::new(Mutex::new(Vec::new()));
         let committed_mods: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let budget = VmBudget::new();
 
-        // RAII guard restoring the exact original `TheNet` table methods on every exit path,
-        // including direct callers of `load_into_lua`.
         let _net_guard = if self.allow_client_only_in_headless {
             TheNetOverrideGuard::capture(lua)?
         } else {
@@ -642,19 +698,21 @@ impl WorkshopModRuntime {
         )?;
         install_safe_mod_globals(
             lua,
+            Arc::clone(&vfs),
             Arc::clone(&base_vfs),
+            Arc::clone(&mod_file_index),
+            Arc::clone(&committed_mods),
+            ordered_mod_names.clone(),
+            Arc::clone(&active_mod_slot),
             self.allow_client_only_in_headless,
             Arc::clone(&active_report_slot),
             Arc::clone(&active_input_handles),
         )?;
         ensure_mod_index_and_manager(lua)?;
 
-        // Install centralized config override lookup shared by `GetModConfigData` and
-        // `KnownModIndex:GetModConfigurationOption`.
         let shared_overrides = Arc::new(self.config_overrides.clone());
         install_shared_kmi_config_getter(lua, Arc::clone(&shared_overrides))?;
 
-        // Phase 2: move/take evaluated plain Rust metadata into host Lua tables (no unnecessary clone).
         let mut staged: Vec<(WorkshopModInfo, Table, Arc<Mutex<ModLoadReport>>, bool)> =
             Vec::with_capacity(self.mods.len());
         for m in &self.mods {
@@ -713,14 +771,19 @@ impl WorkshopModRuntime {
             .and_then(|kmi| kmi.get::<Table>("savedata").ok())
             .and_then(|sd| sd.get::<Table>("known_mods").ok());
 
-        let mut env_entries: Vec<(WorkshopModInfo, Table, Table, Arc<Mutex<ModLoadReport>>, bool)> =
-            Vec::with_capacity(staged.len());
+        let mut env_entries: Vec<(
+            WorkshopModInfo,
+            Table,
+            Table,
+            Arc<Mutex<ModLoadReport>>,
+            Arc<AtomicBool>,
+            bool,
+        )> = Vec::with_capacity(staged.len());
 
-        // Phase 3: execute mods in strict priority order; immediately roll back any failed mod
-        // BEFORE advancing to the next mod so subsequent mods never see half-loaded state.
         for (m, modinfo_tbl, rep, modinfo_ok) in staged {
             let mod_name = canonical_mod_name(&m.workshop_id);
             let cfg_override = self.config_overrides.get(&m.workshop_id).cloned();
+            let mod_active = Arc::new(AtomicBool::new(modinfo_ok));
             let env = create_mod_environment(
                 lua,
                 Arc::clone(&vfs),
@@ -728,8 +791,11 @@ impl WorkshopModRuntime {
                 &modinfo_tbl,
                 cfg_override,
                 Arc::clone(&rep),
+                Arc::clone(&mod_active),
                 Arc::clone(&active_mod_slot),
                 Arc::clone(&active_added_actions),
+                Arc::clone(&active_ctor_patches),
+                Arc::clone(&active_comp_actions),
                 Arc::clone(&budget),
                 self.modmain_max_ops,
                 self.callback_max_ops,
@@ -737,15 +803,23 @@ impl WorkshopModRuntime {
 
             let mut succeeded = modinfo_ok;
             let loaded_keys_before = snapshot_package_loaded_keys(lua);
+            let action_mod_ids_before = snapshot_mod_table_entry(lua, "ACTION_MOD_IDS", &mod_name);
+            let mod_actions_by_code_before =
+                snapshot_mod_table_entry(lua, "MOD_ACTIONS_BY_ACTION_CODE", &mod_name);
             if let Ok(mut ih) = active_input_handles.lock() {
                 ih.clear();
             }
             if let Ok(mut aa) = active_added_actions.lock() {
                 aa.clear();
             }
+            if let Ok(mut cp) = active_ctor_patches.lock() {
+                cp.clear();
+            }
+            if let Ok(mut ca) = active_comp_actions.lock() {
+                ca.clear();
+            }
 
             if succeeded {
-                // Temporarily expose this mod while its own `modmain.lua` executes (matching Klei).
                 if let Some(ref km) = kmi_known {
                     let temp_entry = lua.create_table()?;
                     temp_entry.raw_set("enabled", true)?;
@@ -768,7 +842,6 @@ impl WorkshopModRuntime {
                     Arc::clone(&rep),
                 );
 
-                // Optional `modworldgenmain.lua`.
                 if lookup_indexed_mod_file(&mod_file_index, &mod_name, "modworldgenmain.lua")
                     .is_some()
                 {
@@ -778,28 +851,26 @@ impl WorkshopModRuntime {
                         "modworldgenmain.lua",
                         MAX_MOD_SCRIPT_BYTES,
                     ) {
-                        Ok(bytes) => {
-                            match run_chunk_in_mod_env_with_budget(
-                                lua,
-                                &bytes,
-                                &format!("@mods/{mod_name}/modworldgenmain.lua"),
-                                &env,
-                                &budget,
-                                self.modmain_max_ops,
-                            ) {
-                                Ok(()) => {
-                                    if let Ok(mut r) = rep.lock() {
-                                        r.modworldgenmain_loaded = true;
-                                    }
-                                }
-                                Err(err) => {
-                                    succeeded = false;
-                                    if let Ok(mut r) = rep.lock() {
-                                        r.error = Some(format!("modworldgenmain.lua error: {err}"));
-                                    }
+                        Ok(bytes) => match run_chunk_in_mod_env_with_budget(
+                            lua,
+                            &bytes,
+                            &format!("@mods/{mod_name}/modworldgenmain.lua"),
+                            &env,
+                            &budget,
+                            self.modmain_max_ops,
+                        ) {
+                            Ok(()) => {
+                                if let Ok(mut r) = rep.lock() {
+                                    r.modworldgenmain_loaded = true;
                                 }
                             }
-                        }
+                            Err(err) => {
+                                succeeded = false;
+                                if let Ok(mut r) = rep.lock() {
+                                    r.error = Some(format!("modworldgenmain.lua error: {err}"));
+                                }
+                            }
+                        },
                         Err(err) => {
                             succeeded = false;
                             if let Ok(mut r) = rep.lock() {
@@ -809,7 +880,6 @@ impl WorkshopModRuntime {
                     }
                 }
 
-                // `modmain.lua`.
                 if succeeded
                     && lookup_indexed_mod_file(&mod_file_index, &mod_name, "modmain.lua").is_some()
                 {
@@ -832,34 +902,32 @@ impl WorkshopModRuntime {
                         "modmain.lua",
                         MAX_MOD_SCRIPT_BYTES,
                     ) {
-                        Ok(bytes) => {
-                            match run_chunk_in_mod_env_with_budget(
-                                lua,
-                                &bytes,
-                                &format!("@mods/{mod_name}/modmain.lua"),
-                                &env,
-                                &budget,
-                                self.modmain_max_ops,
-                            ) {
-                                Ok(()) => {
-                                    let assets_len =
-                                        table_len_opt(env.raw_get::<Value>("Assets").ok());
-                                    let prefabs_len =
-                                        table_len_opt(env.raw_get::<Value>("PrefabFiles").ok());
-                                    if let Ok(mut r) = rep.lock() {
-                                        r.modmain_loaded = true;
-                                        r.assets_registered = assets_len;
-                                        r.prefab_files_registered = prefabs_len;
-                                    }
-                                }
-                                Err(err) => {
-                                    succeeded = false;
-                                    if let Ok(mut r) = rep.lock() {
-                                        r.error = Some(format!("modmain.lua error: {err}"));
-                                    }
+                        Ok(bytes) => match run_chunk_in_mod_env_with_budget(
+                            lua,
+                            &bytes,
+                            &format!("@mods/{mod_name}/modmain.lua"),
+                            &env,
+                            &budget,
+                            self.modmain_max_ops,
+                        ) {
+                            Ok(()) => {
+                                let assets_len =
+                                    table_len_opt(env.raw_get::<Value>("Assets").ok());
+                                let prefabs_len =
+                                    table_len_opt(env.raw_get::<Value>("PrefabFiles").ok());
+                                if let Ok(mut r) = rep.lock() {
+                                    r.modmain_loaded = true;
+                                    r.assets_registered = assets_len;
+                                    r.prefab_files_registered = prefabs_len;
                                 }
                             }
-                        }
+                            Err(err) => {
+                                succeeded = false;
+                                if let Ok(mut r) = rep.lock() {
+                                    r.error = Some(format!("modmain.lua error: {err}"));
+                                }
+                            }
+                        },
                         Err(err) => {
                             succeeded = false;
                             if let Ok(mut r) = rep.lock() {
@@ -876,8 +944,11 @@ impl WorkshopModRuntime {
                     }
                 }
 
-                // Immediately roll back THIS failed mod before advancing to the next mod.
-                if !succeeded {
+                if succeeded {
+                    // Flush staged `AddComponentAction` registrations ONLY after mod succeeds.
+                    flush_staged_component_actions(lua, &active_comp_actions);
+                } else {
+                    mod_active.store(false, Ordering::SeqCst);
                     mm_mods.raw_set(temp_idx, Value::Nil)?;
                     mm_modnames.raw_set(temp_idx, Value::Nil)?;
                     mm_enabledmods.raw_set(temp_idx, Value::Nil)?;
@@ -892,13 +963,26 @@ impl WorkshopModRuntime {
                         km.raw_set(mod_name.as_str(), bad_entry)?;
                     }
                     invalidate_new_package_loaded_keys(lua, &loaded_keys_before);
+                    rollback_ctor_patches(&active_ctor_patches);
                     rollback_added_actions(lua, &active_added_actions);
+                    restore_mod_table_entry(lua, "ACTION_MOD_IDS", &mod_name, action_mod_ids_before);
+                    restore_mod_table_entry(
+                        lua,
+                        "MOD_ACTIONS_BY_ACTION_CODE",
+                        &mod_name,
+                        mod_actions_by_code_before,
+                    );
                     rollback_input_handlers(&active_input_handles);
+                    if let Ok(mut ca) = active_comp_actions.lock() {
+                        ca.clear();
+                    }
                     if let Ok(mut r) = rep.lock() {
                         r.key_handlers_added = 0;
                         r.actions_added = 0;
                     }
                 }
+            } else {
+                mod_active.store(false, Ordering::SeqCst);
             }
 
             if !succeeded {
@@ -913,7 +997,13 @@ impl WorkshopModRuntime {
             if let Ok(mut aa) = active_added_actions.lock() {
                 aa.clear();
             }
-            env_entries.push((m, modinfo_tbl, env, rep, succeeded));
+            if let Ok(mut cp) = active_ctor_patches.lock() {
+                cp.clear();
+            }
+            if let Ok(mut ca) = active_comp_actions.lock() {
+                ca.clear();
+            }
+            env_entries.push((m, modinfo_tbl, env, rep, mod_active, succeeded));
         }
 
         // Phase 4: compact `ModManager` arrays with ONLY succeeded mods and finalize `KnownModIndex`.
@@ -925,7 +1015,7 @@ impl WorkshopModRuntime {
         }
         let mut enabled_idx = 1i64;
         let mut enabled_names: Vec<String> = Vec::new();
-        for (m, _info_tbl, env, _rep, succeeded) in &env_entries {
+        for (m, _info_tbl, env, _rep, _active, succeeded) in &env_entries {
             if *succeeded {
                 let mn = canonical_mod_name(&m.workshop_id);
                 mm_mods.raw_set(enabled_idx, env.clone())?;
@@ -937,27 +1027,19 @@ impl WorkshopModRuntime {
         }
         populate_known_mod_index(lua, &env_entries, &self.config_overrides)?;
         install_mod_name_queries(lua, &enabled_names)?;
+        install_load_prefab_file_mod_guard(lua, Arc::clone(&active_mod_slot))?;
 
         lua.globals().set("MODS_ENABLED", true)?;
 
-        let mut reports = Vec::with_capacity(env_entries.len());
-        for (_, _, _, rep, _) in env_entries {
-            let guard = rep
-                .lock()
-                .map_err(|_| LuaError::Runtime("mod report mutex poisoned".to_string()))?;
-            reports.push(guard.clone());
-        }
-        self.report = ModRuntimeReport {
-            mods: reports,
-            ..ModRuntimeReport::default()
-        };
-        self.report.recompute_totals();
+        self.live_reports = env_entries
+            .into_iter()
+            .map(|(_, _, _, rep, _, _)| rep)
+            .collect();
+        self.report.postinit_errors.clear();
+        self.sync_report();
         Ok(&self.report)
     }
 
-    /// Fires `ModManager:RegisterPrefabs()`, `SetPostEnv()`, and `SimPostInit()`,
-    /// running each mod hook under `pcall` + per-callback instruction budget and
-    /// attributing any error cleanly to the originating mod.
     pub fn fire_post_inits(&mut self, lua: &Lua, wilson: Option<Value>) -> Result<(), LuaError> {
         let errs: Table = lua
             .load(
@@ -1012,11 +1094,12 @@ impl WorkshopModRuntime {
         if !recorded.is_empty() {
             let summary = recorded.join("; ");
             self.report.postinit_errors.extend(recorded);
-            self.report.recompute_totals();
+            self.sync_report();
             return Err(LuaError::Runtime(format!(
                 "mod postinit error(s): {summary}"
             )));
         }
+        self.sync_report();
         Ok(())
     }
 }
@@ -1077,7 +1160,6 @@ impl Drop for ModNameGuard<'_> {
     }
 }
 
-/// Captures the actual `TheNet` table reference and restores all overridden methods on drop.
 struct TheNetOverrideGuard {
     the_net: Table,
     saved: Vec<(&'static str, Value)>,
@@ -1143,16 +1225,74 @@ fn invalidate_new_package_loaded_keys(lua: &Lua, before: &HashSet<String>) {
     }
 }
 
-fn rollback_added_actions(lua: &Lua, added: &Arc<Mutex<Vec<(String, Value)>>>) {
+fn snapshot_mod_table_entry(lua: &Lua, global_name: &str, mod_name: &str) -> Value {
+    if let Ok(Value::Table(tbl)) = lua.globals().raw_get::<Value>(global_name) {
+        tbl.raw_get::<Value>(mod_name).unwrap_or(Value::Nil)
+    } else {
+        Value::Nil
+    }
+}
+
+fn restore_mod_table_entry(lua: &Lua, global_name: &str, mod_name: &str, prior: Value) {
+    if let Ok(Value::Table(tbl)) = lua.globals().raw_get::<Value>(global_name) {
+        let _ = tbl.raw_set(mod_name, prior);
+    }
+}
+
+fn rollback_ctor_patches(patches: &Arc<Mutex<Vec<CtorPatchRecord>>>) {
+    let Ok(mut list) = patches.lock() else {
+        return;
+    };
+    for patch in list.drain(..).rev() {
+        if let Ok(Value::Function(cur)) = patch.classdef.raw_get::<Value>("_ctor") {
+            if cur == patch.wrapped_ctor {
+                let _ = patch.classdef.raw_set("_ctor", patch.prior_ctor);
+            }
+        }
+    }
+}
+
+fn rollback_added_actions(lua: &Lua, added: &Arc<Mutex<Vec<(String, Value, Option<Value>)>>>) {
     let Ok(mut entries) = added.lock() else {
         return;
     };
-    if let Ok(Value::Table(actions)) = lua.globals().raw_get::<Value>("ACTIONS") {
-        for (id, prev) in entries.drain(..).rev() {
-            let _ = actions.raw_set(id.as_str(), prev);
+    let actions = lua.globals().raw_get::<Value>("ACTIONS").ok();
+    let str_actions = lua
+        .globals()
+        .raw_get::<Value>("STRINGS")
+        .ok()
+        .and_then(|v| match v {
+            Value::Table(s) => s.raw_get::<Value>("ACTIONS").ok(),
+            _ => None,
+        });
+    for (id, prev_action, prev_str) in entries.drain(..).rev() {
+        if let Some(Value::Table(ref tbl)) = actions {
+            let _ = tbl.raw_set(id.as_str(), prev_action);
         }
-    } else {
-        entries.clear();
+        if let (Some(Value::Table(ref stbl)), Some(ps)) = (&str_actions, prev_str) {
+            let _ = stbl.raw_set(id.as_str(), ps);
+        }
+    }
+}
+
+fn flush_staged_component_actions(lua: &Lua, staged: &Arc<Mutex<Vec<StagedComponentAction>>>) {
+    let Ok(mut list) = staged.lock() else {
+        return;
+    };
+    let global_add_ca = lua.globals().raw_get::<Value>("AddComponentAction").ok();
+    let Some(Value::Function(add_ca)) = global_add_ca else {
+        list.clear();
+        return;
+    };
+    for item in list.drain(..) {
+        let mut args = MultiValue::new();
+        args.push_back(item.actiontype);
+        args.push_back(item.component);
+        args.push_back(item.fn_val);
+        args.push_back(Value::String(
+            lua.create_string(item.mod_name.as_str()).unwrap(),
+        ));
+        let _ = add_ca.call::<()>(args);
     }
 }
 
@@ -1161,10 +1301,173 @@ fn rollback_input_handlers(handles: &Arc<Mutex<Vec<Table>>>) {
         return;
     };
     for h in list.drain(..) {
-        if let Ok(Value::Function(rm)) = h.raw_get::<Value>("Remove") {
+        // P2-02: use normal `.get("Remove")` to honor metatables / EventHandler inheritance.
+        if let Ok(Value::Function(rm)) = h.get::<Value>("Remove") {
             let _ = rm.call::<()>(h);
         }
     }
+}
+
+/// P1-01: wrap global `LoadPrefabFile` so `mods.lua:657` sets `active_mod_slot` from
+/// `search_asset_first_path` (`"mods/workshop-<id>/"`), allowing `loadfile("prefabs/...")`
+/// inside official `LoadPrefabFile` to resolve the owning mod's prefab scripts cleanly.
+fn install_load_prefab_file_mod_guard(
+    lua: &Lua,
+    active_mod_slot: Arc<Mutex<Option<String>>>,
+) -> Result<(), LuaError> {
+    let globals = lua.globals();
+    if let Value::Function(orig_lpf) = globals.raw_get::<Value>("LoadPrefabFile")? {
+        let active_lpf = Arc::clone(&active_mod_slot);
+        let guarded = lua.create_function(
+            move |_, args: MultiValue| -> mlua::Result<MultiValue> {
+                let mod_name_opt = args.get(2).and_then(|v| match v {
+                    Value::String(s) => s.to_str().ok().and_then(|txt| parse_search_first_mod(&txt)),
+                    _ => None,
+                });
+                let _guard = mod_name_opt.map(|mn| ModNameGuard::enter(&active_lpf, mn));
+                orig_lpf.call::<MultiValue>(args)
+            },
+        )?;
+        globals.raw_set("LoadPrefabFile", guarded)?;
+    }
+
+    // Wrap `ModManager:RegisterPrefabs()` when official `LoadPrefabFile` is present so each
+    // mod's `PrefabFiles` load directly with explicit `active_mod_slot` ownership (avoiding
+    // `runmodfn`'s Lua 5.1/LuaJIT `unpack(arg)` nil-hole trap at `scripts/mods.lua:657` where
+    // `arg[2]` is `nil`). Minimal synthetic hosts without `LoadPrefabFile` keep their stub.
+    if matches!(globals.get::<Value>("LoadPrefabFile")?, Value::Function(_)) {
+        if let Ok(Value::Table(mm)) = globals.raw_get::<Value>("ModManager") {
+            let active_rp = active_mod_slot;
+            let orig_rp = mm.get::<Value>("RegisterPrefabs")?;
+            if matches!(orig_rp, Value::Function(_)) {
+                let wrapped_rp = lua.create_function(move |lua, self_mm: Table| -> mlua::Result<()> {
+                let mods_enabled: bool = lua
+                    .globals()
+                    .raw_get::<Value>("MODS_ENABLED")
+                    .ok()
+                    .and_then(|v| v.as_boolean())
+                    .unwrap_or(false);
+                if !mods_enabled {
+                    return Ok(());
+                }
+                let Value::Table(enabled) = self_mm.get::<Value>("enabledmods")? else {
+                    return Err(mlua::Error::RuntimeError(
+                        "ModManager:RegisterPrefabs missing enabledmods table".to_string(),
+                    ));
+                };
+                let Value::Function(get_mod) = self_mm.get::<Value>("GetMod")? else {
+                    return Err(mlua::Error::RuntimeError(
+                        "ModManager:RegisterPrefabs missing GetMod function".to_string(),
+                    ));
+                };
+                let Value::Function(lpf) = lua.globals().get::<Value>("LoadPrefabFile")? else {
+                    return Err(mlua::Error::RuntimeError(
+                        "ModManager:RegisterPrefabs missing LoadPrefabFile function".to_string(),
+                    ));
+                };
+                // Official `Prefab` is a DST `Class(...)` table with `__call`, not a plain function.
+                let prefab_ctor: Value = lua.globals().get::<Value>("Prefab")?;
+                if !matches!(prefab_ctor, Value::Function(_) | Value::Table(_)) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "ModManager:RegisterPrefabs invalid Prefab constructor type: {}",
+                        prefab_ctor.type_name()
+                    )));
+                }
+                let Value::Function(reg_single) = lua.globals().get::<Value>("RegisterSinglePrefab")?
+                else {
+                    return Err(mlua::Error::RuntimeError(
+                        "ModManager:RegisterPrefabs missing RegisterSinglePrefab function"
+                            .to_string(),
+                    ));
+                };
+                let Value::Table(global_prefabs) = lua.globals().get::<Value>("Prefabs")? else {
+                    return Err(mlua::Error::RuntimeError(
+                        "ModManager:RegisterPrefabs missing global Prefabs table".to_string(),
+                    ));
+                };
+                let loaded_prefabs: Option<Table> = match self_mm.get::<Value>("loadedprefabs")? {
+                    Value::Table(t) => Some(t),
+                    _ => None,
+                };
+                let the_sim: Option<Table> = match lua.globals().raw_get::<Value>("TheSim")? {
+                    Value::Table(t) => Some(t),
+                    _ => None,
+                };
+
+                let mut modnames = Vec::new();
+                for v in enabled.sequence_values::<String>() {
+                    modnames.push(v?);
+                }
+                for mn in modnames {
+                    let mod_val: Value = get_mod.call((self_mm.clone(), mn.clone()))?;
+                    let Value::Table(mod_tbl) = mod_val else {
+                        continue;
+                    };
+                    let mod_prefabs = lua.create_table()?;
+                    mod_tbl.raw_set("Prefabs", mod_prefabs.clone())?;
+                    mod_tbl.raw_set("LoadPrefabFile", lpf.clone())?;
+                    let mod_root = format!("mods/{mn}/");
+
+                    if let Ok(Value::Table(pf_tbl)) = mod_tbl.raw_get::<Value>("PrefabFiles") {
+                        let mut paths = Vec::new();
+                        for p in pf_tbl.sequence_values::<String>() {
+                            paths.push(p?);
+                        }
+                        let _guard = ModNameGuard::enter(&active_rp, mn.clone());
+                        for p in paths {
+                            let target = format!("prefabs/{p}");
+                            let ret_val: Value = lpf.call((target, Value::Nil, mod_root.as_str()))?;
+                            if let Value::Table(ret_tbl) = ret_val {
+                                for item in ret_tbl.sequence_values::<Value>() {
+                                    if let Value::Table(pf) = item? {
+                                        if let Ok(name) = pf.raw_get::<String>("name") {
+                                            mod_prefabs.raw_set(name.as_str(), pf.clone())?;
+                                            global_prefabs.raw_set(name.as_str(), pf)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let prefabnames = lua.create_table()?;
+                    let mut idx = 1i64;
+                    for pair in mod_prefabs.pairs::<String, Value>() {
+                        let (name, _pf) = pair?;
+                        prefabnames.raw_set(idx, name)?;
+                        idx += 1;
+                    }
+                    let assets = mod_tbl.raw_get::<Value>("Assets")?;
+                    let default_name = format!("MOD_{mn}");
+                    let ctor_args = (default_name.as_str(), Value::Nil, assets, prefabnames, true);
+                    let default_pref: Value = match &prefab_ctor {
+                        Value::Function(f) => f.call(ctor_args)?,
+                        Value::Table(t) => t.call(ctor_args)?,
+                        _ => unreachable!(),
+                    };
+                    if let Value::Table(ref dp) = default_pref {
+                        dp.raw_set("search_asset_first_path", mod_root.as_str())?;
+                    }
+                    let _ = reg_single.call::<()>(default_pref)?;
+                    if let Some(ref sim) = the_sim {
+                        if let Ok(Value::Function(load_pf)) = sim.get::<Value>("LoadPrefabs") {
+                            let list = lua.create_table()?;
+                            list.raw_set(1, default_name.as_str())?;
+                            load_pf.call::<()>((sim.clone(), list))?;
+                        }
+                    }
+                    if let Some(ref lp) = loaded_prefabs {
+                        let next_i = (lp.raw_len() + 1) as i64;
+                        lp.raw_set(next_i, default_name)?;
+                    }
+                }
+                Ok(())
+            })?;
+                mm.raw_set("RegisterPrefabs", wrapped_rp)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct ModdedSimHost {
@@ -1246,7 +1549,6 @@ impl ModdedSimHost {
         runtime.exec_script("scripts/main.lua")?;
         install_sandbox_catch_loops_compat(lua)?;
 
-        // `TheNetOverrideGuard` now lives inside `load_into_lua_with_base`, guaranteeing restore.
         mod_runtime.load_into_lua_with_base(lua, ordered_vfs, base_vfs)?;
 
         let start_fn: Function = lua.globals().get("Start").map_err(|e| {
@@ -1298,6 +1600,9 @@ impl ModdedSimHost {
             ));
         }
 
+        // P1-02: sync live callback errors recorded during Start().
+        mod_runtime.sync_report();
+
         Ok(Self {
             runtime,
             bridge,
@@ -1319,8 +1624,8 @@ impl ModdedSimHost {
     pub fn mod_runtime(&self) -> &WorkshopModRuntime {
         &self.mod_runtime
     }
-    pub fn mod_report(&self) -> &ModRuntimeReport {
-        self.mod_runtime.report()
+    pub fn mod_report(&self) -> ModRuntimeReport {
+        self.mod_runtime.report_live()
     }
 
     pub fn spawn_player(
@@ -1361,7 +1666,9 @@ impl ModdedSimHost {
             (prev_client, prev_in_world)
         };
 
-        // Lua call cleans up spawned entity & AllPlayers entry on any failure.
+        // P1-05 & P2-03: snapshot `AllPlayers` + `Ents` GUIDs before `SpawnPrefab`,
+        // detect whether `player_common` already fired `ms_playerspawn` (avoid double emit),
+        // and tear down ALL newly created entities / `AllPlayers` entries on any failure.
         let spawn_res: Result<u32, LuaError> = (|| {
             let guid_val: Value = self
                 .runtime
@@ -1369,8 +1676,30 @@ impl ModdedSimHost {
                 .load(
                     r#"
                     local prefab, userid, display_name = ...
+                    local prev_all = {}
+                    if type(rawget(_G, "AllPlayers")) == "table" then
+                        for _, p in ipairs(AllPlayers) do prev_all[p] = true end
+                    end
+                    local prev_ents = {}
+                    if type(rawget(_G, "Ents")) == "table" then
+                        for guid, _ in pairs(Ents) do prev_ents[guid] = true end
+                    end
                     local player = nil
-                    local added_to_all = false
+                    local saw_playerspawn = false
+                    local spawn_listener = nil
+                    local w = rawget(_G, "TheWorld")
+                    if w ~= nil and w.ListenForEvent ~= nil then
+                        spawn_listener = function(_src, data)
+                            if type(data) == "table" and (
+                                (player ~= nil and data == player)
+                                or (player == nil and data.GUID ~= nil and not prev_ents[data.GUID])
+                                or (userid ~= "" and data.userid == userid)
+                            ) then
+                                saw_playerspawn = true
+                            end
+                        end
+                        w:ListenForEvent("ms_playerspawn", spawn_listener)
+                    end
                     local ok, err = xpcall(function()
                         player = SpawnPrefab(prefab)
                         assert(player ~= nil, "SpawnPrefab(" .. tostring(prefab) .. ") returned nil")
@@ -1387,31 +1716,49 @@ impl ModdedSimHost {
                         end
                         if type(rawget(_G, "SpawnNewPlayerOnServerFromSim")) == "function" then
                             SpawnNewPlayerOnServerFromSim(player.GUID, "", "", "", "", "", {}, {0}, nil)
-                        elseif TheWorld.components ~= nil and TheWorld.components.playerspawner ~= nil then
-                            TheWorld.components.playerspawner:SpawnAtNextLocation(TheWorld, player)
+                        elseif w ~= nil and w.components ~= nil and w.components.playerspawner ~= nil then
+                            w.components.playerspawner:SpawnAtNextLocation(w, player)
                         elseif player.Transform ~= nil then
                             player.Transform:SetPosition(0, 0, 0)
                         end
-                        TheWorld:PushEvent("ms_playerspawn", player)
-                        if type(AllPlayers) == "table" then
+                        if not saw_playerspawn and w ~= nil and w.PushEvent ~= nil then
+                            w:PushEvent("ms_playerspawn", player)
+                        end
+                        if type(rawget(_G, "AllPlayers")) == "table" then
                             local found = false
                             for _, p in ipairs(AllPlayers) do
                                 if p == player then found = true break end
                             end
                             if not found then
                                 table.insert(AllPlayers, player)
-                                added_to_all = true
                             end
                         end
                     end, function(e) return tostring(e) end)
+                    if spawn_listener ~= nil and w ~= nil and w.RemoveEventCallback ~= nil then
+                        pcall(function() w:RemoveEventCallback("ms_playerspawn", spawn_listener) end)
+                    end
                     if not ok then
-                        if added_to_all and type(AllPlayers) == "table" then
+                        if type(rawget(_G, "AllPlayers")) == "table" then
                             for i = #AllPlayers, 1, -1 do
-                                if AllPlayers[i] == player then table.remove(AllPlayers, i) end
+                                local p = AllPlayers[i]
+                                if not prev_all[p] then
+                                    table.remove(AllPlayers, i)
+                                end
                             end
                         end
-                        if player ~= nil and player.Remove ~= nil then
-                            pcall(function() player:Remove() end)
+                        if type(rawget(_G, "Ents")) == "table" then
+                            local to_remove = {}
+                            for guid, ent in pairs(Ents) do
+                                if not prev_ents[guid] then
+                                    table.insert(to_remove, { guid = guid, ent = ent })
+                                end
+                            end
+                            for _, item in ipairs(to_remove) do
+                                if item.ent ~= nil and item.ent.Remove ~= nil then
+                                    pcall(function() item.ent:Remove() end)
+                                end
+                                Ents[item.guid] = nil
+                            end
                         end
                         error(err)
                     end
@@ -1436,6 +1783,8 @@ impl ModdedSimHost {
                 }
             }
         }
+        // P1-02: sync callback errors triggered during player spawn.
+        self.mod_runtime.sync_report();
         spawn_res
     }
 
@@ -1511,6 +1860,9 @@ impl ModdedSimHost {
                 self.phases_observed.push(phase);
             }
         }
+
+        // P1-02: sync live callback errors recorded during simulation ticks.
+        self.mod_runtime.sync_report();
 
         let sim_time_sec = self
             .bridge
@@ -1652,6 +2004,24 @@ fn parse_mod_vfs_path(raw: &str) -> Option<(String, String)> {
         return None;
     }
     Some((mod_name.to_string(), inner.to_string()))
+}
+
+fn parse_search_first_mod(raw: &str) -> Option<String> {
+    let mut clean = raw.trim().replace('\\', "/");
+    while let Some(r) = clean.strip_prefix("../").or_else(|| clean.strip_prefix("./")) {
+        clean = r.to_string();
+    }
+    while let Some(r) = clean.strip_prefix('/') {
+        clean = r.to_string();
+    }
+    if clean.len() >= 5 && clean.as_bytes()[..5].eq_ignore_ascii_case(b"mods/") {
+        let rest = &clean[5..];
+        let mn = rest.split('/').next()?;
+        if !mn.is_empty() {
+            return Some(mn.to_string());
+        }
+    }
+    None
 }
 
 fn read_disk_file_bounded(path: &Path, mod_root: &Path, max_bytes: usize) -> Result<Vec<u8>, LuaError> {
@@ -1906,7 +2276,6 @@ fn extract_evaluated_modinfo(g: &Table) -> EvaluatedModInfo {
             };
             let mut options = Vec::new();
             if let Ok(Value::Table(choices_tbl)) = opt_tbl.raw_get::<Value>("options") {
-                // Parse sparse choice tables via raw `pairs()` + deterministic sort (not `sequence_values()`).
                 let mut raw_choices: Vec<(i64, usize, Table)> = Vec::new();
                 for (cidx, cpair) in choices_tbl.pairs::<Value, Value>().flatten().enumerate() {
                     if cidx >= 256 || total_choices + raw_choices.len() >= MAX_MODINFO_TOTAL_CHOICES {
@@ -2019,7 +2388,8 @@ fn materialize_modinfo_table(
     info.raw_set("priority", eval.priority.unwrap_or(meta.priority))?;
     info.raw_set(
         "api_version",
-        eval.api_version.unwrap_or(meta.api_version.unwrap_or(10) as i64),
+        eval.api_version
+            .unwrap_or(meta.api_version.unwrap_or(10) as i64),
     )?;
     info.raw_set(
         "api_version_dst",
@@ -2105,8 +2475,6 @@ fn ensure_modinfo_defaults(lua: &Lua, info: &Table, meta: &WorkshopModInfo) -> m
     Ok(())
 }
 
-/// Propagates real directory/file-index I/O errors instead of silently treating
-/// inaccessible mod directories as empty mods.
 fn build_mod_file_index(
     mods: &[WorkshopModInfo],
 ) -> Result<HashMap<String, HashMap<String, String>>, LuaError> {
@@ -2115,7 +2483,10 @@ fn build_mod_file_index(
         let mod_name = canonical_mod_name(&m.workshop_id);
         let mut files = HashMap::new();
         let canon_root = std::fs::canonicalize(&m.root_path).map_err(|e| {
-            LuaError::Provider(format!("canonicalize mod root '{}': {e}", m.root_path.display()))
+            LuaError::Provider(format!(
+                "canonicalize mod root '{}': {e}",
+                m.root_path.display()
+            ))
         })?;
         let mut stack = vec![canon_root.clone()];
         while let Some(dir) = stack.pop() {
@@ -2202,43 +2573,104 @@ fn install_mod_vfs_hooks(
         )?;
     }
 
+    // P2-04: honor DST's `resolvefilepath(filepath, force_path_search, search_first_path)`
+    // and never fabricate fake nonexistent paths when an asset is missing.
     {
         let idx = Arc::clone(&mod_index);
         let bv = Arc::clone(&base_vfs);
         let mod_list = mod_names.clone();
         let cm = is_committed.clone();
-        globals.set(
-            "resolvefilepath",
-            lua.create_function(move |_, args: MultiValue| {
-                let raw = match args.front() {
-                    Some(Value::String(s)) => s.to_str()?.to_string(),
-                    _ => String::new(),
-                };
-                if raw.is_empty() {
-                    return Ok(raw);
+        let active = Arc::clone(&active_mod_slot);
+
+        let resolve_opt = {
+            let idx = Arc::clone(&idx);
+            let bv = Arc::clone(&bv);
+            let mod_list = mod_list.clone();
+            let cm = cm.clone();
+            let active = Arc::clone(&active);
+            move |raw: &str, search_first: Option<&str>| -> Option<String> {
+                if raw.is_empty() || raw.contains('\0') {
+                    return None;
                 }
-                if let Some((mn, inner)) = parse_mod_vfs_path(&raw) {
-                    if cm(&mn) {
-                        if let Some(exact) = lookup_indexed_mod_file(&idx, &mn, &inner) {
-                            return Ok(format!("mods/{mn}/{exact}"));
+                if let Some(sfp) = search_first {
+                    if let Some(mn) = parse_search_first_mod(sfp) {
+                        if cm(&mn) {
+                            if let Some(exact) = lookup_indexed_mod_file(&idx, &mn, raw) {
+                                return Some(format!("mods/{mn}/{exact}"));
+                            }
                         }
                     }
+                }
+                if let Some((mn, inner)) = parse_mod_vfs_path(raw) {
+                    if cm(&mn) {
+                        if let Some(exact) = lookup_indexed_mod_file(&idx, &mn, &inner) {
+                            return Some(format!("mods/{mn}/{exact}"));
+                        }
+                    }
+                    return None;
+                }
+                if let Ok(guard) = active.lock() {
+                    if let Some(ref cur) = *guard {
+                        if cm(cur) {
+                            if let Some(exact) = lookup_indexed_mod_file(&idx, cur, raw) {
+                                return Some(format!("mods/{cur}/{exact}"));
+                            }
+                        }
+                    }
+                }
+                let clean = raw.replace('\\', "/");
+                if bv.file_exists(&clean) {
+                    return Some(clean);
                 }
                 for mn in &mod_list {
                     if !cm(mn) {
                         continue;
                     }
-                    if let Some(exact) = lookup_indexed_mod_file(&idx, mn, &raw) {
-                        return Ok(format!("mods/{mn}/{exact}"));
+                    if let Some(exact) = lookup_indexed_mod_file(&idx, mn, &clean) {
+                        return Some(format!("mods/{mn}/{exact}"));
                     }
                 }
-                let clean = raw.replace('\\', "/");
-                if bv.file_exists(&clean) {
-                    Ok(clean)
-                } else {
-                    Ok(crate::normalize_script_path(&clean))
-                }
-            })?,
+                None
+            }
+        };
+
+        let ro1 = resolve_opt.clone();
+        globals.set(
+            "resolvefilepath",
+            lua.create_function(
+                move |_, (raw, _force, search_first): (String, Option<bool>, Option<String>)| {
+                    if let Some(found) = ro1(&raw, search_first.as_deref()) {
+                        Ok(found)
+                    } else {
+                        Err(mlua::Error::RuntimeError(format!(
+                            "Could not find an asset matching {raw} in any of the search paths."
+                        )))
+                    }
+                },
+            )?,
+        )?;
+        let ro2 = resolve_opt.clone();
+        globals.set(
+            "resolvefilepath_soft",
+            lua.create_function(
+                move |lua, (raw, _force, search_first): (String, Option<bool>, Option<String>)| {
+                    match ro2(&raw, search_first.as_deref()) {
+                        Some(found) => Ok(Value::String(lua.create_string(&found)?)),
+                        None => Ok(Value::Nil),
+                    }
+                },
+            )?,
+        )?;
+        globals.set(
+            "softresolvefilepath",
+            lua.create_function(
+                move |lua, (raw, _force, search_first): (String, Option<bool>, Option<String>)| {
+                    match resolve_opt(&raw, search_first.as_deref()) {
+                        Some(found) => Ok(Value::String(lua.create_string(&found)?)),
+                        None => Ok(Value::Nil),
+                    }
+                },
+            )?,
         )?;
     }
 
@@ -2379,9 +2811,15 @@ fn install_mod_vfs_hooks(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_safe_mod_globals(
     lua: &Lua,
+    vfs: Arc<VirtualFs>,
     base_vfs: Arc<VirtualFs>,
+    mod_index: Arc<HashMap<String, HashMap<String, String>>>,
+    committed_mods: Arc<Mutex<HashSet<String>>>,
+    ordered_mod_names: Vec<String>,
+    active_mod_slot: Arc<Mutex<Option<String>>>,
     allow_client_only_in_headless: bool,
     active_report: Arc<Mutex<Option<Arc<Mutex<ModLoadReport>>>>>,
     active_input_handles: Arc<Mutex<Vec<Table>>>,
@@ -2458,6 +2896,9 @@ fn install_safe_mod_globals(
 
     globals.raw_set("io", Value::Nil)?;
     globals.raw_set("dofile", Value::Nil)?;
+
+    // P1-01: mod-aware read-only VFS `loadfile` (enforces traversal/`\0`/`\x1b` checks
+    // while enabling official `LoadPrefabFile("prefabs/...", nil, MODS_ROOT..modname.."/")`).
     {
         let bv = base_vfs;
         globals.raw_set(
@@ -2470,34 +2911,141 @@ fn install_safe_mod_globals(
                             Value::String(lua.create_string("loadfile requires a VFS path")?),
                         ));
                     };
-                    if raw.contains('\0') || raw.contains("..") {
+                    if raw.contains('\0') {
                         return Ok((
                             Value::Nil,
                             Value::String(lua.create_string("loadfile path denied")?),
                         ));
                     }
+                    let try_mod_file = |mn: &str, rel: &str| -> Result<Option<(String, Vec<u8>)>, String> {
+                        let is_ok = committed_mods
+                            .lock()
+                            .map(|s| s.contains(&canonical_mod_name(mn)))
+                            .unwrap_or(false);
+                        if !is_ok {
+                            return Ok(None);
+                        }
+                        let mut cands = Vec::with_capacity(4);
+                        let mut clean = rel.trim().replace('\\', "/");
+                        while let Some(r) = clean.strip_prefix("./").or_else(|| clean.strip_prefix('/')) {
+                            clean = r.to_string();
+                        }
+                        let with_lua = if clean.to_ascii_lowercase().ends_with(".lua") {
+                            clean.clone()
+                        } else {
+                            format!("{clean}.lua")
+                        };
+                        cands.push(format!("scripts/{with_lua}"));
+                        cands.push(with_lua);
+                        cands.push(clean);
+                        for cand in cands {
+                            if let Some(exact) = lookup_indexed_mod_file(&mod_index, mn, &cand) {
+                                match read_mod_script_bytes(&vfs, mn, &exact, MAX_MOD_SCRIPT_BYTES) {
+                                    Ok(b) => return Ok(Some((format!("@mods/{mn}/{exact}"), b))),
+                                    Err(LuaError::NotFound(_)) => continue,
+                                    Err(e) => return Err(e.to_string()),
+                                }
+                            }
+                        }
+                        Ok(None)
+                    };
+
+                    // 1. Explicit `mods/<mn>/...` path.
+                    if let Some((mn, inner)) = parse_mod_vfs_path(&raw) {
+                        match try_mod_file(&mn, &inner) {
+                            Ok(Some((chunk, bytes))) => {
+                                let clean = strip_utf8_bom_bytes(&bytes);
+                                return match load_mod_lua_with_compat(lua, clean, &chunk) {
+                                    Ok(f) => Ok((Value::Function(f), Value::Nil)),
+                                    Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+                                };
+                            }
+                            Ok(None) => {
+                                return Ok((
+                                    Value::Nil,
+                                    Value::String(lua.create_string(format!("mod file not found: {raw}"))?),
+                                ));
+                            }
+                            Err(msg) => {
+                                return Ok((Value::Nil, Value::String(lua.create_string(&msg)?)));
+                            }
+                        }
+                    }
+
+                    // Reject traversal outside explicit `mods/` prefixes.
+                    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+                        return Ok((
+                            Value::Nil,
+                            Value::String(lua.create_string("loadfile path denied")?),
+                        ));
+                    }
+
+                    // 2. Active owning mod (set by `LoadPrefabFile` guard or `modmain`/`modimport`).
+                    let active_opt = active_mod_slot.lock().ok().and_then(|g| g.clone());
+                    if let Some(ref cur) = active_opt {
+                        match try_mod_file(cur, &raw) {
+                            Ok(Some((chunk, bytes))) => {
+                                let clean = strip_utf8_bom_bytes(&bytes);
+                                return match load_mod_lua_with_compat(lua, clean, &chunk) {
+                                    Ok(f) => Ok((Value::Function(f), Value::Nil)),
+                                    Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+                                };
+                            }
+                            Ok(None) => {}
+                            Err(msg) => {
+                                return Ok((Value::Nil, Value::String(lua.create_string(&msg)?)));
+                            }
+                        }
+                    }
+
+                    // 3. Official base `scripts.zip`.
                     let canonical = crate::normalize_script_path(&raw);
-                    let bytes = match bv.read_script_bytes(&canonical) {
-                        Ok(b) => b,
+                    match bv.read_script_bytes(&canonical) {
+                        Ok(bytes) => {
+                            let clean = strip_utf8_bom_bytes(&bytes);
+                            return match load_lua_bytes_with_upval_compat(lua, clean, &format!("@{canonical}")) {
+                                Ok(func) => Ok((Value::Function(func), Value::Nil)),
+                                Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+                            };
+                        }
+                        Err(opendst_vfs::VfsError::NotFound(_)) => {}
                         Err(e) => {
                             return Ok((
                                 Value::Nil,
                                 Value::String(lua.create_string(e.to_string())?),
                             ));
                         }
-                    };
-                    let clean = strip_utf8_bom_bytes(&bytes);
-                    match load_lua_bytes_with_upval_compat(lua, clean, &format!("@{canonical}")) {
-                        Ok(func) => Ok((Value::Function(func), Value::Nil)),
-                        Err(e) => Ok((
-                            Value::Nil,
-                            Value::String(lua.create_string(e.to_string())?),
-                        )),
                     }
+
+                    // 4. Fallback: committed Workshop mods in priority order.
+                    for mn in &ordered_mod_names {
+                        if active_opt.as_deref() == Some(mn.as_str()) {
+                            continue;
+                        }
+                        match try_mod_file(mn, &raw) {
+                            Ok(Some((chunk, bytes))) => {
+                                let clean = strip_utf8_bom_bytes(&bytes);
+                                return match load_mod_lua_with_compat(lua, clean, &chunk) {
+                                    Ok(f) => Ok((Value::Function(f), Value::Nil)),
+                                    Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+                                };
+                            }
+                            Ok(None) => {}
+                            Err(msg) => {
+                                return Ok((Value::Nil, Value::String(lua.create_string(&msg)?)));
+                            }
+                        }
+                    }
+
+                    Ok((
+                        Value::Nil,
+                        Value::String(lua.create_string(format!("script not found: {raw}"))?),
+                    ))
                 },
             )?,
         )?;
     }
+
     if let Value::Table(package) = globals.raw_get::<Value>("package")? {
         package.raw_set("loadlib", Value::Nil)?;
         package.raw_set("searchpath", Value::Nil)?;
@@ -2508,7 +3056,6 @@ fn install_safe_mod_globals(
         }
     }
 
-    // `load` and `loadstring`: enforce `ChunkMode::Text` + reject `\x1b` + Lua 5.1 safe env.
     globals.raw_set(
         "loadstring",
         lua.create_function(
@@ -2625,8 +3172,7 @@ fn install_safe_mod_globals(
             "GetGameID",
             lua.create_function(|_, _self: Value| Ok("DST"))?,
         )?;
-        // Cap mod-accessible persistent string writes at 4 MiB.
-        if let Value::Function(orig_sps) = the_sim.raw_get::<Value>("SetPersistentString")? {
+        if let Value::Function(orig_sps) = the_sim.get::<Value>("SetPersistentString")? {
             let orig = orig_sps.clone();
             the_sim.raw_set(
                 "SetPersistentString",
@@ -2733,6 +3279,7 @@ fn install_safe_mod_globals(
             t
         }
     };
+    // P2-02: use normal `.get(...)` (honoring metatables / Input class inheritance!).
     for method in [
         "AddKeyUpHandler",
         "AddKeyDownHandler",
@@ -2740,7 +3287,7 @@ fn install_safe_mod_globals(
         "AddControlHandler",
         "AddGeneralControlHandler",
     ] {
-        let orig = the_input.raw_get::<Value>(method)?;
+        let orig = the_input.get::<Value>(method)?;
         let ar = Arc::clone(&active_report);
         let ih = Arc::clone(&active_input_handles);
         the_input.raw_set(
@@ -2773,7 +3320,6 @@ fn install_safe_mod_globals(
     Ok(())
 }
 
-/// Centralized config lookup shared by `GetModConfigData` and `KnownModIndex:GetModConfigurationOption`.
 fn lookup_mod_config_value(
     lua: &Lua,
     opts_tbl: Option<&Table>,
@@ -2952,6 +3498,9 @@ fn ensure_mod_index_and_manager(lua: &Lua) -> Result<(), LuaError> {
                 end
                 return out
             end
+            function mm:GetServerModsNames()
+                return self:GetEnabledServerModNames()
+            end
             function mm:GetPostInitFns(ftype, id)
                 local ret = {}
                 for _, mn in ipairs(self.enabledmods) do
@@ -2999,6 +3548,18 @@ fn ensure_mod_index_and_manager(lua: &Lua) -> Result<(), LuaError> {
             if ModManager.modnames == nil then ModManager.modnames = {} end
             if ModManager.enabledmods == nil then ModManager.enabledmods = {} end
             if ModManager.failedmods == nil then ModManager.failedmods = {} end
+            -- P2-05: ensure server-mod queries always exclude client_only_mod entries.
+            function ModManager:GetEnabledServerModNames()
+                local out = {}
+                for _, mn in ipairs(self.enabledmods) do
+                    local info = KnownModIndex:GetModInfo(mn)
+                    if not info.client_only_mod then table.insert(out, mn) end
+                end
+                return out
+            end
+            function ModManager:GetServerModsNames()
+                return self:GetEnabledServerModNames()
+            end
         end
 
         if rawget(_G, "ModInfoname") == nil then
@@ -3016,7 +3577,14 @@ fn ensure_mod_index_and_manager(lua: &Lua) -> Result<(), LuaError> {
 
 fn populate_known_mod_index(
     lua: &Lua,
-    entries: &[(WorkshopModInfo, Table, Table, Arc<Mutex<ModLoadReport>>, bool)],
+    entries: &[(
+        WorkshopModInfo,
+        Table,
+        Table,
+        Arc<Mutex<ModLoadReport>>,
+        Arc<AtomicBool>,
+        bool,
+    )],
     config_overrides: &HashMap<String, ModConfigOverride>,
 ) -> Result<(), LuaError> {
     let kmi: Table = lua.globals().get("KnownModIndex")?;
@@ -3025,7 +3593,7 @@ fn populate_known_mod_index(
 
     let order_tbl = lua.create_table()?;
     let mut order_idx = 1i64;
-    for (m, modinfo_tbl, _env, _rep, succeeded) in entries {
+    for (m, modinfo_tbl, _env, _rep, _active, succeeded) in entries {
         let mod_name = canonical_mod_name(&m.workshop_id);
         if let Some(ov) = config_overrides.get(&m.workshop_id) {
             if let Ok(Value::Table(opts)) = modinfo_tbl.raw_get::<Value>("configuration_options") {
@@ -3122,8 +3690,11 @@ fn create_mod_environment(
     modinfo_tbl: &Table,
     cfg_override: Option<ModConfigOverride>,
     rep: Arc<Mutex<ModLoadReport>>,
+    mod_active: Arc<AtomicBool>,
     active_mod_slot: Arc<Mutex<Option<String>>>,
-    active_added_actions: Arc<Mutex<Vec<(String, Value)>>>,
+    active_added_actions: Arc<Mutex<Vec<(String, Value, Option<Value>)>>>,
+    active_ctor_patches: Arc<Mutex<Vec<CtorPatchRecord>>>,
+    active_comp_actions: Arc<Mutex<Vec<StagedComponentAction>>>,
     budget: Arc<VmBudget>,
     max_ops: u32,
     callback_max_ops: u32,
@@ -3170,7 +3741,6 @@ fn create_mod_environment(
         }
     }
 
-    // Non-bypassable sticky cancellation wrappers around `pcall`/`xpcall` inside mod env.
     if let Value::Function(orig_pcall) = g.raw_get::<Value>("pcall")? {
         let b1 = Arc::clone(&budget);
         env.raw_set(
@@ -3222,7 +3792,6 @@ fn create_mod_environment(
     env.raw_set("postinitfns", lua.create_table()?)?;
     env.raw_set("postinitdata", lua.create_table()?)?;
 
-    // Reentrant `modimport(modulename)` sharing the parent `VmBudget` (never clears outer hook!).
     {
         let v = Arc::clone(&vfs);
         let mn = mod_name.to_string();
@@ -3278,7 +3847,7 @@ fn create_mod_environment(
         install_fallback_modutil_env(lua, &env)?;
     }
 
-    // Wrap fallback `AddAction` to record previous `ACTIONS[id]` for rollback on failure.
+    // P1-04: Wrap `AddAction` to snapshot `ACTIONS[id]` and `STRINGS.ACTIONS[id]` for full rollback.
     if let Value::Function(orig_add_action) = env.raw_get::<Value>("AddAction")? {
         let rep_c = Arc::clone(&rep);
         let aa = Arc::clone(&active_added_actions);
@@ -3295,18 +3864,70 @@ fn create_mod_environment(
                 };
                 let prev = match (&action_id, lua.globals().raw_get::<Value>("ACTIONS")?) {
                     (Some(id), Value::Table(actions)) => {
-                        Some((id.clone(), actions.raw_get::<Value>(id.as_str())?))
+                        let pa = actions.raw_get::<Value>(id.as_str())?;
+                        let ps = match lua.globals().raw_get::<Value>("STRINGS")? {
+                            Value::Table(s) => match s.raw_get::<Value>("ACTIONS")? {
+                                Value::Table(sa) => Some(sa.raw_get::<Value>(id.as_str())?),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        Some((id.clone(), pa, ps))
                     }
                     _ => None,
                 };
                 let ret = orig_add_action.call::<Value>(args)?;
-                if let Some(pair) = prev {
+                if let Some(triple) = prev {
                     if let Ok(mut list) = aa.lock() {
-                        list.push(pair);
+                        list.push(triple);
                     }
                 }
                 Ok(ret)
             })?,
+        )?;
+    }
+
+    // P1-04: Stage `AddComponentAction` calls and wrap callbacks with `mod_active` + budget;
+    // flush to official `AddComponentAction` ONLY when this mod commits cleanly!
+    {
+        let ca_list = Arc::clone(&active_comp_actions);
+        let active_flag = Arc::clone(&mod_active);
+        let rep_c = Arc::clone(&rep);
+        let b_c = Arc::clone(&budget);
+        let mn = mod_name.to_string();
+        env.raw_set(
+            "AddComponentAction",
+            lua.create_function(
+                move |lua, (actiontype, component, fn_val): (Value, Value, Value)| -> mlua::Result<()> {
+                    let wrapped_fn = match fn_val {
+                        Value::Function(cb) => {
+                            let flag = Arc::clone(&active_flag);
+                            let rep_cb = Arc::clone(&rep_c);
+                            let b_cb = Arc::clone(&b_c);
+                            let label = format!("{mn}:AddComponentAction");
+                            Value::Function(wrap_gated_callback(
+                                lua,
+                                cb,
+                                flag,
+                                rep_cb,
+                                b_cb,
+                                callback_max_ops,
+                                label,
+                            )?)
+                        }
+                        other => other,
+                    };
+                    if let Ok(mut list) = ca_list.lock() {
+                        list.push(StagedComponentAction {
+                            actiontype,
+                            component,
+                            fn_val: wrapped_fn,
+                            mod_name: mn.clone(),
+                        });
+                    }
+                    Ok(())
+                },
+            )?,
         )?;
     }
 
@@ -3334,15 +3955,26 @@ fn create_mod_environment(
         )?;
     }
 
-    // Wrap registration hooks with counters AND per-callback `pcall` + op budget + mod attribution.
-    wrap_hook_with_budgeted_callback(lua, &env, "AddPrefabPostInit", mod_name, &rep, &budget, callback_max_ops, |r| r.prefab_postinits += 1)?;
-    wrap_hook_with_budgeted_callback(lua, &env, "AddPrefabPostInitAny", mod_name, &rep, &budget, callback_max_ops, |r| r.prefab_postinits += 1)?;
-    wrap_hook_with_budgeted_callback(lua, &env, "AddPlayerPostInit", mod_name, &rep, &budget, callback_max_ops, |r| r.player_postinits += 1)?;
-    wrap_hook_with_budgeted_callback(lua, &env, "AddComponentPostInit", mod_name, &rep, &budget, callback_max_ops, |r| r.component_postinits += 1)?;
-    wrap_hook_with_budgeted_callback(lua, &env, "AddClassPostConstruct", mod_name, &rep, &budget, callback_max_ops, |r| r.class_postconstructs += 1)?;
-    wrap_hook_with_budgeted_callback(lua, &env, "AddGlobalClassPostConstruct", mod_name, &rep, &budget, callback_max_ops, |r| r.class_postconstructs += 1)?;
-    wrap_hook_with_budgeted_callback(lua, &env, "AddSimPostInit", mod_name, &rep, &budget, callback_max_ops, |r| r.sim_postinits += 1)?;
-    wrap_hook_with_budgeted_callback(lua, &env, "AddGamePostInit", mod_name, &rep, &budget, callback_max_ops, |r| r.game_postinits += 1)?;
+    // P1-03: Replace `AddClassPostConstruct` and `AddGlobalClassPostConstruct` with
+    // transactional `_ctor` patch tracking + `mod_active` gate + budgeted callback isolation.
+    install_class_post_construct_hook(
+        lua,
+        &env,
+        mod_name,
+        Arc::clone(&rep),
+        Arc::clone(&mod_active),
+        Arc::clone(&active_ctor_patches),
+        Arc::clone(&budget),
+        callback_max_ops,
+    )?;
+
+    // Remaining postinit hooks with `mod_active` gate + `pcall` + op budget + attribution.
+    wrap_hook_with_budgeted_callback(lua, &env, "AddPrefabPostInit", mod_name, &rep, &mod_active, &budget, callback_max_ops, |r| r.prefab_postinits += 1)?;
+    wrap_hook_with_budgeted_callback(lua, &env, "AddPrefabPostInitAny", mod_name, &rep, &mod_active, &budget, callback_max_ops, |r| r.prefab_postinits += 1)?;
+    wrap_hook_with_budgeted_callback(lua, &env, "AddPlayerPostInit", mod_name, &rep, &mod_active, &budget, callback_max_ops, |r| r.player_postinits += 1)?;
+    wrap_hook_with_budgeted_callback(lua, &env, "AddComponentPostInit", mod_name, &rep, &mod_active, &budget, callback_max_ops, |r| r.component_postinits += 1)?;
+    wrap_hook_with_budgeted_callback(lua, &env, "AddSimPostInit", mod_name, &rep, &mod_active, &budget, callback_max_ops, |r| r.sim_postinits += 1)?;
+    wrap_hook_with_budgeted_callback(lua, &env, "AddGamePostInit", mod_name, &rep, &mod_active, &budget, callback_max_ops, |r| r.game_postinits += 1)?;
 
     if matches!(env.raw_get::<Value>("LoadPrefabFile")?, Value::Nil) {
         let g_lpf: Value = g.raw_get("LoadPrefabFile")?;
@@ -3359,6 +3991,241 @@ fn create_mod_environment(
     Ok(env)
 }
 
+fn wrap_gated_callback(
+    lua: &Lua,
+    cb: Function,
+    mod_active: Arc<AtomicBool>,
+    rep: Arc<Mutex<ModLoadReport>>,
+    budget: Arc<VmBudget>,
+    callback_max_ops: u32,
+    label: String,
+) -> mlua::Result<Function> {
+    lua.create_function(move |lua, cb_args: MultiValue| -> mlua::Result<MultiValue> {
+        if !mod_active.load(Ordering::SeqCst) {
+            return Ok(MultiValue::new());
+        }
+        let _guard = match budget.enter(lua, callback_max_ops) {
+            Ok(g) => g,
+            Err(e) => {
+                if let Ok(mut r) = rep.lock() {
+                    if r.callback_errors.len() < 32 {
+                        r.callback_errors.push(format!("{label}: {e}"));
+                    }
+                }
+                return Ok(MultiValue::new());
+            }
+        };
+        match cb.call::<MultiValue>(cb_args) {
+            Ok(vals) => Ok(vals),
+            Err(e) => {
+                if let Ok(mut r) = rep.lock() {
+                    if r.callback_errors.len() < 32 {
+                        r.callback_errors.push(format!("{label}: {e}"));
+                    }
+                }
+                Ok(MultiValue::new())
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_class_post_construct_hook(
+    lua: &Lua,
+    env: &Table,
+    mod_name: &str,
+    rep: Arc<Mutex<ModLoadReport>>,
+    mod_active: Arc<AtomicBool>,
+    ctor_patches: Arc<Mutex<Vec<CtorPatchRecord>>>,
+    budget: Arc<VmBudget>,
+    callback_max_ops: u32,
+) -> Result<(), LuaError> {
+    let apply_patch = move |lua: &Lua,
+                       classdef: Table,
+                       postfn: Function,
+                       label: String,
+                       rep: &Arc<Mutex<ModLoadReport>>,
+                       mod_active: &Arc<AtomicBool>,
+                       patches: &Arc<Mutex<Vec<CtorPatchRecord>>>,
+                       budget: &Arc<VmBudget>|
+     -> mlua::Result<()> {
+        let prior_ctor = classdef.raw_get::<Value>("_ctor")?;
+        let gated_post = wrap_gated_callback(
+            lua,
+            postfn,
+            Arc::clone(mod_active),
+            Arc::clone(rep),
+            Arc::clone(budget),
+            callback_max_ops,
+            label,
+        )?;
+        let prior_clone = prior_ctor.clone();
+        let active_clone = Arc::clone(mod_active);
+        let wrapped_ctor = lua.create_function(
+            move |_, args: MultiValue| -> mlua::Result<MultiValue> {
+                if let Value::Function(ref orig_ctor) = prior_clone {
+                    let _ = orig_ctor.call::<MultiValue>(args.clone())?;
+                }
+                if active_clone.load(Ordering::SeqCst) {
+                    let _ = gated_post.call::<MultiValue>(args)?;
+                }
+                Ok(MultiValue::new())
+            },
+        )?;
+        classdef.raw_set("_ctor", wrapped_ctor.clone())?;
+        if let Ok(mut list) = patches.lock() {
+            list.push(CtorPatchRecord {
+                classdef,
+                wrapped_ctor,
+                prior_ctor,
+            });
+        }
+        Ok(())
+    };
+
+    // AddClassPostConstruct(package, postfn)
+    {
+        let orig = env.raw_get::<Value>("AddClassPostConstruct")?;
+        let rep_c = Arc::clone(&rep);
+        let active_c = Arc::clone(&mod_active);
+        let patches_c = Arc::clone(&ctor_patches);
+        let b_c = Arc::clone(&budget);
+        let mn = mod_name.to_string();
+        let has_official = matches!(orig, Value::Function(_))
+            && lua
+                .globals()
+                .raw_get::<Value>("package")
+                .ok()
+                .and_then(|v| match v {
+                    Value::Table(p) => p.raw_get::<Value>("loaded").ok(),
+                    _ => None,
+                })
+                .and_then(|v| match v {
+                    Value::Table(l) => l.raw_get::<Value>("modutil").ok(),
+                    _ => None,
+                })
+                .is_some_and(|v| matches!(v, Value::Table(_)));
+
+        env.raw_set(
+            "AddClassPostConstruct",
+            lua.create_function(move |lua, (pkg, postfn): (String, Function)| -> mlua::Result<Value> {
+                if let Ok(mut r) = rep_c.lock() {
+                    r.class_postconstructs += 1;
+                }
+                if has_official {
+                    let req_fn: Function = lua.globals().get("require")?;
+                    let classdef_val: Value = req_fn.call(pkg.clone())?;
+                    let Value::Table(classdef) = classdef_val else {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Class file path '{pkg}' doesn't seem to return a valid class."
+                        )));
+                    };
+                    apply_patch(
+                        lua,
+                        classdef,
+                        postfn,
+                        format!("{mn}:AddClassPostConstruct({pkg})"),
+                        &rep_c,
+                        &active_c,
+                        &patches_c,
+                        &b_c,
+                    )?;
+                    return Ok(Value::Nil);
+                }
+                // Fallback synthetic VM: still gate & wrap the callback in `postinitfns.ClassPostConstruct`.
+                let gated = wrap_gated_callback(
+                    lua,
+                    postfn,
+                    Arc::clone(&active_c),
+                    Arc::clone(&rep_c),
+                    Arc::clone(&b_c),
+                    callback_max_ops,
+                    format!("{mn}:AddClassPostConstruct({pkg})"),
+                )?;
+                if let Value::Function(ref f) = orig {
+                    f.call::<Value>((pkg, gated))
+                } else {
+                    Ok(Value::Nil)
+                }
+            })?,
+        )?;
+    }
+
+    // AddGlobalClassPostConstruct(package, classname, postfn)
+    {
+        let orig = env.raw_get::<Value>("AddGlobalClassPostConstruct")?;
+        let rep_c = Arc::clone(&rep);
+        let active_c = Arc::clone(&mod_active);
+        let patches_c = Arc::clone(&ctor_patches);
+        let b_c = Arc::clone(&budget);
+        let mn = mod_name.to_string();
+        let has_official = matches!(orig, Value::Function(_))
+            && lua
+                .globals()
+                .raw_get::<Value>("package")
+                .ok()
+                .and_then(|v| match v {
+                    Value::Table(p) => p.raw_get::<Value>("loaded").ok(),
+                    _ => None,
+                })
+                .and_then(|v| match v {
+                    Value::Table(l) => l.raw_get::<Value>("modutil").ok(),
+                    _ => None,
+                })
+                .is_some_and(|v| matches!(v, Value::Table(_)));
+
+        env.raw_set(
+            "AddGlobalClassPostConstruct",
+            lua.create_function(
+                move |lua, (pkg, cls, postfn): (String, String, Function)| -> mlua::Result<Value> {
+                    if let Ok(mut r) = rep_c.lock() {
+                        r.class_postconstructs += 1;
+                    }
+                    if has_official {
+                        let req_fn: Function = lua.globals().get("require")?;
+                        let fallback: Value = req_fn.call(pkg.clone())?;
+                        let classdef_val = match lua.globals().raw_get::<Value>(cls.as_str())? {
+                            Value::Nil => fallback,
+                            other => other,
+                        };
+                        let Value::Table(classdef) = classdef_val else {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "Class '{cls}' wasn't loaded to global from '{pkg}'."
+                            )));
+                        };
+                        apply_patch(
+                            lua,
+                            classdef,
+                            postfn,
+                            format!("{mn}:AddGlobalClassPostConstruct({pkg},{cls})"),
+                            &rep_c,
+                            &active_c,
+                            &patches_c,
+                            &b_c,
+                        )?;
+                        return Ok(Value::Nil);
+                    }
+                    let gated = wrap_gated_callback(
+                        lua,
+                        postfn,
+                        Arc::clone(&active_c),
+                        Arc::clone(&rep_c),
+                        Arc::clone(&b_c),
+                        callback_max_ops,
+                        format!("{mn}:AddGlobalClassPostConstruct({pkg},{cls})"),
+                    )?;
+                    if let Value::Function(ref f) = orig {
+                        f.call::<Value>((pkg, cls, gated))
+                    } else {
+                        Ok(Value::Nil)
+                    }
+                },
+            )?,
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wrap_hook_with_budgeted_callback<F>(
     lua: &Lua,
@@ -3366,6 +4233,7 @@ fn wrap_hook_with_budgeted_callback<F>(
     fn_name: &str,
     mod_name: &str,
     rep: &Arc<Mutex<ModLoadReport>>,
+    mod_active: &Arc<AtomicBool>,
     budget: &Arc<VmBudget>,
     callback_max_ops: u32,
     inc: F,
@@ -3375,6 +4243,7 @@ where
 {
     let orig: Value = env.raw_get(fn_name)?;
     let rep_c = Arc::clone(rep);
+    let active_c = Arc::clone(mod_active);
     let budget_c = Arc::clone(budget);
     let mod_label = mod_name.to_string();
     let hook_label = fn_name.to_string();
@@ -3383,37 +4252,16 @@ where
         if let Ok(mut r) = rep_c.lock() {
             inc(&mut r);
         }
-        // Wrap the trailing callback function so invocations are budgeted & isolated per mod.
         if let Some(last) = args.pop_back() {
             if let Value::Function(cb) = last {
-                let rep_cb = Arc::clone(&rep_c);
-                let b_cb = Arc::clone(&budget_c);
-                let label = format!("{mod_label}:{hook_label}");
-                let guarded_cb = lua.create_function(
-                    move |lua, cb_args: MultiValue| -> mlua::Result<MultiValue> {
-                        let _guard = match b_cb.enter(lua, callback_max_ops) {
-                            Ok(g) => g,
-                            Err(e) => {
-                                if let Ok(mut r) = rep_cb.lock() {
-                                    if r.callback_errors.len() < 32 {
-                                        r.callback_errors.push(format!("{label}: {e}"));
-                                    }
-                                }
-                                return Ok(MultiValue::new());
-                            }
-                        };
-                        match cb.call::<MultiValue>(cb_args) {
-                            Ok(vals) => Ok(vals),
-                            Err(e) => {
-                                if let Ok(mut r) = rep_cb.lock() {
-                                    if r.callback_errors.len() < 32 {
-                                        r.callback_errors.push(format!("{label}: {e}"));
-                                    }
-                                }
-                                Ok(MultiValue::new())
-                            }
-                        }
-                    },
+                let guarded_cb = wrap_gated_callback(
+                    lua,
+                    cb,
+                    Arc::clone(&active_c),
+                    Arc::clone(&rep_c),
+                    Arc::clone(&budget_c),
+                    callback_max_ops,
+                    format!("{mod_label}:{hook_label}"),
                 )?;
                 args.push_back(Value::Function(guarded_cb));
             } else {

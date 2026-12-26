@@ -911,6 +911,15 @@ impl WgpuRenderer {
         }
     }
 
+    pub fn remove_sprite_textures(&mut self, ids: &[u32]) {
+        for id in ids {
+            if let Some((tex, _bg)) = self.sprite_textures.remove(id) {
+                let sz = tex.size();
+                self.account_release(sz.width as u64 * sz.height as u64 * 4);
+            }
+        }
+    }
+
     pub fn upload_ui_icon_textures(&mut self, uploads: &[TextureUpload]) {
         for up in uploads {
             if self.ui_icon_textures.contains_key(&up.id) || up.width == 0 || up.height == 0 {

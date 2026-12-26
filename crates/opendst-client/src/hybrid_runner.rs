@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -33,7 +33,21 @@ use crate::types::{CameraMode, HudStats, TimeOfDay};
 pub const DEFAULT_HYBRID_CULL_RADIUS: f32 = 96.0;
 pub const DEFAULT_HYBRID_SEED: u32 = 20261226;
 const SOUND_CHANNEL_CAPACITY: usize = 512;
+const COMMAND_CHANNEL_CAPACITY: usize = 64;
 const SIM_STEP_DURATION: Duration = Duration::from_nanos(33_333_333);
+
+#[inline]
+fn pack_cam_xz(xz: [f32; 2]) -> u64 {
+    (xz[0].to_bits() as u64) | ((xz[1].to_bits() as u64) << 32)
+}
+
+#[inline]
+fn unpack_cam_xz(packed: u64) -> [f32; 2] {
+    [
+        f32::from_bits(packed as u32),
+        f32::from_bits((packed >> 32) as u32),
+    ]
+}
 
 /// Control commands sent from the render thread to the 30Hz [`OfficialSimHost`] thread.
 #[derive(Debug, Clone)]
@@ -71,7 +85,9 @@ pub struct HybridSimExitSummary {
 /// Handle owning the background 30Hz LuaJIT [`OfficialSimHost`] thread.
 pub struct HybridSimHandle {
     stop: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<HybridSimCommand>,
+    cam_dirty: Arc<AtomicBool>,
+    cam_packed: Arc<AtomicU64>,
+    cmd_tx: mpsc::SyncSender<HybridSimCommand>,
     sound_rx: mpsc::Receiver<HybridSoundEvent>,
     join: Option<JoinHandle<Result<HybridSimExitSummary, String>>>,
     init: HybridSimInit,
@@ -90,7 +106,11 @@ impl HybridSimHandle {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<HybridSimCommand>();
+        let cam_dirty = Arc::new(AtomicBool::new(false));
+        let cam_dirty_thread = Arc::clone(&cam_dirty);
+        let cam_packed = Arc::new(AtomicU64::new(0));
+        let cam_packed_thread = Arc::clone(&cam_packed);
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<HybridSimCommand>(COMMAND_CHANNEL_CAPACITY);
         let (sound_tx, sound_rx) = mpsc::sync_channel::<HybridSoundEvent>(SOUND_CHANNEL_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<HybridSimInit, String>>(1);
 
@@ -98,7 +118,17 @@ impl HybridSimHandle {
             .name("opendst-hybrid-sim".to_string())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                sim_thread_main(vfs, seed, stop_thread, cmd_rx, sound_tx, init_tx, &mut producer)
+                sim_thread_main(
+                    vfs,
+                    seed,
+                    stop_thread,
+                    cam_dirty_thread,
+                    cam_packed_thread,
+                    cmd_rx,
+                    sound_tx,
+                    init_tx,
+                    &mut producer,
+                )
             })
             .map_err(|e| format!("failed to spawn opendst-hybrid-sim thread: {e}"))?;
 
@@ -120,6 +150,8 @@ impl HybridSimHandle {
 
         Ok(Self {
             stop,
+            cam_dirty,
+            cam_packed,
             cmd_tx,
             sound_rx,
             join: Some(join),
@@ -133,8 +165,8 @@ impl HybridSimHandle {
 
     pub fn send_command(&self, cmd: HybridSimCommand) -> Result<(), String> {
         self.cmd_tx
-            .send(cmd)
-            .map_err(|_| "hybrid sim command channel disconnected".to_string())
+            .try_send(cmd)
+            .map_err(|e| format!("hybrid sim command channel error: {e}"))
     }
 
     pub fn set_phase(&self, phase: &str) -> Result<(), String> {
@@ -148,7 +180,12 @@ impl HybridSimHandle {
         if !xz[0].is_finite() || !xz[1].is_finite() {
             return Err("camera target must be finite".to_string());
         }
-        self.send_command(HybridSimCommand::MoveCameraTarget(xz))
+        if self.join.is_none() || self.stop.load(Ordering::Acquire) {
+            return Err("hybrid sim thread is not running".to_string());
+        }
+        self.cam_packed.store(pack_cam_xz(xz), Ordering::Release);
+        self.cam_dirty.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn move_player_by(&self, dx: f32, dz: f32) -> Result<(), String> {
@@ -197,7 +234,7 @@ impl HybridSimHandle {
     /// Stops and joins the background sim thread cleanly, surfacing any Lua/sim error.
     pub fn shutdown(&mut self) -> Result<HybridSimExitSummary, String> {
         self.stop.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(HybridSimCommand::Shutdown);
+        let _ = self.cmd_tx.try_send(HybridSimCommand::Shutdown);
         let Some(handle) = self.join.take() else {
             return Ok(HybridSimExitSummary::default());
         };
@@ -214,10 +251,13 @@ impl Drop for HybridSimHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sim_thread_main(
     vfs: Arc<VirtualFs>,
     seed: u32,
     stop: Arc<AtomicBool>,
+    cam_dirty: Arc<AtomicBool>,
+    cam_packed: Arc<AtomicU64>,
     cmd_rx: mpsc::Receiver<HybridSimCommand>,
     sound_tx: mpsc::SyncSender<HybridSoundEvent>,
     init_tx: mpsc::SyncSender<Result<HybridSimInit, String>>,
@@ -295,6 +335,12 @@ fn sim_thread_main(
         if quit || stop.load(Ordering::Acquire) {
             break;
         }
+        if cam_dirty.swap(false, Ordering::AcqRel) {
+            let xz = unpack_cam_xz(cam_packed.load(Ordering::Acquire));
+            if xz[0].is_finite() && xz[1].is_finite() {
+                cam_xz = xz;
+            }
+        }
 
         let tick = host
             .step_one_tick()
@@ -309,7 +355,14 @@ fn sim_thread_main(
         for ev in frame.sound_events.drain(..) {
             match sound_tx.try_send(ev) {
                 Ok(()) => sound_events_forwarded += 1,
-                Err(_) => sound_events_dropped += 1,
+                Err(_) => {
+                    sound_events_dropped += 1;
+                    if sound_events_dropped == 1 || sound_events_dropped % 256 == 0 {
+                        eprintln!(
+                            "[M42] sim: sound queue full/closed, dropped {sound_events_dropped} event(s)"
+                        );
+                    }
+                }
             }
         }
 
@@ -940,6 +993,10 @@ fn render_hybrid_capture_panel(
         interp.anim_phase_sec as f32,
         CameraMode::Base,
     );
+    let evicted = scene.drain_evicted_sprite_textures();
+    if !evicted.is_empty() {
+        renderer.remove_sprite_textures(&evicted);
+    }
     let uploads = scene.drain_pending_sprite_textures();
     if !uploads.is_empty() {
         renderer.upload_sprite_textures(&uploads);
@@ -1037,14 +1094,18 @@ pub fn run_verify_hybrid_240hz(config: &VerifyHybridConfig) -> Result<Hybrid240H
     let warm_packed = pack_dynamic_lights(&warm_frame.lights, focus_xz, 0.05);
     scene.apply_hybrid_interpolated_frame(&warm_frame, warm_light, warm_packed);
     let warm_pkt = scene.build_frame_packet(&camera, aspect, TimeOfDay::Day, 0.05, CameraMode::Base);
+    let warm_evicted = scene.drain_evicted_sprite_textures();
+    if !warm_evicted.is_empty() {
+        renderer.remove_sprite_textures(&warm_evicted);
+    }
     let warm_uploads = scene.drain_pending_sprite_textures();
     if !warm_uploads.is_empty() {
         renderer.upload_sprite_textures(&warm_uploads);
     }
     let warm_hud = HudStats {
-        fps: 240.0,
-        p1_low_fps: 240.0,
-        frame_ms: 4.16,
+        fps: 0.0,
+        p1_low_fps: 0.0,
+        frame_ms: 0.0,
         visible_entities: warm_pkt.visible_entities,
         total_entities: warm_pkt.total_entities,
         draw_calls: 0,
@@ -1092,9 +1153,9 @@ pub fn run_verify_hybrid_240hz(config: &VerifyHybridConfig) -> Result<Hybrid240H
             step_counter += 1;
             // Gentle authentic walk across the campfire clearing driven inside official Lua.
             let angle = step_counter as f32 * 0.35;
-            let _ = sim.move_player_by(angle.cos() * 0.14, angle.sin() * 0.10);
+            sim.move_player_by(angle.cos() * 0.14, angle.sin() * 0.10)?;
             if step_counter == 4 {
-                let _ = sim.trigger_sound("dontstarve/forest/treeCrumble", 0.9);
+                sim.trigger_sound("dontstarve/forest/treeCrumble", 0.9)?;
             }
         }
 
@@ -1130,6 +1191,10 @@ pub fn run_verify_hybrid_240hz(config: &VerifyHybridConfig) -> Result<Hybrid240H
         build_sum_ms += t_build.elapsed().as_secs_f64() * 1000.0;
 
         let t_up = Instant::now();
+        let evicted = scene.drain_evicted_sprite_textures();
+        if !evicted.is_empty() {
+            renderer.remove_sprite_textures(&evicted);
+        }
         let uploads = scene.drain_pending_sprite_textures();
         if !uploads.is_empty() {
             renderer.upload_sprite_textures(&uploads);

@@ -367,9 +367,19 @@ fn is_safe_relative(path: &str) -> bool {
     }) && !path.as_bytes().get(1).is_some_and(|byte| *byte == b':')
 }
 
+pub const MAX_ZIP_ENTRIES: usize = 65_536;
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
 fn index_archive(path: &Path, entries: &mut HashMap<String, Vec<EntrySource>>) -> Result<(), VfsError> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file).map_err(|e| VfsError::Zip(e.to_string()))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(VfsError::Zip(format!(
+            "zip archive '{}' entry count {} exceeds limit {MAX_ZIP_ENTRIES}",
+            path.display(),
+            archive.len()
+        )));
+    }
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| VfsError::Zip(e.to_string()))?;
         let name = entry.name().replace('\\', "/");
@@ -383,9 +393,22 @@ fn index_archive(path: &Path, entries: &mut HashMap<String, Vec<EntrySource>>) -
 fn read_zip_entry(path: &Path, name: &str) -> Result<Vec<u8>, VfsError> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file).map_err(|e| VfsError::Zip(e.to_string()))?;
-    let mut entry = archive.by_name(name).map_err(|e| VfsError::Zip(e.to_string()))?;
+    let entry = archive.by_name(name).map_err(|e| VfsError::Zip(e.to_string()))?;
+    if entry.size() > MAX_ZIP_ENTRY_BYTES {
+        return Err(VfsError::Zip(format!(
+            "zip entry '{name}' declared size {} exceeds limit {MAX_ZIP_ENTRY_BYTES}",
+            entry.size()
+        )));
+    }
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes)?;
+    entry
+        .take(MAX_ZIP_ENTRY_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+        return Err(VfsError::Zip(format!(
+            "zip entry '{name}' decompressed size exceeds limit {MAX_ZIP_ENTRY_BYTES}"
+        )));
+    }
     Ok(bytes)
 }
 
@@ -771,6 +794,34 @@ mod tests {
             "unexpected bytecode error: {bc_err}"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_zip_entry_rejects_oversized_entry() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("opendst_vfs_zipbomb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create tmp dir");
+        let zip_path = tmp.join("bomb.zip");
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("huge.bin", opts).expect("start_file");
+            let chunk = vec![0u8; 64 * 1024];
+            let target = (MAX_ZIP_ENTRY_BYTES as usize) + 1;
+            let mut written = 0usize;
+            while written < target {
+                let n = (target - written).min(chunk.len());
+                zw.write_all(&chunk[..n]).expect("write chunk");
+                written += n;
+            }
+            zw.finish().expect("finish zip");
+        }
+        let err = read_zip_entry(&zip_path, "huge.bin").expect_err("oversized entry must fail");
+        assert!(matches!(err, VfsError::Zip(_)), "unexpected error: {err:?}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1083,6 +1083,7 @@ pub struct SkeletonCache {
     missing_order: VecDeque<String>,
     failed_packages: HashSet<String>,
     pending_textures: Vec<TextureUpload>,
+    pending_evicted_textures: Vec<u32>,
     next_tex_id: u32,
 }
 
@@ -1103,6 +1104,7 @@ impl SkeletonCache {
             missing_order: VecDeque::new(),
             failed_packages: HashSet::new(),
             pending_textures: Vec::new(),
+            pending_evicted_textures: Vec::new(),
             next_tex_id: 10_000,
         }
     }
@@ -1124,6 +1126,7 @@ impl SkeletonCache {
             missing_order: VecDeque::new(),
             failed_packages: HashSet::new(),
             pending_textures: Vec::new(),
+            pending_evicted_textures: Vec::new(),
             next_tex_id: 10_000,
         }
     }
@@ -1151,6 +1154,10 @@ impl SkeletonCache {
 
     pub fn drain_pending_textures(&mut self) -> Vec<TextureUpload> {
         std::mem::take(&mut self.pending_textures)
+    }
+
+    pub fn drain_evicted_textures(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_evicted_textures)
     }
 
     fn record_missing_zip(&mut self, norm: String) {
@@ -1194,7 +1201,8 @@ impl SkeletonCache {
             }
             self.build_ids_by_zip.remove(&key);
             if let Some(slot) = self.builds.get_mut(id.0 as usize) {
-                if slot.take().is_some() {
+                if let Some(evicted) = slot.take() {
+                    self.pending_evicted_textures.extend(evicted.atlas_texture_ids);
                     self.live_build_count = self.live_build_count.saturating_sub(1);
                     self.free_build_slots.push(id.0);
                     return true;
@@ -1343,29 +1351,35 @@ impl SkeletonCache {
         };
         let mut atlas_texture_ids = Vec::new();
         if !dyn_pkg.atlas_headers.is_empty() {
-            if let Ok(loaded) = load_anim_zip(&bytes) {
-                atlas_texture_ids.reserve(loaded.textures.len());
-                for (idx, tex) in loaded.textures.into_iter().enumerate() {
-                    let id = self.next_tex_id;
-                    self.next_tex_id = self.next_tex_id.saturating_add(1);
-                    self.pending_textures.push(TextureUpload {
-                        id,
-                        label: format!("skeleton:{cache_key}:atlas{idx}"),
-                        width: tex.width,
-                        height: tex.height,
-                        rgba: tex.rgba,
-                    });
-                    atlas_texture_ids.push(id);
-                }
-                if let Some(bank) = loaded.bank {
-                    self.insert_bank_bounded(cache_key.clone(), Arc::new(bank));
-                }
+            let Ok(loaded) = load_anim_zip(&bytes) else {
+                self.record_missing_zip(cache_key);
+                return None;
+            };
+            if loaded.textures.is_empty() {
+                self.record_missing_zip(cache_key);
+                return None;
+            }
+            atlas_texture_ids.reserve(loaded.textures.len());
+            for (idx, tex) in loaded.textures.into_iter().enumerate() {
+                let id = self.next_tex_id;
+                self.next_tex_id = self.next_tex_id.saturating_add(1);
+                self.pending_textures.push(TextureUpload {
+                    id,
+                    label: format!("skeleton:{cache_key}:atlas{idx}"),
+                    width: tex.width,
+                    height: tex.height,
+                    rgba: tex.rgba,
+                });
+                atlas_texture_ids.push(id);
+            }
+            if let Some(bank) = loaded.bank {
+                self.insert_bank_bounded(cache_key.clone(), Arc::new(bank));
             }
         }
         Some(self.insert_build_internal(cache_key, dyn_pkg.build, atlas_texture_ids, false, protected))
     }
 
-    fn load_bank_zip(&mut self, zip_name: &str) -> Option<Arc<KleiAnimBank>> {
+    fn load_bank_zip(&mut self, zip_name: &str, protected: &[BuildAssetId]) -> Option<Arc<KleiAnimBank>> {
         let norm = zip_name.to_ascii_lowercase();
         let neg_key = format!("bank:{norm}");
         if let Some(bank) = self.bank_cache.get(&norm) {
@@ -1398,7 +1412,7 @@ impl SkeletonCache {
                     });
                     atlas_texture_ids.push(id);
                 }
-                self.insert_build_internal(norm.clone(), build, atlas_texture_ids, false, &[]);
+                self.insert_build_internal(norm.clone(), build, atlas_texture_ids, false, protected);
             }
         }
         let Some(raw_bank) = loaded.bank else {
@@ -1533,8 +1547,9 @@ impl SkeletonCache {
         let requested_anim = anim.trim();
         let req_loop = format!("{requested_anim}_loop");
 
+        let bank_protected = [base_build_id];
         for zip_name in &bank_candidates {
-            let Some(bank_arc) = self.load_bank_zip(zip_name) else {
+            let Some(bank_arc) = self.load_bank_zip(zip_name, &bank_protected) else {
                 continue;
             };
             if !requested_anim.is_empty() {
@@ -1639,7 +1654,8 @@ impl SkeletonCache {
             }
         } else {
             for zip_name in anim_zips {
-                if let Some(bank) = self.load_bank_zip(zip_name) {
+                let prot = build_id.into_iter().collect::<Vec<_>>();
+                if let Some(bank) = self.load_bank_zip(zip_name, &prot) {
                     banks.push((*bank).clone());
                 }
             }
@@ -1731,7 +1747,8 @@ impl SkeletonCache {
             }
         } else {
             for zip_name in anim_zips {
-                if let Some(bank) = self.load_bank_zip(zip_name) {
+                let prot = build_id.into_iter().collect::<Vec<_>>();
+                if let Some(bank) = self.load_bank_zip(zip_name, &prot) {
                     banks.push((*bank).clone());
                 }
             }
@@ -3024,14 +3041,14 @@ mod tests {
         let mut cache = SkeletonCache::new(Arc::new(vfs));
 
         // Build-only zip (`wilson.zip`): bank lookup records `bank:wilson.zip` and must NOT block build lookup.
-        assert!(cache.load_bank_zip("wilson.zip").is_none());
+        assert!(cache.load_bank_zip("wilson.zip", &[]).is_none());
         assert!(cache.missing_zips.contains("bank:wilson.zip"));
         assert!(cache.load_build_zip("wilson.zip").is_some(), "bank negative cache must not poison build lookup");
 
         // Bank-only zip (`player_basic.zip`): build lookup records `build:player_basic.zip` and must NOT block bank lookup.
         assert!(cache.load_build_zip("player_basic.zip").is_none());
         assert!(cache.missing_zips.contains("build:player_basic.zip"));
-        assert!(cache.load_bank_zip("player_basic.zip").is_some(), "build negative cache must not poison bank lookup");
+        assert!(cache.load_bank_zip("player_basic.zip", &[]).is_some(), "build negative cache must not poison bank lookup");
 
         // Warmed repeated eval_live_anim("wilson", "wilson", "wilson", ...) must hit negative cache and stay sub-ms.
         let eval = SkeletonEvaluator::new();
@@ -3044,5 +3061,34 @@ mod tests {
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert!(elapsed_ms < 25.0, "expected 20 cached wilson/wilson evals < 25ms, got {elapsed_ms:.2}ms");
+    }
+
+    #[test]
+    fn protected_base_build_survives_dynamic_eviction_and_drains_evicted_tex_ids() {
+        let mut cache = SkeletonCache::empty();
+        let dummy = KleiBuild {
+            version: 6,
+            name: "dummy".to_string(),
+            atlases: Vec::new(),
+            symbols: Vec::new(),
+            vertices: Vec::new(),
+        };
+        let base_id = cache.insert_build_internal("base_protected.zip", dummy.clone(), vec![777], false, &[]);
+        for i in 1..MAX_CACHED_BUILDS {
+            let tex_id = 1000 + i as u32;
+            cache.insert_build_internal(format!("dyn_{i}.zip"), dummy.clone(), vec![tex_id], false, &[base_id]);
+        }
+        assert_eq!(cache.build_count(), MAX_CACHED_BUILDS);
+
+        // Inserting one more dynamic build with base_id protected must evict dyn_1 (tex 1001), NOT base_id (tex 777).
+        let extra_id = cache.insert_build_internal("extra.zip", dummy, vec![9999], false, &[base_id]);
+        assert_ne!(extra_id, base_id);
+        let kept = cache.get_build(base_id).expect("protected base_build_id must remain resident");
+        assert_eq!(kept.name, "base_protected.zip");
+        assert_eq!(kept.atlas_texture_ids, vec![777]);
+
+        let evicted = cache.drain_evicted_textures();
+        assert_eq!(evicted, vec![1001]);
+        assert!(cache.drain_evicted_textures().is_empty());
     }
 }

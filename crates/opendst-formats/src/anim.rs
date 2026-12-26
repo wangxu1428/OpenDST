@@ -310,14 +310,48 @@ pub fn evaluate_frame(clip: &AnimClip, frame_idx: usize, build: &KleiBuild, symb
     output
 }
 
+pub const MAX_ANIM_ZIP_ENTRIES: usize = 64;
+pub const MAX_ANIM_ZIP_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_ANIM_ZIP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn load_anim_zip(data: &[u8]) -> Result<LoadedAnimZip, FormatError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(data))?;
+    if archive.len() > MAX_ANIM_ZIP_ENTRIES {
+        return Err(FormatError::Invalid(format!(
+            "anim zip entry count {} exceeds limit {MAX_ANIM_ZIP_ENTRIES}",
+            archive.len()
+        )));
+    }
     let mut entries = HashMap::<String, Vec<u8>>::new();
+    let mut total_bytes = 0u64;
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
+        let entry = archive.by_index(index)?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > MAX_ANIM_ZIP_ENTRY_BYTES {
+            return Err(FormatError::Invalid(format!(
+                "anim zip entry '{}' declared size {} exceeds limit {MAX_ANIM_ZIP_ENTRY_BYTES}",
+                entry.name(),
+                entry.size()
+            )));
+        }
         let key = entry.name().rsplit('/').next().unwrap_or(entry.name()).to_ascii_lowercase();
         let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
+        entry
+            .take(MAX_ANIM_ZIP_ENTRY_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_ANIM_ZIP_ENTRY_BYTES {
+            return Err(FormatError::Invalid(format!(
+                "anim zip entry '{key}' decompressed size exceeds limit {MAX_ANIM_ZIP_ENTRY_BYTES}"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_ANIM_ZIP_TOTAL_BYTES {
+            return Err(FormatError::Invalid(format!(
+                "anim zip total decompressed size {total_bytes} exceeds limit {MAX_ANIM_ZIP_TOTAL_BYTES}"
+            )));
+        }
         entries.insert(key, bytes);
     }
     let build = entries.iter().find(|(name, _)| name.as_str() == "build.bin").map(|(_, bytes)| parse_build_bin(bytes)).transpose()?;
@@ -360,6 +394,29 @@ mod tests {
         let output = evaluate_frame(&clip, 9, &build, &[]);
         assert_eq!(output.len(), 3);
         assert_eq!(output[0], EvaluatedVertex { x: 6.0, y: -8.0, u: 0.25, v: 0.6, atlas_index: 2 });
+    }
+
+    #[test]
+    fn load_anim_zip_rejects_oversized_entry() {
+        use std::io::Write;
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("build.bin", opts).expect("start_file");
+            let chunk = vec![0u8; 64 * 1024];
+            let target = (MAX_ANIM_ZIP_ENTRY_BYTES as usize) + 1024;
+            let mut written = 0usize;
+            while written < target {
+                let n = (target - written).min(chunk.len());
+                zw.write_all(&chunk[..n]).expect("write chunk");
+                written += n;
+            }
+            zw.finish().expect("finish zip");
+        }
+        let err = load_anim_zip(buf.get_ref()).expect_err("oversized anim zip entry must fail");
+        assert!(matches!(err, FormatError::Invalid(_)), "unexpected error: {err:?}");
     }
 
     fn collect_zip_files(dir: &Path, output: &mut Vec<PathBuf>) -> std::io::Result<()> {

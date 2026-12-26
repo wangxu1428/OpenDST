@@ -555,11 +555,7 @@ fn advance_hybrid_meta(
         } else {
             1.0
         };
-        let effective_speed = if m.looping {
-            if ent_speed > 0.0 { ent_speed } else { 1.0 }
-        } else {
-            ent_speed
-        };
+        let effective_speed = ent_speed;
         let base_t = if m.anim_time_sec.is_finite() && m.anim_time_sec >= 0.0 {
             m.anim_time_sec
         } else {
@@ -854,5 +850,28 @@ mod tests {
         assert_eq!(f.lights[0].pos, [6.0, 1.5, 1.0]);
         assert_eq!(f.lights[1].pos, [2.0, 1.5, -1.0]);
         assert_eq!(f.lights[2].pos, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn hybrid_meta_zero_anim_speed_freezes_looping_anim() {
+        let mut ent = make_entity(7, 1.0, 2.0, 0.0);
+        ent.anim_speed = 0.0;
+        let meta = vec![HybridAnimMeta {
+            entity_id: 7,
+            anim_time_sec: 1.25,
+            looping: true,
+            ..Default::default()
+        }];
+        let out = advance_hybrid_meta(&meta, &[ent], 0.5);
+        assert_eq!(out.len(), 1);
+        assert!(
+            (out[0].anim_time_sec - 1.25).abs() < 1e-6,
+            "anim_speed=0.0 must keep looping anim frozen, got {}",
+            out[0].anim_time_sec
+        );
+        let mut bad_ent = ent;
+        bad_ent.anim_speed = f32::NAN;
+        let out_bad = advance_hybrid_meta(&meta, &[bad_ent], 0.5);
+        assert!((out_bad[0].anim_time_sec - 1.75).abs() < 1e-6);
     }
 }

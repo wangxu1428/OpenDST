@@ -178,6 +178,24 @@ const MAX_MAP_DIM: u32 = 4096;
 const MAX_MAP_TILES: usize = (MAX_MAP_DIM as usize) * (MAX_MAP_DIM as usize);
 /// Maximum Lua sequence length accepted by `TheSim:LoadPrefabs`, tag queries, and `WorldPointInPoly`.
 const MAX_LUA_SEQ_LEN: usize = 1_000_000;
+/// Maximum inclusive tile range span allowed by `TileGroupManager:SetValidTileRange`.
+const MAX_TILE_RANGE_SPAN: i64 = 65_536;
+/// Maximum byte capacity allowed in `TheSim`'s `DataDumper` save buffer.
+const MAX_SAVE_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+
+fn append_save_chunk(buf: &mut String, chunk: &str, max_bytes: usize) -> mlua::Result<()> {
+    let fits = buf
+        .len()
+        .checked_add(chunk.len())
+        .is_some_and(|n| n <= max_bytes);
+    if !fits {
+        return Err(mlua::Error::RuntimeError(format!(
+            "TheSim:AppendSaveString exceeds max buffer size {max_bytes} bytes"
+        )));
+    }
+    buf.push_str(chunk);
+    Ok(())
+}
 
 fn lock_state(
     state: &Arc<Mutex<ServerRuntimeState>>,
@@ -875,6 +893,21 @@ fn install_full_tile_group_manager(lua: &Lua) -> mlua::Result<()> {
         idx.set(
             "SetValidTileRange",
             lua.create_function(move |_, (_self, gid, lo, hi): (Value, i64, i64, i64)| {
+                let span = hi.checked_sub(lo).ok_or_else(|| {
+                    mlua::Error::RuntimeError(format!(
+                        "TileGroupManager:SetValidTileRange({gid}, {lo}, {hi}) overflows i64"
+                    ))
+                })?;
+                if span < 0 {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "TileGroupManager:SetValidTileRange({gid}, {lo}, {hi}) requires hi >= lo"
+                    )));
+                }
+                if span >= MAX_TILE_RANGE_SPAN {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "TileGroupManager:SetValidTileRange({gid}, {lo}, {hi}) span exceeds cap {MAX_TILE_RANGE_SPAN}"
+                    )));
+                }
                 let mut g = r
                     .lock()
                     .map_err(|_| mlua::Error::RuntimeError("TileGroupRegistry poisoned".into()))?;
@@ -1132,8 +1165,8 @@ fn install_the_sim(
                 Option<Value>,
                 Option<Value>,
             )| {
-                let Ok(Value::Function(spawn_fn)) =
-                    lua.globals().get::<Value>("SpawnPrefabFromSim")
+                let Value::Function(spawn_fn) =
+                    lua.globals().raw_get::<Value>("SpawnPrefabFromSim")?
                 else {
                     return Ok(-1i64);
                 };
@@ -1302,8 +1335,13 @@ fn install_the_sim(
             "SetAmbientColour",
             lua.create_function(
                 move |_, (_self, r, g, b): (Value, Option<f32>, Option<f32>, Option<f32>)| {
-                    lock_entities(&ent)?.ambient_light =
-                        [r.unwrap_or(1.0), g.unwrap_or(1.0), b.unwrap_or(1.0)];
+                    let (rv, gv, bv) = (r.unwrap_or(1.0), g.unwrap_or(1.0), b.unwrap_or(1.0));
+                    if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "TheSim:SetAmbientColour({rv}, {gv}, {bv}) requires finite RGB values"
+                        )));
+                    }
+                    lock_entities(&ent)?.ambient_light = [rv, gv, bv];
                     Ok(())
                 },
             )?,
@@ -1315,8 +1353,13 @@ fn install_the_sim(
             "SetVisualAmbientColour",
             lua.create_function(
                 move |_, (_self, r, g, b): (Value, Option<f32>, Option<f32>, Option<f32>)| {
-                    lock_entities(&ent)?.ambient_light =
-                        [r.unwrap_or(1.0), g.unwrap_or(1.0), b.unwrap_or(1.0)];
+                    let (rv, gv, bv) = (r.unwrap_or(1.0), g.unwrap_or(1.0), b.unwrap_or(1.0));
+                    if !rv.is_finite() || !gv.is_finite() || !bv.is_finite() {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "TheSim:SetVisualAmbientColour({rv}, {gv}, {bv}) requires finite RGB values"
+                        )));
+                    }
+                    lock_entities(&ent)?.ambient_light = [rv, gv, bv];
                     Ok(())
                 },
             )?,
@@ -1539,9 +1582,10 @@ fn install_the_sim(
         the_sim.set(
             "InitSaveString",
             lua.create_function(move |_, _self: Value| {
-                if let Ok(mut s) = b.lock() {
-                    s.clear();
-                }
+                let mut s = b
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("save buffer poisoned".into()))?;
+                s.clear();
                 Ok(())
             })?,
         )?;
@@ -1551,10 +1595,10 @@ fn install_the_sim(
         the_sim.set(
             "AppendSaveString",
             lua.create_function(move |_, (_self, chunk): (Value, String)| {
-                if let Ok(mut s) = b.lock() {
-                    s.push_str(&chunk);
-                }
-                Ok(())
+                let mut s = b
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("save buffer poisoned".into()))?;
+                append_save_chunk(&mut s, &chunk, MAX_SAVE_BUFFER_BYTES)
             })?,
         )?;
     }
@@ -1563,10 +1607,11 @@ fn install_the_sim(
         the_sim.set(
             "RemoveLastCommaSaveString",
             lua.create_function(move |_, _self: Value| {
-                if let Ok(mut s) = b.lock() {
-                    if s.ends_with(',') {
-                        s.pop();
-                    }
+                let mut s = b
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("save buffer poisoned".into()))?;
+                if s.ends_with(',') {
+                    s.pop();
                 }
                 Ok(())
             })?,
@@ -3125,5 +3170,97 @@ mod tests {
         let state = st.lock().unwrap();
         assert_eq!(state.announcements.len(), 5);
         assert_eq!(state.snapshot, 9);
+    }
+
+    #[test]
+    fn tile_range_save_buffer_ambient_and_spawn_prefab_guards() {
+        let lua = Lua::new();
+        let cfg = test_config(ShardKind::Master);
+        let entities = Arc::new(Mutex::new(EntityStore::new()));
+        let map = Arc::new(Mutex::new(ServerMap::from_raw(
+            4,
+            4,
+            vec![world_tiles::GRASS; 16],
+        )));
+        let pf = Arc::new(Mutex::new(Pathfinder::new()));
+        let nv = Arc::new(Mutex::new(NetVarStore::new()));
+        let st = Arc::new(Mutex::new(ServerRuntimeState::from_config(&cfg)));
+        let bridge = SimWorldBridge::new(
+            Arc::clone(&entities),
+            map,
+            pf,
+            nv,
+            st,
+            PersistentStore::new(),
+        );
+
+        install_server_env_with_bridge(&lua, &cfg, &bridge).unwrap();
+
+        lua.load(
+            r#"
+            -- 1. TileGroupManager:SetValidTileRange validates order, overflow, and span cap.
+            local gid = TileGroupManager:AddTileGroup()
+            TileGroupManager:SetIsLandTileGroup(gid)
+            TileGroupManager:SetValidTileRange(gid, 10, 12)
+            assert(TileGroupManager:IsLandTile(10) == true and TileGroupManager:IsLandTile(13) == false)
+            local ok_rev = pcall(function() TileGroupManager:SetValidTileRange(gid, 20, 10) end)
+            assert(not ok_rev, "reversed range must error")
+            local ok_big = pcall(function() TileGroupManager:SetValidTileRange(gid, 0, 65536) end)
+            assert(not ok_big, "span exceeding 65536 tiles must error")
+            local ok_ovf = pcall(function() TileGroupManager:SetValidTileRange(gid, -9223372036854775808, 1) end)
+            assert(not ok_ovf, "i64 subtraction overflow must error")
+            -- Boundary span of exactly 65536 tiles (0..=65535) succeeds.
+            TileGroupManager:SetValidTileRange(gid, 0, 65535)
+            assert(TileGroupManager:IsLandTile(65535) == true and TileGroupManager:IsLandTile(65536) == false)
+
+            -- 2. Save buffer normal round-trip + max byte cap enforcement.
+            TheSim:InitSaveString()
+            TheSim:AppendSaveString("a,b,")
+            TheSim:RemoveLastCommaSaveString()
+            assert(TheSim:GetSaveString() == "a,b")
+            TheSim:InitSaveString()
+            local chunk = string.rep("x", 65 * 1024 * 1024)
+            TheSim:AppendSaveString(chunk)
+            local ok_cap, err_cap = pcall(function() TheSim:AppendSaveString(chunk) end)
+            assert(not ok_cap and tostring(err_cap):find("max buffer size", 1), "must enforce save buffer cap")
+            TheSim:InitSaveString()
+
+            -- 3. SetAmbientColour / SetVisualAmbientColour reject NaN/Inf without mutating state.
+            TheSim:SetAmbientColour(0.2, 0.3, 0.4)
+            local nan = 0 / 0
+            local inf = 1 / 0
+            assert(not pcall(function() TheSim:SetAmbientColour(nan, 0.5, 0.5) end))
+            assert(not pcall(function() TheSim:SetAmbientColour(0.5, inf, 0.5) end))
+            assert(not pcall(function() TheSim:SetVisualAmbientColour(0.5, 0.5, -inf) end))
+            local ar, ag, ab = TheSim:GetAmbientColour()
+            assert(math.abs(ar - 0.2) < 1e-4 and math.abs(ag - 0.3) < 1e-4 and math.abs(ab - 0.4) < 1e-4)
+
+            -- 4. SpawnPrefab uses raw_get: unset global returns -1 even under strict __index,
+            --    while runtime errors inside SpawnPrefabFromSim still propagate.
+            setmetatable(_G, {
+                __index = function(_, k)
+                    error("strict undeclared global: " .. tostring(k))
+                end
+            })
+            assert(TheSim:SpawnPrefab("twigs") == -1)
+            rawset(_G, "SpawnPrefabFromSim", function(name)
+                if name == "boom" then error("spawn boom") end
+                return 42
+            end)
+            assert(TheSim:SpawnPrefab("twigs") == 42)
+            local ok_boom, err_boom = pcall(function() TheSim:SpawnPrefab("boom") end)
+            assert(not ok_boom and tostring(err_boom):find("spawn boom", 1), "SpawnPrefab must propagate Lua errors")
+            setmetatable(_G, nil)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        // Unit check on helper with small cap (no large allocation).
+        let mut small = String::new();
+        append_save_chunk(&mut small, "abcd", 5).unwrap();
+        let err = append_save_chunk(&mut small, "ef", 5).unwrap_err();
+        assert!(err.to_string().contains("max buffer size"));
+        assert_eq!(small, "abcd");
     }
 }

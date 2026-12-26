@@ -13,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use opendst_lua::mp_shard::{
     accept_with_timeout, decode_lua_value, encode_lua_value, migrate_player_over_shard_link,
     read_wire_frame, read_wire_frame_deadline, run_hybrid_mp_e2e, run_spatial_benchmark,
-    run_spatial_benchmark_on_store, write_wire_frame, ClientWireMessage, DropCallbackState,
-    HybridShardNode, OutboundJournalState, OwnershipPhase, ReconcileOutcome, ServerWireMessage,
-    ShardLinkMessage, TransferState, TypedLuaValue, DEFAULT_MP_CULL_RADIUS,
+    run_spatial_benchmark_on_store, write_wire_frame, write_wire_frame_deadline,
+    ClientWireMessage, DropCallbackState, HybridShardNode, OutboundJournalState, OwnershipPhase,
+    ReconcileOutcome, ServerWireMessage, ShardLinkMessage, TransferState, TypedLuaValue,
+    DEFAULT_MP_CULL_RADIUS,
 };
 use opendst_lua::{
     install_anim_sound_net, install_entity_bridge, install_server_env_with_bridge,
@@ -302,9 +303,14 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
                 playerspawner = { SpawnAtNextLocation = function(_self, _w, p) p.Transform:SetPosition(0, 0, 0) end },
             }
             w.state = { phase = "day", season = "autumn", timeinphase = 30.0, segs = { day = 8, dusk = 6, night = 2 } }
-            function w:PushEvent(ev, _data)
+            function w:PushEvent(ev, data)
                 if ev == "ms_playerspawn" then
                     MS_PLAYERSPAWN_COUNT = (MS_PLAYERSPAWN_COUNT or 0) + 1
+                    if data ~= nil and rawget(_G, "INVALIDATE_ON_MS_PLAYERSPAWN_GUID") == data.GUID then
+                        INVALIDATE_ON_MS_PLAYERSPAWN_GUID = nil
+                        Ents[data.GUID] = nil
+                        data.entity:Retire()
+                    end
                 end
             end
             function w:IsValid() return true end
@@ -829,7 +835,8 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     assert_eq!(a.ownership_phase("KU_r4"), Some(OwnershipPhase::Active));
 
     // Restored regression: nested backpack + twin flint multiplicity + item loss parity rejection!
-    let (eb_guid, flint_irrep_guid): (u32, u32) = a
+    // P1-01: aliased transferable (non-irreplaceable) backpack MUST be rejected!
+    let (eb_guid, flint_irrep_guid, twigs_guid): (u32, u32, u32) = a
         .host
         .runtime()
         .lua()
@@ -841,22 +848,40 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
             local f_ir = SpawnPrefab("flint")
             f_ir._tags["irreplaceable"] = true
             local bp = SpawnPrefab("backpack")
-            bp.components.container:GiveItem(SpawnPrefab("twigs"), 1)
+            local tw = SpawnPrefab("twigs")
+            bp.components.container:GiveItem(tw, 1)
             local eb = SpawnPrefab("chester_eyebone")
             bp.components.container:GiveItem(eb, 2)
             p.components.inventory:GiveItem(f1, 1)
             p.components.inventory:GiveItem(f2, 2)
             p.components.inventory:GiveItem(f_ir, 3)
-            -- P1-02 aliasing: same irreplaceable flint in activeitem AND same backpack in itemslots[4] & equipslots["body"]!
+            -- Irreplaceable aliasing in activeitem is allowed (detached per slot, dropped once):
             p.components.inventory.activeitem = f_ir
+            -- Ordinary transferable backpack aliased in TWO slots MUST be rejected (P1-01)!
             p.components.inventory.itemslots[4] = bp
             p.components.inventory.equipslots["body"] = bp
-            return eb.GUID, f_ir.GUID
+            return eb.GUID, f_ir.GUID, tw.GUID
             "#,
         )
-        .call::<(i64, i64)>(wg as i64)
-        .map(|(x, y)| (x as u32, y as u32))
+        .call::<(i64, i64, i64)>(wg as i64)
+        .map(|(x, y, z)| (x as u32, y as u32, z as u32))
         .unwrap();
+
+    assert!(
+        a.prepare_outbound_migration(99, "2", 777, wg, "KU_r4")
+            .unwrap_err()
+            .to_string()
+            .contains("aliased transferable"),
+        "aliased ordinary backpack must be rejected before dispatch"
+    );
+    // Remove duplicate backpack alias; keep clean single backpack ownership.
+    a.host
+        .runtime()
+        .lua()
+        .load("Ents[...].components.inventory.itemslots[4] = nil")
+        .call::<()>(wg as i64)
+        .unwrap();
+    let _ = twigs_guid;
 
     b.host
         .runtime()
@@ -880,11 +905,38 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     let prep_102 = b.handle_inbound_prepare(&pkt_102);
     assert_eq!(prep_102.state, TransferState::PendingIn);
     a.mark_outbound_prepared_remote(102, &prep_102).unwrap();
+    // P0-01: tampered display_name replay against existing (from_shard_id, transfer_id) returns ProtocolError!
     pkt_102.display_name = "TamperedName".to_string();
-    assert_eq!(b.handle_inbound_prepare(&pkt_102).state, TransferState::TerminalRejected);
+    assert_eq!(b.handle_inbound_prepare(&pkt_102).state, TransferState::ProtocolError);
     pkt_102.display_name = "Wilson".to_string();
 
-    // P1-05: Quarantined PendingIn absent from AllPlayers, roster, ms_playerspawn, and other client's frame.entities!
+    // P2-01: attach a buffered sound event + Light to quarantined PendingIn and verify
+    // broadcast_frame filters entities, lights, AND sound_events!
+    {
+        let mut st = b.host.bridge().entities.lock().unwrap();
+        st.mark_component(prep_102.new_guid, NativeComponentKind::Light);
+        if let Some(rec) = st.get_mut(prep_102.new_guid) {
+            rec.light = Some(opendst_lua::entity_store::LightData {
+                enabled: true,
+                radius: 8.0,
+                intensity: 0.9,
+                falloff: 0.4,
+                colour: [1.0, 0.7, 0.3],
+                ..opendst_lua::entity_store::LightData::default()
+            });
+        }
+        st.set_light_active(prep_102.new_guid, true);
+        st.push_sound_event(SoundEventRecord {
+            guid: prep_102.new_guid,
+            path: "dontstarve/test/quarantined".to_string(),
+            name: None,
+            volume: 1.0,
+            pos: [0.0, 0.0, 0.0],
+            is_kill: false,
+        });
+    }
+
+    // P1-05: Quarantined PendingIn absent from AllPlayers, roster, ms_playerspawn, and other client's frame!
     let ms_spawns_before: i64 = b
         .host
         .runtime()
@@ -941,11 +993,13 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     let obs_sees_pending = match read_wire_frame::<ServerWireMessage>(&mut obs_s).unwrap() {
         ServerWireMessage::FrameBroadcast { frame, players, .. } => {
             frame.entities.iter().any(|e| e.guid == prep_102.new_guid)
+                || frame.lights.iter().any(|l| l.guid == prep_102.new_guid)
+                || frame.sound_events.iter().any(|s| s.guid == prep_102.new_guid)
                 || players.iter().any(|p| p.userid == "KU_r4")
         }
         other => panic!("{other:?}"),
     };
-    assert!(!obs_sees_pending, "PendingIn must be quarantined from other clients' frame.entities");
+    assert!(!obs_sees_pending, "PendingIn must be quarantined from entities, lights, sounds, and roster");
     assert_eq!(ms_spawns_before, 0, "PendingIn Prepare must NOT emit ms_playerspawn");
     assert_eq!(ms_spawns_after_obs, 1, "only observer Join emits ms_playerspawn");
 
@@ -1230,7 +1284,31 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     assert!(b.accept_and_join_client().is_err());
     assert!(matches!(replay_attach.join().unwrap(), ServerWireMessage::Error { .. }));
 
-    // Delete live Lua entity without retiring ownership -> OwnerUnavailable on ALL 4 RPCs!
+    // Delete live Lua entity AND a known descendant check (P1-04):
+    // First attach a fresh descendant item inside backpack and refresh known_tree_guids!
+    let extra_desc_guid: u32 = b
+        .host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local p = Ents[...]
+            local bp = p.components.inventory.equipslots["body"]
+            local twig = SpawnPrefab("twigs")
+            bp.components.container:GiveItem(twig, 3)
+            return twig.GUID
+            "#,
+        )
+        .call::<i64>(com_104.new_guid as i64)
+        .unwrap() as u32;
+    b.refresh_owner_tree_guids("KU_r4", com_104.new_guid).unwrap();
+
+    // P0-01: Malformed Prepare replay after destination Commit returns ProtocolError!
+    let mut bad_post_commit = pkt_104.clone();
+    bad_post_commit.display_name = "TamperedPostCommit".to_string();
+    assert_eq!(b.handle_inbound_prepare(&bad_post_commit).state, TransferState::ProtocolError);
+
+    // Delete live Lua player root without retiring ownership -> OwnerUnavailable on ALL 4 RPCs!
     b.host
         .runtime()
         .lua()
@@ -1250,7 +1328,7 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
         b.handle_inbound_status("1", "2", 104, "KU_r4", &pkt_104.payload_hash, pkt_104.ownership_generation).state,
         TransferState::OwnerUnavailable
     );
-    // Retire ownership -> RetiredOwner on ALL 4 RPCs!
+    // Retire ownership -> RetiredOwner on ALL 4 RPCs AND missing-root still retires descendants (P1-04)!
     assert!(b
         .despawn_player_scoped(
             com_104.new_guid,
@@ -1274,6 +1352,7 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
         None,
     )
     .unwrap();
+    assert!(!b.is_entity_valid(extra_desc_guid).unwrap(), "missing-root retirement must ALSO retire known descendant entities");
     assert_eq!(b.handle_inbound_prepare(&pkt_104).state, TransferState::RetiredOwner);
     assert_eq!(
         b.handle_inbound_commit("1", "2", 104, "KU_r4", &pkt_104.payload_hash, pkt_104.ownership_generation).state,
@@ -1345,6 +1424,93 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     a.mark_outbound_prepare_dispatched(301).unwrap();
     a.record_outbound_aborted_proof_from_ack(301, &cp2_abort2).unwrap();
     a.rollback_outbound_migration(301).unwrap();
+
+    // P1-02 + P1-03: post-failure snapshot enumeration error persists baseline & PendingIn fence!
+    let (pkt_302, _, _) = a.prepare_outbound_migration(302, "2", 777, wg2, "KU_cp").unwrap();
+    let b_302_pre = b.live_entity_count().unwrap();
+    b.set_inject_dst_post_spawn_error(true);
+    b.set_inject_prepare_post_fail_snapshot_error(true);
+    let ack_302 = b.handle_inbound_prepare(&pkt_302);
+    b.set_inject_dst_post_spawn_error(false);
+    assert_eq!(ack_302.state, TransferState::CleanupPending);
+    assert!(b.inbound_owned_guids("1", 302).unwrap().is_empty());
+    assert_eq!(b.ownership_phase("KU_cp"), Some(OwnershipPhase::PendingIn));
+    // Abort recovers owned_guids from current - pre_staging and retires the leaked entity!
+    let ab_302 = b.handle_inbound_abort(
+        "1",
+        "2",
+        302,
+        "KU_cp",
+        &pkt_302.payload_hash,
+        pkt_302.ownership_generation,
+    );
+    assert_eq!(ab_302.state, TransferState::TerminalAborted);
+    assert_eq!(b.live_entity_count().unwrap(), b_302_pre);
+    a.rollback_outbound_migration(302).unwrap();
+
+    // P0-02 + P1-06: post-promotion revalidation after ms_playerspawn invalidates entity -> PromotionFailedCleanupPending!
+    let (pkt_303, _, _) = a.prepare_outbound_migration(303, "2", 777, wg2, "KU_cp").unwrap();
+    let prep_303 = b.handle_inbound_prepare(&pkt_303);
+    assert_eq!(prep_303.state, TransferState::PendingIn);
+    let spawns_303_pre: i64 = b.host.runtime().lua().load("return MS_PLAYERSPAWN_COUNT").eval().unwrap();
+    b.host
+        .runtime()
+        .lua()
+        .load("INVALIDATE_ON_MS_PLAYERSPAWN_GUID = ...")
+        .call::<()>(prep_303.new_guid as i64)
+        .unwrap();
+    let com_303 = b.handle_inbound_commit(
+        "1",
+        "2",
+        303,
+        "KU_cp",
+        &pkt_303.payload_hash,
+        pkt_303.ownership_generation,
+    );
+    assert_eq!(com_303.state, TransferState::PromotionFailedCleanupPending);
+    assert!(!com_303.owner_live);
+    assert_eq!(com_303.reservation_token, None);
+    let spawns_303_mid: i64 = b.host.runtime().lua().load("return MS_PLAYERSPAWN_COUNT").eval().unwrap();
+    assert_eq!(spawns_303_mid, spawns_303_pre + 1);
+    // Retrying Commit MUST NEVER re-invoke ms_playerspawn!
+    assert_eq!(
+        b.handle_inbound_commit("1", "2", 303, "KU_cp", &pkt_303.payload_hash, pkt_303.ownership_generation).state,
+        TransferState::PromotionFailedCleanupPending
+    );
+    let spawns_303_post: i64 = b.host.runtime().lua().load("return MS_PLAYERSPAWN_COUNT").eval().unwrap();
+    assert_eq!(spawns_303_post, spawns_303_mid);
+    let ab_303 = b.handle_inbound_abort(
+        "1",
+        "2",
+        303,
+        "KU_cp",
+        &pkt_303.payload_hash,
+        pkt_303.ownership_generation,
+    );
+    assert_eq!(ab_303.state, TransferState::TerminalAborted);
+    a.rollback_outbound_migration(303).unwrap();
+
+    // P0-01: immutable Committed proof cannot be overwritten with AbortedRemote!
+    let (pkt_304, _, _) = a.prepare_outbound_migration(304, "2", 777, wg2, "KU_cp").unwrap();
+    a.mark_outbound_prepare_dispatched(304).unwrap();
+    let prep_304 = b.handle_inbound_prepare(&pkt_304);
+    a.mark_outbound_prepared_remote(304, &prep_304).unwrap();
+    a.mark_outbound_commit_dispatched(304).unwrap();
+    let com_304 = b.handle_inbound_commit(
+        "1",
+        "2",
+        304,
+        "KU_cp",
+        &pkt_304.payload_hash,
+        pkt_304.ownership_generation,
+    );
+    assert_eq!(com_304.state, TransferState::Committed);
+    a.record_outbound_committed_proof_from_ack(304, &com_304).unwrap();
+    let mut forged_abort = com_304.clone();
+    forged_abort.state = TransferState::TerminalAborted;
+    forged_abort.reservation_token = None;
+    assert!(a.record_outbound_aborted_proof_from_ack(304, &forged_abort).is_err());
+    a.commit_outbound_migration(304, "KU_cp", &pkt_304.payload_hash, pkt_304.ownership_generation).unwrap();
 }
 
 #[test]
@@ -1522,32 +1688,173 @@ fn mp_r4_redirect_resume_retiring_fairness_deadline_and_mutual_aoi() {
     ));
     a.rollback_outbound_migration(400).unwrap();
 
-    // P1-07: Saturated 16-frame outbound queue still delivers RedirectToShard via reserved control slot!
+    // P1-07: redirect_and_detach_client MUST refuse an ordinary active client with no committed handoff!
+    assert!(a.redirect_and_detach_client(c1, "2", addr_a, 401, g1, gen1, 7777).is_err());
+
+    // Execute a REAL committed migration to a 2nd shard while c1's out_queue is saturated with 16 frames!
+    let (_tmp_r, vfs_r) = build_synthetic_vfs();
+    let cfg_b2 = DedicatedServerConfig {
+        shard_kind: ShardKind::Caves,
+        shard_id: "2".to_string(),
+        session_id: "SYNTH_R4B".to_string(),
+        world_save_lua: "b2.lua".to_string(),
+        world_name: "Synth-B2".to_string(),
+        seed: 31,
+    };
+    let mut b2 = HybridShardNode::boot_from_save_lua(vfs_r, "return {}", &cfg_b2).unwrap();
+    let addr_b2 = b2.client_addr().unwrap();
     let filled = a.saturate_client_outbound_queue(c1, 16).unwrap();
     assert_eq!(filled, 16);
+    let leg_c1 = migrate_player_over_shard_link(&mut a, &mut b2, 401, g1, "KU_aoi_1", 0).unwrap();
     let flushed = a
-        .redirect_and_detach_client(c1, "2", addr_a, 401, g1, gen1, 7777)
+        .redirect_and_detach_client(
+            c1,
+            "2",
+            addr_b2,
+            401,
+            leg_c1.dst_guid_after,
+            leg_c1.ownership_generation,
+            leg_c1.reservation_token,
+        )
         .unwrap();
     assert!(flushed);
     assert_eq!(a.pending_redirect_flushed(c1), Some(true));
     // confirm_redirect_completed MUST reject when dst_attached == false!
     assert!(a.confirm_redirect_completed(c1, false).is_err());
-    // Client MUST receive RedirectToShard ahead of the 16 queued broadcast/error frames!
+    // Client MUST receive RedirectToShard ahead of the 16 queued broadcast/error frames via dedicated slot (P2-02)!
     assert!(matches!(
         read_wire_frame::<ServerWireMessage>(&mut s1).unwrap(),
-        ServerWireMessage::RedirectToShard { transfer_id: 401, reservation_token: 7777, .. }
+        ServerWireMessage::RedirectToShard {
+            transfer_id: 401,
+            new_guid,
+            reservation_token,
+            ..
+        } if new_guid == leg_c1.dst_guid_after && reservation_token == leg_c1.reservation_token
     ));
-    a.confirm_redirect_completed(c1, true).unwrap();
+    let b2_attach = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr_b2).unwrap();
+        write_wire_frame(
+            &mut s,
+            &ClientWireMessage::AttachMigrated {
+                userid: "KU_aoi_1".to_string(),
+                display_name: "A1".to_string(),
+                expected_guid: leg_c1.dst_guid_after,
+                generation: leg_c1.ownership_generation,
+                reservation_token: leg_c1.reservation_token,
+            },
+        )
+        .unwrap();
+        read_wire_frame::<ServerWireMessage>(&mut s).unwrap()
+    });
+    let (_b2_cid, _) = b2.accept_and_join_client().unwrap();
+    assert!(matches!(b2_attach.join().unwrap(), ServerWireMessage::Welcome { .. }));
+    a.confirm_redirect_completed(
+        c1,
+        b2.is_client_attached_for_owner("KU_aoi_1", leg_c1.dst_guid_after, leg_c1.ownership_generation),
+    )
+    .unwrap();
     assert_eq!(a.pending_redirect_count(), 0);
 
-    // P2-02: 2-client & 4-client round-robin fairness under tight budgets!
+    // P1-08: Recoverable RedirectClaim over TCP after PendingOut disconnect commit!
+    let disc_j = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr_a).unwrap();
+        write_wire_frame(
+            &mut s,
+            &ClientWireMessage::Join {
+                userid: "KU_claim".to_string(),
+                display_name: "Claim".to_string(),
+                prefab: "wilson".to_string(),
+            },
+        )
+        .unwrap();
+        match read_wire_frame::<ServerWireMessage>(&mut s).unwrap() {
+            ServerWireMessage::Welcome {
+                client_id,
+                player_guid,
+                generation,
+                resume_token,
+                ..
+            } => (s, client_id, player_guid, generation, resume_token),
+            other => panic!("{other:?}"),
+        }
+    });
+    let (cl_cid, cl_guid) = a.accept_and_join_client().unwrap();
+    let (cl_s, _, _, cl_gen, cl_rtok) = disc_j.join().unwrap();
+    let (cl_pkt, _, _) = a.prepare_outbound_migration(402, "2", 0, cl_guid, "KU_claim").unwrap();
+    drop(cl_s);
+    a.process_client_rpcs(&[cl_cid]).unwrap();
+    a.mark_outbound_prepare_dispatched(402).unwrap();
+    let cl_prep = b2.handle_inbound_prepare(&cl_pkt);
+    a.mark_outbound_prepared_remote(402, &cl_prep).unwrap();
+    a.mark_outbound_commit_dispatched(402).unwrap();
+    let cl_com = b2.handle_inbound_commit("1", "2", 402, "KU_claim", &cl_pkt.payload_hash, cl_gen);
+    a.record_outbound_committed_proof_from_ack(402, &cl_com).unwrap();
+    a.commit_outbound_migration(402, "KU_claim", &cl_pkt.payload_hash, cl_gen).unwrap();
+    a.set_redirect_claim_addr("KU_claim", addr_b2).unwrap();
+    let claim_rec = thread::spawn(move || {
+        let mut s = TcpStream::connect(addr_a).unwrap();
+        write_wire_frame(
+            &mut s,
+            &ClientWireMessage::ResumeSession {
+                userid: "KU_claim".to_string(),
+                display_name: "Claim".to_string(),
+                expected_guid: cl_guid,
+                generation: cl_gen,
+                resume_token: cl_rtok,
+            },
+        )
+        .unwrap();
+        read_wire_frame::<ServerWireMessage>(&mut s).unwrap()
+    });
+    assert!(a.accept_and_join_client().is_ok());
+    assert!(matches!(
+        claim_rec.join().unwrap(),
+        ServerWireMessage::RedirectToShard {
+            transfer_id: 402,
+            new_guid,
+            ..
+        } if new_guid == cl_com.new_guid
+    ));
+
+    // P2-03: Tightened fairness across 2-client AND 4-client pools under 1-client-per-tick budget!
     let (mut s3, c3, _, _) = join_user(&mut a, addr_a, "KU_rr_3", "R3");
+    // 2-client pool fairness check (s2 & s3):
+    let mut seen_2 = HashSet::new();
+    for _ in 0..4 {
+        let _ = a.broadcast_frame_with_budget(Duration::from_nanos(1)).unwrap();
+    }
+    for (s, cid) in [(&mut s2, c2), (&mut s3, c3)] {
+        if matches!(
+            read_wire_frame_deadline::<ServerWireMessage>(s, Instant::now() + Duration::from_millis(200)),
+            Ok(ServerWireMessage::FrameBroadcast { .. })
+        ) {
+            seen_2.insert(cid);
+        }
+    }
+    assert_eq!(seen_2.len(), 2, "both clients in 2-client pool must receive frames: {seen_2:?}");
+    // Drain any 2nd frame queued on s2/s3 before 4-client pool check.
+    for s in [&mut s2, &mut s3] {
+        while read_wire_frame_deadline::<ServerWireMessage>(s, Instant::now() + Duration::from_millis(30)).is_ok() {}
+    }
+
+    // 4-client pool fairness check (s2, s3, s4, s5):
     let (mut s4, c4, _, _) = join_user(&mut a, addr_a, "KU_rr_4", "R4");
     let (mut s5, c5, _, _) = join_user(&mut a, addr_a, "KU_rr_5", "R5");
-    // 2-client RPC & broadcast fairness
-    let _ = a.broadcast_frame_with_budget(Duration::from_nanos(1)).unwrap();
-    let _ = a.broadcast_frame_with_budget(Duration::from_nanos(1)).unwrap();
-    // 4-client RPC fairness: send 1 move from every client and process repeatedly with short budget!
+    let mut seen_cids = HashSet::new();
+    for _ in 0..8 {
+        let _ = a.broadcast_frame_with_budget(Duration::from_nanos(1)).unwrap();
+    }
+    for (s, cid) in [(&mut s2, c2), (&mut s3, c3), (&mut s4, c4), (&mut s5, c5)] {
+        if matches!(
+            read_wire_frame_deadline::<ServerWireMessage>(s, Instant::now() + Duration::from_millis(200)),
+            Ok(ServerWireMessage::FrameBroadcast { .. })
+        ) {
+            seen_cids.insert(cid);
+        }
+    }
+    // Every single one of the 4 clients must have received at least 1 broadcast frame!
+    assert_eq!(seen_cids.len(), 4, "no client may starve under tight broadcast budget: {seen_cids:?}");
+
     for (s, cid) in [(&mut s2, c2), (&mut s3, c3), (&mut s4, c4), (&mut s5, c5)] {
         write_wire_frame(
             s,
@@ -1569,20 +1876,42 @@ fn mp_r4_redirect_resume_retiring_fairness_deadline_and_mutual_aoi() {
             break;
         }
     }
-    assert_eq!(total_applied, 4, "all 4 clients must be serviced fairly under tight budget");
+    assert_eq!(total_applied, 4, "all 4 clients must be serviced fairly under tight RPC budget");
 
-    // P2-03: Partial-progress frame read deadline timeout!
+    // P2-03: Absolute-deadline regressions (writer kept alive >500ms past 120ms deadline!):
+    // (a) partial header (2 bytes then trickle) -> timeout, NOT EOF!
+    let hdr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hdr_addr = hdr_listener.local_addr().unwrap();
+    let hdr_writer = thread::spawn(move || {
+        let mut s = TcpStream::connect(hdr_addr).unwrap();
+        let _ = s.write_all(&[1u8, 0u8]);
+        thread::sleep(Duration::from_millis(550));
+    });
+    let (mut hdr_srv, _) = accept_with_timeout(&hdr_listener, Duration::from_secs(2)).unwrap();
+    let hdr_t0 = Instant::now();
+    let hdr_err = read_wire_frame_deadline::<ClientWireMessage>(
+        &mut hdr_srv,
+        Instant::now() + Duration::from_millis(120),
+    )
+    .unwrap_err()
+    .to_string();
+    let hdr_elapsed = hdr_t0.elapsed();
+    assert!(hdr_elapsed < Duration::from_millis(450), "partial header ignored deadline: {hdr_elapsed:?}");
+    assert!(!hdr_err.contains("EOF"), "expected timeout error on partial header, got: {hdr_err}");
+    hdr_writer.join().unwrap();
+
+    // (b) partial body (valid len + trickle bytes kept alive past deadline) -> timeout, NOT EOF!
     let trickle_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let trickle_addr = trickle_listener.local_addr().unwrap();
     let writer = thread::spawn(move || {
         let mut s = TcpStream::connect(trickle_addr).unwrap();
         let len = 100u32.to_le_bytes();
         let _ = s.write_all(&len);
-        for _ in 0..10 {
+        for _ in 0..20 {
             if s.write_all(&[b'x']).is_err() {
                 break;
             }
-            thread::sleep(Duration::from_millis(35));
+            thread::sleep(Duration::from_millis(30));
         }
     });
     let (mut srv_s, _) = accept_with_timeout(&trickle_listener, Duration::from_secs(2)).unwrap();
@@ -1591,11 +1920,32 @@ fn mp_r4_redirect_resume_retiring_fairness_deadline_and_mutual_aoi() {
         &mut srv_s,
         Instant::now() + Duration::from_millis(120),
     )
-    .unwrap_err();
+    .unwrap_err()
+    .to_string();
     let elapsed = t0.elapsed();
     writer.join().unwrap();
-    assert!(elapsed < Duration::from_millis(450), "partial-progress read ignored absolute deadline: {elapsed:?}");
-    let _ = (err, ShardLinkMessage::Ack);
+    assert!(elapsed < Duration::from_millis(450), "partial-progress body read ignored absolute deadline: {elapsed:?}");
+    assert!(!err.contains("EOF"), "expected timeout error on partial body, got: {err}");
+
+    // (c) partial write deadline against non-reading peer with oversized 3.5 MiB frame!
+    let wr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let wr_addr = wr_listener.local_addr().unwrap();
+    let wr_reader = thread::spawn(move || {
+        let (_s, _) = accept_with_timeout(&wr_listener, Duration::from_secs(2)).unwrap();
+        thread::sleep(Duration::from_millis(550));
+    });
+    let mut wr_cli = TcpStream::connect(wr_addr).unwrap();
+    let big_msg = ServerWireMessage::Error {
+        message: "Z".repeat(3 * 1024 * 1024),
+    };
+    let wr_t0 = Instant::now();
+    let wr_res = write_wire_frame_deadline(&mut wr_cli, &big_msg, Instant::now() + Duration::from_millis(120));
+    let wr_elapsed = wr_t0.elapsed();
+    if let Err(e) = wr_res {
+        assert!(wr_elapsed < Duration::from_millis(450), "write ignored deadline: {wr_elapsed:?} ({e})");
+    }
+    wr_reader.join().unwrap();
+    let _ = ShardLinkMessage::Ack;
 }
 
 #[test]

@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod colour_cube;
 pub mod hud;
 pub mod input;
+pub mod inventory_icon_gen;
 pub mod minimap;
 pub mod network;
 pub mod renderer;

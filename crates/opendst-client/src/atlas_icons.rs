@@ -5,6 +5,7 @@ use opendst_formats::ktex::decode_mip0;
 use opendst_sim::survival::{CraftRecipe, ItemKind};
 use opendst_vfs::VirtualFs;
 
+use crate::inventory_icon_gen::{find_vanilla_icon, icon_uv_tuple, VanillaIconSpec, ORACLE_ICON_COUNT, VANILLA_ICONS};
 use crate::types::TextureUpload;
 
 const ITEM_ICON_COUNT: usize = 80;
@@ -176,6 +177,38 @@ impl IconAtlasCatalog {
     pub fn into_texture_uploads(self) -> Vec<TextureUpload> {
         self.texture_uploads
     }
+}
+
+/// Returns the total count of verified Steam inventory icon UV entries compiled from the oracle.
+pub fn generated_icon_count() -> usize {
+    debug_assert_eq!(VANILLA_ICONS.len(), ORACLE_ICON_COUNT);
+    VANILLA_ICONS.len()
+}
+
+/// Looks up a generated Steam inventory icon specification by item or `.tex` element name.
+pub fn lookup_generated_icon_spec(name: &str) -> Option<&'static VanillaIconSpec> {
+    let key = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    find_vanilla_icon(key).or_else(|| {
+        if key.bytes().any(|b| b.is_ascii_uppercase()) {
+            find_vanilla_icon(&key.to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+}
+
+/// Looks up `(atlas_file, element_name, u1, u2, v1, v2)` from the generated oracle icon table.
+pub fn lookup_generated_icon_uv(
+    name: &str,
+) -> Option<(&'static str, &'static str, f32, f32, f32, f32)> {
+    let key = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    icon_uv_tuple(key).or_else(|| {
+        if key.bytes().any(|b| b.is_ascii_uppercase()) {
+            icon_uv_tuple(&key.to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
 }
 
 fn normalize_path(path: &str) -> String {
@@ -351,5 +384,18 @@ mod tests {
         for code in 1..=36 {
             assert!(catalog.recipe_icon(code).is_some());
         }
+    }
+
+    #[test]
+    fn generated_oracle_icon_table_lookup_covers_all_entries() {
+        assert_eq!(generated_icon_count(), 3662);
+        let (atlas, elem, u1, u2, v1, v2) =
+            lookup_generated_icon_uv("images/abigail_flower.tex").expect("abigail_flower icon");
+        assert!(!atlas.is_empty());
+        assert_eq!(elem, "abigail_flower.tex");
+        assert!((0.0..=1.0).contains(&u1) && (0.0..=1.0).contains(&u2));
+        assert!((0.0..=1.0).contains(&v1) && (0.0..=1.0).contains(&v2));
+        assert!(lookup_generated_icon_spec("ABIGAIL_FLOWER.TEX").is_some());
+        assert!(lookup_generated_icon_uv("__missing_oracle_icon__").is_none());
     }
 }

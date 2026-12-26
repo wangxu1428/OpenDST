@@ -778,9 +778,15 @@ impl EntityStore {
                 }
             }
             for child_guid in rec.children {
-                if let Some(child) = self.get_mut(child_guid) {
-                    if child.parent == Some(guid) {
-                        child.parent = None;
+                if let Some(&child_slot) = self.guid_to_slot.get(&child_guid) {
+                    if let Some(child) = self.records[child_slot].as_mut() {
+                        if child.parent == Some(guid) {
+                            child.parent = None;
+                            let local = child.transform.as_ref().map(|t| t.pos).unwrap_or([0.0, 0.0, 0.0]);
+                            self.xs[child_slot] = local[0];
+                            self.ys[child_slot] = local[1];
+                            self.zs[child_slot] = local[2];
+                        }
                     }
                 }
             }
@@ -797,6 +803,9 @@ impl EntityStore {
     }
 
     /// Updates entity parent pointer, keeping parent's `children` list consistent.
+    ///
+    /// Validates `new_parent` existence and full multi-hop ancestor cycles before
+    /// detaching `guid` from its previous parent.
     pub fn set_parent(&mut self, guid: u32, new_parent: Option<u32>) -> bool {
         let old_parent = match self.get(guid) {
             Some(r) if r.valid => r.parent,
@@ -805,8 +814,18 @@ impl EntityStore {
         if old_parent == new_parent {
             return true;
         }
-        if new_parent == Some(guid) {
-            return false;
+        if let Some(new_p) = new_parent {
+            if new_p == guid || !self.is_valid(new_p) {
+                return false;
+            }
+            let mut visited = HashSet::new();
+            let mut cur = Some(new_p);
+            while let Some(ancestor) = cur {
+                if ancestor == guid || !visited.insert(ancestor) {
+                    return false;
+                }
+                cur = self.get(ancestor).and_then(|r| r.parent);
+            }
         }
         if let Some(old_p) = old_parent {
             if let Some(p) = self.get_mut(old_p) {
@@ -814,22 +833,26 @@ impl EntityStore {
             }
         }
         if let Some(new_p) = new_parent {
-            if !self.is_valid(new_p) {
-                return false;
-            }
             if let Some(p) = self.get_mut(new_p) {
                 if !p.children.contains(&guid) {
                     p.children.push(guid);
                 }
             }
         }
-        if let Some(rec) = self.get_mut(guid) {
-            rec.parent = new_parent;
-            self.spatial_dirty = true;
-            true
-        } else {
-            false
+        if let Some(&slot) = self.guid_to_slot.get(&guid) {
+            if let Some(rec) = self.records[slot].as_mut() {
+                rec.parent = new_parent;
+                if new_parent.is_none() {
+                    let local = rec.transform.as_ref().map(|t| t.pos).unwrap_or([0.0, 0.0, 0.0]);
+                    self.xs[slot] = local[0];
+                    self.ys[slot] = local[1];
+                    self.zs[slot] = local[2];
+                }
+                self.spatial_dirty = true;
+                return true;
+            }
         }
+        false
     }
 
     /// Sets entity world/local position and syncs [`FlatSpatialGrid`] SoA columns.
@@ -1005,18 +1028,20 @@ impl EntityStore {
         if !self.spatial_dirty {
             return;
         }
-        // Refresh cached world positions for parented entities before rebuild.
+        // Unconditionally recompute cached spatial coordinates from local transform + parent chain.
         let len = self.records.len();
         self.active_slots_scratch.clear();
         for slot in 0..len {
             if self.spatial_active[slot] != 0 {
                 if let Some(rec) = self.records[slot].as_ref() {
-                    if rec.parent.is_some() {
-                        let [wx, wy, wz] = self.get_world_position(rec.guid);
-                        self.xs[slot] = wx;
-                        self.ys[slot] = wy;
-                        self.zs[slot] = wz;
-                    }
+                    let [wx, wy, wz] = if rec.parent.is_some() {
+                        self.get_world_position(rec.guid)
+                    } else {
+                        rec.transform.as_ref().map(|t| t.pos).unwrap_or([0.0, 0.0, 0.0])
+                    };
+                    self.xs[slot] = wx;
+                    self.ys[slot] = wy;
+                    self.zs[slot] = wz;
                     self.active_slots_scratch.push(slot as u32);
                 }
             }
@@ -1107,15 +1132,29 @@ impl EntityStore {
             .min()
     }
 
+    /// Sets ambient light RGB if all channels are finite.
+    pub fn set_ambient_colour(&mut self, r: f32, g: f32, b: f32) -> bool {
+        if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+            return false;
+        }
+        self.ambient_light = [r, g, b];
+        true
+    }
+
     /// Evaluates combined ambient + dynamic `Light` intensity at `(x, z)`.
     pub fn get_light_at_point(&self, x: f32, z: f32) -> f32 {
         if !x.is_finite() || !z.is_finite() {
             return 0.0;
         }
-        let ambient = 0.299 * self.ambient_light[0]
+        let raw_ambient = 0.299 * self.ambient_light[0]
             + 0.587 * self.ambient_light[1]
             + 0.114 * self.ambient_light[2];
-        let mut total = ambient.clamp(0.0, 1.5);
+        let ambient = if raw_ambient.is_finite() {
+            raw_ambient.clamp(0.0, 1.5)
+        } else {
+            0.0
+        };
+        let mut total = ambient;
         for &guid in &self.active_lights {
             let Some(rec) = self.get(guid) else {
                 continue;
@@ -1129,13 +1168,18 @@ impl EntityStore {
             if !light.enabled || !light.radius.is_finite() || light.radius <= 0.0 {
                 continue;
             }
+            if !light.intensity.is_finite() || !light.falloff.is_finite() {
+                continue;
+            }
             let [lx, _, lz] = self.get_world_position(guid);
             let dist = ((x - lx).hypot(z - lz)).max(0.0);
             if dist < light.radius {
                 let norm = (dist / light.radius).clamp(0.0, 1.0);
                 let falloff = light.falloff.clamp(0.05, 8.0);
                 let contrib = light.intensity.max(0.0) * (1.0 - norm.powf(falloff)).max(0.0);
-                total += contrib;
+                if contrib.is_finite() {
+                    total += contrib;
+                }
             }
         }
         total.clamp(0.0, 2.0)
@@ -1152,7 +1196,7 @@ impl EntityStore {
                 self.active_physics.remove(&guid);
                 continue;
             };
-            let (vx, vy, vz, still_moving, check_land) = {
+            let (local_pos, vx, vy, vz, still_moving, check_land) = {
                 let Some(rec) = self.records[slot].as_mut() else {
                     self.active_physics.remove(&guid);
                     continue;
@@ -1160,6 +1204,7 @@ impl EntityStore {
                 if !rec.valid || rec.in_limbo {
                     continue;
                 }
+                let local_pos = rec.transform.as_ref().map(|t| t.pos).unwrap_or([0.0, 0.0, 0.0]);
                 let Some(phys) = rec.physics.as_mut() else {
                     self.active_physics.remove(&guid);
                     continue;
@@ -1182,7 +1227,7 @@ impl EntityStore {
                 let moving = phys.is_moving();
                 // Simple land/ocean guard only when collision_mask is non-zero and map exists.
                 let check_land = phys.collides && phys.collision_mask != 0;
-                (vx, vy, vz, moving, check_land)
+                (local_pos, vx, vy, vz, moving, check_land)
             };
 
             if !still_moving {
@@ -1192,14 +1237,20 @@ impl EntityStore {
             if !vx.is_finite() || !vy.is_finite() || !vz.is_finite() {
                 continue;
             }
-            let nx = self.xs[slot] + vx * dt;
-            let ny = (self.ys[slot] + vy * dt).max(0.0);
-            let nz = self.zs[slot] + vz * dt;
+            let nx = local_pos[0] + vx * dt;
+            let ny = (local_pos[1] + vy * dt).max(0.0);
+            let nz = local_pos[2] + vz * dt;
             if check_land {
                 if let Some(m) = map {
                     let (w, h) = m.get_size();
-                    if w > 0 && h > 0 && !m.is_passable_at_point(nx, ny, nz, true, false) {
-                        continue;
+                    if w > 0 && h > 0 {
+                        let [cur_wx, cur_wy, cur_wz] = self.get_world_position(guid);
+                        let wx = cur_wx + (nx - local_pos[0]);
+                        let wy = cur_wy + (ny - local_pos[1]);
+                        let wz = cur_wz + (nz - local_pos[2]);
+                        if !m.is_passable_at_point(wx, wy, wz, true, false) {
+                            continue;
+                        }
                     }
                 }
             }
@@ -1473,5 +1524,122 @@ mod tests {
         let far = store.get_light_at_point(30.0, 30.0);
         assert!(near > 0.85, "expected bright near torch, got {near}");
         assert!((far - 0.05).abs() < 0.01, "expected ambient far away, got {far}");
+    }
+
+    #[test]
+    fn unparent_and_retire_parent_restore_local_spatial_coords() {
+        let mut store = EntityStore::new();
+        let parent = store.create_entity().unwrap();
+        let child = store.create_entity().unwrap();
+        store.mark_component(parent, NativeComponentKind::Transform);
+        store.mark_component(child, NativeComponentKind::Transform);
+        store.set_position(parent, 50.0, 0.0, 50.0);
+        store.set_position(child, 2.0, 0.0, 3.0);
+        assert!(store.set_parent(child, Some(parent)));
+
+        // While parented, spatial query sees child at world (52, 53).
+        assert_eq!(store.find_entities(52.0, 53.0, 0.5, &[], &[], &[]), vec![child]);
+        assert!(store.find_entities(2.0, 3.0, 0.5, &[], &[], &[]).is_empty());
+
+        // Detaching restores local coordinates (2, 3) immediately.
+        assert!(store.set_parent(child, None));
+        assert!(store.find_entities(52.0, 53.0, 0.5, &[], &[], &[]).is_empty());
+        assert_eq!(store.find_entities(2.0, 3.0, 0.5, &[], &[], &[]), vec![child]);
+
+        // Re-parent and retire parent: orphaned child restores local (2, 3).
+        assert!(store.set_parent(child, Some(parent)));
+        assert_eq!(store.find_entities(52.0, 53.0, 0.5, &[], &[], &[]), vec![child]);
+        assert!(store.retire(parent));
+        assert_eq!(store.get(child).unwrap().parent, None);
+        assert!(store.find_entities(52.0, 53.0, 0.5, &[], &[], &[]).is_empty());
+        assert_eq!(store.find_entities(2.0, 3.0, 0.5, &[], &[], &[]), vec![child]);
+    }
+
+    #[test]
+    fn step_physics_on_parented_entity_uses_local_pos_without_compounding_offset() {
+        let mut store = EntityStore::new();
+        let parent = store.create_entity().unwrap();
+        let child = store.create_entity().unwrap();
+        store.mark_component(parent, NativeComponentKind::Transform);
+        store.mark_component(child, NativeComponentKind::Transform);
+        store.set_position(parent, 10.0, 0.0, 20.0);
+        store.set_position(child, 1.0, 0.0, 2.0);
+        assert!(store.set_parent(child, Some(parent)));
+        let mut phys = PhysicsData::default();
+        phys.motor_vel = [2.0, 0.0, 0.0];
+        store.get_mut(child).unwrap().physics = Some(phys);
+        store.set_physics_active(child, true);
+
+        // Sync world coords into xs/ys/zs first (simulates intervening FindEntities).
+        store.sync_spatial_grid();
+        store.step_physics(0.5, None);
+        store.sync_spatial_grid();
+        store.step_physics(0.5, None);
+
+        // After 1.0s at vx=2, local should be (3, 0, 2) and world (13, 0, 22), NOT compounded.
+        let local = store.get(child).unwrap().transform.as_ref().unwrap().pos;
+        let world = store.get_world_position(child);
+        assert!((local[0] - 3.0).abs() < 1e-4 && (local[2] - 2.0).abs() < 1e-4);
+        assert!((world[0] - 13.0).abs() < 1e-4 && (world[2] - 22.0).abs() < 1e-4);
+
+        // World-space passability guard checks (parent + local + delta), not local coords alone.
+        let mut tiles = vec![opendst_world::worldsim::world_tiles::GRASS; 16 * 16];
+        // Map is 16x16 with scale 4 -> world span [-32, 32]. Make tile at world (14, 22) impassable.
+        let map_probe = ServerMap::from_raw(16, 16, tiles.clone());
+        let (tx, ty) = map_probe.world_to_tile(14.0, 22.0).unwrap();
+        tiles[(ty * 16 + tx) as usize] = opendst_world::worldsim::world_tiles::INVALID;
+        let map = ServerMap::from_raw(16, 16, tiles);
+        if let Some(p) = store.get_mut(child).unwrap().physics.as_mut() {
+            p.collides = true;
+            p.collision_mask = 1;
+        }
+        store.step_physics(0.5, Some(&map));
+        let blocked_local = store.get(child).unwrap().transform.as_ref().unwrap().pos;
+        assert!((blocked_local[0] - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn set_parent_rejects_invalid_and_multi_hop_cycles_without_detaching_old_parent() {
+        let mut store = EntityStore::new();
+        let a = store.create_entity().unwrap();
+        let b = store.create_entity().unwrap();
+        let c = store.create_entity().unwrap();
+        let old_p = store.create_entity().unwrap();
+
+        assert!(store.set_parent(a, Some(old_p)));
+        assert!(store.set_parent(b, Some(a)));
+        assert!(store.set_parent(c, Some(b)));
+
+        // Multi-hop cycle (a -> c where c -> b -> a) must fail and preserve old_p.
+        assert!(!store.set_parent(a, Some(c)));
+        assert_eq!(store.get(a).unwrap().parent, Some(old_p));
+        assert!(store.get(old_p).unwrap().children.contains(&a));
+        assert!(!store.get(c).unwrap().children.contains(&a));
+
+        // Invalid non-existent parent must also fail and preserve old_p.
+        assert!(!store.set_parent(a, Some(999_999)));
+        assert_eq!(store.get(a).unwrap().parent, Some(old_p));
+        assert!(store.get(old_p).unwrap().children.contains(&a));
+    }
+
+    #[test]
+    fn get_light_at_point_handles_non_finite_ambient_safely() {
+        let mut store = EntityStore::new();
+        assert!(!store.set_ambient_colour(f32::NAN, 1.0, 1.0));
+        assert!(!store.set_ambient_colour(f32::INFINITY, 0.0, 0.0));
+        assert!(store.set_ambient_colour(0.2, 0.2, 0.2));
+        // Even if ambient_light is directly corrupted, get_light_at_point stays finite.
+        store.ambient_light = [f32::NAN, 0.5, 0.5];
+        assert_eq!(store.get_light_at_point(0.0, 0.0), 0.0);
+        let torch = store.create_entity().unwrap();
+        store.mark_component(torch, NativeComponentKind::Transform);
+        store.set_position(torch, 0.0, 0.0, 0.0);
+        let mut l = LightData::default();
+        l.enabled = true;
+        l.radius = 4.0;
+        l.intensity = f32::NAN;
+        store.get_mut(torch).unwrap().light = Some(l);
+        store.set_light_active(torch, true);
+        assert_eq!(store.get_light_at_point(0.0, 0.0), 0.0);
     }
 }

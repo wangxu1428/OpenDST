@@ -102,10 +102,10 @@ fn lookup_lua_ent(lua: &Lua, guid: Option<u32>) -> mlua::Result<Value> {
     Ok(Value::Nil)
 }
 
-fn extract_optional_guid(val: &Value) -> Option<u32> {
+fn extract_optional_guid(val: &Value) -> mlua::Result<Option<u32>> {
     match val {
-        Value::Nil | Value::Boolean(false) => None,
-        other => extract_guid(other).ok(),
+        Value::Nil | Value::Boolean(false) => Ok(None),
+        other => extract_guid(other).map(Some),
     }
 }
 
@@ -180,9 +180,9 @@ fn clear_entity_aux_state(lua: &Lua, guid: u32) -> mlua::Result<()> {
     if let Value::Table(cbs) = lua.named_registry_value::<Value>(COLLISION_CBS_REG_KEY)? {
         cbs.raw_set(guid as i64, Value::Nil)?;
     }
-    let _ = with_aux_mut(lua, |aux| {
+    with_aux_mut(lua, |aux| {
         aux.aabbs.remove(&guid);
-    });
+    })?;
     Ok(())
 }
 
@@ -785,8 +785,12 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "SetParent",
             lua.create_function(move |_, (self_val, parent_val): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
-                let parent = extract_optional_guid(&parent_val);
-                lock_entities(&e)?.set_parent(guid, parent);
+                let parent = extract_optional_guid(&parent_val)?;
+                if !lock_entities(&e)?.set_parent(guid, parent) {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Entity:SetParent failed for entity {guid} -> {parent:?} (invalid or cyclic parent)"
+                    )));
+                }
                 Ok(())
             })?,
         )?;
@@ -819,7 +823,7 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "SetPlatform",
             lua.create_function(move |_, (self_val, platform_val): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
-                let platform = extract_optional_guid(&platform_val);
+                let platform = extract_optional_guid(&platform_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.platform = platform;
                 }
@@ -1399,7 +1403,7 @@ fn install_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "SetFromProxy",
             lua.create_function(move |_, (self_val, proxy_val): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
-                let Some(proxy_guid) = extract_optional_guid(&proxy_val) else {
+                let Some(proxy_guid) = extract_optional_guid(&proxy_val)? else {
                     return Ok(());
                 };
                 let mut store = lock_entities(&e)?;
@@ -2107,7 +2111,7 @@ fn install_physics(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "ConstrainTo",
             lua.create_function(move |_, (self_val, target): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
-                let target_guid = extract_optional_guid(&target);
+                let target_guid = extract_optional_guid(&target)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.physics
                         .get_or_insert_with(PhysicsData::default)
@@ -2190,7 +2194,7 @@ fn install_physics(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "P2PConstrainTo",
             lua.create_function(move |_, (self_val, target): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
-                let target_guid = extract_optional_guid(&target);
+                let target_guid = extract_optional_guid(&target)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.physics
                         .get_or_insert_with(PhysicsData::default)
@@ -2502,7 +2506,10 @@ fn install_follower(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                     return Ok(());
                 };
                 let guid = extract_guid(self_val)?;
-                let target_guid = args.get(1).and_then(extract_optional_guid);
+                let target_guid = match args.get(1) {
+                    Some(v) => extract_optional_guid(v)?,
+                    None => None,
+                };
                 let symbol = match args.get(2) {
                     Some(Value::String(s)) => s.to_str()?.to_string(),
                     _ => String::new(),
@@ -2597,7 +2604,7 @@ fn install_follower(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "SetLeader",
             lua.create_function(move |_, (self_val, leader): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
-                let leader_guid = extract_optional_guid(&leader);
+                let leader_guid = extract_optional_guid(&leader)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.follower
                         .get_or_insert_with(FollowerData::default)
@@ -2623,7 +2630,7 @@ fn install_follower(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "IsLeaderSame",
             lua.create_function(move |_, (self_val, other): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
-                let other_guid = extract_optional_guid(&other);
+                let other_guid = extract_optional_guid(&other)?;
                 let cur = lock_entities(&e)?
                     .get(guid)
                     .and_then(|r| r.follower.as_ref())
@@ -2841,7 +2848,7 @@ fn install_minimap_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()
             "CopyIcon",
             lua.create_function(move |_, (self_val, src_val): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
-                let Some(src_guid) = extract_optional_guid(&src_val) else {
+                let Some(src_guid) = extract_optional_guid(&src_val)? else {
                     return Ok(());
                 };
                 let mut store = lock_entities(&e)?;
@@ -4300,5 +4307,76 @@ mod tests {
             .eval::<bool>()
             .unwrap();
         assert!(has_missing_method);
+    }
+
+    #[test]
+    fn set_parent_and_optional_guids_propagate_errors_and_retire_clears_aux_state() {
+        let (lua, bridge) = make_test_bridge();
+        let (ga, gb, gc) = {
+            let mut s = lock_entities(&bridge.entities).unwrap();
+            (
+                s.create_entity().unwrap(),
+                s.create_entity().unwrap(),
+                s.create_entity().unwrap(),
+            )
+        };
+        let ents = lua
+            .load(&format!(
+                "return {{ [{ga}] = {{ GUID = {ga} }}, [{gb}] = {{ GUID = {gb} }}, [{gc}] = {{ GUID = {gc} }} }}"
+            ))
+            .eval::<Table>()
+            .unwrap();
+        lua.globals().set("Ents", ents).unwrap();
+        lua.globals().set("EA", make_component_instance(&lua, "Entity", ga).unwrap()).unwrap();
+        lua.globals().set("EB", make_component_instance(&lua, "Entity", gb).unwrap()).unwrap();
+        lua.globals().set("EC", make_component_instance(&lua, "Entity", gc).unwrap()).unwrap();
+
+        lua.load(
+            r#"
+            EA:SetAABB(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+            EB:SetParent(EA)
+            EC:SetParent(EB)
+
+            -- Cyclic SetParent must error and keep EB's parent intact.
+            assert(not pcall(function() EA:SetParent(EC) end))
+            assert(EB:GetParent() == Ents[EA:GetGUID()])
+            -- Non-existent GUID must error.
+            assert(not pcall(function() EA:SetParent(999999) end))
+            -- Invalid non-nil/non-false handles must error across all optional-guid callers.
+            assert(not pcall(function() EA:SetParent("bad") end))
+            assert(not pcall(function() EA:SetPlatform("bad") end))
+            local tr = EA:AddTransform()
+            assert(not pcall(function() tr:SetFromProxy("bad") end))
+            local ph = EA:AddPhysics()
+            assert(not pcall(function() ph:ConstrainTo("bad") end))
+            assert(not pcall(function() ph:P2PConstrainTo("bad") end))
+            local fl = EA:AddFollower()
+            assert(not pcall(function() fl:FollowSymbol("bad", "swap") end))
+            assert(not pcall(function() fl:SetLeader("bad") end))
+            assert(not pcall(function() fl:IsLeaderSame("bad") end))
+            local mm = EA:AddMiniMapEntity()
+            assert(not pcall(function() mm:CopyIcon("bad") end))
+
+            -- nil and false still cleanly unparent/clear optional handles.
+            EB:SetParent(nil)
+            assert(EB:GetParent() == nil)
+            EC:SetParent(false)
+            assert(EC:GetParent() == nil)
+            EA:SetPlatform(false)
+            assert(EA:GetPlatform() == nil)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        assert!(with_aux_ref(&lua, |aux| aux.aabbs.contains_key(&ga)).unwrap());
+        clear_entity_aux_state(&lua, ga).unwrap();
+        assert!(!with_aux_ref(&lua, |aux| aux.aabbs.contains_key(&ga)).unwrap());
+
+        // Re-set AABB and verify Retire clears it too.
+        lua.load("EA:SetAABB(1.0, 2.0)").exec().unwrap();
+        assert!(with_aux_ref(&lua, |aux| aux.aabbs.contains_key(&ga)).unwrap());
+        lua.load("EA:Retire()").exec().unwrap();
+        assert!(!with_aux_ref(&lua, |aux| aux.aabbs.contains_key(&ga)).unwrap());
     }
 }

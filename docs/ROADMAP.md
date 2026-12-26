@@ -186,3 +186,47 @@
   - **目标交付**：
     - [x] 云端 A100 12-vCPU `20k..150k` CPU vs CUDA 阶梯剖析（`70k dense_zone` 58.7× 实测加速）+ `108,000` tick（模拟 1 小时）`7.11s` 长稳 + 最终 Linux `musl` 静态专服 Win↔Linux 位一致与 Linux 实机 `--lan-beacon` 探测全绿（[V34_PHASE3_PARITY_REPORT.md](V34_PHASE3_PARITY_REPORT.md)）
     - [x] 全仓 453/453 单测 0 警告 + `v30` (12/12) / `v20` (15/15) / `v21_v23` (15/15) 全绿 + N0 5/5 + 零上下文盲审 R2 `APPROVED`（0 发现）+ 推送 `private` 同步云盘
+
+---
+
+## Phase 4 战略升级路线图（`v4.0` → `v4.5`：OpenMW 范式混合引擎 — 纯 Rust 240Hz 底座 + 正版 `scripts.zip` & 社区工坊 Mod）
+
+> **战略拍板（2026-12-26，老大选定路线二）**：
+> - 完整纯 Rust 里程碑 `v0.4–v3.4`（Stages 0–18，136k LOC，453/453 单测全绿）已永久封存至远端归档分支 `archive/v3.4-pure-rust`（`72badd3`）。
+> - 主线 `main` 升级为 **OpenDST v4.0 混合引擎**：85%+ 复用既有纯 Rust 240Hz 底座（`opendst-vfs` / `opendst-formats` 含 143/143 FSB5 Vorbis 真解码 / `opendst-world` `FlatSpatialGrid` O(1) 空间网格 / `opendst-client` Vulkan `wgpu v24` / `opendst-net` / `opendst-persistence`），引入隔离的 **`crates/opendst-lua`（LuaJIT 2.1 GC64 via `mlua 0.10`）**，在运行时只读挂载玩家本机正版 Steam `databundles/scripts.zip` 与 `workshop/content/322330/*` 社区工坊 Mod，实现 **100% 原版内容与社区 Mod 兼容 + 天生 240Hz/高刷解耦插值渲染 + Rust 原生热路径加速**。
+> - **v4 净室合规红线不变**：0 Klei 版权资产入库（`.tex`/`.ktex`/`.fsb`/`.fev`/`.scml`/`.ksh`/`.zip`/`.bin`/`.dyn`/提取的官方 `.lua` 严禁进 Git）、全仓 0 MIT（统一 `LicenseRef-Freeware-Non-Commercial`）、`opendst-server` 静态 Linux `musl` 保持 100% 零 GPU/GUI/音频依赖、Lua 运行时严格隔离在 `crates/opendst-lua` 与入口层（严禁渗透 `opendst-formats`/`opendst-world`/`opendst-net`/`opendst-persistence`）。
+
+- [ ] **Stage M4.0 (`v4.0-hybrid-foundation`) — 归档 `v3.4` + 复活 `opendst-lua`（LuaJIT 2.1 GC64）+ 正版 `worldgen_main.lua` + `.dyn`/`.fev` 格式 + 240Hz 亚帧插值与 2D 光照**
+  - **目标交付**：
+    - [x] 创建并推送 `archive/v3.4-pure-rust`（`72badd3`）永久保存纯 Rust 里程碑
+    - [ ] 复活并升级 `crates/opendst-lua`（对接现有 `opendst-world` + `opendst-vfs` `scripts.zip`/Mod VFS 挂载；扩展 `tools/cargo_run.ps1` 支持 Windows GNU 与 Linux `musl` 双端 LuaJIT 2.1 GC64 编译），实跑未修改正版 Steam `worldgen_main.lua` 生成完整 Forest 与 Caves 世界（零崩溃、确定性种子）
+    - [ ] 在 `opendst-formats` 新增纯 Rust `.fev`（FMOD Designer RIFF/FEV 事件-音频库映射解析，覆盖本地全部 59 个 `.fev`）与动态角色包加载（`anim_dynamic.zip` / `.dyn` 支持全部 18 角色与皮肤）
+    - [ ] 在 `opendst-client` 实装 **30Hz→240Hz+ 无锁双缓冲 `RenderSnapshot` 亚帧插值管线**（实体坐标/朝向/相机/骨骼平滑解耦插值，实测 240+ FPS 稳定帧时）+ **2D 动态光照贴图与黑夜查理暗影通道**
+    - [ ] 升级 `tools/n0_isolation_audit.py` 为 **v4 混合引擎净室审计**（0 Klei 资产、0 MIT、无头 `musl` 0 GUI/音频依赖、Lua 边界零泄漏进核心底层 crate）+ 全仓单测 0 警告 + 盲审 `APPROVED`
+
+- [ ] **Stage M4.1 (`v4.1-headless-official-sim`) — 无头权威运行未修改正版 `sim_main.lua`（42 核心 C++ 组件 + `FlatSpatialGrid` O(1) 加速）**
+  - **目标交付**：
+    - [ ] 在 `crates/opendst-lua` 按实测调用频次补齐 42 个原生 `entity:Add*()` 组件与 ~450 个核心 userdata 方法（`TheSim` / `TheNet` / `TheShard` / `Entity` / `Transform` / `AnimState` / `Physics` / `Network` / `SoundEmitter` / `MiniMapEntity` / `Map` / `Pathfinder` / `Light` / `Follower` / `DynamicShadow` / `GroundCreep` / `VFXEffect` / `Label` / 只读皮肤桩 `TheInventory`/`TheItems`）
+    - [ ] 将 `TheSim:FindEntities` 原生下沉至 `opendst-world::FlatSpatialGrid` O(1) 空间哈希与原生 `Pathfinder`
+    - [ ] 硬验收：加载未修改正版 Steam `scripts.zip` `sim_main.lua`，在 `worldgen_main.lua` 生成的地表世界出生 Wilson，无报错跑满 **1 个完整饥荒日（14,400 ticks = 480s）**，验证原版 AI/刷怪/制作/烹饪/温湿气候 + 存盘冷重启 + 云端 A100 Linux 静态 `musl` 实跑全绿 + 盲审 `APPROVED`
+
+- [ ] **Stage M4.2 (`v4.2-live-240hz-hybrid-client`) — 实时接通 `opendst-lua` 权威模拟到 240Hz Vulkan 渲染与 `.fev` 真音频**
+  - **目标交付**：
+    - [ ] 30Hz LuaJIT 权威模拟线程通过无锁双缓冲 `RenderSnapshot` 实时驱动 240Hz+ Vulkan `wgpu v24` 渲染线程，渲染正版 `sim_main.lua` 全部实体（多图层 BILD/ANIM + `.dyn` 骨骼 + 2D 动态光照 + 官方 `colour_cubes` + 地形融合）与 `.fev` → FSB5 Vorbis 真音效
+    - [ ] 实机 240Hz 帧时证明 + 6 帧实机拼接预览图由主控亲眼核验 + 盲审 `APPROVED`
+
+- [ ] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`) — 原生 `TheFrontEnd` UI Widget 引擎与输入事件系统**
+  - **目标交付**：
+    - [ ] 在 `opendst-lua` + `opendst-client` 实装 `ImageWidget`、`TextWidget`、`TextEditWidget`、`UITransform`、`UIAnim`、`FontManager`、`TheInputProxy` 与屏幕空间 GPU UI 合批渲染器
+    - [ ] 直接由正版 `scripts.zip` 渲染官方主菜单、选人、制作栏、背包、烹饪锅、小地图、聊天框、技能树及 Mod 自绘 UI 控件，真机点击交互实测 + 主控亲眼核验截图 + 盲审 `APPROVED`
+
+- [ ] **Stage M4.4 (`v4.4-community-workshop-mods`) — 原生社区创意工坊 Mod 运行时兼容**
+  - **目标交付**：
+    - [ ] 在 `opendst-vfs` + `opendst-lua` 完整打通 `ModIndex` / `ModManager` / `workshop/content/322330/*` 覆盖挂载（`modinfo.lua`、`modmain.lua`、`Assets`、`AddPrefabPostInit`、`AddComponentPostInit`、`AddClassPostConstruct`）
+    - [ ] 真机实测老大本机热门订阅工坊 Mod（`Combined Status` / `Geometric Placement` / `Epic Healthbar` / `Show Me` / `Too Many Items Plus` 等）加载运行零崩溃、UI 与逻辑真实生效 + 盲审 `APPROVED`
+
+- [ ] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`) — 真多人联机/洞穴切服 + 热点加速 + 云端 A100 压测与终审收官**
+  - **目标交付**：
+    - [ ] 打通 `TheNet` / `TheShard` 多客户端联机同步与地表↔洞穴无缝切服
+    - [ ] 本地 RTX 4060 240Hz 渲染实测 + 云端 A100 Linux `musl` 长稳浸泡与 `FindEntities` O(1) vs O(N) 性能对比实测（严格双端分表、零造假）
+    - [ ] 全仓单测 0 警告 + 双端复建 + 零上下文独立盲审 `APPROVED`（0 P0/P1/P2）+ 打标推送 `private` 并同步云盘交付件

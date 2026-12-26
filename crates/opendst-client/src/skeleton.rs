@@ -1202,7 +1202,13 @@ impl SkeletonCache {
             self.build_ids_by_zip.remove(&key);
             if let Some(slot) = self.builds.get_mut(id.0 as usize) {
                 if let Some(evicted) = slot.take() {
-                    self.pending_evicted_textures.extend(evicted.atlas_texture_ids);
+                    for tex_id in evicted.atlas_texture_ids {
+                        let before = self.pending_textures.len();
+                        self.pending_textures.retain(|up| up.id != tex_id);
+                        if self.pending_textures.len() == before {
+                            self.pending_evicted_textures.push(tex_id);
+                        }
+                    }
                     self.live_build_count = self.live_build_count.saturating_sub(1);
                     self.free_build_slots.push(id.0);
                     return true;
@@ -3090,5 +3096,39 @@ mod tests {
         let evicted = cache.drain_evicted_textures();
         assert_eq!(evicted, vec![1001]);
         assert!(cache.drain_evicted_textures().is_empty());
+    }
+
+    #[test]
+    fn same_frame_eviction_cancels_pending_upload_without_queueing_removal() {
+        let mut cache = SkeletonCache::empty();
+        let dummy = KleiBuild {
+            version: 6,
+            name: "dummy".to_string(),
+            atlases: Vec::new(),
+            symbols: Vec::new(),
+            vertices: Vec::new(),
+        };
+        let pending_tex_id = 5000u32;
+        cache.pending_textures.push(TextureUpload {
+            id: pending_tex_id,
+            label: "pending_evict".to_string(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        });
+        cache.insert_build_internal("first_pending.zip", dummy.clone(), vec![pending_tex_id], false, &[]);
+        for i in 1..MAX_CACHED_BUILDS {
+            cache.insert_build_internal(format!("fill_{i}.zip"), dummy.clone(), vec![6000 + i as u32], false, &[]);
+        }
+        // Trigger eviction of `first_pending.zip` before its texture was ever drained/uploaded.
+        cache.insert_build_internal("overflow.zip", dummy, vec![7777], false, &[]);
+        assert!(
+            cache.pending_textures.iter().all(|up| up.id != pending_tex_id),
+            "evicted un-uploaded texture must be removed from pending_textures"
+        );
+        assert!(
+            !cache.drain_evicted_textures().contains(&pending_tex_id),
+            "un-uploaded texture must NOT be queued into pending_evicted_textures"
+        );
     }
 }

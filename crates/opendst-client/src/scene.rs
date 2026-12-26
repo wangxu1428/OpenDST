@@ -2445,20 +2445,13 @@ mod tests {
         assert!((scene.entities[1].scale_mul - 1.5).abs() < 1e-6, "scale must be 1.5, got {}", scene.entities[1].scale_mul);
 
         let cam = DstCamera::new(0.0, 0.0);
-        let eye = cam.eye_position();
-        let cam_forward = (Vec3::ZERO - eye).normalize_or_zero();
-        let mut order: Vec<(i32, i32, f32, u32)> = scene
-            .entities
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let d = Vec3::new(e.x - eye.x, 0.0, e.z - eye.z).dot(cam_forward);
-                let m = &scene.hybrid_entries[&i].meta;
-                (m.layer, m.sort_order, d, e.entity_id)
-            })
-            .collect();
-        order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.total_cmp(&a.2)));
-        assert_eq!(order[0].3, 1);
-        assert_eq!(order[1].3, 2);
+        let pkt = scene.build_frame_packet(&cam, 16.0 / 9.0, TimeOfDay::Day, 0.25, CameraMode::Base);
+        assert_eq!(pkt.visible_entities, 2, "expected both hybrid entities rendered via build_frame_packet");
+        let first_z = pkt.sprite_vertices.first().expect("first sprite vertex").pos[2];
+        let last_z = pkt.sprite_vertices.last().expect("last sprite vertex").pos[2];
+        assert!(
+            (first_z - 2.0).abs() < 1.0 && (last_z - (-5.0)).abs() < 1.0,
+            "expected entity 1 (layer=0, z=2.0) emitted before entity 2 (layer=2, z=-5.0), got first_z={first_z}, last_z={last_z}"
+        );
     }
 }

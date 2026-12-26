@@ -180,7 +180,10 @@ impl HybridSimHandle {
         if !xz[0].is_finite() || !xz[1].is_finite() {
             return Err("camera target must be finite".to_string());
         }
-        if self.join.is_none() || self.stop.load(Ordering::Acquire) {
+        if self.join.is_none()
+            || self.join.as_ref().is_some_and(|h| h.is_finished())
+            || self.stop.load(Ordering::Acquire)
+        {
             return Err("hybrid sim thread is not running".to_string());
         }
         self.cam_packed.store(pack_cam_xz(xz), Ordering::Release);

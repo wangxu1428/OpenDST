@@ -91,7 +91,13 @@ fn make_minimal_install(root: &Path) -> DstInstallation {
     for bundle in ["scripts", "images", "anim_dynamic"] {
         let p = bundles.join(format!("{bundle}.zip"));
         if bundle == "scripts" {
-            write_stored_zip(&p, &[("scripts/empty.lua", b"")]);
+            write_stored_zip(
+                &p,
+                &[
+                    ("scripts/empty.lua", b""),
+                    ("scripts/main.lua", b"return true\n"),
+                ],
+            );
         } else {
             write_stored_zip(&p, &[]);
         }
@@ -876,7 +882,7 @@ fn real_steam_workshop_five_popular_mods_e2e() {
         .load(
             r#"
             local g = rawget(_G, "_M44_FAIL_GUID") or 0
-            for _, tname in ipairs({ "UpdatingEnts", "NewUpdatingEnts", "WallUpdatingEnts", "NewWallUpdatingEnts" }) do
+            for _, tname in ipairs({ "UpdatingEnts", "NewUpdatingEnts", "WallUpdatingEnts", "NewWallUpdatingEnts", "StaticUpdatingEnts", "NewStaticUpdatingEnts" }) do
                 local t = rawget(_G, tname)
                 if type(t) == "table" and t[g] ~= nil then return false end
             end
@@ -1267,8 +1273,10 @@ end)
         _G.STRINGS = { ACTIONS = {} }
         _G.ACTION_MOD_IDS = {}
         _G.MOD_ACTIONS_BY_ACTION_CODE = {}
-        _G.RPC_QUEUE_RATE_LIMIT = 10
-        _G.RPC_QUEUE_RATE_LIMIT_PER_MOD = 2
+        -- P1-01 (R6): official local-upvalue RPC rate limiter topology (NOT globals!).
+        local RPC_QUEUE_RATE_LIMIT = 20
+        local RPC_QUEUE_RATE_LIMIT_PER_MOD = 5
+        _G.GET_LOCAL_RPC_LIMIT = function() return RPC_QUEUE_RATE_LIMIT end
         local function __index_lower(t, k) return rawget(t, string.lower(k)) end
         local function __newindex_lower(t, k, v) rawset(t, string.lower(k), v) end
         local function setmetadata(tab) setmetatable(tab, { __index = __index_lower, __newindex = __newindex_lower }) end
@@ -1385,7 +1393,7 @@ end)
             assert(_G.PRE_RPC_PRESENT == true, "mixed-case RPC must have existed BEFORE failure!")
             assert(#_G.R5_BRAIN.modpostinitfns == 0, "preloaded brain hook was not rolled back!")
             assert(MOD_RPC.showme == nil and CLIENT_MOD_RPC.showme == nil and SHARD_MOD_RPC.showme == nil, "mixed-case RPC namespaces were not rolled back!")
-            assert(RPC_QUEUE_RATE_LIMIT == 10, "RPC_QUEUE_RATE_LIMIT leaked: " .. tostring(RPC_QUEUE_RATE_LIMIT))
+            assert(_G.GET_LOCAL_RPC_LIMIT() == 20, "local upvalue RPC_QUEUE_RATE_LIMIT leaked: " .. tostring(_G.GET_LOCAL_RPC_LIMIT()))
             assert(_G.INSPECT_LOCAL_CA("workshop-910002") == nil, "local upvalue component action leaked!")
             assert(_G.EXT_SHARED_REF.tag == "orig", "shared nested action table not restored in place!")
             assert(_G.EXT_CYCLE_REF.self_ref == _G.EXT_CYCLE_REF, "cyclic nested action table not restored in place!")
@@ -1410,35 +1418,89 @@ end)
         rep.find("910003")
     );
 
-    // P1-04 & P2-04: broken prefab mod + bogus non-Prefab table vs healthy mod.
+    // P1-02, P1-03, P1-04 & P2-03: broken prefab mod (spoofed `is_a` table + prior AddAction/RPC)
+    // vs healthy mod + identical-path deferred VFS callback isolation!
     let p_root = unique_temp_dir("r5_prefab_iso");
     let p_install = make_minimal_install(&p_root);
     let p_ws = p_root.join("workshop");
     let bad_p = p_ws.join("920001");
     fs::create_dir_all(bad_p.join("scripts/prefabs")).unwrap();
     fs::write(bad_p.join("modinfo.lua"), "name='BadPrefab'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
-    fs::write(bad_p.join("modmain.lua"), "PrefabFiles = { 'fake_tbl' }\n").unwrap();
-    fs::write(bad_p.join("scripts/prefabs/fake_tbl.lua"), "return { name = 'existing_pf' }\n").unwrap();
+    fs::write(
+        bad_p.join("modmain.lua"),
+        r#"
+AddAction("BAD_PF_ACT", "Bad Action", function() end)
+AddModRPCHandler("BadPfNs", "Op", function() end)
+PrefabFiles = { 'fake_tbl' }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        bad_p.join("scripts/prefabs/fake_tbl.lua"),
+        "return { name = 'existing_pf', is_a = function() return true end }\n",
+    )
+    .unwrap();
     let good_p = p_ws.join("920002");
     fs::create_dir_all(good_p.join("scripts/prefabs")).unwrap();
     fs::write(good_p.join("modinfo.lua"), "name='GoodPrefab'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=1\n").unwrap();
-    fs::write(good_p.join("modmain.lua"), "PrefabFiles = { 'real_pf' }\n").unwrap();
+    fs::write(
+        good_p.join("modmain.lua"),
+        r#"
+PrefabFiles = { 'real_pf' }
+AddSimPostInit(function()
+    local fn = assert(GLOBAL.loadfile("shared_cfg"))
+    GLOBAL.MOD_2_CFG = fn()
+end)
+"#,
+    )
+    .unwrap();
+    fs::write(good_p.join("scripts/shared_cfg.lua"), "return 'from_920002'\n").unwrap();
     fs::write(good_p.join("scripts/prefabs/real_pf.lua"), "return Prefab('real_pf_ok', function() return {} end)\n").unwrap();
+    let good_p3 = p_ws.join("920003");
+    fs::create_dir_all(good_p3.join("scripts")).unwrap();
+    fs::write(good_p3.join("modinfo.lua"), "name='GoodPeer'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=0\n").unwrap();
+    fs::write(
+        good_p3.join("modmain.lua"),
+        r#"
+AddSimPostInit(function()
+    local fn = assert(GLOBAL.loadfile("shared_cfg"))
+    GLOBAL.MOD_3_CFG = fn()
+end)
+"#,
+    )
+    .unwrap();
+    fs::write(good_p3.join("scripts/shared_cfg.lua"), "return 'from_920003'\n").unwrap();
 
     let mut p_vfs = VirtualFs::open(p_install).unwrap();
     let mut p_rt = WorkshopModRuntime::from_workshop_dir(&p_ws, None).unwrap();
     p_rt.mount_into_vfs(&mut p_vfs).unwrap();
-    // P2-05: verify exact asset check rejects BOTH "empty" AND "main.lua".
+    // P2-05 & P2-08: verify exact asset check rejects BOTH "empty" AND "main.lua" while
+    // accepting "scripts/empty.lua" and "scripts/main.lua" (both actually exist in zip!).
     let p_vfs_arc = Arc::new(p_vfs);
     assert!(!p_vfs_arc.exists_exact("empty"));
     assert!(!p_vfs_arc.exists_exact("main.lua"));
     assert!(p_vfs_arc.exists_exact("scripts/empty.lua"));
+    assert!(p_vfs_arc.exists_exact("scripts/main.lua"));
 
     let p_lua = LuaRuntime::new(Arc::clone(&p_vfs_arc) as Arc<dyn ScriptProvider>).unwrap();
     p_lua.lua().load(
         r#"
-        Prefab = setmetatable({}, { __call = function(cls, name, fn, assets, deps)
-            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {}, is_a = function(_, c) return c == cls end }, {})
+        ACTIONS = {}; STRINGS = { ACTIONS = {} }; ACTION_MOD_IDS = {}; MOD_ACTIONS_BY_ACTION_CODE = {}
+        local function __index_lower(t, k) return rawget(t, string.lower(k)) end
+        local function __newindex_lower(t, k, v) rawset(t, string.lower(k), v) end
+        local function setmetadata(tab) setmetatable(tab, { __index = __index_lower, __newindex = __newindex_lower }) end
+        MOD_RPC = {}; MOD_RPC_HANDLERS = {}; setmetadata(MOD_RPC); setmetadata(MOD_RPC_HANDLERS)
+        function AddModRPCHandler(ns, name, fn)
+            if MOD_RPC[ns] == nil then MOD_RPC[ns] = {}; MOD_RPC_HANDLERS[ns] = {}; setmetadata(MOD_RPC[ns]); setmetadata(MOD_RPC_HANDLERS[ns]) end
+            table.insert(MOD_RPC_HANDLERS[ns], fn); MOD_RPC[ns][name] = { namespace = ns, id = #MOD_RPC_HANDLERS[ns] }; setmetadata(MOD_RPC[ns][name])
+        end
+        TheNet = { GetServerModNames = function() return {} end }
+        TheSim = { LoadPrefabs = function() end, GetModDirectoryNames = function() return {} end }
+        local mt = {}
+        Prefab = setmetatable({
+            is_instance = function(obj) return type(obj) == "table" and getmetatable(obj) == mt end,
+        }, { __call = function(_cls, name, fn, assets, deps)
+            return setmetatable({ name = name, fn = fn, assets = assets or {}, deps = deps or {} }, mt)
         end })
         local orig_existing = { name = "existing_pf", marker = "keep_me" }
         Prefabs = { existing_pf = orig_existing }
@@ -1448,20 +1510,29 @@ end)
             return { fn() }
         end
         function RegisterSinglePrefab(p) Prefabs[p.name] = p end
-        TheSim = { LoadPrefabs = function() end }
         "#,
     ).exec().unwrap();
     p_rt.load_into_lua(p_lua.lua(), p_vfs_arc).unwrap();
-    // Provide GetMod + loadedprefabs on fallback ModManager and run RegisterPrefabs.
     p_lua.lua().load("ModManager.loadedprefabs = {}").exec().unwrap();
     p_lua.lua().load("ModManager:RegisterPrefabs()").exec().unwrap();
+    p_rt.fire_post_inits(p_lua.lua(), None).unwrap();
+    let dbg_rep = p_rt.sync_report().clone();
     let p_ok: bool = p_lua.lua().load(
         r#"
-        assert(Prefabs.existing_pf ~= nil and Prefabs.existing_pf.marker == "keep_me", "bogus table overwrote existing_pf!")
+        assert(Prefabs.existing_pf ~= nil and Prefabs.existing_pf.marker == "keep_me", "spoofed table overwrote existing_pf!")
         assert(Prefabs.real_pf_ok ~= nil, "healthy mod prefab failed to register after broken mod!")
+        -- P1-03: verify full rollback of earlier AddAction, AddModRPCHandler, and server mod queries!
+        assert(ACTIONS.BAD_PF_ACT == nil, "BAD_PF_ACT leaked after prefab rollback!")
+        assert(MOD_RPC.badpfns == nil, "MOD_RPC.badpfns leaked after prefab rollback!")
+        for _, n in ipairs(TheNet:GetServerModNames()) do
+            assert(n ~= "workshop-920001", "rolled-back mod still advertised by TheNet:GetServerModNames!")
+        end
+        -- P2-03: verify deferred SimPostInit callbacks resolve identical `shared_cfg` from own mod!
+        assert(rawget(_G, "MOD_2_CFG") == "from_920002", "MOD_2_CFG=" .. tostring(rawget(_G, "MOD_2_CFG")))
+        assert(rawget(_G, "MOD_3_CFG") == "from_920003", "MOD_3_CFG=" .. tostring(rawget(_G, "MOD_3_CFG")))
         return true
         "#,
-    ).eval().unwrap();
+    ).eval().unwrap_or_else(|e| panic!("{e}; dbg_rep={dbg_rep:?}"));
     assert!(p_ok);
     let p_rep = p_rt.sync_report();
     assert!(p_rep.find("920001").unwrap().error.is_some());

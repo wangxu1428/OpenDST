@@ -284,8 +284,24 @@ impl LuaRuntime {
     }
 }
 
+/// Trusted host-only access to raw Lua `debug.getupvalue` / `debug.setupvalue`, captured
+/// before [`restrict_debug_sandbox`] locks down `_G.debug` for Lua scripts.
+#[derive(Clone)]
+pub(crate) struct RawDebugUpvalues {
+    pub getup: Function,
+    pub setup: Function,
+}
+
 fn restrict_debug_sandbox(lua: &Lua) -> Result<(), LuaError> {
     let globals = lua.globals();
+    if let Value::Table(raw_debug) = globals.get::<Value>("debug")? {
+        if let (Ok(Value::Function(getup)), Ok(Value::Function(setup))) = (
+            raw_debug.get::<Value>("getupvalue"),
+            raw_debug.get::<Value>("setupvalue"),
+        ) {
+            lua.set_app_data(RawDebugUpvalues { getup, setup });
+        }
+    }
     let allowed = lua.create_table()?;
     if let Value::Table(raw_debug) = globals.get::<Value>("debug")? {
         for name in ["getinfo", "getlocal", "getupvalue", "traceback"] {

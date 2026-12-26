@@ -6,6 +6,7 @@ pub mod session;
 pub mod aoi;
 pub mod queue;
 pub mod impairment;
+pub mod lan_discovery;
 
 pub use protocol::{
     decode_packet, encode_packet, AoiDeltaSnapshot, CaveStatusSnapshot, ClientHello, ClientInput,
@@ -28,6 +29,15 @@ pub use session::{
 pub use aoi::{AoiConfig, AoiDeltaFrame, AoiMetrics, AoiSelfState, ClientAoiTracker, EntityNetSnapshot};
 pub use queue::{BoundedOutboundQueue, OutboundKind, OutboundMessage, QueuePushError};
 pub use impairment::{LinkImpairmentConfig, SimulatedClientTransport, SimulatedNetworkHub};
+pub use lan_discovery::{
+    truncate_utf8_bytes, DiscoveredLanServer, LanAnnouncePacket, LanBeaconInfo,
+    LanBeaconResponder, LanBrowserStats, LanDiscoveryError, LanDiscoveryPacket, LanProbePacket,
+    LanResponderStats, LanServerBrowser, LAN_DEFAULT_MAX_REPLIES_PER_IP,
+    LAN_DEFAULT_MAX_REPLIES_PER_WINDOW, LAN_DEFAULT_RATE_WINDOW, LAN_DEFAULT_TTL,
+    LAN_DISCOVERY_DEFAULT_PORT, LAN_DISCOVERY_HEADER_SIZE, LAN_DISCOVERY_MAGIC,
+    LAN_DISCOVERY_MAX_PACKET, LAN_DISCOVERY_VERSION, LAN_MAX_SCENARIO_NAME_BYTES,
+    LAN_MAX_SERVER_NAME_BYTES,
+};
 
 pub fn net_protocol_version() -> u16 {
     PROTO_VERSION as u16

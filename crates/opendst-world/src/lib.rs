@@ -19,8 +19,8 @@ pub use world::{
     EntityId, PrefabInterner, ShardKind, WorldConfig, WorldId, WorldState, WorldTime,
 };
 pub use worldgen::{
-    generate_world, BiomeKind, GeneratedWorld, RoadSegment, WorldGenConfig, WorldGenPreset,
-    WorldLandmark,
+    generate_world, BiomeKind, CaveSinkholeMeta, GeneratedWorld, LunarIslandMeta, OceanPoiMeta,
+    RoadSegment, WorldGenConfig, WorldGenPreset, WorldLandmark,
 };
 pub use worldsim::{
     perlin_3d, perlin_3d_unit, EncodedWorldMap, MazePoints, RoadResult, SitePoints, WorldSimCore,

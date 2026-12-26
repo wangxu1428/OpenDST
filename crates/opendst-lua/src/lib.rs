@@ -4,12 +4,15 @@
 //! handle with zero process-global statics, enabling concurrent multi-world
 //! simulations (e.g. Forest + Caves) inside a single host process.
 
+pub mod entity_bridge;
 pub mod entity_store;
 pub mod netvar_bindings;
 pub mod save_loader;
 pub mod server_env;
 pub mod worldgen_env;
 pub mod worldsim;
+
+pub use entity_bridge::install_entity_bridge;
 
 pub use entity_store::{
     attach_to_lua_inst, extract_guid, install_class_table, lock_entities, make_component_instance,

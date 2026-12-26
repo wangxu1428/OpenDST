@@ -261,7 +261,7 @@ fn build_entity_snapshot(store: &EntityStore, rec: &EntityRecord) -> HybridEntit
         );
         let speed = if anim.paused || anim.done {
             0.0
-        } else if anim.delta_time_mult.is_finite() && anim.delta_time_mult > 0.0 {
+        } else if anim.delta_time_mult.is_finite() && anim.delta_time_mult >= 0.0 {
             anim.delta_time_mult
         } else {
             1.0
@@ -801,5 +801,33 @@ mod tests {
         let p_night_sec = compute_day_phase_01("night", 30.0, 8.0, 6.0, 2.0);
         assert!((p_night_sec - 0.9375).abs() < 1e-5);
         assert!(compute_day_phase_01("night", 1.0, 8.0, 6.0, 2.0) < 1.0);
+    }
+
+    #[test]
+    fn explicit_zero_delta_time_mult_preserves_zero_anim_speed() {
+        let mut store = EntityStore::new();
+        let g = spawn_test_entity(&mut store, "wilson", 0.0, 0.0, 0.0);
+        if let Some(rec) = store.get_mut(g) {
+            let mut anim = AnimStateData::default();
+            anim.paused = false;
+            anim.done = false;
+            anim.delta_time_mult = 0.0;
+            rec.anim = Some(anim);
+        }
+
+        let frame = export_hybrid_frame_from_store(
+            &mut store,
+            1,
+            0.03,
+            0.0,
+            "day".to_string(),
+            "autumn".to_string(),
+            [0.0, 0.0],
+            0.0,
+            g,
+            MAX_SNAPSHOT_ENTITIES,
+        );
+        assert_eq!(frame.entities.len(), 1);
+        assert_eq!(frame.entities[0].anim_speed, 0.0);
     }
 }

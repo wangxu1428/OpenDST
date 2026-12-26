@@ -1,4 +1,5 @@
-// OpenDST v2.0 — wgpu v24 Unified 2.5D Terrain, Colour-Cube LUT, Shadow, Skeleton, Weather & Textured UI Shaders
+// SPDX-License-Identifier: LicenseRef-Freeware-Non-Commercial
+// OpenDST v4.0 — wgpu v24 Unified 2.5D Terrain, Dynamic Night Lighting, Colour-Cube LUT, Shadow, Skeleton & HUD Shaders
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,
@@ -6,7 +7,9 @@ struct CameraUniform {
     camera_right: vec4<f32>,
     ambient_color: vec4<f32>, // rgb = ambient tint, w = time_sec
     sun_dir_shadow: vec4<f32>, // xyz = sun dir, w = shadow alpha
-    light_count_pad: vec4<u32>, // x = active point light count (<= 16), y = colour_cube strength (0..1000)
+    // x = active point light count (<= 16), y = colour_cube strength (0..1000),
+    // z = night/cave darkness veil strength (0..1000), w = firelight halo strength (0..1000)
+    light_count_pad: vec4<u32>,
 };
 
 struct PointLightGpu {
@@ -37,6 +40,44 @@ fn compute_point_lighting(world_pos: vec3<f32>) -> vec3<f32> {
         }
     }
     return accum;
+}
+
+fn compute_point_light_mask(world_pos: vec3<f32>) -> f32 {
+    var coverage = 0.0;
+    let count = min(cam.light_count_pad.x, 16u);
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let lp = point_lights.lights[i].pos_radius;
+        let lc = point_lights.lights[i].color_intensity;
+        let radius = max(lp.w, 0.001);
+        let d = length(world_pos.xz - lp.xz);
+        if (d < radius) {
+            let t = 1.0 - smoothstep(0.0, radius, d);
+            let contrib = clamp(lc.w * t * t * 1.15, 0.0, 1.0);
+            coverage = max(coverage, contrib);
+        }
+    }
+    return clamp(coverage, 0.0, 1.0);
+}
+
+fn compute_fire_halo(world_pos: vec3<f32>) -> vec3<f32> {
+    var halo = vec3<f32>(0.0, 0.0, 0.0);
+    let halo_strength = clamp(f32(cam.light_count_pad.w) * 0.001, 0.0, 1.0);
+    if (halo_strength <= 0.001) {
+        return halo;
+    }
+    let count = min(cam.light_count_pad.x, 16u);
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let lp = point_lights.lights[i].pos_radius;
+        let lc = point_lights.lights[i].color_intensity;
+        let radius = max(lp.w, 0.001);
+        let d = length(world_pos.xz - lp.xz);
+        if (d < radius * 1.15) {
+            let core = exp(-(d * d) / max(radius * radius * 0.24, 0.35));
+            let rim = 1.0 - smoothstep(0.0, radius * 1.15, d);
+            halo = halo + lc.rgb * (lc.w * (core * 0.14 + rim * rim * 0.08));
+        }
+    }
+    return halo * halo_strength;
 }
 
 // Official Steam DST 1024x32 colour-cube strip sampling (matches colour_cube::COLOUR_CUBE_WGSL_FN)
@@ -148,10 +189,28 @@ fn fs_terrain(in: TerrainVsOut) -> @location(0) vec4<f32> {
     }
 
     let pt_light = compute_point_lighting(in.world_pos);
-    let lit = base_rgb * (cam.ambient_color.rgb + pt_light * 1.15);
+    let darkness_veil = clamp(f32(cam.light_count_pad.z) * 0.001, 0.0, 1.0);
+    let cam_dist = length(in.world_pos - cam.camera_pos.xyz);
+
+    var lit: vec3<f32>;
+    if (darkness_veil > 0.001) {
+        let light_mask = compute_point_light_mask(in.world_pos);
+        let fire_halo = compute_fire_halo(in.world_pos);
+        let unlit_tint = base_rgb * cam.ambient_color.rgb;
+        // Preserve hand-drawn Klei ground grain inside warm amber firelight without clipping to white-yellow
+        let raw_warm = base_rgb * (cam.ambient_color.rgb + pt_light * 0.92) + fire_halo * 0.22;
+        let warm_lit = raw_warm / (vec3<f32>(1.0) + max(raw_warm - vec3<f32>(0.65), vec3<f32>(0.0)) * 0.65);
+        let pooled = mix(unlit_tint, warm_lit, light_mask);
+        // Carve crisp golden circles out of cool indigo pitch-dark DST night / Charlie veil
+        let night_shadow = vec3<f32>(0.016, 0.022, 0.044);
+        let edge_vignette = smoothstep(18.0, 62.0, cam_dist) * 0.32;
+        let veil_alpha = clamp((darkness_veil + edge_vignette) * (1.0 - smoothstep(0.05, 0.56, light_mask)), 0.0, 0.92);
+        lit = mix(pooled, night_shadow, veil_alpha);
+    } else {
+        lit = base_rgb * (cam.ambient_color.rgb + pt_light * 1.15);
+    }
 
     // Subtle distance atmospheric haze
-    let cam_dist = length(in.world_pos - cam.camera_pos.xyz);
     let fog = smoothstep(140.0, 340.0, cam_dist) * 0.42;
     let fog_color = cam.ambient_color.rgb * vec3<f32>(0.18, 0.28, 0.34);
     let final_rgb = grade_with_colour_cube(mix(lit, fog_color, fog));
@@ -216,9 +275,21 @@ fn fs_sprite(in: SpriteVsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let pt_light = compute_point_lighting(in.world_pos);
-    // Keep hand-drawn sprites crisp and readable even at dusk/night near firelight
-    let ambient = max(cam.ambient_color.rgb, vec3<f32>(0.26, 0.30, 0.42));
-    let lit = tex.rgb * in.color.rgb * (ambient + pt_light * 1.25);
+    let darkness_veil = clamp(f32(cam.light_count_pad.z) * 0.001, 0.0, 1.0);
+    var lit: vec3<f32>;
+    if (darkness_veil > 0.001) {
+        let light_mask = compute_point_light_mask(in.world_pos);
+        let fire_halo = compute_fire_halo(in.world_pos);
+        let dark_ambient = mix(vec3<f32>(0.14, 0.17, 0.26), cam.ambient_color.rgb, 0.65);
+        let unlit_sprite = tex.rgb * in.color.rgb * dark_ambient * (1.0 - darkness_veil * 0.62);
+        let raw_sprite = tex.rgb * in.color.rgb * (max(cam.ambient_color.rgb, vec3<f32>(0.20, 0.22, 0.30)) + pt_light * 0.95) + fire_halo * 0.10;
+        let lit_sprite = raw_sprite / (vec3<f32>(1.0) + max(raw_sprite - vec3<f32>(0.85), vec3<f32>(0.0)) * 0.55);
+        lit = mix(unlit_sprite, lit_sprite, light_mask);
+    } else {
+        // Keep hand-drawn sprites crisp and readable even at dusk/night near firelight
+        let ambient = max(cam.ambient_color.rgb, vec3<f32>(0.26, 0.30, 0.42));
+        lit = tex.rgb * in.color.rgb * (ambient + pt_light * 1.25);
+    }
     let graded = grade_with_colour_cube(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.2)));
     return vec4<f32>(clamp(graded, vec3<f32>(0.0), vec3<f32>(1.2)), alpha);
 }

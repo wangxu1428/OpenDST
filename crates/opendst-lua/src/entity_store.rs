@@ -1056,14 +1056,50 @@ impl EntityStore {
         self.spatial_dirty = false;
     }
 
-    /// O(1) spatial-hash radius query backed natively by [`FlatSpatialGrid`].
+    /// O(1) spatial-hash 2D (XZ) radius query backed natively by [`FlatSpatialGrid`].
     ///
-    /// Matches Klei's `TheSim:FindEntities(x, y, z, radius, must, cant, oneof)`
-    /// semantics: excludes `INLIMBO` entities, verifies exact tags
-    /// (case-insensitive), and returns GUIDs sorted by ascending distance.
+    /// Used by tile queries (`Map:GetEntitiesOnTileAtPoint`); excludes `INLIMBO`
+    /// entities unless `"inlimbo"` is explicitly requested in `must_tags`.
     pub fn find_entities(
         &mut self,
         cx: f32,
+        cz: f32,
+        radius: f32,
+        must_tags: &[String],
+        cant_tags: &[String],
+        one_of_tags: &[String],
+    ) -> Vec<u32> {
+        self.find_entities_inner(cx, None, cz, radius, must_tags, cant_tags, one_of_tags)
+    }
+
+    /// O(1) spatial-hash 3D (XYZ) radius query backed natively by [`FlatSpatialGrid`].
+    ///
+    /// Matches Klei's `TheSim:FindEntities(x, y, z, radius, must, cant, oneof)`
+    /// semantics: uses 2D XZ spatial-hash broadphase followed by exact 3D Euclidean
+    /// narrowphase, excludes `INLIMBO` entities unless explicitly required, verifies
+    /// exact tags (case-insensitive), and returns GUIDs sorted by ascending distance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_entities_3d(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        radius: f32,
+        must_tags: &[String],
+        cant_tags: &[String],
+        one_of_tags: &[String],
+    ) -> Vec<u32> {
+        if !cy.is_finite() {
+            return Vec::new();
+        }
+        self.find_entities_inner(cx, Some(cy), cz, radius, must_tags, cant_tags, one_of_tags)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_entities_inner(
+        &mut self,
+        cx: f32,
+        cy: Option<f32>,
         cz: f32,
         radius: f32,
         must_tags: &[String],
@@ -1078,6 +1114,7 @@ impl EntityStore {
         let must_norm: Vec<String> = must_tags.iter().map(|t| normalize_tag(t)).collect();
         let cant_norm: Vec<String> = cant_tags.iter().map(|t| normalize_tag(t)).collect();
         let oneof_norm: Vec<String> = one_of_tags.iter().map(|t| normalize_tag(t)).collect();
+        let allow_inlimbo_tag = must_norm.iter().any(|t| t == "inlimbo");
 
         let must_bloom = must_norm
             .iter()
@@ -1100,7 +1137,7 @@ impl EntityStore {
             let Some(rec) = self.records.get(slot).and_then(|o| o.as_ref()) else {
                 continue;
             };
-            if !rec.valid || rec.in_limbo {
+            if !rec.valid || rec.in_limbo || (!allow_inlimbo_tag && rec.tags.contains("inlimbo")) {
                 continue;
             }
             if !must_norm.iter().all(|t| rec.tags.contains(t)) {
@@ -1114,7 +1151,11 @@ impl EntityStore {
             }
             let dx = (self.xs[slot] as f64) - (cx as f64);
             let dz = (self.zs[slot] as f64) - (cz as f64);
-            let d_sq = dx * dx + dz * dz;
+            let dy = match cy {
+                Some(y) => (self.ys[slot] as f64) - (y as f64),
+                None => 0.0,
+            };
+            let d_sq = dx * dx + dy * dy + dz * dz;
             if d_sq <= r_sq {
                 hits.push((d_sq, rec.guid));
             }
@@ -1641,5 +1682,31 @@ mod tests {
         store.get_mut(torch).unwrap().light = Some(l);
         store.set_light_active(torch, true);
         assert_eq!(store.get_light_at_point(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn find_entities_3d_filters_y_distance_and_inlimbo_tag() {
+        let mut store = EntityStore::new();
+        let ground = store.create_entity().unwrap();
+        let flying = store.create_entity().unwrap();
+        let limbo = store.create_entity().unwrap();
+        for g in [ground, flying, limbo] {
+            store.mark_component(g, NativeComponentKind::Transform);
+        }
+        store.set_position(ground, 1.0, 0.0, 1.0);
+        store.set_position(flying, 1.0, 30.0, 1.0);
+        store.set_position(limbo, 1.0, 0.0, 1.0);
+        store.add_tag(limbo, "INLIMBO");
+
+        let hits_3d = store.find_entities_3d(0.0, 0.0, 0.0, 10.0, &[], &[], &[]);
+        assert_eq!(hits_3d, vec![ground]);
+        // Non-finite cy returns empty safely.
+        assert!(store
+            .find_entities_3d(0.0, f32::NAN, 0.0, 10.0, &[], &[], &[])
+            .is_empty());
+        // Explicit INLIMBO must-tag still locates limbo entities if requested.
+        let limbo_hits =
+            store.find_entities_3d(0.0, 0.0, 0.0, 10.0, &["INLIMBO".to_string()], &[], &[]);
+        assert_eq!(limbo_hits, vec![limbo]);
     }
 }

@@ -1184,7 +1184,7 @@ fn install_the_sim(
             "FindEntities",
             lua.create_function(
                 move |lua,
-                      (_self, x, _y, z, radius, must_v, cant_v, oneof_v): (
+                      (_self, x, y, z, radius, must_v, cant_v, oneof_v): (
                     Value,
                     Option<f32>,
                     Option<f32>,
@@ -1197,8 +1197,9 @@ fn install_the_sim(
                     let must = parse_tag_list(&must_v)?;
                     let cant = parse_tag_list(&cant_v)?;
                     let oneof = parse_tag_list(&oneof_v)?;
-                    let guids = lock_entities(&ent)?.find_entities(
+                    let guids = lock_entities(&ent)?.find_entities_3d(
                         x.unwrap_or(0.0),
+                        y.unwrap_or(0.0),
                         z.unwrap_or(0.0),
                         radius.unwrap_or(0.0),
                         &must,
@@ -1216,7 +1217,7 @@ fn install_the_sim(
             "CountEntities",
             lua.create_function(
                 move |_,
-                      (_self, x, _y, z, radius, must_v, cant_v, oneof_v): (
+                      (_self, x, y, z, radius, must_v, cant_v, oneof_v): (
                     Value,
                     Option<f32>,
                     Option<f32>,
@@ -1229,8 +1230,9 @@ fn install_the_sim(
                     let must = parse_tag_list(&must_v)?;
                     let cant = parse_tag_list(&cant_v)?;
                     let oneof = parse_tag_list(&oneof_v)?;
-                    let guids = lock_entities(&ent)?.find_entities(
+                    let guids = lock_entities(&ent)?.find_entities_3d(
                         x.unwrap_or(0.0),
+                        y.unwrap_or(0.0),
                         z.unwrap_or(0.0),
                         radius.unwrap_or(0.0),
                         &must,
@@ -1263,7 +1265,7 @@ fn install_the_sim(
             "FindEntities_Registered",
             lua.create_function(
                 move |lua,
-                      (_self, x, _y, z, radius, reg_id): (
+                      (_self, x, y, z, radius, reg_id): (
                     Value,
                     Option<f32>,
                     Option<f32>,
@@ -1279,8 +1281,9 @@ fn install_the_sim(
                         let Some(tags) = g.get_registered_tags(id).cloned() else {
                             return lua.create_table();
                         };
-                        g.find_entities(
+                        g.find_entities_3d(
                             x.unwrap_or(0.0),
+                            y.unwrap_or(0.0),
                             z.unwrap_or(0.0),
                             radius.unwrap_or(0.0),
                             &tags.must_tags,

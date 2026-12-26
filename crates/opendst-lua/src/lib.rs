@@ -4,6 +4,7 @@
 //! handle with zero process-global statics, enabling concurrent multi-world
 //! simulations (e.g. Forest + Caves) inside a single host process.
 
+pub mod anim_sound_net;
 pub mod entity_store;
 pub mod netvar_bindings;
 pub mod save_loader;
@@ -11,6 +12,7 @@ pub mod server_env;
 pub mod worldgen_env;
 pub mod worldsim;
 
+pub use anim_sound_net::{install_anim_sound_net, tick_animations_and_dispatch};
 pub use entity_store::{
     attach_to_lua_inst, extract_guid, install_class_table, lock_entities, make_component_instance,
     AnimStateData, DynamicShadowData, EntityRecord, EntityStore, FollowerData, GroundCreepData,

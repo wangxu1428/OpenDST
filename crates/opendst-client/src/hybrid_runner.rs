@@ -404,12 +404,10 @@ fn boot_official_hybrid_host(
         .spawn_campfire_near(campfire_xz[0], campfire_xz[1])
         .map_err(|e| format!("spawn_campfire_near failed: {e}"))?;
 
-    // Settle jointask, portal spawn animation, and initial fire/flora state for 18 authoritative ticks.
-    for t in 1..=18u32 {
-        let _ = host
-            .step_one_tick()
-            .map_err(|e| format!("warmup tick {t} failed: {e}"))?;
-    }
+    // Settle jointask, official portal spawn-in fade (~6s), and initial fire/flora state naturally.
+    let _ = host
+        .step_n_ticks_fast(180)
+        .map_err(|e| format!("warmup 180 ticks failed: {e}"))?;
 
     // Query authoritative final positions after warmup.
     let (px, pz, fx, fz): (f64, f64, f64, f64) = host
@@ -698,8 +696,8 @@ impl VerifyHybridConfig {
             data_root,
             output_png,
             json_out,
-            panel_width: 640,
-            panel_height: 360,
+            panel_width: 800,
+            panel_height: 450,
             min_frames: 260,
             seed: DEFAULT_HYBRID_SEED,
         }
@@ -1061,24 +1059,9 @@ pub fn run_verify_hybrid_240hz(config: &VerifyHybridConfig) -> Result<Hybrid240H
         let _ = renderer.render_headless_no_readback(&warm_pkt, &warm_hud)?;
     }
 
-    // Panel 0: Official Forest Day spawn + Wilson + Axe + lit Campfire + Flora.
-    let (panel0_rgba, panel0_metrics) = render_hybrid_capture_panel(
-        0,
-        "Day Spawn (Official Forest)",
-        "day",
-        17.5,
-        [focus_xz[0], focus_xz[1] + 0.8],
-        &warm_frame,
-        &mut scene,
-        &mut camera,
-        aspect,
-        &mut colour_cubes,
-        &mut renderer,
-        panel_w,
-        panel_h,
-        "M42_P0_DAY",
-        (0.0, 0.0, 0.0),
-    )?;
+    // Capture initial pre-burst snapshot frame before starting live motion so Panel 0 shows
+    // the exact spawn-settled scene, while running the burst first so all 6 panels display real FPS.
+    let panel0_frame = warm_frame.clone();
 
     // Kick off real locomotion animation + official DST SoundEmitter events for the live burst.
     sim.set_player_anim("run_loop", true)?;
@@ -1201,6 +1184,25 @@ pub fn run_verify_hybrid_240hz(config: &VerifyHybridConfig) -> Result<Hybrid240H
         upload_sum_ms * inv_n,
         render_sum_ms * inv_n,
     );
+    // Panel 0: Official Forest Day spawn + Wilson (full colour after 180-tick spawn fade) + Axe + Campfire + Flora.
+    let (panel0_rgba, panel0_metrics) = render_hybrid_capture_panel(
+        0,
+        "Day Spawn (Official Forest)",
+        "day",
+        17.5,
+        [focus_xz[0], focus_xz[1] + 0.8],
+        &panel0_frame,
+        &mut scene,
+        &mut camera,
+        aspect,
+        &mut colour_cubes,
+        &mut renderer,
+        panel_w,
+        panel_h,
+        "M42_P0_DAY",
+        hud_perf,
+    )?;
+
     // Panel 1: Day post-motion / anim progression.
     let (panel1_rgba, panel1_metrics) = render_hybrid_capture_panel(
         1,

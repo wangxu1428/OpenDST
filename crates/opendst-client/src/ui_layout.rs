@@ -62,10 +62,14 @@ impl Builder<'_> {
     }
 
     fn button(&mut self, rect: Rect, text: &str, target: UiHitTarget, hovered: bool) {
+        self.button_scaled(rect, text, target, hovered, 2.0);
+    }
+
+    fn button_scaled(&mut self, rect: Rect, text: &str, target: UiHitTarget, hovered: bool, scale: f32) {
         let bg = if hovered { [0.26, 0.20, 0.11, 0.98] } else { [0.10, 0.115, 0.12, 0.96] };
         self.rect(rect, bg);
         self.rect(Rect::new(rect.x, rect.y, rect.w, 2.0), if hovered { [0.98, 0.78, 0.36, 1.0] } else { [0.56, 0.50, 0.36, 0.86] });
-        self.text_center(text, rect, 2.0, [0.97, 0.94, 0.84, 1.0]);
+        self.text_center(text, rect, scale, [0.97, 0.94, 0.84, 1.0]);
         self.hit(rect, target);
     }
 
@@ -189,8 +193,97 @@ const CHARACTERS: [(&str, &str, [u16; 3]); 6] = [
     ("WICKERBOTTOM", "Knows many books and recipes.", [150, 150, 250]),
 ];
 
+fn draw_character_emblem(b: &mut Builder<'_>, rect: Rect, index: usize) {
+    let (bg, border, coat, hair, accent) = match index {
+        0 => ([0.14, 0.11, 0.10, 1.0], [0.76, 0.58, 0.34, 1.0], [0.18, 0.18, 0.20, 1.0], [0.12, 0.09, 0.08, 1.0], [0.80, 0.20, 0.18, 1.0]),
+        1 => ([0.19, 0.10, 0.08, 1.0], [0.92, 0.45, 0.18, 1.0], [0.46, 0.14, 0.14, 1.0], [0.10, 0.09, 0.10, 1.0], [1.00, 0.68, 0.20, 1.0]),
+        2 => ([0.15, 0.12, 0.11, 1.0], [0.82, 0.36, 0.28, 1.0], [0.72, 0.18, 0.16, 1.0], [0.18, 0.12, 0.09, 1.0], [0.94, 0.89, 0.78, 1.0]),
+        3 => ([0.12, 0.12, 0.17, 1.0], [0.74, 0.38, 0.44, 1.0], [0.58, 0.18, 0.22, 1.0], [0.86, 0.74, 0.38, 1.0], [0.88, 0.22, 0.24, 1.0]),
+        4 => ([0.10, 0.15, 0.16, 1.0], [0.36, 0.78, 0.84, 1.0], [0.30, 0.34, 0.36, 1.0], [0.44, 0.48, 0.50, 1.0], [0.32, 0.92, 0.96, 1.0]),
+        _ => ([0.13, 0.11, 0.17, 1.0], [0.64, 0.52, 0.82, 1.0], [0.34, 0.20, 0.42, 1.0], [0.78, 0.78, 0.80, 1.0], [0.74, 0.20, 0.20, 1.0]),
+    };
+    b.rect(rect, bg);
+    b.rect(Rect::new(rect.x, rect.y, rect.w, 2.0), border);
+    b.rect(Rect::new(rect.x, rect.y + rect.h - 2.0, rect.w, 2.0), border);
+    b.rect(Rect::new(rect.x, rect.y, 2.0, rect.h), border);
+    b.rect(Rect::new(rect.x + rect.w - 2.0, rect.y, 2.0, rect.h), border);
+    let (cx, _) = rect.center();
+    let base_y = rect.y + rect.h;
+    // Backdrop halo ring behind bust for clear silhouette contrast
+    b.ring(cx, rect.y + 42.0, 29.0, 3.0, 1.0, [border[0], border[1], border[2], 0.42]);
+    // Shoulders & coat
+    let sw = if index == 2 { 54.0 } else { 42.0 };
+    b.rect(Rect::new(cx - sw * 0.5, base_y - 24.0, sw, 22.0), coat);
+    // Head / face base
+    let skin = if index == 4 { [0.48, 0.53, 0.55, 1.0] } else { [0.95, 0.88, 0.76, 1.0] };
+    b.rect(Rect::new(cx - 16.0, rect.y + 24.0, 32.0, 30.0), skin);
+    // Hair / chassis & signature accessory per survivor
+    match index {
+        0 => {
+            // Wilson: spiky gentleman hair + waistcoat collar + red tie
+            b.rect(Rect::new(cx - 19.0, rect.y + 18.0, 38.0, 11.0), hair);
+            b.rect(Rect::new(cx - 22.0, rect.y + 22.0, 7.0, 12.0), hair);
+            b.rect(Rect::new(cx + 15.0, rect.y + 22.0, 7.0, 12.0), hair);
+            b.quad([[cx - 9.0, rect.y + 20.0], [cx - 2.0, rect.y + 8.0], [cx + 4.0, rect.y + 20.0], [cx - 3.0, rect.y + 20.0]], hair);
+            b.quad([[cx + 4.0, rect.y + 20.0], [cx + 13.0, rect.y + 10.0], [cx + 17.0, rect.y + 21.0], [cx + 8.0, rect.y + 21.0]], hair);
+            b.rect(Rect::new(cx - 3.0, base_y - 24.0, 6.0, 16.0), accent);
+        }
+        1 => {
+            // Willow: bob cut + red bow + bright flame spark
+            b.rect(Rect::new(cx - 20.0, rect.y + 19.0, 40.0, 12.0), hair);
+            b.rect(Rect::new(cx - 20.0, rect.y + 26.0, 6.0, 26.0), hair);
+            b.rect(Rect::new(cx + 14.0, rect.y + 26.0, 6.0, 26.0), hair);
+            b.rect(Rect::new(cx + 8.0, rect.y + 14.0, 12.0, 6.0), coat);
+            b.quad([[cx + 28.0, rect.y + 42.0], [cx + 34.0, rect.y + 28.0], [cx + 40.0, rect.y + 42.0], [cx + 34.0, rect.y + 48.0]], accent);
+        }
+        2 => {
+            // Wolfgang: strongman singlet stripe + handlebar mustache
+            b.rect(Rect::new(cx - 12.0, base_y - 24.0, 8.0, 22.0), accent);
+            b.rect(Rect::new(cx + 4.0, base_y - 24.0, 8.0, 22.0), accent);
+            b.rect(Rect::new(cx - 14.0, rect.y + 19.0, 28.0, 7.0), hair);
+            b.rect(Rect::new(cx - 15.0, rect.y + 43.0, 30.0, 5.0), hair);
+            b.rect(Rect::new(cx - 18.0, rect.y + 40.0, 5.0, 6.0), hair);
+            b.rect(Rect::new(cx + 13.0, rect.y + 40.0, 5.0, 6.0), hair);
+        }
+        3 => {
+            // Wendy: twin-tail blonde hair + signature red flower
+            b.rect(Rect::new(cx - 19.0, rect.y + 18.0, 38.0, 12.0), hair);
+            b.rect(Rect::new(cx - 21.0, rect.y + 26.0, 7.0, 28.0), hair);
+            b.rect(Rect::new(cx + 14.0, rect.y + 26.0, 7.0, 28.0), hair);
+            b.rect(Rect::new(cx + 8.0, rect.y + 14.0, 10.0, 10.0), accent);
+            b.rect(Rect::new(cx + 11.0, rect.y + 17.0, 4.0, 4.0), [0.98, 0.90, 0.62, 1.0]);
+        }
+        4 => {
+            // WX-78: automaton antenna + glowing cyan eyes
+            b.rect(Rect::new(cx - 2.0, rect.y + 8.0, 4.0, 16.0), border);
+            b.rect(Rect::new(cx - 5.0, rect.y + 6.0, 10.0, 6.0), accent);
+            b.rect(Rect::new(cx - 19.0, rect.y + 22.0, 38.0, 34.0), hair);
+            b.rect(Rect::new(cx - 14.0, rect.y + 29.0, 28.0, 14.0), [0.06, 0.10, 0.11, 1.0]);
+            b.rect(Rect::new(cx - 11.0, rect.y + 33.0, 8.0, 6.0), accent);
+            b.rect(Rect::new(cx + 3.0, rect.y + 33.0, 8.0, 6.0), accent);
+        }
+        _ => {
+            // Wickerbottom: silver bun + round spectacles + red tome
+            b.rect(Rect::new(cx - 11.0, rect.y + 10.0, 22.0, 12.0), hair);
+            b.rect(Rect::new(cx - 18.0, rect.y + 19.0, 36.0, 10.0), hair);
+            b.rect(Rect::new(cx - 13.0, rect.y + 34.0, 10.0, 7.0), [0.16, 0.16, 0.18, 1.0]);
+            b.rect(Rect::new(cx + 3.0, rect.y + 34.0, 10.0, 7.0), [0.16, 0.16, 0.18, 1.0]);
+            b.rect(Rect::new(cx - 3.0, rect.y + 37.0, 6.0, 2.0), [0.16, 0.16, 0.18, 1.0]);
+            b.rect(Rect::new(cx + 15.0, base_y - 21.0, 16.0, 19.0), accent);
+            b.rect(Rect::new(cx + 17.0, base_y - 18.0, 12.0, 2.0), [0.95, 0.85, 0.45, 1.0]);
+        }
+    }
+    // Eyes for organic characters
+    if index != 4 {
+        b.rect(Rect::new(cx - 9.0, rect.y + 35.0, 4.0, 4.0), [0.09, 0.09, 0.10, 1.0]);
+        b.rect(Rect::new(cx + 5.0, rect.y + 35.0, 4.0, 4.0), [0.09, 0.09, 0.10, 1.0]);
+    }
+}
+
 fn character_select(b: &mut Builder<'_>, state: &UiState) {
-    b.text_center("CHOOSE YOUR SURVIVOR", Rect::new(0.0, 44.0, b.width, 44.0), 3.0, [0.97, 0.83, 0.47, 1.0]);
+    let title_panel = Rect::new(b.width * 0.5 - 260.0, 36.0, 520.0, 56.0);
+    b.panel(title_panel);
+    b.text_center("CHOOSE YOUR SURVIVOR", title_panel, 3.0, [0.97, 0.83, 0.47, 1.0]);
     let gap = 12.0;
     let card_w = ((b.width - 72.0 - 5.0 * gap) / 6.0).min(184.0);
     let card_h = (b.height - 278.0).clamp(230.0, 302.0);
@@ -203,7 +296,11 @@ fn character_select(b: &mut Builder<'_>, state: &UiState) {
         let portrait = Rect::new(rect.x + 18.0, rect.y + 16.0, rect.w - 36.0, 86.0);
         let portrait_name = format!("{}.tex", name.to_ascii_lowercase().replace('-', ""));
         let icon = b.icons.and_then(|catalog| catalog.named_icon(&portrait_name));
-        b.icon(portrait, icon);
+        if icon.is_some() {
+            b.icon(portrait, icon);
+        } else {
+            draw_character_emblem(b, portrait, index);
+        }
         b.text_center(name, Rect::new(rect.x + 5.0, rect.y + 109.0, rect.w - 10.0, 20.0), 1.7, [0.98, 0.91, 0.68, 1.0]);
         b.text_wrapped(perk, rect.x + 10.0, rect.y + 141.0, rect.w - 20.0, 1.0, [0.84, 0.86, 0.84, 1.0]);
         for (row, (label, amount, color)) in [("HEALTH", stats[0], [0.82, 0.20, 0.16, 1.0]), ("HUNGER", stats[1], [0.92, 0.60, 0.16, 1.0]), ("SANITY", stats[2], [0.42, 0.54, 0.94, 1.0])].into_iter().enumerate() {
@@ -315,14 +412,17 @@ fn item_slot(b: &mut Builder<'_>, rect: Rect, item: InventoryItem, hovered: bool
 }
 
 fn vitals_cluster(b: &mut Builder<'_>, state: &UiState) {
-    let left = b.width - 204.0;
-    b.panel(Rect::new(left - 18.0, 12.0, 204.0, 166.0));
-    let clock_x = left + 24.0;
-    let clock_y = 50.0;
-    b.ring(clock_x, clock_y, 31.0, 7.0, state.vitals.day_progress, [0.95, 0.80, 0.38, 1.0]);
+    let panel_w = 224.0;
+    let panel_h = 168.0;
+    let panel_x = b.width - panel_w - 12.0;
+    let panel_y = 28.0;
+    b.panel(Rect::new(panel_x, panel_y, panel_w, panel_h));
+    let clock_x = panel_x + 48.0;
+    let clock_y = panel_y + 42.0;
+    b.ring(clock_x, clock_y, 30.0, 6.5, state.vitals.day_progress, [0.95, 0.80, 0.38, 1.0]);
     let angle = state.vitals.day_progress.clamp(0.0, 1.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-    b.line(clock_x, clock_y, clock_x + angle.cos() * 20.0, clock_y + angle.sin() * 20.0, 2.0, [0.98, 0.93, 0.72, 1.0]);
-    b.text_center(state.vitals.phase.label(), Rect::new(left, 39.0, 48.0, 18.0), 1.1, [0.96, 0.92, 0.76, 1.0]);
+    b.line(clock_x, clock_y, clock_x + angle.cos() * 19.0, clock_y + angle.sin() * 19.0, 2.0, [0.98, 0.93, 0.72, 1.0]);
+    b.text_center(state.vitals.phase.label(), Rect::new(clock_x - 22.0, clock_y - 9.0, 44.0, 18.0), 1.0, [0.96, 0.92, 0.76, 1.0]);
     let values = [
         ("HP", state.vitals.health, [0.89, 0.22, 0.18, 1.0]),
         ("HUN", state.vitals.hunger, [0.95, 0.62, 0.18, 1.0]),
@@ -331,15 +431,16 @@ fn vitals_cluster(b: &mut Builder<'_>, state: &UiState) {
         ("WET", state.vitals.wetness, [0.42, 0.80, 0.96, 1.0]),
     ];
     for (index, (label, amount, color)) in values.into_iter().enumerate() {
-        let cx = left + 28.0 + index as f32 * 36.0;
-        b.ring(cx, 119.0, 17.0, 4.0, amount, color);
-        b.text_center(label, Rect::new(cx - 18.0, 139.0, 36.0, 12.0), 0.8, [0.87, 0.88, 0.84, 1.0]);
+        let cx = panel_x + 26.0 + index as f32 * 43.0;
+        b.ring(cx, panel_y + 124.0, 17.0, 4.0, amount, color);
+        b.text_center(label, Rect::new(cx - 20.0, panel_y + 145.0, 40.0, 12.0), 0.85, [0.87, 0.88, 0.84, 1.0]);
     }
-    let map = Rect::new(b.width - 193.0, 190.0, 82.0, 30.0);
-    let sfx = Rect::new(b.width - 104.0, 190.0, 82.0, 30.0);
-    b.button(map, if state.minimap_open { "[M] MAP ON" } else { "[M] MAP" }, UiHitTarget::ToggleMinimap, state.hovered_target == Some(UiHitTarget::ToggleMinimap));
-    b.button(sfx, if state.muted { "[V] SFX OFF" } else { "[V] SFX" }, UiHitTarget::ToggleMute, state.hovered_target == Some(UiHitTarget::ToggleMute));
-    b.button(Rect::new(b.width - 44.0, 12.0, 32.0, 28.0), "II", UiHitTarget::Pause, state.hovered_target == Some(UiHitTarget::Pause));
+    let btn_y = panel_y + panel_h + 10.0;
+    let map = Rect::new(panel_x, btn_y, 108.0, 30.0);
+    let sfx = Rect::new(panel_x + 116.0, btn_y, 108.0, 30.0);
+    b.button_scaled(map, if state.minimap_open { "[M] MAP ON" } else { "[M] MAP" }, UiHitTarget::ToggleMinimap, state.hovered_target == Some(UiHitTarget::ToggleMinimap), 1.15);
+    b.button_scaled(sfx, if state.muted { "[V] SFX OFF" } else { "[V] SFX" }, UiHitTarget::ToggleMute, state.hovered_target == Some(UiHitTarget::ToggleMute), 1.15);
+    b.button_scaled(Rect::new(panel_x + panel_w - 40.0, panel_y + 8.0, 32.0, 28.0), "II", UiHitTarget::Pause, state.hovered_target == Some(UiHitTarget::Pause), 1.5);
 }
 
 fn drag_ghost(b: &mut Builder<'_>, state: &UiState) {

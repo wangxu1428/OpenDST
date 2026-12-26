@@ -1317,12 +1317,17 @@ pub fn build_phase2_banner_vertices(
     let vw = viewport_w.max(1) as f32;
     let vh = viewport_h.max(1) as f32;
     let mut out = Vec::with_capacity(lines.len() * 180);
-    let scale = 1.45;
+    // Keep banner cleanly centered between the left crafting sidebar and right vitals cluster.
+    let left_edge = 330.0f32.min(vw * 0.42) + 12.0;
+    let right_edge = (vw - 248.0).max(left_edge + 200.0);
+    let avail_w = (right_edge - left_edge).max(160.0);
     let max_chars = lines.iter().map(|s| s.len()).max().unwrap_or(1) as f32;
-    let w = (max_chars * 6.0 * scale + 24.0).min(vw - 24.0);
-    let h = lines.len() as f32 * 16.0 + 16.0;
-    let x = ((vw - w) * 0.5).max(12.0);
-    let y = 14.0;
+    let fit_scale = ((avail_w - 24.0) / (max_chars * 6.0)).clamp(0.85, 1.3);
+    let w = (max_chars * 6.0 * fit_scale + 24.0).min(avail_w);
+    let row_h = (11.0 * fit_scale).max(13.0);
+    let h = lines.len() as f32 * row_h + 16.0;
+    let x = left_edge + (avail_w - w) * 0.5;
+    let y = 28.0;
     push_panel(&mut out, x, y, w, h, vw, vh);
     for (i, line) in lines.iter().enumerate() {
         let color = if i == 0 {
@@ -1330,7 +1335,7 @@ pub fn build_phase2_banner_vertices(
         } else {
             [0.92, 0.94, 0.90, 1.0]
         };
-        push_text(&mut out, line, x + 12.0, y + 8.0 + i as f32 * 16.0, scale, vw, vh, color);
+        push_text(&mut out, line, x + 12.0, y + 8.0 + i as f32 * row_h, fit_scale, vw, vh, color);
     }
     out
 }

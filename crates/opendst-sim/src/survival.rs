@@ -1443,14 +1443,24 @@ impl Phase2WorldData {
             scenario,
             SurvivalScenario::V21RosterBosses | SurvivalScenario::FullDst
         ) {
-            let spawns = [
-                (ExtendedBossKind::Dragonfly, 24.0, 0.0),
-                (ExtendedBossKind::MooseGoose, -24.0, 0.0),
-                (ExtendedBossKind::Antlion, 0.0, 26.0),
-                (ExtendedBossKind::BeeQueen, 0.0, -26.0),
-                (ExtendedBossKind::AncientGuardian, 22.0, 22.0),
-                (ExtendedBossKind::Klaus, -22.0, -22.0),
-            ];
+            let spawns = match scenario {
+                SurvivalScenario::FullDst => [
+                    (ExtendedBossKind::Dragonfly, 52.0, 0.0),
+                    (ExtendedBossKind::MooseGoose, -52.0, 0.0),
+                    (ExtendedBossKind::Antlion, 18.0, -14.0),
+                    (ExtendedBossKind::BeeQueen, 0.0, -56.0),
+                    (ExtendedBossKind::AncientGuardian, 48.0, 48.0),
+                    (ExtendedBossKind::Klaus, -48.0, -48.0),
+                ],
+                _ => [
+                    (ExtendedBossKind::Dragonfly, 24.0, 0.0),
+                    (ExtendedBossKind::MooseGoose, -24.0, 0.0),
+                    (ExtendedBossKind::Antlion, 0.0, 26.0),
+                    (ExtendedBossKind::BeeQueen, 0.0, -26.0),
+                    (ExtendedBossKind::AncientGuardian, 22.0, 22.0),
+                    (ExtendedBossKind::Klaus, -22.0, -22.0),
+                ],
+            };
             for (kind, x, z) in spawns {
                 extended_bosses.spawn_boss(kind, x, z);
             }
@@ -1540,8 +1550,10 @@ impl Phase2WorldData {
                 || ch.health > ch.max_health
                 || !ch.hunger.is_finite()
                 || ch.hunger < 0.0
+                || ch.hunger > ch.max_hunger
                 || !ch.sanity.is_finite()
                 || ch.sanity < 0.0
+                || ch.sanity > ch.max_sanity
             {
                 return Err(format!("phase2 extended_character slot {slot} invalid"));
             }
@@ -1604,6 +1616,7 @@ impl Phase2WorldData {
             || self.lunar.lunacy.value < 0.0
             || !self.lunar.lunacy.max_value.is_finite()
             || self.lunar.lunacy.max_value <= 0.0
+            || self.lunar.lunacy.value > self.lunar.lunacy.max_value
         {
             return Err("phase2 lunar state invalid".into());
         }
@@ -5283,6 +5296,60 @@ impl Day1World {
             },
             alive: true,
         });
+        if scenario == SurvivalScenario::FullDst {
+            // Authentic clearing camp/savanna resources so every Phase 2 loop
+            // (crafting/deploy, 81-recipe cooking, beefalo taming/saddling/mounting,
+            // ancient altar repair, Antlion tribute/combat, ocean sailing) runs with
+            // real gathering & consumption and zero spawn-camping.
+            let cookpot_id = world.allocate_entity_id();
+            world.entities.push(SurvivalEntity {
+                id: cookpot_id,
+                x: 3.2,
+                z: 2.6,
+                kind: SurvivalEntityKind::Cookpot {
+                    slots: [ItemKind::None; 4],
+                    cook_timer: 0.0,
+                    cook_duration_s: 0.0,
+                    cook_result: ItemKind::None,
+                },
+                alive: true,
+            });
+            for (x, z, gold) in [(6.5, 4.5, 1), (-6.5, 4.0, 1), (7.5, -5.5, 1)] {
+                let id = world.allocate_entity_id();
+                world.entities.push(SurvivalEntity {
+                    id,
+                    x,
+                    z,
+                    kind: SurvivalEntityKind::Rock {
+                        rocks_left: crate::data::tuning::ROCKS_MINE as u8,
+                        flint_left: 1,
+                        gold_left: gold,
+                    },
+                    alive: true,
+                });
+            }
+            for (x, z) in [(-2.0, 1.5), (2.0, 1.5), (1.0, -2.0)] {
+                world.spawn_ground(x, z, ItemKind::Flint, 1, 0);
+            }
+            for (x, z) in [(-1.8, 2.2), (1.8, 2.4), (-2.8, 0.5)] {
+                world.spawn_ground(x, z, ItemKind::Twigs, 2, 0);
+            }
+            for (x, z) in [(2.2, 0.4), (2.6, -0.8), (-1.2, 3.0), (-2.2, 3.2)] {
+                world.spawn_ground(x, z, ItemKind::CutGrass, 2, 0);
+            }
+            for (x, z) in [(-2.5, -1.0), (1.5, -1.5), (3.0, 1.0)] {
+                world.spawn_ground(x, z, ItemKind::Log, 2, 0);
+            }
+            for (x, z) in [(4.2, -1.2), (4.6, 0.8)] {
+                world.spawn_ground(x, z, ItemKind::Rocks, 4, 0);
+            }
+            world.spawn_ground(1.2, 2.8, ItemKind::Berries, 4, 0);
+            world.spawn_ground(-1.5, -3.2, ItemKind::Berries, 2, 0);
+            world.spawn_ground(0.8, 3.2, ItemKind::Carrot, 2, 0);
+            world.spawn_ground(-0.8, 3.0, ItemKind::Meat, 2, 0);
+            world.spawn_ground(-4.2, 2.2, ItemKind::Nitre, 2, 0);
+            world.spawn_ground(5.4, 0.4, ItemKind::BeefaloWool, 2, 0);
+        }
         world
     }
 
@@ -5826,6 +5893,9 @@ impl Day1World {
             if let Some(p2) = self.phase2.as_mut() {
                 p2.last_action_ok = false;
             }
+            return;
+        }
+        if self.phase2.is_none() {
             return;
         }
         let consume_list: Vec<(ItemKind, u16)> = required.into_values().collect();
@@ -13528,9 +13598,9 @@ mod tests {
         assert!(world.phase2.as_ref().unwrap().last_action_ok);
 
         // Boss attack out of range fails; in range uses weapon + cooldown.
-        world.use_extended_perk(0, 7, 0); // Dragonfly at (24, 0)
+        world.use_extended_perk(0, 7, 0); // Dragonfly at (52, 0) in FullDst outer biome
         assert!(!world.phase2.as_ref().unwrap().last_action_ok);
-        world.players[0].x = 24.0;
+        world.players[0].x = 52.0;
         world.players[0].z = 0.0;
         world.players[0].hands = InventorySlot { item: ItemKind::Spear, count: 1, uses: 10, freshness_permille: 0, freshness_remainder: 0.0 };
         world.players[0].attack_cooldown_s = 0.0;
@@ -13542,8 +13612,8 @@ mod tests {
         assert!(!world.phase2.as_ref().unwrap().last_action_ok);
 
         // Antlion tribute requires range + real item.
-        world.players[0].x = 0.0;
-        world.players[0].z = 26.0;
+        world.players[0].x = 18.0;
+        world.players[0].z = -14.0;
         world.players[0].slots = [InventorySlot::default(); tuning::INVENTORY_SLOTS];
         world.use_extended_perk(0, 8, 0);
         assert!(!world.phase2.as_ref().unwrap().last_action_ok);

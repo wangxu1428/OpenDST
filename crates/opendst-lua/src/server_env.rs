@@ -740,6 +740,10 @@ pub fn install_server_env_with_bridge(
     globals.set("APP_VERSION", "642758")?;
     globals.set("APP_BUILD_DATE", "0")?;
     globals.set("APP_BUILD_TIME", "0")?;
+    globals.set("APP_ARCHITECTURE", "x64")?;
+    globals.set("APP_OS_ARCHITECTURE", "x64")?;
+    globals.set("PRINT_TEXTURE_INFO", false)?;
+    globals.set("IS_DEV_BUILD", false)?;
     globals.set("MODS_ROOT", "../mods/")?;
     globals.set("MODS_ENABLED", false)?;
     globals.set("RUN_GLOBAL_INIT", true)?;
@@ -754,12 +758,9 @@ pub fn install_server_env_with_bridge(
     .to_string();
     globals.set("json_settings", json_settings)?;
 
-    // Writable metatable `__index` populated by `scripts/tilegroups.lua`.
-    let tgm = lua.create_table()?;
-    let tgm_mt = lua.create_table()?;
-    tgm_mt.set("__index", lua.create_table()?)?;
-    tgm.set_metatable(Some(tgm_mt));
-    globals.set("TileGroupManager", tgm)?;
+    // Writable metatable `__index` populated by `scripts/tilegroups.lua`,
+    // backed by per-world Rust tile-group state.
+    install_full_tile_group_manager(lua)?;
 
     // Install all 15 native net_* global constructors.
     install_netvar_constructors(lua, Arc::clone(&bridge.netvars))?;
@@ -777,12 +778,32 @@ pub fn install_server_env_with_bridge(
         Arc::clone(&bridge.state),
         Arc::clone(&bridge.entities),
     )?;
-    install_the_net(lua, Arc::clone(&bridge.state))?;
+    install_the_net(
+        lua,
+        Arc::clone(&bridge.state),
+        bridge.persistent_store.clone(),
+        config.world_save_lua.clone(),
+    )?;
     install_the_shard(lua, Arc::clone(&bridge.state))?;
     install_the_system_service(lua, Arc::clone(&bridge.state))?;
     install_the_inventory(lua)?;
     install_the_items(lua)?;
     install_the_input_proxy(lua)?;
+
+    let the_game_service = lua.create_table()?;
+    let gs_noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
+    the_game_service.set("RegisterAchievement", gs_noop.clone())?;
+    the_game_service.set("AwardAchievement", gs_noop.clone())?;
+    the_game_service.set("NotifyPresence", gs_noop.clone())?;
+    the_game_service.set("NotifyProgress", gs_noop.clone())?;
+    globals.set("TheGameService", the_game_service)?;
+
+    let the_haptics = lua.create_table()?;
+    the_haptics.set("EnableVibration", gs_noop.clone())?;
+    the_haptics.set("PauseEffects", gs_noop.clone())?;
+    the_haptics.set("RegisterEffect", gs_noop.clone())?;
+    the_haptics.set("UpdateDevice", gs_noop)?;
+    globals.set("TheHaptics", the_haptics)?;
 
     // Safe headless configuration and debug imgui globals.
     let the_config = lua.create_table()?;
@@ -800,6 +821,168 @@ pub fn install_server_env_with_bridge(
     raw_imgui.set_metatable(Some(raw_imgui_mt));
     globals.set("TheRawImgui", raw_imgui)?;
 
+    Ok(())
+}
+
+fn install_full_tile_group_manager(lua: &Lua) -> mlua::Result<()> {
+    use std::collections::{HashMap, HashSet};
+
+    #[derive(Default)]
+    struct TileGroupRegistry {
+        next_id: i64,
+        groups: HashMap<i64, HashSet<i64>>,
+        land_group: Option<i64>,
+        ocean_group: Option<i64>,
+        transparent_ocean_group: Option<i64>,
+        impassable_group: Option<i64>,
+        invalid_group: Option<i64>,
+        noise_group: Option<i64>,
+        invalid_tile: Option<i64>,
+        default_impassable_tile: Option<i64>,
+        fake_ground_tile: Option<i64>,
+        invisible_tile: Option<i64>,
+    }
+
+    let reg = Arc::new(Mutex::new(TileGroupRegistry {
+        next_id: 1,
+        ..TileGroupRegistry::default()
+    }));
+    let globals = lua.globals();
+    let tgm = lua.create_table()?;
+    let mt = lua.create_table()?;
+    let idx = lua.create_table()?;
+
+    {
+        let r = Arc::clone(&reg);
+        idx.set(
+            "AddTileGroup",
+            lua.create_function(move |_, (_self, parent): (Value, Option<i64>)| {
+                let mut g = r
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("TileGroupRegistry poisoned".into()))?;
+                let id = g.next_id;
+                g.next_id += 1;
+                let base = parent
+                    .and_then(|pid| g.groups.get(&pid).cloned())
+                    .unwrap_or_default();
+                g.groups.insert(id, base);
+                Ok(id)
+            })?,
+        )?;
+    }
+    {
+        let r = Arc::clone(&reg);
+        idx.set(
+            "SetValidTileRange",
+            lua.create_function(move |_, (_self, gid, lo, hi): (Value, i64, i64, i64)| {
+                let mut g = r
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("TileGroupRegistry poisoned".into()))?;
+                let set = g.groups.entry(gid).or_default();
+                for tile in lo..=hi {
+                    set.insert(tile);
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let r = Arc::clone(&reg);
+        idx.set(
+            "AddValidTile",
+            lua.create_function(move |_, (_self, gid, tile): (Value, i64, i64)| {
+                let mut g = r
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("TileGroupRegistry poisoned".into()))?;
+                g.groups.entry(gid).or_default().insert(tile);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let r = Arc::clone(&reg);
+        idx.set(
+            "AddInvalidTile",
+            lua.create_function(move |_, (_self, gid, tile): (Value, i64, i64)| {
+                let mut g = r
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("TileGroupRegistry poisoned".into()))?;
+                if let Some(set) = g.groups.get_mut(&gid) {
+                    set.remove(&tile);
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    macro_rules! set_group_slot {
+        ($name:literal, $field:ident) => {{
+            let r = Arc::clone(&reg);
+            idx.set(
+                $name,
+                lua.create_function(move |_, (_self, gid): (Value, i64)| {
+                    let mut g = r.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("TileGroupRegistry poisoned".into())
+                    })?;
+                    g.$field = Some(gid);
+                    Ok(())
+                })?,
+            )?;
+        }};
+    }
+    set_group_slot!("SetIsLandTileGroup", land_group);
+    set_group_slot!("SetIsOceanTileGroup", ocean_group);
+    set_group_slot!("SetIsTransparentOceanTileGroup", transparent_ocean_group);
+    set_group_slot!("SetIsImpassableTileGroup", impassable_group);
+    set_group_slot!("SetIsInvalidTileGroup", invalid_group);
+    set_group_slot!("SetIsNoiseTileGroup", noise_group);
+    set_group_slot!("SetInvalidTile", invalid_tile);
+    set_group_slot!("SetDefaultImpassableTile", default_impassable_tile);
+    set_group_slot!("SetFakeGroundTile", fake_ground_tile);
+    set_group_slot!("SetInvisibleTile", invisible_tile);
+    idx.set(
+        "SetNoGroundOverlays",
+        lua.create_function(|_, _args: MultiValue| Ok(()))?,
+    )?;
+    // Preserve writable `TileGroupManager__index` semantics so `scripts/tilegroups.lua`
+    // can define/override `IsLandTile`, `IsOceanTile`, etc. directly on `mt.__index`.
+    macro_rules! is_in_group {
+        ($name:literal, $field:ident) => {{
+            let r = Arc::clone(&reg);
+            idx.set(
+                $name,
+                lua.create_function(move |_, (_self, tile): (Value, i64)| {
+                    let g = r.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("TileGroupRegistry poisoned".into())
+                    })?;
+                    Ok(g.$field
+                        .and_then(|gid| g.groups.get(&gid))
+                        .is_some_and(|s| s.contains(&tile)))
+                })?,
+            )?;
+        }};
+    }
+    is_in_group!("IsLandTile", land_group);
+    is_in_group!("IsOceanTile", ocean_group);
+    is_in_group!("IsImpassableTile", impassable_group);
+    is_in_group!("IsInvalidTile", invalid_group);
+    is_in_group!("IsNoiseTile", noise_group);
+    idx.set(
+        "IsTemporaryTile",
+        lua.create_function(|_, _args: MultiValue| Ok(false))?,
+    )?;
+    idx.set(
+        "IsShallowOceanTile",
+        lua.create_function(|_, _args: MultiValue| Ok(false))?,
+    )?;
+
+    mt.set("__index", idx)?;
+    tgm.set_metatable(Some(mt));
+    globals.set("TileGroupManager", tgm)?;
+    if let Ok(Value::Table(package)) = globals.get::<Value>("package") {
+        if let Ok(Value::Table(loaded)) = package.get::<Value>("loaded") {
+            let _ = loaded.set("tilegroups", Value::Nil);
+        }
+    }
     Ok(())
 }
 
@@ -954,9 +1137,9 @@ fn install_the_sim(
                 else {
                     return Ok(-1i64);
                 };
-                match spawn_fn.call::<Value>(name) {
-                    Ok(Value::Integer(g)) => Ok(g),
-                    Ok(Value::Number(n)) if n.is_finite() => Ok(n as i64),
+                match spawn_fn.call::<Value>(name)? {
+                    Value::Integer(g) => Ok(g),
+                    Value::Number(n) if n.is_finite() => Ok(n as i64),
                     _ => Ok(-1i64),
                 }
             },
@@ -1246,7 +1429,7 @@ fn install_the_sim(
                 if let Some(callback) = cb {
                     match found {
                         Some(data) => callback.call::<()>((true, data))?,
-                        None => callback.call::<()>((false, Value::Nil))?,
+                        None => callback.call::<()>((false, ""))?,
                     }
                 }
                 Ok(())
@@ -1304,7 +1487,7 @@ fn install_the_sim(
                     if let Some(callback) = cb {
                         match found {
                             Some(data) => callback.call::<()>((true, data))?,
-                            None => callback.call::<()>((false, Value::Nil))?,
+                            None => callback.call::<()>((false, ""))?,
                         }
                     }
                     Ok(())
@@ -1348,6 +1531,59 @@ fn install_the_sim(
     }
     the_sim.set("EnsureShardIndexPathExists", ret_true.clone())?;
     the_sim.set("CopyLegacySessionToSlot", noop.clone())?;
+
+    // Per-world `DataDumper` fast-mode save buffer (`scripts/dumper.lua:259-269`).
+    let save_buf = Arc::new(Mutex::new(String::new()));
+    {
+        let b = Arc::clone(&save_buf);
+        the_sim.set(
+            "InitSaveString",
+            lua.create_function(move |_, _self: Value| {
+                if let Ok(mut s) = b.lock() {
+                    s.clear();
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&save_buf);
+        the_sim.set(
+            "AppendSaveString",
+            lua.create_function(move |_, (_self, chunk): (Value, String)| {
+                if let Ok(mut s) = b.lock() {
+                    s.push_str(&chunk);
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&save_buf);
+        the_sim.set(
+            "RemoveLastCommaSaveString",
+            lua.create_function(move |_, _self: Value| {
+                if let Ok(mut s) = b.lock() {
+                    if s.ends_with(',') {
+                        s.pop();
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let b = Arc::clone(&save_buf);
+        the_sim.set(
+            "GetSaveString",
+            lua.create_function(move |_, _self: Value| {
+                let mut s = b
+                    .lock()
+                    .map_err(|_| mlua::Error::RuntimeError("save buffer poisoned".into()))?;
+                Ok(std::mem::take(&mut *s))
+            })?,
+        )?;
+    }
     the_sim.set(
         "GetNextCloudSaveSlot",
         lua.create_function(|_, _args: MultiValue| Ok(1i64))?,
@@ -1587,6 +1823,7 @@ fn install_the_sim(
     the_sim.set("ToggleDebugTexture", noop.clone())?;
     the_sim.set("ToggleFrameProfiler", noop.clone())?;
     the_sim.set("TogglePerfGraph", noop.clone())?;
+    the_sim.set("SendGameStat", noop.clone())?;
     the_sim.set("UpdateDeviceCaps", noop)?;
 
     the_sim.set(
@@ -1602,7 +1839,12 @@ fn install_the_sim(
     Ok(())
 }
 
-fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Result<()> {
+fn install_the_net(
+    lua: &Lua,
+    state: Arc<Mutex<ServerRuntimeState>>,
+    store: PersistentStore,
+    world_save_key: String,
+) -> mlua::Result<()> {
     let the_net = lua.create_table()?;
     let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
     let ret_true = lua.create_function(|_, _args: MultiValue| Ok(true))?;
@@ -1623,7 +1865,68 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
     the_net.set("GetIsServerOwner", ret_true.clone())?;
     the_net.set("GetServerHasPresentAdmin", ret_true.clone())?;
     the_net.set("StartServer", ret_true.clone())?;
-    the_net.set("SerializeWorldSession", ret_true.clone())?;
+    {
+        let ps = store.clone();
+        let save_key = world_save_key;
+        the_net.set(
+            "SerializeWorldSession",
+            lua.create_function(
+                move |_,
+                      (_self, data, session_id, encode, cb, _metadata): (
+                    Value,
+                    Table,
+                    Option<String>,
+                    Option<bool>,
+                    Option<Function>,
+                    Option<String>,
+                )| {
+                    let mut out = String::from("local _s = {}\n");
+                    for pair in data.pairs::<Value, Value>() {
+                        let (k, v) = pair?;
+                        let Some(key_str) = k.as_string().and_then(|s| s.to_str().ok().map(|x| x.to_string())) else {
+                            continue;
+                        };
+                        let key_lit = format!("{key_str:?}");
+                        match v {
+                            Value::String(chunk) => {
+                                let s = chunk.to_str()?;
+                                out.push_str(&format!("_s[{key_lit}] = (function()\n{s}\nend)()\n"));
+                            }
+                            Value::Table(sub) if key_str == "ents" => {
+                                out.push_str("_s[\"ents\"] = {}\n");
+                                for epair in sub.pairs::<Value, Value>() {
+                                    let (ek, ev) = epair?;
+                                    let Some(prefab) = ek.as_string().and_then(|s| s.to_str().ok().map(|x| x.to_string())) else {
+                                        continue;
+                                    };
+                                    if let Value::String(echunk) = ev {
+                                        let es = echunk.to_str()?;
+                                        let pf_lit = format!("{prefab:?}");
+                                        out.push_str(&format!(
+                                            "_s[\"ents\"][{pf_lit}] = (function()\n{es}\nend)()\n"
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push_str("return _s\n");
+                    let do_encode = encode.unwrap_or(false);
+                    ps.set(&save_key, out.clone(), do_encode);
+                    if let Some(sess) = session_id {
+                        if !sess.is_empty() {
+                            ps.set(&format!("session/{sess}/save"), out, do_encode);
+                        }
+                    }
+                    if let Some(callback) = cb {
+                        callback.call::<()>(())?;
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
     the_net.set("SerializeUserSession", ret_true.clone())?;
     the_net.set("DeserializeAllLocalUserSessions", ret_true)?;
 
@@ -1647,6 +1950,10 @@ fn install_the_net(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::Re
     the_net.set("GetDefaultLANOnlyServer", ret_false.clone())?;
     the_net.set("GetServerFriendsOnly", ret_false.clone())?;
     the_net.set("GetServerLANOnly", ret_false.clone())?;
+    the_net.set("GetServerClanAdmins", ret_false.clone())?;
+    the_net.set("GetServerEvent", ret_empty_str.clone())?;
+    the_net.set("GetServerIntention", lua.create_function(|_, _args: MultiValue| Ok("cooperative"))?)?;
+    the_net.set("ViewNetFriends", noop.clone())?;
     the_net.set("GetServerClanOnly", ret_false.clone())?;
     the_net.set("GetServerHasPassword", ret_false.clone())?;
     the_net.set("HasPendingConnection", ret_false.clone())?;
@@ -2240,7 +2547,7 @@ fn install_the_shard(lua: &Lua, state: Arc<Mutex<ServerRuntimeState>>) -> mlua::
     }
     the_shard.set(
         "GetSecondaryShardPlayerCounts",
-        lua.create_function(|lua, _self: Value| lua.create_table())?,
+        lua.create_function(|_, _args: MultiValue| Ok((0i64, 0i64)))?,
     )?;
     {
         let st = Arc::clone(&state);

@@ -10,6 +10,7 @@ pub mod entity_store;
 pub mod netvar_bindings;
 pub mod save_loader;
 pub mod server_env;
+pub mod sim_host;
 pub mod worldgen_env;
 pub mod worldsim;
 
@@ -28,6 +29,7 @@ pub use server_env::{
     install_server_env, install_server_env_with_bridge, ConnectedClient, DedicatedServerConfig,
     MapHandle, PathfinderHandle, ServerRuntimeState,
 };
+pub use sim_host::{OfficialSimHost, SimTickTelemetry, OFFICIAL_SIM_DT};
 pub use worldgen_env::{WorldGenConfig, WorldGenOutput, WorldGenPreset};
 pub use worldsim::{install_worldsim, WorldSimHandle};
 
@@ -172,7 +174,8 @@ impl LuaRuntime {
         let source = self.provider.read_script(&canonical)?;
         let clean = strip_utf8_bom(&source);
         let chunk_name = format!("@{canonical}");
-        let result: Value = self.lua.load(clean).set_name(&chunk_name).eval()?;
+        let func = load_lua_chunk_with_upval_compat(&self.lua, clean, &chunk_name)?;
+        let result: Value = func.call(())?;
         record_loaded(&self.loaded_scripts, &canonical);
 
         // Mark module as loaded in `package.loaded` so subsequent `require(...)`
@@ -263,6 +266,24 @@ fn restrict_debug_sandbox(lua: &Lua) -> Result<(), LuaError> {
     }
 
     let restricted = lua.create_table()?;
+    // Expose read-only `debug.getmetatable` (needed by official `scripts/dumper.lua:200`),
+    // while shielding the locked `debug` table's own metatable.
+    if let Value::Table(raw_debug) = globals.get::<Value>("debug")? {
+        if let Value::Function(raw_gmt) = raw_debug.get::<Value>("getmetatable")? {
+            let restricted_ref = restricted.clone();
+            allowed.raw_set(
+                "getmetatable",
+                lua.create_function(move |_, val: Value| -> mlua::Result<Value> {
+                    if let Value::Table(ref t) = val {
+                        if t == &restricted_ref {
+                            return Ok(Value::Boolean(false));
+                        }
+                    }
+                    raw_gmt.call::<Value>(val)
+                })?,
+            )?;
+        }
+    }
     let mt = lua.create_table()?;
     mt.raw_set("__index", allowed)?;
     mt.raw_set(
@@ -299,6 +320,198 @@ fn compiled_engine_kind() -> LuaEngineKind {
 
 fn strip_utf8_bom(src: &str) -> &str {
     src.strip_prefix('\u{feff}').unwrap_or(src)
+}
+
+/// Compiles a Lua chunk, transparently boxing read-only `ALL_CAPS` locals into
+/// a single local table ONLY when stock LuaJIT/Lua 5.1 rejects the chunk with
+/// `"more than 60 upvalues"` (Klei DST ships a raised `MAXUPVALUES` limit).
+/// Preserves exact line numbers and leaves all other chunks untouched.
+fn load_lua_chunk_with_upval_compat(
+    lua: &Lua,
+    src: &str,
+    chunk_name: &str,
+) -> mlua::Result<Function> {
+    match lua.load(src).set_name(chunk_name).into_function() {
+        Ok(f) => Ok(f),
+        Err(err) => {
+            if err.to_string().contains("more than 60 upvalues") {
+                if let Some(rewritten) = compact_upper_const_upvalues(src) {
+                    return lua.load(&rewritten).set_name(chunk_name).into_function();
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn is_upper_const_ident(ident: &str) -> bool {
+    ident.len() >= 4
+        && ident.as_bytes()[0].is_ascii_uppercase()
+        && ident
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn compact_upper_const_upvalues(src: &str) -> Option<String> {
+    use std::collections::{HashMap, HashSet};
+
+    // 1. Collect candidate `local UPPER_CONST =` declarations and verify each
+    //    appears at most once as a declaration and is never reassigned.
+    let mut decl_counts: HashMap<String, usize> = HashMap::new();
+    let mut non_local_assigns: HashSet<String> = HashSet::new();
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("--") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("local ") {
+            let rest = rest.trim_start();
+            let ident_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let ident = &rest[..ident_end];
+            let after = rest[ident_end..].trim_start();
+            if is_upper_const_ident(ident)
+                && after.starts_with('=')
+                && !after.starts_with("==")
+            {
+                *decl_counts.entry(ident.to_string()).or_insert(0) += 1;
+            }
+        } else {
+            let ident_end = trimmed
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(trimmed.len());
+            let ident = &trimmed[..ident_end];
+            let after = trimmed[ident_end..].trim_start();
+            if is_upper_const_ident(ident)
+                && after.starts_with('=')
+                && !after.starts_with("==")
+            {
+                non_local_assigns.insert(ident.to_string());
+            }
+        }
+    }
+
+    let boxed: HashSet<String> = decl_counts
+        .into_iter()
+        .filter(|(name, count)| *count == 1 && !non_local_assigns.contains(name))
+        .map(|(name, _)| name)
+        .collect();
+    if boxed.is_empty() {
+        return None;
+    }
+
+    // 2. Single-pass Lua lexer rewriting comments/strings verbatim and
+    //    converting matching `local NAME =` / standalone `NAME` to `__odst_c.NAME`.
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 256);
+    out.push_str("local __odst_c = {} ");
+
+    let mut i = 0usize;
+    let mut prev_non_ws: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Comments: `--[[ ... ]]` or `-- ... \n`
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            if i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b']' && bytes[i + 1] == b']') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            } else {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // Quoted strings: `"..."` or `'...'`
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            prev_non_ws = quote;
+            continue;
+        }
+        // Long strings: `[[ ... ]]`
+        if b == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b']' && bytes[i + 1] == b']') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push_str(&src[start..i]);
+            prev_non_ws = b']';
+            continue;
+        }
+        // Identifiers / keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            if word == "local" && prev_non_ws != b'.' && prev_non_ws != b':' {
+                let mut j = i;
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                let id_start = j;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let next_word = &src[id_start..j];
+                let mut k = j;
+                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                let is_eq = k < bytes.len()
+                    && bytes[k] == b'='
+                    && !(k + 1 < bytes.len() && bytes[k + 1] == b'=');
+                if boxed.contains(next_word) && is_eq {
+                    out.push_str("__odst_c.");
+                    out.push_str(next_word);
+                    i = j;
+                    prev_non_ws = next_word.as_bytes()[next_word.len() - 1];
+                    continue;
+                }
+            }
+            if prev_non_ws != b'.' && prev_non_ws != b':' && boxed.contains(word) {
+                out.push_str("__odst_c.");
+                out.push_str(word);
+            } else {
+                out.push_str(word);
+            }
+            prev_non_ws = word.as_bytes()[word.len() - 1];
+            continue;
+        }
+        let ch = src[i..].chars().next()?;
+        out.push(ch);
+        if !b.is_ascii_whitespace() {
+            prev_non_ws = b;
+        }
+        i += ch.len_utf8();
+    }
+
+    Some(out)
 }
 
 fn normalize_script_path(raw: &str) -> String {
@@ -519,6 +732,40 @@ fn install_engine_globals(
         "utf8strtolower",
         lua.create_function(|_, s: String| Ok(s.to_lowercase()))?,
     )?;
+    globals.set(
+        "stringidsorter",
+        lua.create_function(|_, (a, b): (Option<String>, Option<String>)| {
+            Ok(a.unwrap_or_default() < b.unwrap_or_default())
+        })?,
+    )?;
+    // Klei C++ 32-bit lowercase string hash (`smallhash`; `hash` is installed below).
+    globals.set(
+        "smallhash",
+        lua.create_function(|_, s: Option<String>| Ok(klei_hash(&s.unwrap_or_default()) as f64))?,
+    )?;
+    // Event server module loader (`scripts/entityscript.lua:80`).
+    // Official Forge/Gorge `*_event_server` modules are omitted from `scripts.zip`;
+    // return an empty table when absent so `event_server_data` callers keep working.
+    {
+        let prov = Arc::clone(&provider);
+        globals.set(
+            "requireeventfile",
+            lua.create_function(move |lua, path: String| -> mlua::Result<Value> {
+                let norm = normalize_script_path(&path);
+                if let Ok(src) = prov.read_script(&norm) {
+                    let clean = strip_utf8_bom(&src);
+                    let val: Value = lua
+                        .load(clean)
+                        .set_name(format!("@{norm}"))
+                        .eval()?;
+                    if !matches!(val, Value::Nil) {
+                        return Ok(val);
+                    }
+                }
+                Ok(Value::Table(lua.create_table()?))
+            })?,
+        )?;
+    }
 
     // Klei C++ varargs packing helpers (`debugprint.lua:39`, `scheduler.lua:53`).
     globals.set(
@@ -650,7 +897,7 @@ fn install_engine_globals(
                 };
                 let clean = strip_utf8_bom(&src);
                 let chunk_name = format!("@{resolved_path}");
-                match lua.load(clean).set_name(&chunk_name).into_function() {
+                match load_lua_chunk_with_upval_compat(lua, clean, &chunk_name) {
                     Ok(func) => {
                         record_loaded(&loaded, &resolved_path);
                         Ok(Value::Function(func))
@@ -674,7 +921,7 @@ fn install_engine_globals(
                 Ok(src) => {
                     let clean = strip_utf8_bom(&src);
                     let chunk_name = format!("@{canonical}");
-                    let func = lua.load(clean).set_name(&chunk_name).into_function()?;
+                    let func = load_lua_chunk_with_upval_compat(lua, clean, &chunk_name)?;
                     record_loaded(&loaded, &canonical);
                     Ok(Value::Function(func))
                 }

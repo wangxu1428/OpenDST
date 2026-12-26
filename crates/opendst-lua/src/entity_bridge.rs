@@ -2688,6 +2688,7 @@ fn install_dynamic_shadow(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()
 
 fn install_minimap_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     let (proto, _) = install_class_table(lua, "MiniMapEntity")?;
+    proto.set("SetRenderOnTopOfMask", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
@@ -3768,6 +3769,7 @@ fn install_headless_managers(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result
     // LightWatcher: backed by EntityStore::get_light_at_point
     {
         let (lw, _) = install_class_table(lua, "LightWatcher")?;
+        lw.set("GetLightAngle", lua.create_function(|_, _self: Value| Ok(0.0_f64))?)?;
         let e = Arc::clone(&bridge.entities);
         lw.set(
             "GetLightValue",
@@ -3895,6 +3897,9 @@ fn install_headless_managers(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result
                 with_aux_mut(lua, |a| a.next_road_point_count += 1)
             })?,
         )?;
+        rm.set("SetStripEffect", noop.clone())?;
+        rm.set("SetStripTextures", noop.clone())?;
+        rm.set("GenerateVB", noop.clone())?;
         rm.set("GenerateQuadTree", noop.clone())?;
         rm.set("IsOnRoad", lua.create_function(|_, _args: MultiValue| Ok(false))?)?;
     }
@@ -3911,6 +3916,10 @@ fn install_headless_managers(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result
                 })
             })?,
         )?;
+        mlm.set("SetPrimaryColor", noop.clone())?;
+        mlm.set("SetSecondaryColor", noop.clone())?;
+        mlm.set("SetSecondaryColorDusk", noop.clone())?;
+        mlm.set("SetMinimapColor", noop.clone())?;
     }
 
     // EnvelopeManager
@@ -3934,6 +3943,15 @@ fn install_headless_managers(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result
         mm.set("GetZoom", lua.create_function(|_, _self: Value| Ok(1.0_f64))?)?;
         mm.set("WorldPosToMapPos", lua.create_function(|_, _args: MultiValue| Ok((0.0_f64, 0.0_f64, 0.0_f64)))?)?;
         mm.set("MapPosToWorldPos", lua.create_function(|_, _args: MultiValue| Ok((0.0_f64, 0.0_f64, 0.0_f64)))?)?;
+        mm.set("ContinuouslyClearRevealedAreas", noop.clone())?;
+        mm.set("DrawForgottenFogOfWar", noop.clone())?;
+        mm.set("AddAtlas", noop.clone())?;
+        mm.set("ClearRevealedAreas", noop.clone())?;
+        mm.set("EnableFogOfWar", noop.clone())?;
+        mm.set("ResetOffset", noop.clone())?;
+        mm.set("SetEffects", noop.clone())?;
+        mm.set("ShowArea", noop.clone())?;
+        mm.set("ToggleVisibility", noop.clone())?;
     }
 
     // MapExplorer

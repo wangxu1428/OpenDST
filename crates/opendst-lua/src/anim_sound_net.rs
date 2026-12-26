@@ -164,24 +164,33 @@ fn resolve_lua_ent(lua: &Lua, guid: u32) -> mlua::Result<Value> {
     Ok(Value::Nil)
 }
 
-fn read_tag_list(val: Option<Value>) -> Vec<String> {
+/// Maximum number of entries accepted when reading a Lua tag array.
+const MAX_TAG_LIST_LEN: i64 = 1_000_000;
+
+fn read_tag_list(val: Option<Value>) -> mlua::Result<Vec<String>> {
     match val {
         Some(Value::Table(tbl)) => {
             let mut out = Vec::new();
-            for item in tbl.sequence_values::<Value>().flatten() {
-                if let Value::String(s) = item {
-                    if let Ok(utf8) = s.to_str() {
-                        out.push(utf8.to_string());
-                    }
+            let mut i: i64 = 1;
+            loop {
+                if i > MAX_TAG_LIST_LEN {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "tag list exceeds maximum length {MAX_TAG_LIST_LEN}"
+                    )));
                 }
+                let item: Value = tbl.get(i)?;
+                if item.is_nil() {
+                    break;
+                }
+                if let Value::String(s) = item {
+                    out.push(s.to_str()?.to_string());
+                }
+                i += 1;
             }
-            out
+            Ok(out)
         }
-        Some(Value::String(s)) => s
-            .to_str()
-            .map(|utf8| vec![utf8.to_string()])
-            .unwrap_or_default(),
-        _ => Vec::new(),
+        Some(Value::String(s)) => Ok(vec![s.to_str()?.to_string()]),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -2426,9 +2435,9 @@ fn install_map(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                     let (cx, cz) = g.tile_to_world_center(tx, ty);
                     (w, h, scale, tx, ty, cx, cz)
                 };
-                let must = read_tag_list(must_v);
-                let cant = read_tag_list(cant_v);
-                let oneof = read_tag_list(oneof_v);
+                let must = read_tag_list(must_v)?;
+                let cant = read_tag_list(cant_v)?;
+                let oneof = read_tag_list(oneof_v)?;
                 let radius = scale * std::f32::consts::FRAC_1_SQRT_2 + 0.05;
                 let guids: Vec<u32> = {
                     let mut store = lock_entities(&e)?;
@@ -3125,6 +3134,48 @@ mod tests {
                 return true
                 "#
             ))
+            .eval()
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn map_get_entities_on_tile_propagates_tag_metatable_errors() {
+        let (lua, bridge) = make_bridge();
+        let g = spawn_lua_entity(&lua, &bridge);
+        {
+            let mut s = lock_entities(&bridge.entities).unwrap();
+            let (cx, cz) = lock_map(&bridge.map).unwrap().tile_to_world_center(2, 3);
+            s.set_position(g, cx, 0.0, cz);
+            s.add_tag(g, "tree");
+        }
+
+        let ok: bool = lua
+            .load(
+                r#"
+                local cx, _, cz = Map:GetTileCenterPoint(2, 3)
+                local bad = setmetatable({ [2] = "sentinel" }, {
+                    __index = function(_, k)
+                        if k == 1 then
+                            error("boom_tag_index")
+                        end
+                        return nil
+                    end,
+                })
+                local function assert_throws(label, must_t, cant_t, oneof_t)
+                    local ok, err = pcall(function()
+                        return Map:GetEntitiesOnTileAtPoint(cx, 0, cz, must_t, cant_t, oneof_t)
+                    end)
+                    assert(not ok, label .. " must propagate tag metatable error")
+                    assert(tostring(err):find("boom_tag_index", 1, true),
+                        label .. " unexpected error: " .. tostring(err))
+                end
+                assert_throws("must", bad, nil, nil)
+                assert_throws("cant", nil, bad, nil)
+                assert_throws("oneof", nil, nil, bad)
+                return true
+                "#,
+            )
             .eval()
             .unwrap();
         assert!(ok);

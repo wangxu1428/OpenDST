@@ -23,6 +23,10 @@ use crate::entity_store::{
     LightData, LightWatcherData, MiniMapEntityData, NetworkData, PhysicsData, SimWorldBridge,
     TextWidgetData, TransformData, UiTransformData, VfxEffectData,
 };
+use crate::ui_widgets::{
+    ensure_ui_bridge_handles, get_ui_bridge_handles, install_ui_widget_bridge_with_queue,
+    ImageWidgetNode, ScissorRect, TextEditWidgetNode, TextWidgetNode, UiAnimNode, UiWidgetGraph,
+};
 
 const COLLISION_CBS_REG_KEY: &str = "__opendst_physics_collision_cbs";
 const MAX_TAG_ARGS: usize = 256;
@@ -186,8 +190,9 @@ fn clear_entity_aux_state(lua: &Lua, guid: u32) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Retires `guid` inside `EntityStore` (releasing the lock before calling Lua)
-/// and invokes global `OnRemoveEntity(guid)` once if the entity was live.
+/// Retires `guid` inside `EntityStore` and removes its UI subtree from
+/// `UiWidgetGraph` (releasing all locks before calling Lua), then invokes
+/// global `OnRemoveEntity(guid)` once if the entity was live.
 fn retire_entity_and_notify(
     lua: &Lua,
     entities: &Arc<Mutex<EntityStore>>,
@@ -197,6 +202,11 @@ fn retire_entity_and_notify(
         let mut store = lock_entities(entities)?;
         store.retire(guid)
     };
+    if let Some(handles) = get_ui_bridge_handles(lua) {
+        if let Ok(mut g) = handles.graph.lock() {
+            g.remove_subtree(guid);
+        }
+    }
     if !was_live {
         return Ok(());
     }
@@ -205,6 +215,18 @@ fn retire_entity_and_notify(
         on_remove.call::<()>(guid as i64)?;
     }
     Ok(())
+}
+
+fn with_ui_graph_mut<R>(lua: &Lua, f: impl FnOnce(&mut UiWidgetGraph) -> R) -> Option<R> {
+    let handles = get_ui_bridge_handles(lua)?;
+    let mut g = handles.graph.lock().ok()?;
+    Some(f(&mut g))
+}
+
+fn with_ui_graph_ref<R>(lua: &Lua, f: impl FnOnce(&UiWidgetGraph) -> R) -> Option<R> {
+    let handles = get_ui_bridge_handles(lua)?;
+    let g = handles.graph.lock().ok()?;
+    Some(f(&g))
 }
 
 /// Resolves summed ancestor yaw rotation (degrees) up to depth 16.
@@ -251,6 +273,8 @@ pub fn install_entity_bridge(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result
     install_text_widget(lua, bridge)?;
     install_ui_transform(lua, bridge)?;
     install_headless_managers(lua, bridge)?;
+    let handles = ensure_ui_bridge_handles(lua, Arc::clone(&bridge.entities));
+    install_ui_widget_bridge_with_queue(lua, handles.graph, handles.queue)?;
     Ok(())
 }
 
@@ -506,11 +530,22 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "AddImageWidget",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                attach_std_component(lua, &e, guid, NativeComponentKind::ImageWidget, "ImageWidget", |s, g| {
+                let comp = attach_std_component(lua, &e, guid, NativeComponentKind::ImageWidget, "ImageWidget", |s, g| {
                     if let Some(r) = s.get_mut(g) {
                         r.image_widget.get_or_insert_with(ImageWidgetData::default);
                     }
-                })
+                })?;
+                with_ui_graph_mut(lua, |g| {
+                    // Match Klei C++ default: ImageWidget instances participate in hit-testing
+                    // unless Lua explicitly calls SetClickable(false).
+                    g.ensure_node(guid)
+                        .image
+                        .get_or_insert_with(|| ImageWidgetNode {
+                            clickable: true,
+                            ..ImageWidgetNode::default()
+                        });
+                });
+                Ok(comp)
             })?,
         )?;
     }
@@ -530,11 +565,15 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "AddTextEditWidget",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                attach_std_component(lua, &e, guid, NativeComponentKind::TextEditWidget, "TextEditWidget", |s, g| {
+                let comp = attach_std_component(lua, &e, guid, NativeComponentKind::TextEditWidget, "TextEditWidget", |s, g| {
                     if let Some(r) = s.get_mut(g) {
                         r.text_widget.get_or_insert_with(TextWidgetData::default);
                     }
-                })
+                })?;
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text_edit.get_or_insert_with(TextEditWidgetNode::default);
+                });
+                Ok(comp)
             })?,
         )?;
     }
@@ -544,11 +583,47 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "AddUITransform",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                attach_std_component(lua, &e, guid, NativeComponentKind::UITransform, "UITransform", |s, g| {
+                let (visible, name, parent) = {
+                    let store = lock_entities(&e)?;
+                    let r = store.get(guid);
+                    (
+                        r.map(|r| r.visible).unwrap_or(true),
+                        r.map(|r| r.debug_name.clone()).unwrap_or_default(),
+                        r.and_then(|r| r.parent),
+                    )
+                };
+                let comp = attach_std_component(lua, &e, guid, NativeComponentKind::UITransform, "UITransform", |s, g| {
                     if let Some(r) = s.get_mut(g) {
                         r.ui_transform.get_or_insert_with(UiTransformData::default);
                     }
-                })
+                })?;
+                with_ui_graph_mut(lua, |g| {
+                    let node = g.ensure_node(guid);
+                    node.transform.visible = visible;
+                    if node.name.is_empty() && !name.is_empty() {
+                        node.name = name;
+                    }
+                    if let Some(p) = parent {
+                        if g.contains(p) {
+                            g.reparent(guid, Some(p));
+                        }
+                    }
+                });
+                Ok(comp)
+            })?,
+        )?;
+    }
+    {
+        proto.set(
+            "AddUIAnim",
+            lua.create_function(move |lua, self_val: Value| {
+                let guid = extract_guid(&self_val)?;
+                let comp = make_component_instance(lua, "UIAnim", guid)?;
+                attach_to_lua_inst(lua, guid, "UIAnim", &comp)?;
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).ui_anim.get_or_insert_with(UiAnimNode::default);
+                });
+                Ok(comp)
             })?,
         )?;
     }
@@ -732,11 +807,15 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "AddTextWidget",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                attach_std_component(lua, &e, guid, NativeComponentKind::TextWidget, "TextWidget", |s, g| {
+                let comp = attach_std_component(lua, &e, guid, NativeComponentKind::TextWidget, "TextWidget", |s, g| {
                     if let Some(r) = s.get_mut(g) {
                         r.text_widget.get_or_insert_with(TextWidgetData::default);
                     }
-                })
+                })?;
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default);
+                });
+                Ok(comp)
             })?,
         )?;
     }
@@ -783,7 +862,7 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetParent",
-            lua.create_function(move |_, (self_val, parent_val): (Value, Value)| {
+            lua.create_function(move |lua, (self_val, parent_val): (Value, Value)| {
                 let guid = extract_guid(&self_val)?;
                 let parent = extract_optional_guid(&parent_val)?;
                 if !lock_entities(&e)?.set_parent(guid, parent) {
@@ -791,6 +870,17 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         "Entity:SetParent failed for entity {guid} -> {parent:?} (invalid or cyclic parent)"
                     )));
                 }
+                with_ui_graph_mut(lua, |g| {
+                    if g.contains(guid) {
+                        if let Some(p) = parent {
+                            if g.contains(p) {
+                                g.reparent(guid, Some(p));
+                            }
+                        } else {
+                            g.reparent(guid, None);
+                        }
+                    }
+                });
                 Ok(())
             })?,
         )?;
@@ -962,11 +1052,16 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "Hide",
-            lua.create_function(move |_, self_val: Value| {
+            lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.visible = false;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    if let Some(n) = g.get_mut(guid) {
+                        n.transform.visible = false;
+                    }
+                });
                 Ok(())
             })?,
         )?;
@@ -975,11 +1070,16 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "Show",
-            lua.create_function(move |_, self_val: Value| {
+            lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.visible = true;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    if let Some(n) = g.get_mut(guid) {
+                        n.transform.visible = true;
+                    }
+                });
                 Ok(())
             })?,
         )?;
@@ -1024,11 +1124,17 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetName",
-            lua.create_function(move |_, (self_val, name): (Value, Option<String>)| {
+            lua.create_function(move |lua, (self_val, name): (Value, Option<String>)| {
                 let guid = extract_guid(&self_val)?;
+                let n = name.unwrap_or_default();
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
-                    r.debug_name = name.unwrap_or_default();
+                    r.debug_name = n.clone();
                 }
+                with_ui_graph_mut(lua, |g| {
+                    if let Some(node) = g.get_mut(guid) {
+                        node.name = n;
+                    }
+                });
                 Ok(())
             })?,
         )?;
@@ -1218,11 +1324,23 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     )?;
     proto.set(
         "MoveToBack",
-        lua.create_function(|_, _self: Value| Ok(()))?,
+        lua.create_function(|lua, self_val: Value| {
+            let guid = extract_guid(&self_val)?;
+            with_ui_graph_mut(lua, |g| {
+                g.move_to_back(guid);
+            });
+            Ok(())
+        })?,
     )?;
     proto.set(
         "MoveToFront",
-        lua.create_function(|_, _self: Value| Ok(()))?,
+        lua.create_function(|lua, self_val: Value| {
+            let guid = extract_guid(&self_val)?;
+            with_ui_graph_mut(lua, |g| {
+                g.move_to_front(guid);
+            });
+            Ok(())
+        })?,
     )?;
     proto.set(
         "PushEvent",
@@ -1236,7 +1354,22 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     )?;
     proto.set(
         "SetClickable",
-        lua.create_function(|_, _args: MultiValue| Ok(()))?,
+        lua.create_function(|lua, (self_val, clickable): (Value, Option<bool>)| {
+            let guid = extract_guid(&self_val)?;
+            let c = clickable.unwrap_or(false);
+            with_ui_graph_mut(lua, |g| {
+                if let Some(node) = g.get_mut(guid) {
+                    node.clickable = c;
+                    if let Some(ref mut img) = node.image {
+                        img.clickable = c;
+                    }
+                    if let Some(ref mut anim) = node.ui_anim {
+                        anim.clickable = c;
+                    }
+                }
+            });
+            Ok(())
+        })?,
     )?;
     proto.set(
         "SetSelected",
@@ -3232,13 +3365,29 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
         proto.set(
             "SetTexture",
             lua.create_function(
-                move |_, (self_val, atlas, tex): (Value, Option<String>, Option<String>)| {
+                move |lua,
+                      (self_val, atlas, tex, default_tex): (
+                    Value,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                )| {
                     let guid = extract_guid(&self_val)?;
+                    let a = atlas.unwrap_or_default();
+                    let t = match tex {
+                        Some(s) if !s.is_empty() => s,
+                        _ => default_tex.unwrap_or_default(),
+                    };
                     if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                         let w = r.image_widget.get_or_insert_with(ImageWidgetData::default);
-                        w.atlas = atlas.unwrap_or_default();
-                        w.texture = tex.unwrap_or_default();
+                        w.atlas = a.clone();
+                        w.texture = t.clone();
                     }
+                    with_ui_graph_mut(lua, |g| {
+                        let img = g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default);
+                        img.atlas = a;
+                        img.texture = t;
+                    });
                     Ok(())
                 },
             )?,
@@ -3259,13 +3408,23 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
             })?,
         )?;
     }
-    proto.set("SetBlendMode", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set(
+        "SetBlendMode",
+        lua.create_function(|lua, (self_val, mode): (Value, Option<i32>)| {
+            let guid = extract_guid(&self_val)?;
+            let m = mode.unwrap_or(0);
+            with_ui_graph_mut(lua, |g| {
+                g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).blend_mode = m;
+            });
+            Ok(())
+        })?,
+    )?;
     proto.set("SetEffectParams", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetSize",
-            lua.create_function(move |_, (self_val, w, h): (Value, f64, f64)| {
+            lua.create_function(move |lua, (self_val, w, h): (Value, f64, f64)| {
                 let guid = extract_guid(&self_val)?;
                 let (Some(wf), Some(hf)) = (finite_f32(w), finite_f32(h)) else {
                     return Ok(());
@@ -3275,6 +3434,10 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .get_or_insert_with(ImageWidgetData::default)
                         .size = [wf, hf];
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).size =
+                        [wf.max(0.0), hf.max(0.0)];
+                });
                 Ok(())
             })?,
         )?;
@@ -3284,7 +3447,7 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
         proto.set(
             "SetTint",
             lua.create_function(
-                move |_, (self_val, rc, gc, bc, ac): (Value, f64, f64, f64, Option<f64>)| {
+                move |lua, (self_val, rc, gc, bc, ac): (Value, f64, f64, f64, Option<f64>)| {
                     let guid = extract_guid(&self_val)?;
                     let (Some(rc), Some(gc), Some(bc), Some(ac)) = (
                         finite_f32(rc),
@@ -3299,6 +3462,10 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                             .get_or_insert_with(ImageWidgetData::default)
                             .tint = [rc, gc, bc, ac];
                     }
+                    with_ui_graph_mut(lua, |g| {
+                        g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).tint =
+                            [rc, gc, bc, ac];
+                    });
                     Ok(())
                 },
             )?,
@@ -3307,38 +3474,87 @@ fn install_image_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
     proto.set("EnableEffectParams", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     proto.set("EnableEffectParams2", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     proto.set("SetAlphaRange", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
-    proto.set("SetEffect", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set(
+        "SetEffect",
+        lua.create_function(|lua, (self_val, effect): (Value, Option<String>)| {
+            let guid = extract_guid(&self_val)?;
+            let eff = effect.unwrap_or_default();
+            with_ui_graph_mut(lua, |g| {
+                g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).effect = eff;
+            });
+            Ok(())
+        })?,
+    )?;
     proto.set("SetEffectParams2", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetHAnchor",
-            lua.create_function(move |_, (self_val, anchor): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, anchor): (Value, i32)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.image_widget
                         .get_or_insert_with(ImageWidgetData::default)
                         .h_align = anchor;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).h_align =
+                        anchor;
+                });
                 Ok(())
             })?,
         )?;
     }
     proto.set("SetRadiusForRayTraces", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set("SetRadiusForRayCasting", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set(
+        "SetClickable",
+        lua.create_function(|lua, (self_val, clickable): (Value, Option<bool>)| {
+            let guid = extract_guid(&self_val)?;
+            let c = clickable.unwrap_or(false);
+            with_ui_graph_mut(lua, |g| {
+                let node = g.ensure_node(guid);
+                node.image.get_or_insert_with(ImageWidgetNode::default).clickable = c;
+                if !c {
+                    node.clickable = false;
+                }
+            });
+            Ok(())
+        })?,
+    )?;
+    proto.set("SetHRegPoint", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set("SetVRegPoint", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     proto.set("SetTextureHandle", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     proto.set("SetUVMode", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
-    proto.set("SetUVScale", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set(
+        "SetUVScale",
+        lua.create_function(|lua, (self_val, u, v): (Value, f64, Option<f64>)| {
+            let guid = extract_guid(&self_val)?;
+            let (Some(uf), Some(vf)) = (finite_f32(u), finite_f32(v.unwrap_or(u))) else {
+                return Ok(());
+            };
+            with_ui_graph_mut(lua, |g| {
+                g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).uv_scale =
+                    [uf, vf];
+            });
+            Ok(())
+        })?,
+    )?;
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetVAnchor",
-            lua.create_function(move |_, (self_val, anchor): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, anchor): (Value, i32)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.image_widget
                         .get_or_insert_with(ImageWidgetData::default)
                         .v_align = anchor;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).image.get_or_insert_with(ImageWidgetNode::default).v_align =
+                        anchor;
+                });
                 Ok(())
             })?,
         )?;
@@ -3352,12 +3568,15 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetString",
-            lua.create_function(move |_, (self_val, text): (Value, Option<String>)| {
+            lua.create_function(move |lua, (self_val, text): (Value, Option<String>)| {
                 let guid = extract_guid(&self_val)?;
+                let t = text.unwrap_or_default();
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
-                    r.text_widget.get_or_insert_with(TextWidgetData::default).text =
-                        text.unwrap_or_default();
+                    r.text_widget.get_or_insert_with(TextWidgetData::default).text = t.clone();
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).text = t;
+                });
                 Ok(())
             })?,
         )?;
@@ -3369,7 +3588,7 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         proto.set(
             "SetColour",
             lua.create_function(
-                move |_, (self_val, rc, gc, bc, ac): (Value, f64, f64, f64, Option<f64>)| {
+                move |lua, (self_val, rc, gc, bc, ac): (Value, f64, f64, f64, Option<f64>)| {
                     let guid = extract_guid(&self_val)?;
                     let (Some(rc), Some(gc), Some(bc), Some(ac)) = (
                         finite_f32(rc),
@@ -3384,6 +3603,10 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                             .get_or_insert_with(TextWidgetData::default)
                             .colour = [rc, gc, bc, ac];
                     }
+                    with_ui_graph_mut(lua, |g| {
+                        g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).colour =
+                            [rc, gc, bc, ac];
+                    });
                     Ok(())
                 },
             )?,
@@ -3409,8 +3632,17 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "GetString",
-            lua.create_function(move |_, self_val: Value| {
+            lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
+                if let Some(s) = with_ui_graph_ref(lua, |g| {
+                    g.get(guid)
+                        .and_then(|n| n.text_edit.as_ref())
+                        .map(|te| te.text.clone())
+                })
+                .flatten()
+                {
+                    return Ok(s);
+                }
                 Ok(lock_entities(&e)?
                     .get(guid)
                     .and_then(|r| r.text_widget.as_ref())
@@ -3424,13 +3656,19 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "ResetRegionSize",
-            lua.create_function(move |_, self_val: Value| {
+            lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.text_widget
                         .get_or_insert_with(TextWidgetData::default)
                         .region = [0.0, 0.0];
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid)
+                        .text
+                        .get_or_insert_with(TextWidgetNode::default)
+                        .region_size = None;
+                });
                 Ok(())
             })?,
         )?;
@@ -3439,29 +3677,68 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetFont",
-            lua.create_function(move |_, (self_val, font): (Value, String)| {
+            lua.create_function(move |lua, (self_val, font): (Value, String)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
-                    r.text_widget.get_or_insert_with(TextWidgetData::default).font = font;
+                    r.text_widget.get_or_insert_with(TextWidgetData::default).font = font.clone();
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).font = font;
+                });
                 Ok(())
             })?,
         )?;
     }
     proto.set("ShowEditCursor", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
     proto.set("EnableWhitespaceWrap", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
-    proto.set("EnableWordWrap", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set(
+        "EnableWordWrap",
+        lua.create_function(|lua, (self_val, enable): (Value, Option<bool>)| {
+            let guid = extract_guid(&self_val)?;
+            let en = enable.unwrap_or(false);
+            with_ui_graph_mut(lua, |g| {
+                g.ensure_node(guid)
+                    .text
+                    .get_or_insert_with(TextWidgetNode::default)
+                    .enable_word_wrap = en;
+            });
+            Ok(())
+        })?,
+    )?;
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetHAnchor",
-            lua.create_function(move |_, (self_val, anchor): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, anchor): (Value, i32)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.text_widget
                         .get_or_insert_with(TextWidgetData::default)
                         .h_align = anchor;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).h_align =
+                        anchor;
+                });
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let e = Arc::clone(&bridge.entities);
+        proto.set(
+            "SetHAlign",
+            lua.create_function(move |lua, (self_val, anchor): (Value, i32)| {
+                let guid = extract_guid(&self_val)?;
+                if let Some(r) = lock_entities(&e)?.get_mut(guid) {
+                    r.text_widget
+                        .get_or_insert_with(TextWidgetData::default)
+                        .h_align = anchor;
+                }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).h_align =
+                        anchor;
+                });
                 Ok(())
             })?,
         )?;
@@ -3471,7 +3748,7 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetRegionSize",
-            lua.create_function(move |_, (self_val, w, h): (Value, f64, f64)| {
+            lua.create_function(move |lua, (self_val, w, h): (Value, f64, f64)| {
                 let guid = extract_guid(&self_val)?;
                 let (Some(wf), Some(hf)) = (finite_f32(w), finite_f32(h)) else {
                     return Ok(());
@@ -3481,6 +3758,12 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         .get_or_insert_with(TextWidgetData::default)
                         .region = [wf.max(0.0), hf.max(0.0)];
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid)
+                        .text
+                        .get_or_insert_with(TextWidgetNode::default)
+                        .region_size = Some([wf.max(0.0), hf.max(0.0)]);
+                });
                 Ok(())
             })?,
         )?;
@@ -3489,7 +3772,7 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetSize",
-            lua.create_function(move |_, (self_val, size): (Value, f64)| {
+            lua.create_function(move |lua, (self_val, size): (Value, f64)| {
                 let guid = extract_guid(&self_val)?;
                 let Some(sf) = finite_f32(size) else {
                     return Ok(());
@@ -3497,6 +3780,10 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.text_widget.get_or_insert_with(TextWidgetData::default).size = sf.max(0.0);
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).size_pt =
+                        sf.max(0.0);
+                });
                 Ok(())
             })?,
         )?;
@@ -3505,15 +3792,89 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetVAnchor",
-            lua.create_function(move |_, (self_val, anchor): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, anchor): (Value, i32)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.text_widget
                         .get_or_insert_with(TextWidgetData::default)
                         .v_align = anchor;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).v_align =
+                        anchor;
+                });
                 Ok(())
             })?,
+        )?;
+    }
+    {
+        let e = Arc::clone(&bridge.entities);
+        proto.set(
+            "SetVAlign",
+            lua.create_function(move |lua, (self_val, anchor): (Value, i32)| {
+                let guid = extract_guid(&self_val)?;
+                if let Some(r) = lock_entities(&e)?.get_mut(guid) {
+                    r.text_widget
+                        .get_or_insert_with(TextWidgetData::default)
+                        .v_align = anchor;
+                }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default).v_align =
+                        anchor;
+                });
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let e = Arc::clone(&bridge.entities);
+        proto.set(
+            "SetTruncatedString",
+            lua.create_function(
+                move |lua, (self_val, text, max_width): (Value, Option<String>, Option<f64>)| {
+                    let guid = extract_guid(&self_val)?;
+                    let t = text.unwrap_or_default();
+                    let mw = max_width.and_then(finite_f32).filter(|w| *w > 0.0);
+                    if let Some(r) = lock_entities(&e)?.get_mut(guid) {
+                        r.text_widget.get_or_insert_with(TextWidgetData::default).text = t.clone();
+                    }
+                    with_ui_graph_mut(lua, |g| {
+                        let node = g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default);
+                        node.text = t;
+                        node.max_width = mw;
+                    });
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let e = Arc::clone(&bridge.entities);
+        proto.set(
+            "SetMultilineTruncatedString",
+            lua.create_function(
+                move |lua,
+                      (self_val, text, _max_lines, max_width): (
+                    Value,
+                    Option<String>,
+                    Option<i32>,
+                    Option<f64>,
+                )| {
+                    let guid = extract_guid(&self_val)?;
+                    let t = text.unwrap_or_default();
+                    let mw = max_width.and_then(finite_f32).filter(|w| *w > 0.0);
+                    if let Some(r) = lock_entities(&e)?.get_mut(guid) {
+                        r.text_widget.get_or_insert_with(TextWidgetData::default).text = t.clone();
+                    }
+                    with_ui_graph_mut(lua, |g| {
+                        let node = g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default);
+                        node.text = t;
+                        node.enable_word_wrap = true;
+                        node.max_width = mw;
+                    });
+                    Ok(())
+                },
+            )?,
         )?;
     }
     Ok(())
@@ -3526,7 +3887,7 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
         proto.set(
             "SetPosition",
             lua.create_function(
-                move |_, (self_val, x, y, z): (Value, f64, Option<f64>, Option<f64>)| {
+                move |lua, (self_val, x, y, z): (Value, f64, Option<f64>, Option<f64>)| {
                     let guid = extract_guid(&self_val)?;
                     let (Some(x), Some(y), Some(z)) = (
                         finite_f32(x),
@@ -3540,6 +3901,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                             .get_or_insert_with(UiTransformData::default)
                             .pos = [x, y, z];
                     }
+                    with_ui_graph_mut(lua, |g| {
+                        g.ensure_node(guid).transform.position = [x, y, z];
+                    });
                     Ok(())
                 },
             )?,
@@ -3566,12 +3930,26 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
             "GetWorldPosition",
             lua.create_function(move |_, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                let [x, y, z] = lock_entities(&e)?
-                    .get(guid)
-                    .and_then(|r| r.ui_transform.as_ref())
-                    .map(|u| u.pos)
-                    .unwrap_or([0.0, 0.0, 0.0]);
-                Ok((x as f64, y as f64, z as f64))
+                let store = lock_entities(&e)?;
+                let mut total = [0.0_f32; 3];
+                let mut cur = Some(guid);
+                let mut depth = 0usize;
+                while let Some(g) = cur {
+                    if depth >= 32 {
+                        break;
+                    }
+                    let Some(rec) = store.get(g) else {
+                        break;
+                    };
+                    if let Some(u) = rec.ui_transform.as_ref() {
+                        total[0] += u.pos[0];
+                        total[1] += u.pos[1];
+                        total[2] += u.pos[2];
+                    }
+                    cur = rec.parent;
+                    depth += 1;
+                }
+                Ok((total[0] as f64, total[1] as f64, total[2] as f64))
             })?,
         )?;
     }
@@ -3579,7 +3957,7 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetRotation",
-            lua.create_function(move |_, (self_val, rot): (Value, f64)| {
+            lua.create_function(move |lua, (self_val, rot): (Value, f64)| {
                 let guid = extract_guid(&self_val)?;
                 let Some(rv) = finite_f32(rot) else {
                     return Ok(());
@@ -3589,6 +3967,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                         .get_or_insert_with(UiTransformData::default)
                         .rotation = rv;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).transform.rotation_deg = rv;
+                });
                 Ok(())
             })?,
         )?;
@@ -3598,7 +3979,7 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
         proto.set(
             "SetScale",
             lua.create_function(
-                move |_, (self_val, sx, sy, sz): (Value, f64, Option<f64>, Option<f64>)| {
+                move |lua, (self_val, sx, sy, sz): (Value, f64, Option<f64>, Option<f64>)| {
                     let guid = extract_guid(&self_val)?;
                     let (Some(sx), Some(sy), Some(sz)) = (
                         finite_f32(sx),
@@ -3612,6 +3993,9 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
                             .get_or_insert_with(UiTransformData::default)
                             .scale = [sx, sy, sz];
                     }
+                    with_ui_graph_mut(lua, |g| {
+                        g.ensure_node(guid).transform.scale = [sx, sy, sz];
+                    });
                     Ok(())
                 },
             )?,
@@ -3665,13 +4049,18 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetFacing",
-            lua.create_function(move |_, (self_val, facing): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, facing): (Value, i32)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.ui_transform
                         .get_or_insert_with(UiTransformData::default)
                         .facing = facing;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    if let Some(a) = g.ensure_node(guid).ui_anim.as_mut() {
+                        a.facing = facing;
+                    }
+                });
                 Ok(())
             })?,
         )?;
@@ -3680,45 +4069,89 @@ fn install_ui_transform(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> 
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetHAnchor",
-            lua.create_function(move |_, (self_val, anchor): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, anchor): (Value, i32)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.ui_transform
                         .get_or_insert_with(UiTransformData::default)
                         .h_anchor = anchor;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).transform.h_anchor = anchor;
+                });
                 Ok(())
             })?,
         )?;
     }
-    proto.set("SetMaxPropUpscale", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set(
+        "SetMaxPropUpscale",
+        lua.create_function(|lua, (self_val, max_scale): (Value, f64)| {
+            let guid = extract_guid(&self_val)?;
+            let val = finite_f32(max_scale).filter(|v| *v > 0.0);
+            with_ui_graph_mut(lua, |g| {
+                g.ensure_node(guid).transform.max_prop_upscale = val;
+            });
+            Ok(())
+        })?,
+    )?;
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetScaleMode",
-            lua.create_function(move |_, (self_val, mode): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, mode): (Value, i32)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.ui_transform
                         .get_or_insert_with(UiTransformData::default)
                         .scale_mode = mode;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).transform.scale_mode = mode;
+                });
                 Ok(())
             })?,
         )?;
     }
-    proto.set("SetScissor", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    proto.set(
+        "SetScissor",
+        lua.create_function(|lua, args: MultiValue| {
+            let mut it = args.into_iter();
+            let Some(self_val) = it.next() else {
+                return Ok(());
+            };
+            let guid = extract_guid(&self_val)?;
+            let nums: Vec<f32> = it
+                .filter_map(|v| match v {
+                    Value::Number(n) => finite_f32(n),
+                    Value::Integer(i) => finite_f32(i as f64),
+                    _ => None,
+                })
+                .collect();
+            let rect = if nums.len() >= 4 {
+                Some(ScissorRect::new(nums[0], nums[1], nums[2], nums[3]))
+            } else {
+                None
+            };
+            with_ui_graph_mut(lua, |g| {
+                g.ensure_node(guid).transform.scissor = rect;
+            });
+            Ok(())
+        })?,
+    )?;
     {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "SetVAnchor",
-            lua.create_function(move |_, (self_val, anchor): (Value, i32)| {
+            lua.create_function(move |lua, (self_val, anchor): (Value, i32)| {
                 let guid = extract_guid(&self_val)?;
                 if let Some(r) = lock_entities(&e)?.get_mut(guid) {
                     r.ui_transform
                         .get_or_insert_with(UiTransformData::default)
                         .v_anchor = anchor;
                 }
+                with_ui_graph_mut(lua, |g| {
+                    g.ensure_node(guid).transform.v_anchor = anchor;
+                });
                 Ok(())
             })?,
         )?;

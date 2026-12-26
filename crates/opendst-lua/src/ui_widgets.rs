@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use mlua::{Function, Lua, MultiValue, Table, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::entity_store::{extract_guid, install_class_table};
+use crate::entity_store::{extract_guid, install_class_table, EntityStore};
 
 /// Logical virtual UI width in official DST screen coordinates.
 pub const DST_UI_WIDTH: f32 = 1280.0;
@@ -319,6 +319,10 @@ pub struct TextEditWidgetNode {
     pub allow_newline: bool,
     pub password_mask: bool,
     pub pass_filter: Option<String>,
+    #[serde(default)]
+    pub force_edit: bool,
+    #[serde(default)]
+    pub force_upper_case: bool,
 }
 
 impl Default for TextEditWidgetNode {
@@ -331,6 +335,8 @@ impl Default for TextEditWidgetNode {
             allow_newline: false,
             password_mask: false,
             pass_filter: None,
+            force_edit: false,
+            force_upper_case: false,
         }
     }
 }
@@ -402,6 +408,11 @@ impl TextEditWidgetNode {
 
     /// Inserts a character at the current cursor position if allowed by filters and limits.
     pub fn handle_char(&mut self, ch: char) -> bool {
+        let ch = if self.force_upper_case {
+            ch.to_ascii_uppercase()
+        } else {
+            ch
+        };
         if !self.accepts_char(ch) {
             return false;
         }
@@ -453,6 +464,26 @@ pub struct UiAnimNode {
     pub scissor: Option<[f32; 4]>,
     pub size: [f32; 2],
     pub clickable: bool,
+    #[serde(default)]
+    pub queue: Vec<(String, bool)>,
+    #[serde(default = "default_one_f32")]
+    pub delta_time_mult: f32,
+    #[serde(default)]
+    pub add_colour: [f32; 4],
+    #[serde(default)]
+    pub facing: i32,
+    #[serde(default = "default_unit_scale")]
+    pub scale: [f32; 3],
+    #[serde(default)]
+    pub done: bool,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_unit_scale() -> [f32; 3] {
+    DEFAULT_UNIT_SCALE
 }
 
 impl Default for UiAnimNode {
@@ -468,6 +499,12 @@ impl Default for UiAnimNode {
             scissor: None,
             size: [0.0, 0.0],
             clickable: false,
+            queue: Vec::new(),
+            delta_time_mult: 1.0,
+            add_colour: [0.0, 0.0, 0.0, 0.0],
+            facing: 0,
+            scale: DEFAULT_UNIT_SCALE,
+            done: false,
         }
     }
 }
@@ -583,6 +620,12 @@ impl FontRegistry {
         self.aliases.get(&key).map(String::as_str)
     }
 
+    /// Removes a font alias case-insensitively, returning true if it existed.
+    pub fn unregister(&mut self, alias: &str) -> bool {
+        let key = alias.trim().to_ascii_lowercase();
+        self.aliases.remove(&key).is_some()
+    }
+
     pub fn contains(&self, alias: &str) -> bool {
         self.resolve(alias).is_some()
     }
@@ -676,7 +719,7 @@ struct ResolvedNode {
 }
 
 /// Per-world retained UI widget scene graph.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct UiWidgetGraph {
     nodes: HashMap<u32, UiNodeRecord>,
     roots: Vec<u32>,
@@ -685,6 +728,13 @@ pub struct UiWidgetGraph {
     pub screen_stack: Vec<String>,
     pub focused_text_edit: Option<u32>,
     pub mouse_pos: [f32; 2],
+    pub viewport: [f32; 2],
+}
+
+impl Default for UiWidgetGraph {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl UiWidgetGraph {
@@ -698,7 +748,57 @@ impl UiWidgetGraph {
             screen_stack: Vec::new(),
             focused_text_edit: None,
             mouse_pos: [0.0, 0.0],
+            viewport: [DST_UI_WIDTH, DST_UI_HEIGHT],
         }
+    }
+
+    /// Creates an empty per-world UI widget scene graph preloaded with DST default font aliases.
+    pub fn with_dst_defaults() -> Self {
+        let mut g = Self::new();
+        g.fonts = FontRegistry::with_dst_defaults();
+        g
+    }
+
+    /// Returns true if `guid` is currently tracked in the UI widget scene graph.
+    pub fn contains(&self, guid: u32) -> bool {
+        self.nodes.contains_key(&guid)
+    }
+
+    /// Mirrors an entity's live `AnimStateData` onto its retained `UiAnimNode`
+    /// (preserving any explicit `size`/`scissor`/`clickable` set via `UIAnim`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_entity_anim(
+        &mut self,
+        guid: u32,
+        bank: String,
+        build: String,
+        anim: String,
+        time_sec: f32,
+        looping: bool,
+        mult_colour: [f32; 4],
+        add_colour: [f32; 4],
+        facing: i32,
+        scale: [f32; 3],
+        delta_time_mult: f32,
+        done: bool,
+        override_symbols: Vec<(String, String, String)>,
+    ) {
+        let Some(node) = self.nodes.get_mut(&guid) else {
+            return;
+        };
+        let target = node.ui_anim.get_or_insert_with(UiAnimNode::default);
+        target.bank = bank;
+        target.build = build;
+        target.anim = anim;
+        target.time_sec = finite_or(time_sec, 0.0).max(0.0);
+        target.looping = looping;
+        target.mult_colour = mult_colour;
+        target.add_colour = add_colour;
+        target.facing = facing;
+        target.scale = scale;
+        target.delta_time_mult = finite_or(delta_time_mult, 1.0);
+        target.done = done;
+        target.override_symbols = override_symbols;
     }
 
     /// Allocates and inserts a new root node with an auto-incremented GUID.
@@ -1473,13 +1573,20 @@ fn apply_event_to_graph(
                 if let Some((_, te)) = graph.active_text_edit_mut() {
                     te.handle_backspace();
                 }
+                if let Some(id) = graph.focused_text_edit {
+                    sync_text_edit_to_text_node(graph, id);
+                }
             } else if *key == KEY_ENTER {
                 let mut clear_focus = false;
+                let active_id = graph.focused_text_edit;
                 if let Some((_, te)) = graph.active_text_edit_mut() {
                     te.handle_enter();
                     if !te.editing {
                         clear_focus = true;
                     }
+                }
+                if let Some(id) = active_id {
+                    sync_text_edit_to_text_node(graph, id);
                 }
                 if clear_focus {
                     graph.focused_text_edit = None;
@@ -1490,10 +1597,14 @@ fn apply_event_to_graph(
             None
         }
         UiInputEvent::TextInput(text) => {
+            let active_id = graph.focused_text_edit;
             if let Some((_, te)) = graph.active_text_edit_mut() {
                 for ch in text.chars() {
                     te.handle_char(ch);
                 }
+            }
+            if let Some(id) = active_id {
+                sync_text_edit_to_text_node(graph, id);
             }
             None
         }
@@ -1503,46 +1614,256 @@ fn apply_event_to_graph(
     }
 }
 
+fn sync_text_edit_to_text_node(graph: &mut UiWidgetGraph, guid: u32) {
+    if let Some(node) = graph.get_mut(guid) {
+        if let (Some(te), Some(t)) = (node.text_edit.as_ref(), node.text.as_mut()) {
+            t.text = te.text.clone();
+        }
+    }
+}
+
 fn invoke_lua_input_callback(lua: &Lua, ev: &UiInputEvent, hit: Option<u32>) -> mlua::Result<()> {
-    let Ok(the_input) = lua.globals().get::<Table>("TheInput") else {
-        return Ok(());
-    };
+    let globals = lua.globals();
     let hit_val = hit
         .map(|g| Value::Integer(g as _))
         .unwrap_or(Value::Nil);
-    match ev {
-        UiInputEvent::MouseMove { x, y } => {
-            if let Ok(cb) = the_input.get::<Function>("OnMouseMove") {
-                cb.call::<()>((*x as f64, *y as f64, hit_val))?;
+    if let Ok(the_input) = globals.get::<Table>("TheInput") {
+        match ev {
+            UiInputEvent::MouseMove { x, y } => {
+                if let Ok(cb) = the_input.get::<Function>("OnMouseMove") {
+                    cb.call::<()>((*x as f64, *y as f64, hit_val.clone()))?;
+                }
             }
-        }
-        UiInputEvent::MouseButton { button, down, x, y } => {
-            if let Ok(cb) = the_input.get::<Function>("OnMouseButton") {
-                cb.call::<()>((*button, *down, *x as f64, *y as f64, hit_val))?;
+            UiInputEvent::MouseButton { button, down, x, y } => {
+                if let Ok(cb) = the_input.get::<Function>("OnMouseButton") {
+                    cb.call::<()>((*button, *down, *x as f64, *y as f64, hit_val.clone()))?;
+                }
             }
-        }
-        UiInputEvent::Key { key, down } => {
-            if let Ok(cb) = the_input.get::<Function>("OnRawKey") {
-                cb.call::<()>((*key, *down))?;
+            UiInputEvent::Key { key, down } => {
+                if let Ok(cb) = the_input.get::<Function>("OnRawKey") {
+                    cb.call::<()>((*key, *down))?;
+                }
             }
-        }
-        UiInputEvent::TextInput(text) => {
-            if let Ok(cb) = the_input.get::<Function>("OnTextInput") {
-                cb.call::<()>(text.as_str())?;
+            UiInputEvent::TextInput(text) => {
+                if let Ok(cb) = the_input.get::<Function>("OnTextInput") {
+                    cb.call::<()>(text.as_str())?;
+                }
             }
-        }
-        UiInputEvent::Control { control, down } => {
-            if let Ok(cb) = the_input.get::<Function>("OnControl") {
-                cb.call::<()>((*control, *down))?;
+            UiInputEvent::Control { control, down } => {
+                if let Ok(cb) = the_input.get::<Function>("OnControl") {
+                    cb.call::<()>((*control, *down))?;
+                }
             }
-        }
-        UiInputEvent::Scroll { delta_y } => {
-            if let Ok(cb) = the_input.get::<Function>("OnScroll") {
-                cb.call::<()>(*delta_y as f64)?;
+            UiInputEvent::Scroll { delta_y } => {
+                if let Ok(cb) = the_input.get::<Function>("OnScroll") {
+                    cb.call::<()>(*delta_y as f64)?;
+                }
             }
         }
     }
+    if let Ok(fe) = globals.get::<Table>("TheFrontEnd") {
+        match ev {
+            UiInputEvent::MouseMove { x, y } => {
+                if let Ok(cb) = fe.get::<Function>("OnMouseMove") {
+                    cb.call::<()>((fe.clone(), *x as f64, *y as f64))?;
+                }
+            }
+            UiInputEvent::MouseButton { button, down, x, y } => {
+                if let Ok(cb) = fe.get::<Function>("OnMouseButton") {
+                    cb.call::<()>((fe.clone(), *button, *down, *x as f64, *y as f64))?;
+                }
+            }
+            UiInputEvent::Key { key, down } => {
+                if let Ok(cb) = fe.get::<Function>("OnRawKey") {
+                    cb.call::<()>((fe.clone(), *key, *down))?;
+                }
+            }
+            UiInputEvent::TextInput(text) => {
+                if let Ok(cb) = fe.get::<Function>("OnTextInput") {
+                    cb.call::<()>((fe.clone(), text.as_str()))?;
+                }
+            }
+            UiInputEvent::Control { control, down } => {
+                if let Ok(cb) = fe.get::<Function>("OnControl") {
+                    cb.call::<()>((fe.clone(), *control, *down))?;
+                }
+            }
+            UiInputEvent::Scroll { .. } => {}
+        }
+    }
     Ok(())
+}
+
+/// Per-Lua-state handles connecting `entity_bridge`, `ui_widgets`, and host rendering/input.
+#[derive(Clone)]
+pub struct UiBridgeHandles {
+    pub graph: Arc<Mutex<UiWidgetGraph>>,
+    pub queue: Arc<Mutex<UiInputQueue>>,
+    pub entities: Arc<Mutex<EntityStore>>,
+}
+
+/// Ensures per-Lua-state [`UiBridgeHandles`] exist in `lua.app_data` and returns a clone.
+pub fn ensure_ui_bridge_handles(
+    lua: &Lua,
+    entities: Arc<Mutex<EntityStore>>,
+) -> UiBridgeHandles {
+    if let Some(existing) = lua.app_data_ref::<UiBridgeHandles>() {
+        return existing.clone();
+    }
+    let handles = UiBridgeHandles {
+        graph: Arc::new(Mutex::new(UiWidgetGraph::with_dst_defaults())),
+        queue: Arc::new(Mutex::new(UiInputQueue::new())),
+        entities,
+    };
+    lua.set_app_data(handles.clone());
+    handles
+}
+
+/// Retrieves per-Lua-state [`UiBridgeHandles`] if the UI bridge has been installed.
+pub fn get_ui_bridge_handles(lua: &Lua) -> Option<UiBridgeHandles> {
+    lua.app_data_ref::<UiBridgeHandles>().map(|h| h.clone())
+}
+
+/// Mirrors live `EntityStore::anim` data onto retained `UiWidgetGraph` nodes (so
+/// unmodified official `scripts/widgets/uianim.lua` widgets emit `UiAnimQuad` commands).
+/// Locks are acquired strictly sequentially with zero nesting.
+fn sync_entity_anims(handles: &UiBridgeHandles) -> mlua::Result<()> {
+    let guids: Vec<u32> = {
+        let g = lock_graph(&handles.graph)?;
+        g.nodes.keys().copied().collect()
+    };
+    if guids.is_empty() {
+        return Ok(());
+    }
+    let snapshots = {
+        let store = crate::entity_store::lock_entities(&handles.entities)?;
+        let mut out = Vec::new();
+        for guid in guids {
+            if let Some(anim) = store.get(guid).and_then(|r| r.anim.as_ref()) {
+                let overrides = anim
+                    .override_symbols
+                    .iter()
+                    .map(|(sym, (bld, ov))| (sym.clone(), bld.clone(), ov.clone()))
+                    .collect();
+                out.push((
+                    guid,
+                    anim.bank.clone(),
+                    anim.build.clone(),
+                    anim.current_anim.clone(),
+                    anim.time_sec,
+                    anim.looping,
+                    anim.mult_colour,
+                    anim.add_colour,
+                    anim.facing,
+                    anim.scale,
+                    anim.delta_time_mult,
+                    anim.done,
+                    overrides,
+                ));
+            }
+        }
+        out
+    };
+    if snapshots.is_empty() {
+        return Ok(());
+    }
+    let mut g = lock_graph(&handles.graph)?;
+    for (
+        guid,
+        bank,
+        build,
+        anim,
+        time_sec,
+        looping,
+        mult_colour,
+        add_colour,
+        facing,
+        scale,
+        delta_time_mult,
+        done,
+        overrides,
+    ) in snapshots
+    {
+        g.sync_entity_anim(
+            guid,
+            bank,
+            build,
+            anim,
+            time_sec,
+            looping,
+            mult_colour,
+            add_colour,
+            facing,
+            scale,
+            delta_time_mult,
+            done,
+            overrides,
+        );
+    }
+    Ok(())
+}
+
+/// Exports the retained UI draw list for viewport `(vp_w, vp_h)`, syncing live
+/// `EntityStore::anim` state for official `UIAnim` widgets first.
+pub fn export_ui_draw_list(lua: &Lua, vp_w: f32, vp_h: f32) -> mlua::Result<UiDrawList> {
+    let Some(handles) = get_ui_bridge_handles(lua) else {
+        return Ok(UiDrawList {
+            viewport: [vp_w, vp_h],
+            commands: Vec::new(),
+        });
+    };
+    sync_entity_anims(&handles)?;
+    let mut g = lock_graph(&handles.graph)?;
+    if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+        g.viewport = [vp_w, vp_h];
+    }
+    Ok(g.build_draw_list(vp_w, vp_h))
+}
+
+/// Performs screen-space pointer hit-testing against the live `UiWidgetGraph`.
+pub fn hit_test_ui(lua: &Lua, vp_w: f32, vp_h: f32, px: f32, py: f32) -> mlua::Result<Option<u32>> {
+    let Some(handles) = get_ui_bridge_handles(lua) else {
+        return Ok(None);
+    };
+    let g = lock_graph(&handles.graph)?;
+    Ok(g.hit_test(vp_w, vp_h, px, py))
+}
+
+/// Applies `event` to the live `UiWidgetGraph` using its active viewport (default `1280x720`),
+/// releases all mutex locks, and dispatches Lua `TheInput` / `TheFrontEnd` callbacks.
+pub fn dispatch_ui_input(lua: &Lua, event: UiInputEvent) -> mlua::Result<Option<u32>> {
+    let Some(handles) = get_ui_bridge_handles(lua) else {
+        return Ok(None);
+    };
+    let hit = {
+        let mut g = lock_graph(&handles.graph)?;
+        let [vp_w, vp_h] = g.viewport;
+        apply_event_to_graph(&mut g, &event, vp_w, vp_h)
+    };
+    invoke_lua_input_callback(lua, &event, hit)?;
+    Ok(hit)
+}
+
+/// Applies `event` to the live `UiWidgetGraph` for explicit viewport `(vp_w, vp_h)`,
+/// releases all mutex locks, and dispatches Lua `TheInput` / `TheFrontEnd` callbacks.
+pub fn dispatch_ui_input_with_viewport(
+    lua: &Lua,
+    vp_w: f32,
+    vp_h: f32,
+    event: UiInputEvent,
+) -> mlua::Result<Option<u32>> {
+    let Some(handles) = get_ui_bridge_handles(lua) else {
+        return Ok(None);
+    };
+    let hit = {
+        let mut g = lock_graph(&handles.graph)?;
+        if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+            g.viewport = [vp_w, vp_h];
+        }
+        apply_event_to_graph(&mut g, &event, vp_w, vp_h)
+    };
+    invoke_lua_input_callback(lua, &event, hit)?;
+    Ok(hit)
 }
 
 fn lock_graph(g: &Arc<Mutex<UiWidgetGraph>>) -> mlua::Result<MutexGuard<'_, UiWidgetGraph>> {
@@ -1618,13 +1939,17 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
         let g = Arc::clone(graph);
         proto.set(
             "SetString",
-            lua.create_function(move |_, (self_val, s): (Value, String)| {
+            lua.create_function(move |_, (self_val, s): (Value, Option<String>)| {
                 let guid = extract_ui_guid(&self_val)?;
+                let text = s.unwrap_or_default();
                 let mut guard = lock_graph(&g)?;
                 let node = guard.ensure_node(guid);
                 node.text_edit
                     .get_or_insert_with(TextEditWidgetNode::default)
-                    .set_text(&s);
+                    .set_text(&text);
+                if let Some(t) = node.text.as_mut() {
+                    t.text = text;
+                }
                 Ok(())
             })?,
         )?;
@@ -1641,6 +1966,35 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
                     .and_then(|n| n.text_edit.as_ref())
                     .map(|te| te.text.clone())
                     .unwrap_or_default())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetLineEditString",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.text_edit.as_ref())
+                    .map(|te| te.text.clone())
+                    .unwrap_or_default())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "IsEditing",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.text_edit.as_ref())
+                    .is_some_and(|te| te.editing))
             })?,
         )?;
     }
@@ -1701,6 +2055,54 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
     {
         let g = Arc::clone(graph);
         proto.set(
+            "SetAllowNewline",
+            lua.create_function(move |_, (self_val, allow): (Value, bool)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                guard
+                    .ensure_node(guid)
+                    .text_edit
+                    .get_or_insert_with(TextEditWidgetNode::default)
+                    .allow_newline = allow;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetForceEdit",
+            lua.create_function(move |_, (self_val, force): (Value, bool)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                guard
+                    .ensure_node(guid)
+                    .text_edit
+                    .get_or_insert_with(TextEditWidgetNode::default)
+                    .force_edit = force;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetForceUpperCase",
+            lua.create_function(move |_, (self_val, force): (Value, bool)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                guard
+                    .ensure_node(guid)
+                    .text_edit
+                    .get_or_insert_with(TextEditWidgetNode::default)
+                    .force_upper_case = force;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
             "SetPassword",
             lua.create_function(move |_, (self_val, masked): (Value, bool)| {
                 let guid = extract_ui_guid(&self_val)?;
@@ -1733,22 +2135,131 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
     {
         let g = Arc::clone(graph);
         proto.set(
+            "SetPassFilter",
+            lua.create_function(move |_, (self_val, filter): (Value, Option<String>)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                guard
+                    .ensure_node(guid)
+                    .text_edit
+                    .get_or_insert_with(TextEditWidgetNode::default)
+                    .pass_filter = filter;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
             "OnTextInput",
             lua.create_function(move |_, (self_val, text): (Value, String)| {
                 let guid = extract_ui_guid(&self_val)?;
                 let mut guard = lock_graph(&g)?;
-                let te = guard
-                    .ensure_node(guid)
-                    .text_edit
-                    .get_or_insert_with(TextEditWidgetNode::default);
                 let mut accepted = false;
-                for ch in text.chars() {
-                    accepted |= te.handle_char(ch);
+                {
+                    let te = guard
+                        .ensure_node(guid)
+                        .text_edit
+                        .get_or_insert_with(TextEditWidgetNode::default);
+                    for ch in text.chars() {
+                        accepted |= te.handle_char(ch);
+                    }
                 }
+                sync_text_edit_to_text_node(&mut guard, guid);
                 Ok(accepted)
             })?,
         )?;
     }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "OnKeyDown",
+            lua.create_function(move |_, (self_val, key): (Value, i32)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                let mut handled = false;
+                let mut clear_focus = false;
+                {
+                    let te = guard
+                        .ensure_node(guid)
+                        .text_edit
+                        .get_or_insert_with(TextEditWidgetNode::default);
+                    if key == KEY_BACKSPACE {
+                        handled = te.handle_backspace();
+                    } else if key == KEY_ENTER {
+                        handled = te.handle_enter();
+                        if !te.editing {
+                            clear_focus = true;
+                        }
+                    } else if key == KEY_ESCAPE {
+                        te.editing = false;
+                        clear_focus = true;
+                        handled = true;
+                    }
+                }
+                sync_text_edit_to_text_node(&mut guard, guid);
+                if clear_focus && guard.focused_text_edit == Some(guid) {
+                    guard.focused_text_edit = None;
+                }
+                Ok(handled)
+            })?,
+        )?;
+    }
+    proto.set(
+        "OnKeyUp",
+        lua.create_function(|_, (_self, _key): (Value, i32)| Ok(false))?,
+    )?;
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetEditCursorPos",
+            lua.create_function(move |_, (self_val, pos): (Value, i64)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                guard
+                    .ensure_node(guid)
+                    .text_edit
+                    .get_or_insert_with(TextEditWidgetNode::default)
+                    .set_cursor_pos(pos.max(0) as usize);
+                Ok(())
+            })?,
+        )?;
+    }
+    proto.set(
+        "EnableScrollEditWindow",
+        lua.create_function(|_, _args: MultiValue| Ok(()))?,
+    )?;
+    proto.set(
+        "ShowEditCursor",
+        lua.create_function(|_, _args: MultiValue| Ok(()))?,
+    )?;
+    proto.set(
+        "SetEditCursorColour",
+        lua.create_function(|_, _args: MultiValue| Ok(()))?,
+    )?;
+    proto.set(
+        "HasOverflow",
+        lua.create_function(|_, _self: Value| Ok(false))?,
+    )?;
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetCursorPoint",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.text_edit.as_ref())
+                    .map(|te| te.cursor_pos as i64)
+                    .unwrap_or(0))
+            })?,
+        )?;
+    }
+    proto.set(
+        "GetCursorAtLocalPoint",
+        lua.create_function(|_, _args: MultiValue| Ok(0_i64))?,
+    )?;
     {
         let g = Arc::clone(graph);
         proto.set(
@@ -2000,6 +2511,207 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
             })?,
         )?;
     }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "PushAnimation",
+            lua.create_function(
+                move |_, (self_val, anim, looping): (Value, String, Option<bool>)| {
+                    let guid = extract_ui_guid(&self_val)?;
+                    let mut guard = lock_graph(&g)?;
+                    guard
+                        .ensure_node(guid)
+                        .ui_anim
+                        .get_or_insert_with(UiAnimNode::default)
+                        .queue
+                        .push((anim, looping.unwrap_or(false)));
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetPercent",
+            lua.create_function(move |_, (self_val, anim, pct): (Value, String, f64)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let Some(p) = finite_f32_opt(pct) else {
+                    return Ok(());
+                };
+                let mut guard = lock_graph(&g)?;
+                let node = guard
+                    .ensure_node(guid)
+                    .ui_anim
+                    .get_or_insert_with(UiAnimNode::default);
+                node.anim = anim;
+                node.time_sec = p.clamp(0.0, 1.0);
+                node.looping = false;
+                node.done = p >= 1.0;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetDeltaTimeMultiplier",
+            lua.create_function(move |_, (self_val, mult): (Value, f64)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let Some(m) = finite_f32_opt(mult) else {
+                    return Ok(());
+                };
+                let mut guard = lock_graph(&g)?;
+                guard
+                    .ensure_node(guid)
+                    .ui_anim
+                    .get_or_insert_with(UiAnimNode::default)
+                    .delta_time_mult = m.max(0.0);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetAddColour",
+            lua.create_function(
+                move |_, (self_val, r, gr, b, a): (Value, f64, f64, f64, Option<f64>)| {
+                    let guid = extract_ui_guid(&self_val)?;
+                    let (Some(r), Some(gr), Some(b), Some(a)) = (
+                        finite_f32_opt(r),
+                        finite_f32_opt(gr),
+                        finite_f32_opt(b),
+                        finite_f32_opt(a.unwrap_or(0.0)),
+                    ) else {
+                        return Ok(());
+                    };
+                    let mut guard = lock_graph(&g)?;
+                    guard
+                        .ensure_node(guid)
+                        .ui_anim
+                        .get_or_insert_with(UiAnimNode::default)
+                        .add_colour = [r, gr, b, a];
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetFacing",
+            lua.create_function(move |_, (self_val, facing): (Value, i32)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                guard
+                    .ensure_node(guid)
+                    .ui_anim
+                    .get_or_insert_with(UiAnimNode::default)
+                    .facing = facing;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetScale",
+            lua.create_function(
+                move |_, (self_val, sx, sy, sz): (Value, f64, Option<f64>, Option<f64>)| {
+                    let guid = extract_ui_guid(&self_val)?;
+                    let (Some(sx), Some(sy), Some(sz)) = (
+                        finite_f32_opt(sx),
+                        finite_f32_opt(sy.unwrap_or(sx)),
+                        finite_f32_opt(sz.unwrap_or(sx)),
+                    ) else {
+                        return Ok(());
+                    };
+                    let mut guard = lock_graph(&g)?;
+                    guard
+                        .ensure_node(guid)
+                        .ui_anim
+                        .get_or_insert_with(UiAnimNode::default)
+                        .scale = [sx, sy, sz];
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetCurrentFacing",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.ui_anim.as_ref())
+                    .map(|a| a.facing)
+                    .unwrap_or(0))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "IsDone",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.ui_anim.as_ref())
+                    .is_some_and(|a| a.done))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "AnimDone",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.ui_anim.as_ref())
+                    .is_some_and(|a| a.done))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "IsCurrentAnimation",
+            lua.create_function(move |_, (self_val, anim): (Value, String)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.ui_anim.as_ref())
+                    .is_some_and(|a| a.anim == anim))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetVisualBB",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let [w, h] = lock_graph(&g)?
+                    .get(guid)
+                    .and_then(|n| n.ui_anim.as_ref())
+                    .map(|a| a.size)
+                    .unwrap_or([0.0, 0.0]);
+                let hw = (w * 0.5) as f64;
+                let hh = (h * 0.5) as f64;
+                Ok((-hw, -hh, hw, hh))
+            })?,
+        )?;
+    }
 
     Ok(())
 }
@@ -2040,6 +2752,26 @@ fn install_font_manager_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> 
             "ResolveFont",
             lua.create_function(move |_, (_self, alias): (Value, String)| {
                 Ok(lock_graph(&g)?.fonts.resolve(&alias).map(str::to_owned))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        fm.set(
+            "UnloadFont",
+            lua.create_function(move |_, args: MultiValue| {
+                let mut vals = args.into_iter();
+                let first = vals.next();
+                let second = vals.next();
+                let alias = match (first, second) {
+                    (Some(Value::String(a)), None) => a.to_str().ok().map(|s| s.to_owned()),
+                    (_, Some(Value::String(a))) => a.to_str().ok().map(|s| s.to_owned()),
+                    _ => None,
+                };
+                if let Some(a) = alias {
+                    lock_graph(&g)?.fonts.unregister(&a);
+                }
+                Ok(())
             })?,
         )?;
     }
@@ -2124,6 +2856,56 @@ fn install_frontend_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua
             lua.create_function(move |_, _self: Value| Ok(lock_graph(&g)?.len() as i64))?,
         )?;
     }
+    {
+        let g = Arc::clone(graph);
+        fe.set(
+            "GetScreenSize",
+            lua.create_function(move |_, _self: Value| {
+                let [w, h] = lock_graph(&g)?.viewport;
+                Ok((w as f64, h as f64))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        fe.set(
+            "SetScreenSize",
+            lua.create_function(move |_, (_self, w, h): (Value, f64, f64)| {
+                if let (Some(wf), Some(hf)) = (finite_f32_opt(w), finite_f32_opt(h)) {
+                    if wf > 0.0 && hf > 0.0 {
+                        lock_graph(&g)?.viewport = [wf, hf];
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        fe.set(
+            "SetForceProcessTextInput",
+            lua.create_function(move |_, (_self, take_focus, widget): (Value, bool, Value)| {
+                let guid = if take_focus {
+                    if let Value::Table(wt) = widget {
+                        if let Ok(Value::Table(inst)) = wt.raw_get::<Value>("inst") {
+                            extract_ui_guid(&Value::Table(inst)).ok()
+                        } else {
+                            extract_ui_guid(&Value::Table(wt)).ok()
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                lock_graph(&g)?.focus_text_edit(guid);
+                Ok(())
+            })?,
+        )?;
+    }
+    fe.set("FlushInput", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    fe.set("Fade", lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    fe.set("GetFocusWidget", lua.create_function(|_, _self: Value| Ok(Value::Nil))?)?;
 
     Ok(())
 }

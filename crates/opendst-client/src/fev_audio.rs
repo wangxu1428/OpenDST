@@ -474,6 +474,11 @@ impl FevAudioRouter {
 
     /// Ingest a live DST `SoundEmitter` event (play or kill) and dispatch decoded stereo PCM
     /// into [`AudioEngine`].
+    ///
+    /// Applies the event's pre-converted linear `.fev` `event_volume` (clamped to `[0.0, 2.0]`)
+    /// multiplied with the caller `volume`, propagates `is_3d` and `is_vorbis` to the mixer,
+    /// and preserves `clip.looping` on [`ResolvedFevClip`] (note: `AudioEngine` currently plays
+    /// decoded clips one-shot up to its 30 s mixer cap).
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_sound_event(
         &mut self,
@@ -494,16 +499,35 @@ impl FevAudioRouter {
             return false;
         }
 
+        if !volume.is_finite() {
+            return false;
+        }
+        let caller_vol = volume.clamp(0.0, 2.0);
+        if caller_vol <= 0.0 {
+            return false;
+        }
+
         let seed = derive_event_seed(guid, event_path, name, self.stats.events_received);
         let Some(clip) = self.resolve_and_decode(event_path, seed) else {
             return false;
         };
+        let event_vol = if clip.event_volume.is_finite() {
+            clip.event_volume.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let effective_vol = (caller_vol * event_vol).clamp(0.0, 2.0);
+        if effective_vol <= 0.0 {
+            return false;
+        }
         let named_key = name.filter(|n| !n.is_empty()).map(|n| (guid, n.to_owned()));
-        let started = audio.play_decoded_pcm_spatial(
+        let started = audio.play_decoded_pcm_spatial_ex(
             Arc::clone(&clip.samples_stereo),
-            volume,
+            effective_vol,
             pos_xz,
             named_key,
+            clip.is_3d,
+            clip.is_vorbis,
         );
         if started {
             self.stats.voices_started += 1;
@@ -734,13 +758,14 @@ fn load_fsb_header_only(path: &Path) -> Option<Fsb5Bank> {
     let mut hdr_buf = [0u8; 64];
     file.read_exact(&mut hdr_buf).ok()?;
     let header = Fsb5Bank::parse_header(&hdr_buf).ok()?;
-    if header.data_offset > MAX_FSB_HEADER_BYTES {
+    if header.data_offset < header.header_size || header.data_offset > MAX_FSB_HEADER_BYTES {
         return None;
     }
     let mut prefix = vec![0u8; header.data_offset];
-    prefix[..64].copy_from_slice(&hdr_buf);
-    if header.data_offset > 64 {
-        file.read_exact(&mut prefix[64..]).ok()?;
+    let copy_len = header.data_offset.min(hdr_buf.len());
+    prefix[..copy_len].copy_from_slice(&hdr_buf[..copy_len]);
+    if header.data_offset > hdr_buf.len() {
+        file.read_exact(&mut prefix[hdr_buf.len()..]).ok()?;
     }
     Fsb5Bank::parse_header_only(&prefix).ok()
 }
@@ -833,6 +858,18 @@ mod tests {
         events: &[(&str, u16)],
         sound_defs: &[(&str, &[(u32, u32, u32)])], // (name, &[(weight, wb_idx, sample_idx)])
     ) -> Vec<u8> {
+        let params: Vec<(f32, bool)> = vec![(0.75, true); events.len()];
+        build_synthetic_fev_ex(project_name, wavebanks, group_name, events, &params, sound_defs)
+    }
+
+    fn build_synthetic_fev_ex(
+        project_name: &str,
+        wavebanks: &[&str],
+        group_name: &str,
+        events: &[(&str, u16)],
+        event_params: &[(f32, bool)], // (volume, is_3d)
+        sound_defs: &[(&str, &[(u32, u32, u32)])], // (name, &[(weight, wb_idx, sample_idx)])
+    ) -> Vec<u8> {
         let mut strings: Vec<String> = vec![group_name.into()];
         let mut ev_name_idxs = Vec::new();
         for (ev_name, _) in events {
@@ -874,17 +911,19 @@ mod tests {
         lgcy.extend_from_slice(&(events.len() as u32).to_le_bytes());
 
         for (i, &(_, sdef_idx)) in events.iter().enumerate() {
+            let (ev_vol, ev_is_3d) = event_params.get(i).copied().unwrap_or((0.75, true));
+            let mode_flags: u16 = if ev_is_3d { 0x0010 } else { 0x0000 };
             lgcy.extend_from_slice(&0x10u32.to_le_bytes()); // EVENT_TYPE_SIMPLE
             lgcy.extend_from_slice(&ev_name_idxs[i].to_le_bytes());
             lgcy.extend_from_slice(&[0x11u8; 16]); // guid
-            lgcy.extend_from_slice(&0.75f32.to_le_bytes()); // volume
+            lgcy.extend_from_slice(&ev_vol.to_le_bytes()); // volume
             lgcy.extend_from_slice(&0.0f32.to_le_bytes()); // pitch
             lgcy.extend_from_slice(&0.0f32.to_le_bytes()); // pitch_rand
             lgcy.extend_from_slice(&0.0f32.to_le_bytes()); // vol_rand
             lgcy.extend_from_slice(&128u32.to_le_bytes()); // priority
             lgcy.extend_from_slice(&4u32.to_le_bytes()); // max_playbacks
             lgcy.extend_from_slice(&10_000u32.to_le_bytes()); // steal_priority
-            lgcy.extend_from_slice(&0x0010u16.to_le_bytes()); // 3D flag
+            lgcy.extend_from_slice(&mode_flags.to_le_bytes()); // 3D flag
             lgcy.extend_from_slice(&0x0028u16.to_le_bytes()); // rolloff
             lgcy.extend_from_slice(&3.0f32.to_le_bytes()); // min_dist
             lgcy.extend_from_slice(&30.0f32.to_le_bytes()); // max_dist
@@ -1213,5 +1252,106 @@ mod tests {
             router.stats().decode_errors,
         );
         assert!(rms.is_finite() && rms > 0.005, "expected non-silent real Vorbis RMS, got {rms}");
+        assert!(
+            engine.telemetry().vorbis_decoded_real_count >= 4,
+            "expected honest real Vorbis telemetry, got {:?}",
+            engine.telemetry()
+        );
+    }
+
+    #[test]
+    fn load_fsb_header_only_handles_60_byte_v1_header_without_panic() {
+        let dir = make_temp_dir("fsb_hdr60");
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend_from_slice(b"FSB5");
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // version 1 (60-byte header)
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // num_samples = 0
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // sample_header_size = 0
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // name_table_size = 0
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // data_size = 0
+        bytes.extend_from_slice(&Fsb5Codec::Pcm16.raw().to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // zero
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // flags
+        bytes.extend_from_slice(&[0u8; 16]); // hash
+        bytes.extend_from_slice(&[0u8; 8]); // dummy
+        assert_eq!(bytes.len(), 60);
+        bytes.extend_from_slice(&[0u8; 4]); // total file len = 64 >= hdr_buf.len()
+        let path = dir.join("empty_v1.fsb");
+        std::fs::write(&path, &bytes).expect("write 60-byte header fsb");
+
+        let bank = load_fsb_header_only(&path).expect("60-byte v1 FSB5 header must load cleanly");
+        assert_eq!(bank.header.header_size, 60);
+        assert_eq!(bank.header.data_offset, 60);
+        assert_eq!(bank.header.num_samples, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_applies_event_volume_and_bypasses_3d_for_2d_events() {
+        let dir = make_temp_dir("vol_and_2d");
+        let fsb = build_synthetic_fsb5_pcm16(&[440.0], 44_100, 1_024);
+        std::fs::write(dir.join("tone.fsb"), fsb).expect("write tone.fsb");
+        let fev = build_synthetic_fev_ex(
+            "VolProj",
+            &["tone"],
+            "fx",
+            &[
+                ("loud_3d", 0),
+                ("quiet_3d", 0),
+                ("ui_2d", 0),
+            ],
+            &[
+                (1.0, true),
+                (0.25, true),
+                (1.0, false),
+            ],
+            &[("s_tone", &[(1, 0, 0)])],
+        );
+        std::fs::write(dir.join("vol.fev"), fev).expect("write vol.fev");
+
+        let mut router = FevAudioRouter::new();
+        assert_eq!(router.mount_sound_dir(&dir), 1);
+
+        let measure_rms = |samples: &[i16]| -> f64 {
+            let sum_sq: f64 = samples
+                .iter()
+                .map(|&s| {
+                    let v = f64::from(s) / 32768.0;
+                    v * v
+                })
+                .sum();
+            (sum_sq / samples.len() as f64).sqrt()
+        };
+
+        let mut eng_loud = AudioEngine::new_headless(false);
+        eng_loud.set_ambient(AmbientBed::None, 0.0);
+        assert!(router.ingest_sound_event(&mut eng_loud, 1, "volproj/fx/loud_3d", None, 1.0, (0.0, 0.0), false));
+        let rms_loud = measure_rms(&eng_loud.mix_block_for_test(512));
+
+        let mut eng_quiet = AudioEngine::new_headless(false);
+        eng_quiet.set_ambient(AmbientBed::None, 0.0);
+        assert!(router.ingest_sound_event(&mut eng_quiet, 2, "volproj/fx/quiet_3d", None, 1.0, (0.0, 0.0), false));
+        let rms_quiet = measure_rms(&eng_quiet.mix_block_for_test(512));
+
+        let ratio = rms_quiet / rms_loud;
+        assert!(
+            rms_loud > 0.05 && (0.20..=0.35).contains(&ratio),
+            "expected ~0.25 event_volume scaling, got loud={rms_loud:.4}, quiet={rms_quiet:.4}, ratio={ratio:.4}"
+        );
+
+        // 2D event ignores distance > MAX_AUDIBLE_DIST and keeps center pan.
+        let mut eng_2d = AudioEngine::new_headless(false);
+        eng_2d.set_ambient(AmbientBed::None, 0.0);
+        assert!(router.ingest_sound_event(&mut eng_2d, 3, "volproj/fx/ui_2d", None, 1.0, (500.0, 0.0), false));
+        let pcm_2d = eng_2d.mix_block_for_test(512);
+        let rms_2d = measure_rms(&pcm_2d);
+        assert!((rms_2d - rms_loud).abs() < 0.01, "expected 2D rms ({rms_2d:.4}) to match origin ({rms_loud:.4})");
+        assert_eq!(pcm_2d[10], pcm_2d[11], "expected center pan for 2D event");
+
+        // 3D event at (500, 0) is culled.
+        assert!(!router.ingest_sound_event(&mut eng_2d, 4, "volproj/fx/loud_3d", None, 1.0, (500.0, 0.0), false));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

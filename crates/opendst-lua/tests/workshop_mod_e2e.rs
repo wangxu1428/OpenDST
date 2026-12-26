@@ -1924,15 +1924,17 @@ return ModManager
 require("mods")
 ModManager:LoadMods(true)
 local level = { overrides = { world_size = "default" } }
-for _, fn in ipairs(ModManager:GetPostInitFns("LevelPreInitAny")) do
+for i, fn in ipairs(ModManager:GetPostInitFns("LevelPreInitAny")) do
     fn(level)
+    -- R11/R12 P2: run IMMEDIATELY after callback #1 (timed-out workshop-940201), BEFORE
+    -- callback #2 (workshop-940202) enters VmBudget and resets cancellation!
+    if i == 1 then
+        local post_ok, post_val = pcall(function() return 123 end)
+        assert(post_ok == true and post_val == 123, "host pcall spuriously aborted after wg timeout!")
+        local post_xok, post_xval = xpcall(function() return 456 end, tostring)
+        assert(post_xok == true and post_xval == 456, "host xpcall spuriously aborted after wg timeout!")
+    end
 end
--- R11 P2: after the timed-out workshop-940201 callback exits, host-side pcall/xpcall
--- outside any active budget guard MUST succeed normally!
-local post_ok, post_val = pcall(function() return 123 end)
-assert(post_ok == true and post_val == 123, "host pcall spuriously aborted after wg timeout!")
-local post_xok, post_xval = xpcall(function() return 456 end, tostring)
-assert(post_xok == true and post_xval == 456, "host xpcall spuriously aborted after wg timeout!")
 WorldSim:SetWorldSize(16, 16)
 WorldSim:SetTile(0, 0, 6)
 local tiles, tiledata, nav, _adj, nodeid = WorldSim:GetEncodedMap(false)
@@ -2259,15 +2261,17 @@ while true do end
 require("mods")
 ModManager:LoadMods(true)
 local level = { overrides = {} }
-for _, fn in ipairs(ModManager:GetPostInitFns("LevelPreInitAny")) do
+for i, fn in ipairs(ModManager:GetPostInitFns("LevelPreInitAny")) do
     fn(level)
+    -- R11/R12 P2: run IMMEDIATELY after callback #1 (timed-out workshop-940201), BEFORE
+    -- callback #2 (workshop-940202) enters VmBudget and resets cancellation!
+    if i == 1 then
+        local post_ok, post_val = pcall(function() return 123 end)
+        assert(post_ok == true and post_val == 123, "host pcall spuriously aborted after wg timeout!")
+        local post_xok, post_xval = xpcall(function() return 456 end, tostring)
+        assert(post_xok == true and post_xval == 456, "host xpcall spuriously aborted after wg timeout!")
+    end
 end
--- R11 P2: after the timed-out workshop-940201 callback exits, host-side pcall/xpcall
--- outside any active budget guard MUST succeed normally!
-local post_ok, post_val = pcall(function() return 123 end)
-assert(post_ok == true and post_val == 123, "host pcall spuriously aborted after wg timeout!")
-local post_xok, post_xval = xpcall(function() return 456 end, tostring)
-assert(post_xok == true and post_xval == 456, "host xpcall spuriously aborted after wg timeout!")
 WorldSim:SetWorldSize(16, 16)
 WorldSim:SetTile(0, 0, 6)
 local tiles, tiledata, nav, _adj, nodeid = WorldSim:GetEncodedMap(false)

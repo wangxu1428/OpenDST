@@ -40,6 +40,8 @@ const MAX_STRING_LEN: usize = 16_384;
 const MAX_TOTAL_STRR_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_PATH_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXPANDED_SAMPLE_REFS: usize = 1_048_576;
+const MAX_EXPANDED_WAVEBANK_REFS: usize = 262_144;
+const MAX_UNIQUE_WAVEBANK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_UNIQUE_RESOLVED_SAMPLES: usize = 1_048_576;
 const MAX_RESOLVED_SOUNDDEFS_PER_EVENT: usize = 4_096;
 const MAX_INITIAL_CAP: usize = 4_096;
@@ -57,9 +59,9 @@ const EVENT_MODE_3D_FLAG: u16 = 0x0010;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FevWavebank {
     /// Logical bank name as stored in the `.fev` (without `.fsb` extension).
-    pub name: String,
+    pub name: Arc<str>,
     /// Expected FSB5 filename (`format!("{name}.fsb")`).
-    pub fsb_filename: String,
+    pub fsb_filename: Arc<str>,
     /// Raw FMOD wavebank flags/type word.
     pub bank_type: u32,
     /// Maximum concurrent streams configured for this bank.
@@ -75,7 +77,7 @@ pub enum FevSoundEntryKind {
     Wave {
         source_path: String,
         wavebank_index: u32,
-        wavebank_name: Option<String>,
+        wavebank_name: Option<Arc<str>>,
         sample_index: u32,
         length_ms: u32,
     },
@@ -141,8 +143,8 @@ pub struct FevFile {
 /// Resolved wave sample reference pointing into a `.fsb` bank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FevResolvedSample {
-    pub wavebank_name: String,
-    pub fsb_filename: String,
+    pub wavebank_name: Arc<str>,
+    pub fsb_filename: Arc<str>,
     pub sample_index: u32,
     pub source_path: String,
     pub length_ms: u32,
@@ -163,8 +165,8 @@ pub struct FevResolvedEvent {
     pub is_3d: bool,
     pub looping: bool,
     pub categories: Vec<String>,
-    /// Deduplicated logical wavebank names referenced by this event's sound definitions.
-    pub wavebanks: Arc<[String]>,
+    /// Deduplicated shared logical wavebank names referenced by this event's sound definitions.
+    pub wavebanks: Arc<[Arc<str>]>,
     /// Shared per-sounddef wave sample slices referenced by this event.
     /// Multiple events referencing the same sound definition share these allocations in O(1) memory.
     pub sample_groups: Vec<Arc<[FevResolvedSample]>>,
@@ -203,16 +205,17 @@ impl FevResolvedEvent {
 pub struct FevIndex {
     events: HashMap<String, FevResolvedEvent>,
     lower_lookup: HashMap<String, String>,
-    wavebanks: HashSet<String>,
+    wavebanks: HashSet<Arc<str>>,
     file_count: usize,
     total_unique_samples: usize,
     total_sample_group_refs: usize,
     total_wavebank_refs: usize,
+    total_unique_wavebank_bytes: usize,
 }
 
 #[derive(Clone)]
 struct CachedSoundDef {
-    wavebanks: Arc<[String]>,
+    wavebanks: Arc<[Arc<str>]>,
     samples: Arc<[FevResolvedSample]>,
 }
 
@@ -232,20 +235,36 @@ impl FevIndex {
     }
 
     /// Distinct logical wavebank names registered across all merged `.fev` files.
-    pub fn wavebanks(&self) -> &HashSet<String> {
+    pub fn wavebanks(&self) -> &HashSet<Arc<str>> {
         &self.wavebanks
     }
 
     /// Merge all wavebanks and events from a parsed [`FevFile`], sharing resolved samples
-    /// per sound definition and enforcing explicit expansion budgets.
+    /// and wavebank names per sound definition while enforcing explicit expansion budgets.
     pub fn add_fev(&mut self, fev: &FevFile) -> Result<(), FormatError> {
         let mut sdef_cache: HashMap<u16, CachedSoundDef> = HashMap::new();
         let mut seen_sdefs: HashSet<u16> = HashSet::new();
+        let mut staged_wb_intern: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+        let mut fsb_cache: HashMap<Arc<str>, Arc<str>> = HashMap::new();
         let mut resolved_events = Vec::with_capacity(fev.events.len().min(MAX_INITIAL_CAP));
 
         let mut added_unique_samples = 0usize;
         let mut added_group_refs = 0usize;
         let mut added_wb_refs = 0usize;
+        let mut added_wb_bytes = 0usize;
+
+        for wb in &fev.wavebanks {
+            let shared = intern_wavebank_name(
+                &wb.name,
+                &self.wavebanks,
+                &mut staged_wb_intern,
+                self.total_unique_wavebank_bytes,
+                &mut added_wb_bytes,
+            )?;
+            fsb_cache
+                .entry(shared)
+                .or_insert_with(|| Arc::clone(&wb.fsb_filename));
+        }
 
         for ev in &fev.events {
             let resolved = build_resolved_event(
@@ -253,12 +272,17 @@ impl FevIndex {
                 ev,
                 &mut sdef_cache,
                 &mut seen_sdefs,
+                &self.wavebanks,
+                &mut staged_wb_intern,
+                &mut fsb_cache,
                 self.total_unique_samples,
                 &mut added_unique_samples,
                 self.total_sample_group_refs,
                 &mut added_group_refs,
                 self.total_wavebank_refs,
                 &mut added_wb_refs,
+                self.total_unique_wavebank_bytes,
+                &mut added_wb_bytes,
             )?;
             resolved_events.push(resolved);
         }
@@ -266,9 +290,10 @@ impl FevIndex {
         self.total_unique_samples += added_unique_samples;
         self.total_sample_group_refs += added_group_refs;
         self.total_wavebank_refs += added_wb_refs;
+        self.total_unique_wavebank_bytes += added_wb_bytes;
         self.file_count += 1;
-        for wb in &fev.wavebanks {
-            self.wavebanks.insert(wb.name.clone());
+        for shared_wb in staged_wb_intern.into_values() {
+            self.wavebanks.insert(shared_wb);
         }
         for resolved in resolved_events {
             let lower = resolved.path.to_ascii_lowercase();
@@ -327,11 +352,45 @@ pub fn resolve_fsb_sample<'a>(
     bank.samples.get(sample.sample_index as usize)
 }
 
+fn intern_wavebank_name(
+    wb_name: &Arc<str>,
+    existing_wbs: &HashSet<Arc<str>>,
+    staged_wbs: &mut HashMap<Arc<str>, Arc<str>>,
+    base_wb_bytes: usize,
+    added_wb_bytes: &mut usize,
+) -> Result<Arc<str>, FormatError> {
+    if let Some(existing) = existing_wbs.get(wb_name) {
+        return Ok(Arc::clone(existing));
+    }
+    if let Some(staged) = staged_wbs.get(wb_name) {
+        return Ok(Arc::clone(staged));
+    }
+    let next_bytes = base_wb_bytes
+        .checked_add(*added_wb_bytes)
+        .and_then(|n| n.checked_add(wb_name.len()))
+        .ok_or_else(|| FormatError::Invalid("FEV index unique wavebank bytes overflow".into()))?;
+    if next_bytes > MAX_UNIQUE_WAVEBANK_BYTES {
+        return Err(FormatError::Invalid(format!(
+            "FEV index unique wavebank bytes exceed limit {MAX_UNIQUE_WAVEBANK_BYTES}"
+        )));
+    }
+    *added_wb_bytes += wb_name.len();
+    let shared = Arc::clone(wb_name);
+    staged_wbs.insert(Arc::clone(&shared), Arc::clone(&shared));
+    Ok(shared)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_sounddef(
     fev: &FevFile,
     sdef_idx: u16,
+    existing_wbs: &HashSet<Arc<str>>,
+    staged_wbs: &mut HashMap<Arc<str>, Arc<str>>,
+    fsb_cache: &mut HashMap<Arc<str>, Arc<str>>,
     base_unique_samples: usize,
     added_unique_samples: &mut usize,
+    base_wb_bytes: usize,
+    added_wb_bytes: &mut usize,
 ) -> Result<CachedSoundDef, FormatError> {
     let Some(sdef) = fev.sound_defs.get(sdef_idx as usize) else {
         return Ok(CachedSoundDef {
@@ -340,8 +399,8 @@ fn resolve_sounddef(
         });
     };
 
-    let mut wavebanks = Vec::new();
-    let mut seen_banks = HashSet::new();
+    let mut wavebanks: Vec<Arc<str>> = Vec::new();
+    let mut seen_banks: HashSet<Arc<str>> = HashSet::new();
     let mut samples = Vec::new();
 
     for entry in &sdef.entries {
@@ -369,12 +428,27 @@ fn resolve_sounddef(
             }
             *added_unique_samples += 1;
 
-            if seen_banks.insert(wb_name.as_str()) {
-                wavebanks.push(wb_name.clone());
+            let shared_wb = intern_wavebank_name(
+                wb_name,
+                existing_wbs,
+                staged_wbs,
+                base_wb_bytes,
+                added_wb_bytes,
+            )?;
+            let fsb_filename = match fsb_cache.get(&shared_wb) {
+                Some(cached) => Arc::clone(cached),
+                None => {
+                    let built: Arc<str> = Arc::from(format!("{shared_wb}.fsb"));
+                    fsb_cache.insert(Arc::clone(&shared_wb), Arc::clone(&built));
+                    built
+                }
+            };
+            if seen_banks.insert(Arc::clone(&shared_wb)) {
+                wavebanks.push(Arc::clone(&shared_wb));
             }
             samples.push(FevResolvedSample {
-                wavebank_name: wb_name.clone(),
-                fsb_filename: format!("{wb_name}.fsb"),
+                wavebank_name: shared_wb,
+                fsb_filename,
                 sample_index: *sample_index,
                 source_path: source_path.clone(),
                 length_ms: *length_ms,
@@ -395,12 +469,17 @@ fn build_resolved_event(
     ev: &FevEvent,
     sdef_cache: &mut HashMap<u16, CachedSoundDef>,
     seen_sdefs: &mut HashSet<u16>,
+    existing_wbs: &HashSet<Arc<str>>,
+    staged_wbs: &mut HashMap<Arc<str>, Arc<str>>,
+    fsb_cache: &mut HashMap<Arc<str>, Arc<str>>,
     base_unique_samples: usize,
     added_unique_samples: &mut usize,
     base_group_refs: usize,
     added_group_refs: &mut usize,
     base_wb_refs: usize,
     added_wb_refs: &mut usize,
+    base_wb_bytes: usize,
+    added_wb_bytes: &mut usize,
 ) -> Result<FevResolvedEvent, FormatError> {
     seen_sdefs.clear();
     let mut unique_sdefs: Vec<u16> = Vec::with_capacity(ev.sound_def_indices.len().min(16));
@@ -418,14 +497,23 @@ fn build_resolved_event(
 
     for &sdef_idx in &unique_sdefs {
         if !sdef_cache.contains_key(&sdef_idx) {
-            let cached =
-                resolve_sounddef(fev, sdef_idx, base_unique_samples, added_unique_samples)?;
+            let cached = resolve_sounddef(
+                fev,
+                sdef_idx,
+                existing_wbs,
+                staged_wbs,
+                fsb_cache,
+                base_unique_samples,
+                added_unique_samples,
+                base_wb_bytes,
+                added_wb_bytes,
+            )?;
             sdef_cache.insert(sdef_idx, cached);
         }
     }
 
     let mut sample_groups = Vec::with_capacity(unique_sdefs.len().min(16));
-    let wavebanks: Arc<[String]> = if unique_sdefs.len() == 1 {
+    let wavebanks: Arc<[Arc<str>]> = if unique_sdefs.len() == 1 {
         let entry = &sdef_cache[&unique_sdefs[0]];
         if !entry.samples.is_empty() {
             let next_refs = base_group_refs
@@ -447,7 +535,7 @@ fn build_resolved_event(
         Arc::from([])
     } else {
         let mut seen_banks: HashSet<&str> = HashSet::new();
-        let mut merged_banks = Vec::new();
+        let mut merged_banks: Vec<Arc<str>> = Vec::new();
         for &sdef_idx in &unique_sdefs {
             let entry = &sdef_cache[&sdef_idx];
             if !entry.samples.is_empty() {
@@ -466,20 +554,20 @@ fn build_resolved_event(
                 sample_groups.push(Arc::clone(&entry.samples));
             }
             for wb in entry.wavebanks.iter() {
-                if seen_banks.insert(wb.as_str()) {
+                if seen_banks.insert(wb.as_ref()) {
                     let next_wb_refs = base_wb_refs
                         .checked_add(*added_wb_refs)
                         .and_then(|n| n.checked_add(1))
                         .ok_or_else(|| {
                             FormatError::Invalid("FEV index wavebank ref count overflow".into())
                         })?;
-                    if next_wb_refs > MAX_EXPANDED_SAMPLE_REFS {
+                    if next_wb_refs > MAX_EXPANDED_WAVEBANK_REFS {
                         return Err(FormatError::Invalid(format!(
-                            "FEV index expanded wavebank refs exceed limit {MAX_EXPANDED_SAMPLE_REFS}"
+                            "FEV index expanded wavebank refs exceed limit {MAX_EXPANDED_WAVEBANK_REFS}"
                         )));
                     }
                     *added_wb_refs += 1;
-                    merged_banks.push(wb.clone());
+                    merged_banks.push(Arc::clone(wb));
                 }
             }
         }
@@ -611,8 +699,9 @@ impl FevFile {
             let max_streams = r.u32("FEV wavebank max_streams")?;
             let hash = r.u64("FEV wavebank hash")?;
             let _reserved = r.u32("FEV wavebank reserved")?;
-            let name = r.len_string("FEV wavebank name")?;
-            let fsb_filename = format!("{name}.fsb");
+            let raw_name = r.len_string("FEV wavebank name")?;
+            let fsb_filename: Arc<str> = Arc::from(format!("{raw_name}.fsb"));
+            let name: Arc<str> = Arc::from(raw_name);
             wavebanks.push(FevWavebank {
                 name,
                 fsb_filename,
@@ -692,7 +781,7 @@ impl FevFile {
                         let length_ms = r.u32("FEV wave length ms")?;
                         let wavebank_name = wavebanks
                             .get(wavebank_index as usize)
-                            .map(|wb| wb.name.clone());
+                            .map(|wb| Arc::clone(&wb.name));
                         FevSoundEntryKind::Wave {
                             source_path,
                             wavebank_index,
@@ -1452,7 +1541,7 @@ mod tests {
         assert_eq!(fev.version, FEV_VERSION_4_5);
         assert_eq!(fev.project_name, "synth");
         assert_eq!(fev.wavebanks.len(), 1);
-        assert_eq!(fev.wavebanks[0].fsb_filename, "synth_bank.fsb");
+        assert_eq!(fev.wavebanks[0].fsb_filename.as_ref(), "synth_bank.fsb");
         assert_eq!(fev.events.len(), 1);
         assert_eq!(fev.languages, vec!["default"]);
 
@@ -1469,7 +1558,8 @@ mod tests {
         let resolved = index
             .resolve_event("SYNTH/HERO/ATTACK")
             .expect("case-insensitive lookup");
-        assert_eq!(resolved.wavebanks.as_ref(), ["synth_bank"]);
+        let wb_names: Vec<&str> = resolved.wavebanks.iter().map(Arc::as_ref).collect();
+        assert_eq!(wb_names, ["synth_bank"]);
         assert_eq!(resolved.sample_count(), 1);
         let first_sample = resolved.sample(0).expect("sample present");
         assert_eq!(first_sample.sample_index, 2);
@@ -1543,6 +1633,151 @@ mod tests {
         assert_eq!(ev0.sample_count(), 512);
         assert!(Arc::ptr_eq(&ev0.sample_groups[0], &ev1.sample_groups[0]));
         assert!(Arc::ptr_eq(&ev0.wavebanks, &ev1.wavebanks));
+    }
+
+    #[test]
+    fn multi_sounddef_events_share_large_wavebank_names_without_cloning() {
+        let wb_names: Vec<Arc<str>> = (0..4usize)
+            .map(|i| {
+                let mut s = format!("wb{i}_");
+                s.push_str(&"x".repeat(MAX_STRING_LEN - s.len()));
+                Arc::from(s)
+            })
+            .collect();
+        let wavebanks: Vec<FevWavebank> = wb_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| FevWavebank {
+                name: Arc::clone(name),
+                fsb_filename: Arc::from(format!("{name}.fsb")),
+                bank_type: 0,
+                max_streams: 8,
+                hash: i as u64,
+            })
+            .collect();
+        let sound_defs = vec![
+            FevSoundRef {
+                name: "sdef_a".into(),
+                props_index: 0,
+                play_mode: 0,
+                entries: vec![0usize, 1usize]
+                    .into_iter()
+                    .map(|idx| FevSoundEntry {
+                        weight: 100,
+                        kind: FevSoundEntryKind::Wave {
+                            source_path: format!("sfx/a_{idx}.wav"),
+                            wavebank_index: idx as u32,
+                            wavebank_name: Some(Arc::clone(&wb_names[idx])),
+                            sample_index: 0,
+                            length_ms: 100,
+                        },
+                    })
+                    .collect(),
+            },
+            FevSoundRef {
+                name: "sdef_b".into(),
+                props_index: 0,
+                play_mode: 0,
+                entries: vec![2usize, 3usize]
+                    .into_iter()
+                    .map(|idx| FevSoundEntry {
+                        weight: 100,
+                        kind: FevSoundEntryKind::Wave {
+                            source_path: format!("sfx/b_{idx}.wav"),
+                            wavebank_index: idx as u32,
+                            wavebank_name: Some(Arc::clone(&wb_names[idx])),
+                            sample_index: 0,
+                            length_ms: 100,
+                        },
+                    })
+                    .collect(),
+            },
+        ];
+        let event_count = 4_000u32;
+        let events: Vec<FevEvent> = (0..event_count)
+            .map(|i| FevEvent {
+                name: format!("ev_{i}"),
+                path: format!("multi/g/ev_{i}"),
+                relative_path: format!("g/ev_{i}"),
+                is_simple: false,
+                volume: 1.0,
+                pitch: 0.0,
+                pitch_rand: 0.0,
+                volume_rand: 0.0,
+                min_distance: 1.0,
+                max_distance: 20.0,
+                is_3d: true,
+                looping: false,
+                priority: 128,
+                max_playbacks: 4,
+                categories: Vec::new(),
+                sound_def_indices: vec![0, 1],
+            })
+            .collect();
+        let fev = FevFile {
+            version: FEV_VERSION_4_5,
+            project_name: "multi".into(),
+            wavebanks,
+            events,
+            sound_defs,
+            categories: vec!["master".into()],
+            languages: vec!["default".into()],
+        };
+
+        let mut index = FevIndex::new();
+        index
+            .add_fev(&fev)
+            .expect("multi-sounddef events must share 16 KiB wavebank names");
+        assert_eq!(index.event_count(), event_count as usize);
+        assert_eq!(index.total_unique_wavebank_bytes, 4 * MAX_STRING_LEN);
+        assert_eq!(index.total_wavebank_refs, (event_count as usize) * 4);
+
+        let ev0 = index.resolve_event("multi/g/ev_0").expect("ev_0 present");
+        let ev_last = index
+            .resolve_event("multi/g/ev_3999")
+            .expect("ev_3999 present");
+        assert_eq!(ev0.wavebanks.len(), 4);
+        assert_eq!(ev_last.wavebanks.len(), 4);
+        for k in 0..4 {
+            assert!(Arc::ptr_eq(&ev0.wavebanks[k], &wb_names[k]));
+            assert!(Arc::ptr_eq(&ev0.wavebanks[k], &ev_last.wavebanks[k]));
+            assert!(Arc::ptr_eq(
+                &ev0.sample(k).expect("sample present").wavebank_name,
+                &wb_names[k]
+            ));
+        }
+
+        // Verify wavebank-ref budget rejects extreme multi-sounddef wavebank fanout cleanly.
+        let overflow_events: Vec<FevEvent> = (0..1_024u32)
+            .map(|i| FevEvent {
+                name: format!("ov_{i}"),
+                path: format!("ov/g/ov_{i}"),
+                relative_path: format!("g/ov_{i}"),
+                is_simple: false,
+                volume: 1.0,
+                pitch: 0.0,
+                pitch_rand: 0.0,
+                volume_rand: 0.0,
+                min_distance: 1.0,
+                max_distance: 20.0,
+                is_3d: true,
+                looping: false,
+                priority: 128,
+                max_playbacks: 4,
+                categories: Vec::new(),
+                sound_def_indices: vec![0, 1],
+            })
+            .collect();
+        let mut tiny_index = FevIndex::new();
+        tiny_index.total_wavebank_refs = MAX_EXPANDED_WAVEBANK_REFS - 4;
+        let overflow_fev = FevFile {
+            events: overflow_events,
+            ..fev
+        };
+        assert!(matches!(
+            tiny_index.add_fev(&overflow_fev),
+            Err(FormatError::Invalid(_))
+        ));
     }
 
     #[test]

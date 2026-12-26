@@ -1,0 +1,1907 @@
+//! Multi-layer Klei `BILD`/`ANIM` skeletal evaluator and equipment paperdoll override engine.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use glam::Vec3;
+use opendst_formats::anim::{
+    klei_hash, load_anim_zip, AnimClip, AnimElement, AnimFrame, BuildSymbol, BuildSymbolFrame,
+    KleiAnimBank, KleiBuild,
+};
+use opendst_vfs::VirtualFs;
+
+use crate::types::{SpriteBatch, SpriteVertex, TextureUpload};
+
+/// Canonical Klei slot and body symbol names used in DST character rigs and equipment swaps.
+pub mod symbols {
+    pub const SWAP_OBJECT: &str = "swap_object";
+    pub const SWAP_HAT: &str = "swap_hat";
+    pub const SWAP_BODY: &str = "swap_body";
+    pub const SWAP_BODY_TALL: &str = "swap_body_tall";
+    pub const SWAP_FACE: &str = "swap_face";
+    pub const HEADBASE: &str = "headbase";
+    pub const HEADBASE_HAT: &str = "headbase_hat";
+    pub const HAIR: &str = "hair";
+    pub const HAIR_HAT: &str = "hair_hat";
+    pub const BEARD: &str = "beard";
+    pub const TORSO: &str = "torso";
+    pub const ARM_UPPER: &str = "arm_upper";
+    pub const ARM_UPPER_SKIN: &str = "arm_upper_skin";
+    pub const ARM_LOWER: &str = "arm_lower";
+    pub const HAND: &str = "hand";
+    pub const LEG: &str = "leg";
+    pub const FOOT: &str = "foot";
+    pub const LANTERN_OVERLAY: &str = "lantern_overlay";
+}
+
+/// Default-hidden helper/overlay symbol names stripped unless explicitly unhidden or overridden.
+const DEFAULT_HIDDEN_SYMBOLS: &[&str] = &[
+    "snow",
+    "mouseover",
+    "legs_mouseover",
+    "shadow",
+    "swap_frozen",
+];
+
+/// Klei facing bitmask constants from `ANIM` v4 clip headers.
+pub mod facing_bits {
+    pub const RIGHT: u8 = 0x01;
+    pub const UP: u8 = 0x02;
+    pub const LEFT: u8 = 0x04;
+    pub const DOWN: u8 = 0x08;
+    pub const UPRIGHT: u8 = 0x10;
+    pub const UPLEFT: u8 = 0x20;
+    pub const DOWNRIGHT: u8 = 0x40;
+    pub const DOWNLEFT: u8 = 0x80;
+    pub const SIDE: u8 = RIGHT | LEFT;
+    pub const ALL: u8 = 0xff;
+}
+
+/// Opaque handle referencing a parsed [`CachedBuild`] inside [`SkeletonCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BuildAssetId(pub u32);
+
+/// Single paperdoll symbol redirection from a base rig slot hash to an override build/symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SymbolOverride {
+    pub build_id: BuildAssetId,
+    pub symbol_hash: u32,
+    pub frame_offset: i32,
+}
+
+impl SymbolOverride {
+    pub fn new(build_id: BuildAssetId, symbol_hash: u32, frame_offset: i32) -> Self {
+        Self {
+            build_id,
+            symbol_hash,
+            frame_offset,
+        }
+    }
+
+    pub fn from_name(build_id: BuildAssetId, symbol_name: &str, frame_offset: i32) -> Self {
+        Self::new(build_id, klei_hash(symbol_name), frame_offset)
+    }
+}
+
+/// Maps Klei slot symbol hashes (`swap_object`, `swap_hat`, `swap_body`, `beard`, ...) to
+/// override `(BuildAssetId, symbol_hash, frame_offset)` entries and optional hidden slot masks.
+#[derive(Debug, Clone, Default)]
+pub struct SymbolOverrideMap {
+    overrides: HashMap<u32, SymbolOverride>,
+    hidden: HashSet<u32>,
+    hat_hides_hair: bool,
+}
+
+impl SymbolOverrideMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.overrides.is_empty() && self.hidden.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.overrides.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.overrides.clear();
+        self.hidden.clear();
+        self.hat_hides_hair = false;
+    }
+
+    pub fn set_override(&mut self, slot_hash: u32, entry: SymbolOverride) {
+        self.overrides.insert(slot_hash, entry);
+        self.hidden.remove(&slot_hash);
+    }
+
+    pub fn set_override_name(
+        &mut self,
+        slot_name: &str,
+        build_id: BuildAssetId,
+        target_symbol_name: &str,
+        frame_offset: i32,
+    ) {
+        self.set_override(
+            klei_hash(slot_name),
+            SymbolOverride::from_name(build_id, target_symbol_name, frame_offset),
+        );
+    }
+
+    pub fn set_hat_hides_hair(&mut self, hides_hair: bool) {
+        self.hat_hides_hair = hides_hair;
+    }
+
+    pub fn hat_hides_hair(&self) -> bool {
+        self.hat_hides_hair
+    }
+
+    pub fn has_hat_override(&self) -> bool {
+        self.overrides.contains_key(&klei_hash(symbols::SWAP_HAT))
+    }
+
+    pub fn get(&self, slot_hash: u32) -> Option<SymbolOverride> {
+        self.overrides.get(&slot_hash).copied()
+    }
+
+    pub fn get_by_name(&self, slot_name: &str) -> Option<SymbolOverride> {
+        self.get(klei_hash(slot_name))
+    }
+
+    pub fn remove(&mut self, slot_hash: u32) -> Option<SymbolOverride> {
+        self.overrides.remove(&slot_hash)
+    }
+
+    pub fn remove_by_name(&mut self, slot_name: &str) -> Option<SymbolOverride> {
+        self.remove(klei_hash(slot_name))
+    }
+
+    pub fn hide_symbol(&mut self, symbol_hash: u32) {
+        self.hidden.insert(symbol_hash);
+    }
+
+    pub fn hide_symbol_name(&mut self, symbol_name: &str) {
+        self.hide_symbol(klei_hash(symbol_name));
+    }
+
+    pub fn unhide_symbol(&mut self, symbol_hash: u32) {
+        self.hidden.remove(&symbol_hash);
+    }
+
+    pub fn is_hidden(&self, symbol_hash: u32) -> bool {
+        self.hidden.contains(&symbol_hash)
+    }
+}
+
+/// Declarative entry describing one Steam DST `anim/*.zip` symbol swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymbolOverrideSpec {
+    pub slot_name: &'static str,
+    pub zip_name: &'static str,
+    pub target_symbol: &'static str,
+    pub frame_offset: i32,
+    pub hides_hair: bool,
+}
+
+/// Maps `(character_id, hand_item, body_item, head_item)` to Steam DST `anim/*.zip` paperdoll swaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EquipmentPaperdollSpec {
+    pub character_id: u8,
+    pub character_key: &'static str,
+    pub character_build_zip: &'static str,
+    pub hand_item: u8,
+    pub body_item: u8,
+    pub head_item: u8,
+    overrides: Vec<SymbolOverrideSpec>,
+}
+
+impl EquipmentPaperdollSpec {
+    /// Build a paperdoll specification from replicated numeric character and `ItemKind` IDs
+    /// (`opendst-sim` `ItemKind` codes: 7=Axe, 10=Pickaxe, 11=Torch, 15=Spear, 16=ArmorWood,
+    /// 17=ArmorGrass, 33=WinterHat, 34=BeefaloHat, 35=EarmuffsHat, 36=StrawHat, 38=RainHat,
+    /// 41=Backpack, 55=Lantern, 56=MinerHat, 67=TopHat, 68=FootballHat, 69=HamBat,
+    /// 70=ArmorMarble, 71=NightSword, 72=ArmorSanity).
+    pub fn from_equipment(character_id: u8, hand_item: u8, body_item: u8, head_item: u8) -> Self {
+        let (character_key, character_build_zip) = character_build_spec(character_id);
+        let mut overrides = Vec::with_capacity(4);
+        if let Some(hand) = hand_override_for_item(hand_item) {
+            overrides.push(hand);
+        }
+        if let Some(body) = body_override_for_item(body_item) {
+            overrides.push(body);
+        }
+        if let Some(head) = head_override_for_item(head_item) {
+            overrides.push(head);
+        }
+        Self {
+            character_id,
+            character_key,
+            character_build_zip,
+            hand_item,
+            body_item,
+            head_item,
+            overrides,
+        }
+    }
+
+    /// Attach a Wilson beard growth stage (`1` = short, `2` = medium, `3` = long).
+    pub fn with_beard_stage(mut self, stage: u8) -> Self {
+        let symbol = match stage {
+            1 => Some("beard_short"),
+            2 => Some("beard_medium"),
+            3.. => Some("beard_long"),
+            0 => None,
+        };
+        if let Some(target_symbol) = symbol {
+            self.overrides.push(SymbolOverrideSpec {
+                slot_name: symbols::BEARD,
+                zip_name: "beard.zip",
+                target_symbol,
+                frame_offset: 0,
+                hides_hair: false,
+            });
+        }
+        self
+    }
+
+    /// Add an explicit override spec (for example `hat_eyebrella.zip` via [`head_override_by_key`]).
+    pub fn with_override(mut self, spec: SymbolOverrideSpec) -> Self {
+        self.overrides.retain(|existing| existing.slot_name != spec.slot_name);
+        self.overrides.push(spec);
+        self
+    }
+
+    pub fn overrides(&self) -> &[SymbolOverrideSpec] {
+        &self.overrides
+    }
+
+    /// Load all referenced equipment swap zips via `cache`, skipping missing zips gracefully.
+    pub fn build_override_map(&self, cache: &mut SkeletonCache) -> SymbolOverrideMap {
+        let mut map = SymbolOverrideMap::new();
+        for spec in &self.overrides {
+            if let Some(build_id) = cache.load_build_zip(spec.zip_name) {
+                map.set_override_name(spec.slot_name, build_id, spec.target_symbol, spec.frame_offset);
+                if spec.slot_name == symbols::SWAP_HAT && spec.hides_hair {
+                    map.set_hat_hides_hair(true);
+                }
+            }
+        }
+        map
+    }
+}
+
+/// Canonical `(character_key, build_zip)` lookup for playable DST characters `0..=5`.
+pub const fn character_build_spec(character_id: u8) -> (&'static str, &'static str) {
+    match character_id {
+        1 => ("willow", "willow.zip"),
+        2 => ("wolfgang", "wolfgang.zip"),
+        3 => ("wendy", "wendy.zip"),
+        4 => ("wx78", "wx78.zip"),
+        5 => ("wickerbottom", "wickerbottom.zip"),
+        _ => ("wilson", "wilson.zip"),
+    }
+}
+
+/// Hand-slot (`swap_object`) override spec mapped from `opendst-sim::ItemKind` numeric code.
+pub const fn hand_override_for_item(item_id: u8) -> Option<SymbolOverrideSpec> {
+    let (zip_name, target_symbol) = match item_id {
+        7 => ("swap_axe.zip", "swap_axe"),
+        10 => ("swap_pickaxe.zip", "swap_pickaxe"),
+        11 => ("swap_torch.zip", "swap_torch"),
+        15 => ("swap_spear.zip", "swap_spear"),
+        55 => ("swap_lantern.zip", "swap_lantern"),
+        69 => ("swap_ham_bat.zip", "swap_ham_bat"),
+        71 => ("swap_nightmaresword.zip", "swap_nightmaresword"),
+        _ => return None,
+    };
+    Some(SymbolOverrideSpec {
+        slot_name: symbols::SWAP_OBJECT,
+        zip_name,
+        target_symbol,
+        frame_offset: 0,
+        hides_hair: false,
+    })
+}
+
+/// Body-slot (`swap_body`) override spec mapped from `opendst-sim::ItemKind` numeric code.
+pub const fn body_override_for_item(item_id: u8) -> Option<SymbolOverrideSpec> {
+    let zip_name = match item_id {
+        16 => "armor_wood.zip",
+        17 => "armor_grass.zip",
+        41 => "swap_backpack.zip",
+        70 => "armor_marble.zip",
+        72 => "armor_sanity.zip",
+        _ => return None,
+    };
+    Some(SymbolOverrideSpec {
+        slot_name: symbols::SWAP_BODY,
+        zip_name,
+        target_symbol: symbols::SWAP_BODY,
+        frame_offset: 0,
+        hides_hair: false,
+    })
+}
+
+/// Head-slot (`swap_hat`) override spec mapped from `opendst-sim::ItemKind` numeric code.
+pub const fn head_override_for_item(item_id: u8) -> Option<SymbolOverrideSpec> {
+    let (zip_name, hides_hair) = match item_id {
+        33 => ("hat_winter.zip", true),
+        34 => ("hat_beefalo.zip", true),
+        35 => ("hat_earmuffs.zip", false),
+        36 => ("hat_straw.zip", true),
+        38 => ("hat_rain.zip", true),
+        56 => ("hat_miner.zip", true),
+        67 => ("hat_top.zip", true),
+        68 => ("hat_football.zip", true),
+        _ => return None,
+    };
+    Some(SymbolOverrideSpec {
+        slot_name: symbols::SWAP_HAT,
+        zip_name,
+        target_symbol: symbols::SWAP_HAT,
+        frame_offset: 0,
+        hides_hair,
+    })
+}
+
+/// Name-based hand override lookup (covers canonical DST prefab names and swap aliases).
+pub fn hand_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
+    let (zip_name, target_symbol) = match key {
+        "axe" | "swap_axe" => ("swap_axe.zip", "swap_axe"),
+        "pickaxe" | "swap_pickaxe" => ("swap_pickaxe.zip", "swap_pickaxe"),
+        "spear" | "swap_spear" => ("swap_spear.zip", "swap_spear"),
+        "torch" | "swap_torch" => ("swap_torch.zip", "swap_torch"),
+        "hambat" | "ham_bat" | "swap_ham_bat" => ("swap_ham_bat.zip", "swap_ham_bat"),
+        "nightsword" | "nightmaresword" | "swap_nightmaresword" => {
+            ("swap_nightmaresword.zip", "swap_nightmaresword")
+        }
+        "lantern" | "swap_lantern" => ("swap_lantern.zip", "swap_lantern"),
+        _ => return None,
+    };
+    Some(SymbolOverrideSpec {
+        slot_name: symbols::SWAP_OBJECT,
+        zip_name,
+        target_symbol,
+        frame_offset: 0,
+        hides_hair: false,
+    })
+}
+
+/// Name-based body override lookup.
+pub fn body_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
+    let zip_name = match key {
+        "armorgrass" | "armor_grass" => "armor_grass.zip",
+        "armorwood" | "armor_wood" => "armor_wood.zip",
+        "armormarble" | "armor_marble" => "armor_marble.zip",
+        "armorsanity" | "armor_sanity" => "armor_sanity.zip",
+        "backpack" | "swap_backpack" => "swap_backpack.zip",
+        _ => return None,
+    };
+    Some(SymbolOverrideSpec {
+        slot_name: symbols::SWAP_BODY,
+        zip_name,
+        target_symbol: symbols::SWAP_BODY,
+        frame_offset: 0,
+        hides_hair: false,
+    })
+}
+
+/// Name-based head override lookup (includes `eyebrellahat` -> `hat_eyebrella.zip`).
+pub fn head_override_by_key(key: &str) -> Option<SymbolOverrideSpec> {
+    let (zip_name, hides_hair) = match key {
+        "winterhat" | "hat_winter" => ("hat_winter.zip", true),
+        "beefalohat" | "hat_beefalo" => ("hat_beefalo.zip", true),
+        "footballhat" | "hat_football" => ("hat_football.zip", true),
+        "minerhat" | "hat_miner" => ("hat_miner.zip", true),
+        "eyebrellahat" | "eyebrella" | "hat_eyebrella" => ("hat_eyebrella.zip", true),
+        "tophat" | "hat_top" => ("hat_top.zip", true),
+        "strawhat" | "hat_straw" => ("hat_straw.zip", true),
+        "rainhat" | "hat_rain" => ("hat_rain.zip", true),
+        "earmuffshat" | "hat_earmuffs" => ("hat_earmuffs.zip", false),
+        _ => return None,
+    };
+    Some(SymbolOverrideSpec {
+        slot_name: symbols::SWAP_HAT,
+        zip_name,
+        target_symbol: symbols::SWAP_HAT,
+        frame_offset: 0,
+        hides_hair,
+    })
+}
+
+/// Four-way billboard facing selection matching Klei `ANIM` facing masks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FacingDir {
+    Down,
+    Up,
+    SideRight,
+    SideLeft,
+}
+
+impl FacingDir {
+    /// Convert network 2-bit facing (`0=Down, 1=SideRight, 2=Up, 3=SideLeft`) to [`FacingDir`].
+    pub const fn from_net_facing(facing: u8) -> Self {
+        match facing & 0x03 {
+            1 => Self::SideRight,
+            2 => Self::Up,
+            3 => Self::SideLeft,
+            _ => Self::Down,
+        }
+    }
+
+    /// Primary Klei `facing_byte` bitmask for this direction.
+    pub const fn klei_facing_mask(self) -> u8 {
+        match self {
+            Self::Down => facing_bits::DOWN,
+            Self::Up => facing_bits::UP,
+            Self::SideRight => facing_bits::RIGHT,
+            Self::SideLeft => facing_bits::LEFT,
+        }
+    }
+
+    /// Diagonal Klei fallback bitmask when a bank omits exact cardinal facings.
+    pub const fn diagonal_fallback_mask(self) -> u8 {
+        match self {
+            Self::Down => facing_bits::DOWNRIGHT | facing_bits::DOWNLEFT,
+            Self::Up => facing_bits::UPRIGHT | facing_bits::UPLEFT,
+            Self::SideRight => facing_bits::DOWNRIGHT | facing_bits::UPRIGHT,
+            Self::SideLeft => facing_bits::DOWNLEFT | facing_bits::UPLEFT,
+        }
+    }
+
+    /// Canonical bank clip suffix preferred for this facing direction.
+    pub const fn bank_suffix(self) -> &'static str {
+        match self {
+            Self::Down => "_down",
+            Self::Up => "_up",
+            Self::SideRight | Self::SideLeft => "_side",
+        }
+    }
+
+    /// Whether this direction mirrors right-facing side sprites horizontally.
+    pub const fn is_left(self) -> bool {
+        matches!(self, Self::SideLeft)
+    }
+
+    /// Returns true if a clip with `clip_facing_byte` must be horizontally mirrored for `self`.
+    pub const fn needs_flip_x(self, clip_facing_byte: u8) -> bool {
+        if !self.is_left() {
+            return false;
+        }
+        // Dedicated left-only clips are already authored facing left.
+        !matches!(
+            clip_facing_byte,
+            facing_bits::LEFT | facing_bits::UPLEFT | facing_bits::DOWNLEFT
+        )
+    }
+}
+
+/// Screen-independent local bounding box in Klei Y-up pixel units (used for mouse hit-testing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkeletonBounds {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+}
+
+impl SkeletonBounds {
+    pub const fn empty() -> Self {
+        Self {
+            min_x: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            min_y: f32::INFINITY,
+            max_y: f32::NEG_INFINITY,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.min_x.is_finite()
+            && self.max_x.is_finite()
+            && self.min_y.is_finite()
+            && self.max_y.is_finite()
+            && self.min_x <= self.max_x
+            && self.min_y <= self.max_y
+    }
+
+    pub fn expand_point(&mut self, x: f32, y: f32) {
+        if x.is_finite() && y.is_finite() {
+            self.min_x = self.min_x.min(x);
+            self.max_x = self.max_x.max(x);
+            self.min_y = self.min_y.min(y);
+            self.max_y = self.max_y.max(y);
+        }
+    }
+
+    pub fn width(&self) -> f32 {
+        if self.is_valid() {
+            (self.max_x - self.min_x).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn height(&self) -> f32 {
+        if self.is_valid() {
+            (self.max_y - self.min_y).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn center(&self) -> [f32; 2] {
+        if self.is_valid() {
+            [
+                (self.min_x + self.max_x) * 0.5,
+                (self.min_y + self.max_y) * 0.5,
+            ]
+        } else {
+            [0.0, 0.0]
+        }
+    }
+
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        self.is_valid() && x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
+    }
+
+    /// Convert local bounds into a safe zero-based fallback if empty.
+    pub fn normalized(self) -> Self {
+        if self.is_valid() {
+            self
+        } else {
+            Self {
+                min_x: 0.0,
+                max_x: 0.0,
+                min_y: 0.0,
+                max_y: 0.0,
+            }
+        }
+    }
+}
+
+impl Default for SkeletonBounds {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Ready-to-render evaluated quad layer emitted by [`SkeletonEvaluator`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvaluatedLayerQuad {
+    pub texture_id: u32,
+    pub corners_local: [[f32; 2]; 4],
+    pub uvs: [[f32; 2]; 4],
+    pub color: [f32; 4],
+    pub layer_idx: usize,
+}
+
+/// Full frame evaluation output including sorted quads, hit-test bounds, and playback metadata.
+#[derive(Debug, Clone)]
+pub struct EvaluatedSkeleton {
+    pub layers: Vec<EvaluatedLayerQuad>,
+    pub bounds: SkeletonBounds,
+    pub clip_name: String,
+    pub frame_index: usize,
+    pub next_frame_index: usize,
+    pub blend_alpha: f32,
+    pub flipped_x: bool,
+}
+
+/// Parsed Klei `BILD` build paired with O(1) symbol hash index and GPU atlas texture IDs.
+#[derive(Debug, Clone)]
+pub struct CachedBuild {
+    pub id: BuildAssetId,
+    pub name: String,
+    pub build: KleiBuild,
+    pub atlas_texture_ids: Vec<u32>,
+    symbol_index: HashMap<u32, usize>,
+}
+
+impl CachedBuild {
+    pub fn new(
+        id: BuildAssetId,
+        name: String,
+        build: KleiBuild,
+        atlas_texture_ids: Vec<u32>,
+    ) -> Self {
+        let mut symbol_index = HashMap::with_capacity(build.symbols.len());
+        for (idx, symbol) in build.symbols.iter().enumerate() {
+            symbol_index.entry(symbol.hash).or_insert(idx);
+        }
+        Self {
+            id,
+            name,
+            build,
+            atlas_texture_ids,
+            symbol_index,
+        }
+    }
+
+    pub fn find_symbol(&self, symbol_hash: u32) -> Option<&BuildSymbol> {
+        self.symbol_index
+            .get(&symbol_hash)
+            .and_then(|&idx| self.build.symbols.get(idx))
+    }
+
+    pub fn has_symbol(&self, symbol_name: &str) -> bool {
+        self.symbol_index.contains_key(&klei_hash(symbol_name))
+    }
+
+    pub fn texture_id_for_atlas(&self, atlas_index: u32) -> u32 {
+        self.atlas_texture_ids
+            .get(atlas_index as usize)
+            .or_else(|| self.atlas_texture_ids.first())
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Cached skeletal package combining one primary build ID and one or more `ANIM` banks.
+#[derive(Debug, Clone)]
+pub struct AnimPackage {
+    pub key: String,
+    pub build_id: Option<BuildAssetId>,
+    pub banks: Vec<KleiAnimBank>,
+    pub atlas_texture_ids: Vec<u32>,
+}
+
+impl AnimPackage {
+    /// Resolve the best matching clip and horizontal flip flag across all attached banks.
+    pub fn find_clip(&self, clip_name: &str, facing: FacingDir) -> Option<(&AnimClip, bool)> {
+        for bank in &self.banks {
+            if let Some(found) = find_clip_for_facing(bank, clip_name, facing) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub fn clip_names(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for bank in &self.banks {
+            for clip in &bank.clips {
+                if seen.insert(clip.name.as_str()) {
+                    out.push(clip.name.as_str());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Asset cache for parsed `BILD` builds, multi-bank `ANIM` packages, and pending atlas uploads.
+pub struct SkeletonCache {
+    vfs: Option<Arc<VirtualFs>>,
+    builds: Vec<CachedBuild>,
+    build_ids_by_zip: HashMap<String, BuildAssetId>,
+    packages: HashMap<String, AnimPackage>,
+    bank_cache: HashMap<String, Arc<KleiAnimBank>>,
+    pending_textures: Vec<TextureUpload>,
+    next_tex_id: u32,
+}
+
+impl SkeletonCache {
+    pub fn new(vfs: Arc<VirtualFs>) -> Self {
+        Self {
+            vfs: Some(vfs),
+            builds: Vec::new(),
+            build_ids_by_zip: HashMap::new(),
+            packages: HashMap::new(),
+            bank_cache: HashMap::new(),
+            pending_textures: Vec::new(),
+            next_tex_id: 10_000,
+        }
+    }
+
+    /// Construct a VFS-free cache for offline evaluation and deterministic unit testing.
+    pub fn empty() -> Self {
+        Self {
+            vfs: None,
+            builds: Vec::new(),
+            build_ids_by_zip: HashMap::new(),
+            packages: HashMap::new(),
+            bank_cache: HashMap::new(),
+            pending_textures: Vec::new(),
+            next_tex_id: 10_000,
+        }
+    }
+
+    pub fn with_tex_id_start(mut self, start_id: u32) -> Self {
+        self.next_tex_id = start_id;
+        self
+    }
+
+    pub fn build_count(&self) -> usize {
+        self.builds.len()
+    }
+
+    pub fn package_count(&self) -> usize {
+        self.packages.len()
+    }
+
+    pub fn drain_pending_textures(&mut self) -> Vec<TextureUpload> {
+        std::mem::take(&mut self.pending_textures)
+    }
+
+    /// Insert an already-parsed build into the cache and return its stable [`BuildAssetId`].
+    pub fn insert_build(
+        &mut self,
+        key: impl Into<String>,
+        build: KleiBuild,
+        atlas_texture_ids: Vec<u32>,
+    ) -> BuildAssetId {
+        let key_owned = key.into();
+        let id = BuildAssetId(self.builds.len() as u32);
+        let cached = CachedBuild::new(id, key_owned.clone(), build, atlas_texture_ids);
+        self.builds.push(cached);
+        self.build_ids_by_zip
+            .insert(key_owned.to_ascii_lowercase(), id);
+        id
+    }
+
+    pub fn get_build(&self, id: BuildAssetId) -> Option<&CachedBuild> {
+        self.builds.get(id.0 as usize)
+    }
+
+    pub fn get_package(&self, key: &str) -> Option<&AnimPackage> {
+        self.packages.get(key)
+    }
+
+    /// Load and cache a `BILD` (and optional `ANIM` bank) from a Steam DST `anim/*.zip`.
+    pub fn load_build_zip(&mut self, zip_name: &str) -> Option<BuildAssetId> {
+        let norm = zip_name.to_ascii_lowercase();
+        if let Some(&id) = self.build_ids_by_zip.get(&norm) {
+            return Some(id);
+        }
+        let vfs = self.vfs.clone()?;
+        let bytes = vfs.read_anim_zip(zip_name).ok()?;
+        let loaded = load_anim_zip(&bytes).ok()?;
+        if let Some(bank) = loaded.bank {
+            self.bank_cache.insert(norm.clone(), Arc::new(bank));
+        }
+        let build = loaded.build?;
+        let mut atlas_texture_ids = Vec::with_capacity(loaded.textures.len());
+        for (idx, tex) in loaded.textures.into_iter().enumerate() {
+            let id = self.next_tex_id;
+            self.next_tex_id = self.next_tex_id.saturating_add(1);
+            self.pending_textures.push(TextureUpload {
+                id,
+                label: format!("skeleton:{norm}:atlas{idx}"),
+                width: tex.width,
+                height: tex.height,
+                rgba: tex.rgba,
+            });
+            atlas_texture_ids.push(id);
+        }
+        Some(self.insert_build(norm, build, atlas_texture_ids))
+    }
+
+    fn load_bank_zip(&mut self, zip_name: &str) -> Option<Arc<KleiAnimBank>> {
+        let norm = zip_name.to_ascii_lowercase();
+        if let Some(bank) = self.bank_cache.get(&norm) {
+            return Some(Arc::clone(bank));
+        }
+        let vfs = self.vfs.clone()?;
+        let bytes = vfs.read_anim_zip(zip_name).ok()?;
+        let loaded = load_anim_zip(&bytes).ok()?;
+        if let Some(build) = loaded.build {
+            if !self.build_ids_by_zip.contains_key(&norm) {
+                let mut atlas_texture_ids = Vec::with_capacity(loaded.textures.len());
+                for (idx, tex) in loaded.textures.into_iter().enumerate() {
+                    let id = self.next_tex_id;
+                    self.next_tex_id = self.next_tex_id.saturating_add(1);
+                    self.pending_textures.push(TextureUpload {
+                        id,
+                        label: format!("skeleton:{norm}:atlas{idx}"),
+                        width: tex.width,
+                        height: tex.height,
+                        rgba: tex.rgba,
+                    });
+                    atlas_texture_ids.push(id);
+                }
+                self.insert_build(norm.clone(), build, atlas_texture_ids);
+            }
+        }
+        let bank = Arc::new(loaded.bank?);
+        self.bank_cache.insert(norm, Arc::clone(&bank));
+        Some(bank)
+    }
+
+    /// Load a complete [`AnimPackage`] pairing one build zip with one or more animation bank zips.
+    /// Missing secondary bank zips are skipped cleanly.
+    pub fn load_package(
+        &mut self,
+        key: impl Into<String>,
+        build_zip: &str,
+        anim_zips: &[&str],
+    ) -> Option<&AnimPackage> {
+        let key_owned = key.into();
+        if self.packages.contains_key(&key_owned) {
+            return self.packages.get(&key_owned);
+        }
+        let build_id = self.load_build_zip(build_zip);
+        let atlas_texture_ids = build_id
+            .and_then(|id| self.get_build(id))
+            .map(|b| b.atlas_texture_ids.clone())
+            .unwrap_or_default();
+        let mut banks = Vec::new();
+        let build_norm = build_zip.to_ascii_lowercase();
+        if anim_zips.is_empty() {
+            if let Some(bank) = self.bank_cache.get(&build_norm) {
+                banks.push((**bank).clone());
+            }
+        } else {
+            for zip_name in anim_zips {
+                if let Some(bank) = self.load_bank_zip(zip_name) {
+                    banks.push((*bank).clone());
+                }
+            }
+            if banks.is_empty() {
+                if let Some(bank) = self.bank_cache.get(&build_norm) {
+                    banks.push((**bank).clone());
+                }
+            }
+        }
+        if build_id.is_none() && banks.is_empty() {
+            return None;
+        }
+        self.packages.insert(
+            key_owned.clone(),
+            AnimPackage {
+                key: key_owned.clone(),
+                build_id,
+                banks,
+                atlas_texture_ids,
+            },
+        );
+        self.packages.get(&key_owned)
+    }
+
+    /// Load a playable DST character build paired with standard idle/run/chop/mine/attack banks.
+    pub fn load_character_package(&mut self, character_id: u8) -> Option<&AnimPackage> {
+        let (key, build_zip) = character_build_spec(character_id);
+        const PLAYER_BANKS: &[&str] = &[
+            "player_idles.zip",
+            "player_basic.zip",
+            "player_actions_axe.zip",
+            "player_actions_pickaxe.zip",
+            "player_attacks.zip",
+            "player_actions.zip",
+        ];
+        self.load_package(key, build_zip, PLAYER_BANKS)
+    }
+
+    /// Load common DST mob, boss, tree, or structure skeletal packages by canonical prefab key.
+    pub fn load_mob_package(&mut self, mob_key: &str) -> Option<&AnimPackage> {
+        let (build_zip, banks): (&str, &[&str]) = match mob_key {
+            "spider" => ("spider_build.zip", &["ds_spider_basic.zip"]),
+            "pigman" => ("pig_build.zip", &["ds_pig_basic.zip"]),
+            "hound" => ("hound.zip", &["hound_basic.zip"]),
+            "deerclops" => ("deerclops_build.zip", &["deerclops_basic.zip"]),
+            "bearger" => ("bearger_build.zip", &["bearger_basic.zip"]),
+            "abigail" => ("ghost_abigail_build.zip", &["ghost_abigail.zip"]),
+            "bat" => ("bat_basic.zip", &["bat_basic.zip"]),
+            "worm" => ("worm.zip", &["worm.zip"]),
+            "beefalo" => ("beefalo_build.zip", &["beefalo_basic.zip"]),
+            "evergreen" => ("evergreen_new.zip", &["evergreen_short_normal.zip"]),
+            "firepit" => ("firepit.zip", &["firepit.zip"]),
+            "campfire" => ("campfire.zip", &["campfire.zip"]),
+            "researchlab" => ("researchlab.zip", &["researchlab.zip"]),
+            "researchlab2" => ("researchlab2.zip", &["researchlab2.zip"]),
+            "cookpot" => ("cook_pot.zip", &["cook_pot.zip"]),
+            "tent" => ("tent.zip", &["tent.zip"]),
+            _ => return None,
+        };
+        self.load_package(mob_key, build_zip, banks)
+    }
+}
+
+/// Evaluate a Klei 2x3 affine matrix `(m_a, m_b, m_c, m_d, m_tx, m_ty)` on local point `(x, y)`
+/// into Y-up billboard coordinates, optionally mirroring horizontally for `SideLeft`.
+#[inline]
+pub fn transform_affine_2x3(
+    m_a: f32,
+    m_b: f32,
+    m_c: f32,
+    m_d: f32,
+    m_tx: f32,
+    m_ty: f32,
+    x: f32,
+    y: f32,
+    flip_x: bool,
+) -> [f32; 2] {
+    let lx = m_a * x + m_b * y + m_tx;
+    let ly = -(m_c * x + m_d * y + m_ty);
+    [if flip_x { -lx } else { lx }, ly]
+}
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Select the best matching clip in `bank` for `requested_name` and `facing`, returning
+/// `(clip, needs_horizontal_flip)`.
+pub fn find_clip_for_facing<'a>(
+    bank: &'a KleiAnimBank,
+    requested_name: &str,
+    facing: FacingDir,
+) -> Option<(&'a AnimClip, bool)> {
+    let mask = facing.klei_facing_mask();
+    let diag = facing.diagonal_fallback_mask();
+
+    let mut candidates = Vec::<String>::with_capacity(16);
+    let mut push_unique = |name: String| {
+        if !candidates.iter().any(|c| c == &name) {
+            candidates.push(name);
+        }
+    };
+
+    let req = requested_name.trim();
+    push_unique(req.to_string());
+    push_unique(format!("{req}{}", facing.bank_suffix()));
+    for sfx in ["_down", "_up", "_side"] {
+        push_unique(format!("{req}{sfx}"));
+    }
+
+    // Strip or append common Klei clip state suffixes (`_loop`, `_pst`, `_pre`).
+    let stem = req
+        .strip_suffix("_loop")
+        .or_else(|| req.strip_suffix("_pst"))
+        .or_else(|| req.strip_suffix("_pre"))
+        .unwrap_or(req);
+    if stem != req {
+        push_unique(stem.to_string());
+    }
+    push_unique(format!("{stem}_loop"));
+    push_unique(format!("{stem}_pst"));
+    for sfx in ["_down", "_up", "_side"] {
+        push_unique(format!("{stem}_loop{sfx}"));
+        push_unique(format!("{stem}_pst{sfx}"));
+    }
+
+    // Semantic aliases matching `scene.rs` / DST state naming.
+    match stem {
+        "attack" => {
+            push_unique("atk".to_string());
+            push_unique("atk_pre".to_string());
+            push_unique("attack_loop".to_string());
+        }
+        "atk" => {
+            push_unique("attack".to_string());
+            push_unique("attack_loop".to_string());
+        }
+        "walk" => {
+            push_unique("run_loop".to_string());
+            push_unique("run".to_string());
+        }
+        "run" => {
+            push_unique("walk_loop".to_string());
+            push_unique("walk".to_string());
+        }
+        "idle" => {
+            push_unique("idle_loop".to_string());
+            push_unique("idle_short".to_string());
+            push_unique("sway1_loop_short".to_string());
+            push_unique("fly_loop".to_string());
+        }
+        "chop" => {
+            push_unique("chop_loop".to_string());
+            push_unique("chop_short".to_string());
+        }
+        "mine" => {
+            push_unique("mine_loop".to_string());
+        }
+        "sleep" => {
+            push_unique("sleep_loop".to_string());
+        }
+        _ => {}
+    }
+
+    // Pass 1: exact cardinal facing bit match.
+    for cand in &candidates {
+        if let Some(clip) = bank
+            .clips
+            .iter()
+            .find(|c| c.name == *cand && (c.facing_byte & mask != 0) && c.facing_byte != facing_bits::ALL)
+        {
+            return Some((clip, facing.needs_flip_x(clip.facing_byte)));
+        }
+    }
+    // Pass 2: omnidirectional (0xff) match.
+    for cand in &candidates {
+        if let Some(clip) = bank
+            .clips
+            .iter()
+            .find(|c| c.name == *cand && c.facing_byte == facing_bits::ALL)
+        {
+            return Some((clip, facing.needs_flip_x(clip.facing_byte)));
+        }
+    }
+    // Pass 3: diagonal facing fallback.
+    for cand in &candidates {
+        if let Some(clip) = bank
+            .clips
+            .iter()
+            .find(|c| c.name == *cand && (c.facing_byte & diag != 0))
+        {
+            return Some((clip, facing.needs_flip_x(clip.facing_byte)));
+        }
+    }
+    // Pass 4: any facing for a candidate name.
+    for cand in &candidates {
+        if let Some(clip) = bank.clips.iter().find(|c| c.name == *cand) {
+            return Some((clip, facing.needs_flip_x(clip.facing_byte)));
+        }
+    }
+    None
+}
+
+/// Multi-layer Klei `BILD`/`ANIM` skeletal evaluator with paperdoll overrides and optional
+/// subframe affine interpolation.
+#[derive(Debug, Clone)]
+pub struct SkeletonEvaluator {
+    pub subframe_blend: bool,
+    pub default_fps: f32,
+}
+
+impl Default for SkeletonEvaluator {
+    fn default() -> Self {
+        Self {
+            subframe_blend: true,
+            default_fps: 30.0,
+        }
+    }
+}
+
+impl SkeletonEvaluator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_subframe_blend(mut self, enabled: bool) -> Self {
+        self.subframe_blend = enabled;
+        self
+    }
+
+    pub fn with_default_fps(mut self, fps: f32) -> Self {
+        self.default_fps = if fps.is_finite() && fps > 0.0 {
+            fps
+        } else {
+            30.0
+        };
+        self
+    }
+
+    /// Evaluate `clip` at continuous `time_sec`, returning layer quads in back-to-front Klei z order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate(
+        &self,
+        cache: &SkeletonCache,
+        base_build_id: BuildAssetId,
+        clip: &AnimClip,
+        time_sec: f32,
+        looping: bool,
+        facing: FacingDir,
+        overrides: &SymbolOverrideMap,
+        tint: [f32; 4],
+    ) -> EvaluatedSkeleton {
+        let flip_x = facing.needs_flip_x(clip.facing_byte);
+        let Some(base_build) = cache.get_build(base_build_id) else {
+            return EvaluatedSkeleton {
+                layers: Vec::new(),
+                bounds: SkeletonBounds::default().normalized(),
+                clip_name: clip.name.clone(),
+                frame_index: 0,
+                next_frame_index: 0,
+                blend_alpha: 0.0,
+                flipped_x: flip_x,
+            };
+        };
+        if clip.frames.is_empty() {
+            return EvaluatedSkeleton {
+                layers: Vec::new(),
+                bounds: SkeletonBounds::default().normalized(),
+                clip_name: clip.name.clone(),
+                frame_index: 0,
+                next_frame_index: 0,
+                blend_alpha: 0.0,
+                flipped_x: flip_x,
+            };
+        }
+
+        let fps = if clip.fps.is_finite() && clip.fps > 0.0 {
+            clip.fps
+        } else {
+            self.default_fps
+        };
+        let frame_count = clip.frames.len();
+        let safe_time = if time_sec.is_finite() && time_sec > 0.0 {
+            time_sec
+        } else {
+            0.0
+        };
+        let (frame_index, next_frame_index, blend_alpha) =
+            compute_frame_sample(frame_count, fps, safe_time, looping);
+
+        let frame0 = &clip.frames[frame_index];
+        let frame1 = &clip.frames[next_frame_index];
+        let do_blend = self.subframe_blend && blend_alpha > 1e-4 && frame_index != next_frame_index;
+
+        let mut sorted_elems: Vec<&AnimElement> = frame0.elements.iter().collect();
+        // Descending z = painter's order back-to-front in Klei ANIM v4.
+        sorted_elems.sort_by(|a, b| b.z.total_cmp(&a.z));
+
+        let next_lookup = if do_blend {
+            Some(build_next_frame_index(frame1))
+        } else {
+            None
+        };
+        let mut used_next = HashSet::<usize>::new();
+
+        let has_hat = overrides.has_hat_override();
+        let hat_hides_hair = has_hat && overrides.hat_hides_hair();
+        let has_headbase_hat = has_hat && base_build.has_symbol(symbols::HEADBASE_HAT);
+
+        let headbase_hash = klei_hash(symbols::HEADBASE);
+        let headbase_hat_hash = klei_hash(symbols::HEADBASE_HAT);
+        let hair_hash = klei_hash(symbols::HAIR);
+        let hair_hat_hash = klei_hash(symbols::HAIR_HAT);
+
+        let mut layers = Vec::with_capacity(sorted_elems.len());
+        let mut bounds = SkeletonBounds::empty();
+
+        for elem0 in sorted_elems {
+            if overrides.is_hidden(elem0.symbol_hash) {
+                continue;
+            }
+            if is_default_hidden_element(
+                elem0.symbol_hash,
+                has_hat,
+                hat_hides_hair,
+                has_headbase_hat,
+                headbase_hash,
+                headbase_hat_hash,
+                hair_hash,
+                hair_hat_hash,
+                overrides,
+            ) {
+                continue;
+            }
+
+            // Resolve override build/symbol with graceful fallback to base build.
+            let resolved = resolve_symbol(cache, base_build, elem0, overrides);
+            let Some((target_build, symbol, sym_frame)) = resolved else {
+                continue;
+            };
+
+            // Optional linear matrix interpolation across matching continuous elements.
+            let (m_a, m_b, m_c, m_d, m_tx, m_ty) = if let Some(ref lookup) = next_lookup {
+                if let Some(elem1) = find_matching_next_element(elem0, frame1, lookup, &mut used_next)
+                {
+                    if elem1.frame_num == elem0.frame_num {
+                        (
+                            lerp_f32(elem0.m_a, elem1.m_a, blend_alpha),
+                            lerp_f32(elem0.m_b, elem1.m_b, blend_alpha),
+                            lerp_f32(elem0.m_c, elem1.m_c, blend_alpha),
+                            lerp_f32(elem0.m_d, elem1.m_d, blend_alpha),
+                            lerp_f32(elem0.m_tx, elem1.m_tx, blend_alpha),
+                            lerp_f32(elem0.m_ty, elem1.m_ty, blend_alpha),
+                        )
+                    } else {
+                        (
+                            elem0.m_a, elem0.m_b, elem0.m_c, elem0.m_d, elem0.m_tx, elem0.m_ty,
+                        )
+                    }
+                } else {
+                    (
+                        elem0.m_a, elem0.m_b, elem0.m_c, elem0.m_d, elem0.m_tx, elem0.m_ty,
+                    )
+                }
+            } else {
+                (
+                    elem0.m_a, elem0.m_b, elem0.m_c, elem0.m_d, elem0.m_tx, elem0.m_ty,
+                )
+            };
+
+            // Ignore hidden symbol check if resolved symbol itself is a default-hidden helper.
+            if overrides.get(elem0.symbol_hash).is_none()
+                && DEFAULT_HIDDEN_SYMBOLS.contains(&symbol.name.as_str())
+            {
+                continue;
+            }
+
+            let start = sym_frame.vb_start as usize;
+            let Some(end) = start.checked_add(sym_frame.num_verts as usize) else {
+                continue;
+            };
+            let Some(verts) = target_build.build.vertices.get(start..end) else {
+                continue;
+            };
+            if verts.len() < 3 {
+                continue;
+            }
+
+            emit_symbol_quads(
+                target_build,
+                verts,
+                (m_a, m_b, m_c, m_d, m_tx, m_ty),
+                flip_x,
+                tint,
+                &mut layers,
+                &mut bounds,
+            );
+        }
+
+        EvaluatedSkeleton {
+            layers,
+            bounds: bounds.normalized(),
+            clip_name: clip.name.clone(),
+            frame_index,
+            next_frame_index,
+            blend_alpha: if do_blend { blend_alpha } else { 0.0 },
+            flipped_x: flip_x,
+        }
+    }
+
+    /// Convenience helper resolving `clip_name` inside an [`AnimPackage`] and evaluating it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_named(
+        &self,
+        cache: &SkeletonCache,
+        package: &AnimPackage,
+        clip_name: &str,
+        time_sec: f32,
+        looping: bool,
+        facing: FacingDir,
+        overrides: &SymbolOverrideMap,
+        tint: [f32; 4],
+    ) -> Option<EvaluatedSkeleton> {
+        let base_build_id = package.build_id?;
+        let (clip, _) = package.find_clip(clip_name, facing)?;
+        Some(self.evaluate(
+            cache,
+            base_build_id,
+            clip,
+            time_sec,
+            looping,
+            facing,
+            overrides,
+            tint,
+        ))
+    }
+}
+
+/// Convert evaluated local-space billboard layer quads into world-space [`SpriteVertex`]
+/// triangles grouped into contiguous [`SpriteBatch`] draw ranges by `texture_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_sprite_vertices(
+    world_pos: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    scale: f32,
+    tint: [f32; 4],
+    layers: &[EvaluatedLayerQuad],
+    out_vertices: &mut Vec<SpriteVertex>,
+    out_batches: &mut Vec<SpriteBatch>,
+) {
+    for layer in layers {
+        let color = [
+            layer.color[0] * tint[0],
+            layer.color[1] * tint[1],
+            layer.color[2] * tint[2],
+            layer.color[3] * tint[3],
+        ];
+        let to_vertex = |idx: usize| -> SpriteVertex {
+            let local = layer.corners_local[idx];
+            let p = world_pos + cam_right * (local[0] * scale) + cam_up * (local[1] * scale);
+            SpriteVertex {
+                pos: [p.x, p.y, p.z],
+                uv: layer.uvs[idx],
+                color,
+            }
+        };
+
+        let is_triangle = layer.corners_local[2] == layer.corners_local[3]
+            && layer.uvs[2] == layer.uvs[3];
+        let vstart = out_vertices.len() as u32;
+        out_vertices.push(to_vertex(0));
+        out_vertices.push(to_vertex(1));
+        out_vertices.push(to_vertex(2));
+        let added = if is_triangle {
+            3u32
+        } else {
+            out_vertices.push(to_vertex(0));
+            out_vertices.push(to_vertex(2));
+            out_vertices.push(to_vertex(3));
+            6u32
+        };
+
+        if let Some(last) = out_batches.last_mut() {
+            if last.texture_id == layer.texture_id
+                && last.vertex_start + last.vertex_count == vstart
+            {
+                last.vertex_count += added;
+                continue;
+            }
+        }
+        out_batches.push(SpriteBatch {
+            texture_id: layer.texture_id,
+            vertex_start: vstart,
+            vertex_count: added,
+        });
+    }
+}
+
+fn compute_frame_sample(
+    frame_count: usize,
+    fps: f32,
+    time_sec: f32,
+    looping: bool,
+) -> (usize, usize, f32) {
+    if frame_count <= 1 {
+        return (0, 0, 0.0);
+    }
+    let raw = time_sec * fps;
+    if looping {
+        let wrapped = raw.rem_euclid(frame_count as f32);
+        let f0 = wrapped.floor() as usize % frame_count;
+        let f1 = (f0 + 1) % frame_count;
+        let alpha = (wrapped - wrapped.floor()).clamp(0.0, 1.0);
+        (f0, f1, alpha)
+    } else {
+        let clamped = raw.clamp(0.0, (frame_count - 1) as f32);
+        let f0 = clamped.floor() as usize;
+        let f1 = (f0 + 1).min(frame_count - 1);
+        let alpha = (clamped - clamped.floor()).clamp(0.0, 1.0);
+        (f0, f1, alpha)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_default_hidden_element(
+    symbol_hash: u32,
+    has_hat: bool,
+    hat_hides_hair: bool,
+    has_headbase_hat: bool,
+    headbase_hash: u32,
+    headbase_hat_hash: u32,
+    hair_hash: u32,
+    hair_hat_hash: u32,
+    overrides: &SymbolOverrideMap,
+) -> bool {
+    if overrides.get(symbol_hash).is_some() {
+        return false;
+    }
+    if has_hat {
+        if hat_hides_hair && (symbol_hash == hair_hash || symbol_hash == hair_hat_hash) {
+            return true;
+        }
+        if has_headbase_hat && symbol_hash == headbase_hash {
+            return true;
+        }
+        if !hat_hides_hair && symbol_hash == hair_hash && has_headbase_hat {
+            return true;
+        }
+        false
+    } else {
+        symbol_hash == headbase_hat_hash || symbol_hash == hair_hat_hash
+    }
+}
+
+fn select_symbol_frame<'a>(
+    symbol: &'a BuildSymbol,
+    anim_frame_num: u32,
+) -> Option<&'a BuildSymbolFrame> {
+    symbol
+        .frames
+        .iter()
+        .find(|candidate| {
+            let duration = candidate.duration.max(1);
+            candidate.frame_num <= anim_frame_num
+                && anim_frame_num < candidate.frame_num.saturating_add(duration)
+        })
+        .or_else(|| symbol.frames.first())
+}
+
+fn resolve_symbol<'a>(
+    cache: &'a SkeletonCache,
+    base_build: &'a CachedBuild,
+    elem: &AnimElement,
+    overrides: &SymbolOverrideMap,
+) -> Option<(&'a CachedBuild, &'a BuildSymbol, &'a BuildSymbolFrame)> {
+    if let Some(ov) = overrides.get(elem.symbol_hash) {
+        if let Some(ov_build) = cache.get_build(ov.build_id) {
+            if let Some(ov_sym) = ov_build.find_symbol(ov.symbol_hash) {
+                let target_frame = (elem.frame_num as i64 + ov.frame_offset as i64).max(0) as u32;
+                if let Some(frame) = select_symbol_frame(ov_sym, target_frame) {
+                    return Some((ov_build, ov_sym, frame));
+                }
+            }
+        }
+    }
+    let sym = base_build.find_symbol(elem.symbol_hash)?;
+    let frame = select_symbol_frame(sym, elem.frame_num)?;
+    Some((base_build, sym, frame))
+}
+
+fn build_next_frame_index(frame: &AnimFrame) -> HashMap<(u32, u32), Vec<usize>> {
+    let mut map: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(frame.elements.len());
+    for (idx, elem) in frame.elements.iter().enumerate() {
+        map.entry((elem.symbol_hash, elem.folder_hash))
+            .or_default()
+            .push(idx);
+    }
+    map
+}
+
+fn find_matching_next_element<'a>(
+    elem0: &AnimElement,
+    frame1: &'a AnimFrame,
+    lookup: &HashMap<(u32, u32), Vec<usize>>,
+    used: &mut HashSet<usize>,
+) -> Option<&'a AnimElement> {
+    let indices = lookup.get(&(elem0.symbol_hash, elem0.folder_hash))?;
+    let mut best: Option<(usize, f32)> = None;
+    for &idx in indices {
+        if used.contains(&idx) {
+            continue;
+        }
+        let candidate = &frame1.elements[idx];
+        let dx = candidate.m_tx - elem0.m_tx;
+        let dy = candidate.m_ty - elem0.m_ty;
+        let dist2 = dx * dx + dy * dy;
+        if best.is_none_or(|(_, best_d2)| dist2 < best_d2) {
+            best = Some((idx, dist2));
+        }
+    }
+    let (idx, _) = best?;
+    used.insert(idx);
+    Some(&frame1.elements[idx])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_symbol_quads(
+    build: &CachedBuild,
+    verts: &[opendst_formats::anim::BuildVertex],
+    mat: (f32, f32, f32, f32, f32, f32),
+    flip_x: bool,
+    tint: [f32; 4],
+    layers: &mut Vec<EvaluatedLayerQuad>,
+    bounds: &mut SkeletonBounds,
+) {
+    let (m_a, m_b, m_c, m_d, m_tx, m_ty) = mat;
+    let mut xform = |v: &opendst_formats::anim::BuildVertex| -> ([f32; 2], [f32; 2], u32) {
+        let p = transform_affine_2x3(m_a, m_b, m_c, m_d, m_tx, m_ty, v.x, v.y, flip_x);
+        bounds.expand_point(p[0], p[1]);
+        (p, [v.u, 1.0 - v.v], v.w.max(0.0).round() as u32)
+    };
+
+    if verts.len() == 4 {
+        let (p0, uv0, a0) = xform(&verts[0]);
+        let (p1, uv1, _) = xform(&verts[1]);
+        let (p2, uv2, _) = xform(&verts[2]);
+        let (p3, uv3, _) = xform(&verts[3]);
+        let layer_idx = layers.len();
+        layers.push(EvaluatedLayerQuad {
+            texture_id: build.texture_id_for_atlas(a0),
+            corners_local: [p0, p1, p2, p3],
+            uvs: [uv0, uv1, uv2, uv3],
+            color: tint,
+            layer_idx,
+        });
+        return;
+    }
+
+    let tri_count = verts.len() / 3;
+    let mut t = 0usize;
+    while t < tri_count {
+        let a = &verts[t * 3];
+        let b = &verts[t * 3 + 1];
+        let c = &verts[t * 3 + 2];
+        // Pair standard Klei 6-vertex quads `[0,1,2] + [0,2,3]` into one clean quad.
+        if t + 1 < tri_count {
+            let d = &verts[(t + 1) * 3];
+            let e = &verts[(t + 1) * 3 + 1];
+            let f = &verts[(t + 1) * 3 + 2];
+            if same_build_vert(a, d) && same_build_vert(c, e) {
+                let (p0, uv0, a0) = xform(a);
+                let (p1, uv1, _) = xform(b);
+                let (p2, uv2, _) = xform(c);
+                let (p3, uv3, _) = xform(f);
+                let layer_idx = layers.len();
+                layers.push(EvaluatedLayerQuad {
+                    texture_id: build.texture_id_for_atlas(a0),
+                    corners_local: [p0, p1, p2, p3],
+                    uvs: [uv0, uv1, uv2, uv3],
+                    color: tint,
+                    layer_idx,
+                });
+                t += 2;
+                continue;
+            }
+            if same_build_vert(a, d) && same_build_vert(b, f) {
+                let (p0, uv0, a0) = xform(a);
+                let (p1, uv1, _) = xform(e);
+                let (p2, uv2, _) = xform(b);
+                let (p3, uv3, _) = xform(c);
+                let layer_idx = layers.len();
+                layers.push(EvaluatedLayerQuad {
+                    texture_id: build.texture_id_for_atlas(a0),
+                    corners_local: [p0, p1, p2, p3],
+                    uvs: [uv0, uv1, uv2, uv3],
+                    color: tint,
+                    layer_idx,
+                });
+                t += 2;
+                continue;
+            }
+        }
+        let (p0, uv0, a0) = xform(a);
+        let (p1, uv1, _) = xform(b);
+        let (p2, uv2, _) = xform(c);
+        let layer_idx = layers.len();
+        layers.push(EvaluatedLayerQuad {
+            texture_id: build.texture_id_for_atlas(a0),
+            corners_local: [p0, p1, p2, p2],
+            uvs: [uv0, uv1, uv2, uv2],
+            color: tint,
+            layer_idx,
+        });
+        t += 1;
+    }
+}
+
+#[inline]
+fn same_build_vert(
+    a: &opendst_formats::anim::BuildVertex,
+    b: &opendst_formats::anim::BuildVertex,
+) -> bool {
+    (a.x - b.x).abs() < 1e-4
+        && (a.y - b.y).abs() < 1e-4
+        && (a.u - b.u).abs() < 1e-5
+        && (a.v - b.v).abs() < 1e-5
+        && (a.w - b.w).abs() < 1e-3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opendst_formats::anim::BuildVertex;
+    use opendst_vfs::DstInstallation;
+
+    fn make_quad_verts(w: f32, h: f32, atlas: f32) -> Vec<BuildVertex> {
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let v0 = BuildVertex { x: -hw, y: -hh, z: 0.0, u: 0.0, v: 0.0, w: atlas };
+        let v1 = BuildVertex { x: hw, y: -hh, z: 0.0, u: 1.0, v: 0.0, w: atlas };
+        let v2 = BuildVertex { x: hw, y: hh, z: 0.0, u: 1.0, v: 1.0, w: atlas };
+        let v3 = BuildVertex { x: -hw, y: hh, z: 0.0, u: 0.0, v: 1.0, w: atlas };
+        vec![v0, v1, v2, v0, v2, v3]
+    }
+
+    fn make_test_build(name: &str, symbol_name: &str, w: f32, h: f32, atlas: f32) -> KleiBuild {
+        KleiBuild {
+            version: 6,
+            name: name.into(),
+            atlases: vec![format!("{name}.tex")],
+            symbols: vec![BuildSymbol {
+                name: symbol_name.into(),
+                hash: klei_hash(symbol_name),
+                frames: vec![BuildSymbolFrame {
+                    frame_num: 0,
+                    duration: 10,
+                    x: 0.0,
+                    y: 0.0,
+                    width: w,
+                    height: h,
+                    vb_start: 0,
+                    num_verts: 6,
+                }],
+            }],
+            vertices: make_quad_verts(w, h, atlas),
+        }
+    }
+
+    fn make_multi_symbol_build(name: &str, names: &[(&str, f32, f32)]) -> KleiBuild {
+        let mut vertices = Vec::new();
+        let mut symbols = Vec::new();
+        for (sym_name, w, h) in names {
+            let start = vertices.len() as u32;
+            vertices.extend(make_quad_verts(*w, *h, 0.0));
+            symbols.push(BuildSymbol {
+                name: (*sym_name).into(),
+                hash: klei_hash(sym_name),
+                frames: vec![BuildSymbolFrame {
+                    frame_num: 0,
+                    duration: 10,
+                    x: 0.0,
+                    y: 0.0,
+                    width: *w,
+                    height: *h,
+                    vb_start: start,
+                    num_verts: 6,
+                }],
+            });
+        }
+        KleiBuild {
+            version: 6,
+            name: name.into(),
+            atlases: vec![format!("{name}.tex")],
+            symbols,
+            vertices,
+        }
+    }
+
+    fn elem(name: &str, frame_num: u32, a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32, z: f32) -> AnimElement {
+        AnimElement {
+            symbol_hash: klei_hash(name),
+            frame_num,
+            folder_hash: 0,
+            m_a: a,
+            m_b: b,
+            m_c: c,
+            m_d: d,
+            m_tx: tx,
+            m_ty: ty,
+            z,
+        }
+    }
+
+    #[test]
+    fn affine_2x3_transform_and_side_flip_invariants() {
+        // p = (2, 3), matrix = [[2, -1, 10], [0.5, 3, -4]]
+        // lx = 2*2 + (-1)*3 + 10 = 11
+        // ly = -(0.5*2 + 3*3 + (-4)) = -6
+        let right = transform_affine_2x3(2.0, -1.0, 0.5, 3.0, 10.0, -4.0, 2.0, 3.0, false);
+        let left = transform_affine_2x3(2.0, -1.0, 0.5, 3.0, 10.0, -4.0, 2.0, 3.0, true);
+        assert!((right[0] - 11.0).abs() < 1e-5);
+        assert!((right[1] + 6.0).abs() < 1e-5);
+        assert!((left[0] + right[0]).abs() < 1e-5);
+        assert!((left[1] - right[1]).abs() < 1e-5);
+
+        let mut cache = SkeletonCache::empty();
+        let build_id = cache.insert_build("actor", make_test_build("actor", "torso", 10.0, 20.0, 0.0), vec![42]);
+        let clip = AnimClip {
+            name: "run_loop".into(),
+            facing_byte: facing_bits::SIDE,
+            root_hash: 0,
+            fps: 30.0,
+            frames: vec![AnimFrame {
+                bbox: [0.0; 4],
+                events: vec![],
+                elements: vec![elem("torso", 0, 1.0, 0.0, 0.0, 1.0, 15.0, -5.0, 0.0)],
+            }],
+        };
+        let eval = SkeletonEvaluator::new();
+        let r = eval.evaluate(&cache, build_id, &clip, 0.0, true, FacingDir::SideRight, &SymbolOverrideMap::new(), [1.0; 4]);
+        let l = eval.evaluate(&cache, build_id, &clip, 0.0, true, FacingDir::SideLeft, &SymbolOverrideMap::new(), [1.0; 4]);
+        assert!(!r.flipped_x && l.flipped_x);
+        assert_eq!(r.layers.len(), 1);
+        assert_eq!(l.layers.len(), 1);
+        assert!((r.bounds.min_x - 10.0).abs() < 1e-4);
+        assert!((r.bounds.max_x - 20.0).abs() < 1e-4);
+        assert!((l.bounds.min_x + 20.0).abs() < 1e-4);
+        assert!((l.bounds.max_x + 10.0).abs() < 1e-4);
+        assert!((l.bounds.min_y - r.bounds.min_y).abs() < 1e-4);
+        assert!((l.bounds.max_y - r.bounds.max_y).abs() < 1e-4);
+        assert_eq!(l.bounds.width(), r.bounds.width());
+        assert_eq!(l.bounds.height(), r.bounds.height());
+        assert!(r.bounds.contains_point(15.0, 5.0));
+        assert!(l.bounds.contains_point(-15.0, 5.0));
+    }
+
+    #[test]
+    fn symbol_overrides_swap_slots_and_gracefully_fallback_when_missing() {
+        let mut cache = SkeletonCache::empty();
+        let base_id = cache.insert_build(
+            "wilson",
+            make_multi_symbol_build(
+                "wilson",
+                &[
+                    ("headbase", 10.0, 10.0),
+                    ("hair", 10.0, 8.0),
+                    ("headbase_hat", 10.0, 9.0),
+                    ("hair_hat", 8.0, 6.0),
+                    ("torso", 12.0, 16.0),
+                    ("swap_object", 4.0, 12.0),
+                    ("swap_body", 12.0, 14.0),
+                ],
+            ),
+            vec![101],
+        );
+        let spear_id = cache.insert_build("swap_spear", make_test_build("swap_spear", "swap_spear", 6.0, 30.0, 0.0), vec![201]);
+        let armor_id = cache.insert_build("armor_wood", make_test_build("armor_wood", "swap_body", 16.0, 18.0, 0.0), vec![202]);
+        let hat_id = cache.insert_build("hat_winter", make_test_build("hat_winter", "swap_hat", 14.0, 12.0, 0.0), vec![203]);
+
+        let clip = AnimClip {
+            name: "idle_loop".into(),
+            facing_byte: facing_bits::DOWN,
+            root_hash: 0,
+            fps: 30.0,
+            frames: vec![AnimFrame {
+                bbox: [0.0; 4],
+                events: vec![],
+                elements: vec![
+                    elem("torso", 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 5.0),
+                    elem("swap_body", 0, 1.0, 0.0, 0.0, 1.0, 0.0, -2.0, 3.0),
+                    elem("headbase", 0, 1.0, 0.0, 0.0, 1.0, 0.0, -14.0, 2.0),
+                    elem("headbase_hat", 0, 1.0, 0.0, 0.0, 1.0, 0.0, -14.0, 1.9),
+                    elem("hair", 0, 1.0, 0.0, 0.0, 1.0, 0.0, -16.0, 1.8),
+                    elem("hair_hat", 0, 1.0, 0.0, 0.0, 1.0, 0.0, -16.0, 1.7),
+                    elem("swap_hat", 0, 1.0, 0.0, 0.0, 1.0, 0.0, -20.0, 1.0),
+                    elem("swap_object", 0, 1.0, 0.0, 0.0, 1.0, 12.0, -4.0, 0.0),
+                ],
+            }],
+        };
+
+        let mut ov = SymbolOverrideMap::new();
+        ov.set_override_name(symbols::SWAP_OBJECT, spear_id, "swap_spear", 0);
+        ov.set_override_name(symbols::SWAP_BODY, armor_id, "swap_body", 0);
+        ov.set_override_name(symbols::SWAP_HAT, hat_id, "swap_hat", 0);
+        ov.set_hat_hides_hair(true);
+
+        let eval = SkeletonEvaluator::new();
+        let res = eval.evaluate(&cache, base_id, &clip, 0.0, true, FacingDir::Down, &ov, [1.0; 4]);
+        let tex_ids: Vec<u32> = res.layers.iter().map(|l| l.texture_id).collect();
+        // Order: torso(101), swap_body(202), headbase_hat(101), swap_hat(203), swap_object(201).
+        // headbase, hair, hair_hat are hidden because hat is equipped with hides_hair=true.
+        assert_eq!(tex_ids, vec![101, 202, 101, 203, 201]);
+
+        // Missing override symbol gracefully falls back to base build texture 101.
+        let mut bad_ov = SymbolOverrideMap::new();
+        bad_ov.set_override_name(symbols::SWAP_OBJECT, spear_id, "nonexistent_symbol", 0);
+        bad_ov.set_override_name(symbols::SWAP_BODY, BuildAssetId(9999), "missing", 0);
+        let fallback_res = eval.evaluate(&cache, base_id, &clip, 0.0, true, FacingDir::Down, &bad_ov, [1.0; 4]);
+        assert!(fallback_res.layers.iter().all(|l| l.texture_id == 101));
+        assert_eq!(fallback_res.layers.len(), 5); // torso, swap_body, headbase, hair, swap_object
+    }
+
+    #[test]
+    fn frame_progression_and_subframe_blend_skip_discontinuous_swaps() {
+        let mut cache = SkeletonCache::empty();
+        let build_id = cache.insert_build("actor", make_multi_symbol_build("actor", &[("body", 10.0, 10.0)]), vec![77]);
+        let make_clip = |name: &str, dx: f32, frame_num_1: u32| AnimClip {
+            name: name.into(),
+            facing_byte: facing_bits::DOWN,
+            root_hash: 0,
+            fps: 10.0,
+            frames: vec![
+                AnimFrame { bbox: [0.0; 4], events: vec![], elements: vec![elem("body", 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)] },
+                AnimFrame { bbox: [0.0; 4], events: vec![], elements: vec![elem("body", frame_num_1, 1.0, 0.0, 0.0, 1.0, dx, 2.0, 1.0)] },
+                AnimFrame { bbox: [0.0; 4], events: vec![], elements: vec![elem("body", 0, 1.0, 0.0, 0.0, 1.0, dx * 2.0, 4.0, 1.0)] },
+            ],
+        };
+        let eval_blend = SkeletonEvaluator::new().with_subframe_blend(true);
+        let eval_snap = SkeletonEvaluator::new().with_subframe_blend(false);
+
+        for (clip_name, looping, dx) in [
+            ("idle", true, 2.0),
+            ("run", true, 8.0),
+            ("chop", false, 12.0),
+            ("attack", false, 16.0),
+            ("sleep", true, 1.5),
+        ] {
+            let clip = make_clip(clip_name, dx, 0);
+            let s0 = eval_snap.evaluate(&cache, build_id, &clip, 0.0, looping, FacingDir::Down, &SymbolOverrideMap::new(), [1.0; 4]);
+            let s1 = eval_snap.evaluate(&cache, build_id, &clip, 0.11, looping, FacingDir::Down, &SymbolOverrideMap::new(), [1.0; 4]);
+            let s2 = eval_snap.evaluate(&cache, build_id, &clip, 0.21, looping, FacingDir::Down, &SymbolOverrideMap::new(), [1.0; 4]);
+            assert_ne!(s0.frame_index, s1.frame_index, "{clip_name}");
+            assert_ne!(s1.frame_index, s2.frame_index, "{clip_name}");
+            assert!((s1.layers[0].corners_local[0][0] - s0.layers[0].corners_local[0][0] - dx).abs() < 1e-4);
+
+            // Halfway between frame 0 and frame 1 blends tx from 0 to dx/2.
+            let mid = eval_blend.evaluate(&cache, build_id, &clip, 0.05, looping, FacingDir::Down, &SymbolOverrideMap::new(), [1.0; 4]);
+            assert!((mid.blend_alpha - 0.5).abs() < 1e-3);
+            let expected_x0 = -5.0 + dx * 0.5;
+            assert!((mid.layers[0].corners_local[0][0] - expected_x0).abs() < 1e-3);
+
+            // Clamp check for non-looping clips.
+            if !looping {
+                let end = eval_snap.evaluate(&cache, build_id, &clip, 5.0, false, FacingDir::Down, &SymbolOverrideMap::new(), [1.0; 4]);
+                assert_eq!(end.frame_index, 2);
+            }
+        }
+
+        // Discontinuous frame_num swap skips matrix interpolation.
+        let swap_clip = make_clip("swap", 40.0, 5);
+        let mid_swap = eval_blend.evaluate(&cache, build_id, &swap_clip, 0.05, true, FacingDir::Down, &SymbolOverrideMap::new(), [1.0; 4]);
+        assert!((mid_swap.layers[0].corners_local[0][0] + 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn paperdoll_spec_maps_expected_items_and_emit_batches_merge() {
+        let spec = EquipmentPaperdollSpec::from_equipment(0, 15, 16, 33).with_beard_stage(2);
+        assert_eq!(spec.character_build_zip, "wilson.zip");
+        let zips: Vec<&str> = spec.overrides().iter().map(|s| s.zip_name).collect();
+        assert_eq!(zips, vec!["swap_spear.zip", "armor_wood.zip", "hat_winter.zip", "beard.zip"]);
+        assert_eq!(head_override_by_key("eyebrellahat").unwrap().zip_name, "hat_eyebrella.zip");
+        assert_eq!(hand_override_for_item(69).unwrap().zip_name, "swap_ham_bat.zip");
+        assert_eq!(hand_override_for_item(71).unwrap().zip_name, "swap_nightmaresword.zip");
+        assert_eq!(body_override_for_item(41).unwrap().zip_name, "swap_backpack.zip");
+
+        let layers = vec![
+            EvaluatedLayerQuad { texture_id: 1, corners_local: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], color: [1.0; 4], layer_idx: 0 },
+            EvaluatedLayerQuad { texture_id: 1, corners_local: [[2.0, 0.0], [3.0, 0.0], [3.0, 1.0], [2.0, 1.0]], uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], color: [1.0; 4], layer_idx: 1 },
+            EvaluatedLayerQuad { texture_id: 2, corners_local: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [1.0, 1.0]], uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [1.0, 1.0]], color: [0.5, 1.0, 1.0, 1.0], layer_idx: 2 },
+        ];
+        let mut verts = Vec::new();
+        let mut batches = Vec::new();
+        emit_sprite_vertices(Vec3::new(10.0, 0.0, 20.0), Vec3::X, Vec3::Y, 2.0, [1.0, 0.5, 1.0, 1.0], &layers, &mut verts, &mut batches);
+        assert_eq!(batches.len(), 2);
+        assert_eq!((batches[0].texture_id, batches[0].vertex_start, batches[0].vertex_count), (1, 0, 12));
+        assert_eq!((batches[1].texture_id, batches[1].vertex_start, batches[1].vertex_count), (2, 12, 3));
+        assert_eq!(verts[1].pos, [12.0, 0.0, 20.0]);
+        assert!((verts[12].color[0] - 0.5).abs() < 1e-5 && (verts[12].color[1] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn steam_vfs_multilayer_wilson_paperdoll_and_deerclops() {
+        let Ok(install) = DstInstallation::discover() else {
+            eprintln!("Steam DST not installed; skipping real VFS skeleton integration test");
+            return;
+        };
+        let Ok(vfs) = VirtualFs::open(install) else {
+            eprintln!("Failed to open Steam VirtualFs; skipping real VFS skeleton integration test");
+            return;
+        };
+        let mut cache = SkeletonCache::new(Arc::new(vfs));
+        let wilson = cache
+            .load_character_package(0)
+            .expect("load wilson character package")
+            .clone();
+        let paperdoll = EquipmentPaperdollSpec::from_equipment(0, 15, 16, 33); // spear + armor_wood + hat_winter
+        let ov = paperdoll.build_override_map(&mut cache);
+        assert!(ov.get_by_name(symbols::SWAP_OBJECT).is_some(), "swap_spear loaded");
+        assert!(ov.get_by_name(symbols::SWAP_BODY).is_some(), "armor_wood loaded");
+        assert!(ov.get_by_name(symbols::SWAP_HAT).is_some(), "hat_winter loaded");
+
+        let evaluator = SkeletonEvaluator::new();
+        let w_t0 = evaluator
+            .evaluate_named(&cache, &wilson, "run_loop", 0.0, true, FacingDir::SideRight, &ov, [1.0; 4])
+            .expect("evaluate wilson run_loop t=0");
+        let w_t1 = evaluator
+            .evaluate_named(&cache, &wilson, "run_loop", 0.25, true, FacingDir::SideRight, &ov, [1.0; 4])
+            .expect("evaluate wilson run_loop t=0.25");
+        let w_left = evaluator
+            .evaluate_named(&cache, &wilson, "run_loop", 0.0, true, FacingDir::SideLeft, &ov, [1.0; 4])
+            .expect("evaluate wilson run_loop left");
+        assert!(w_t0.layers.len() > 5, "wilson layers={}", w_t0.layers.len());
+        assert_ne!(w_t0.layers[0].corners_local, w_t1.layers[0].corners_local);
+        assert!(w_left.flipped_x && !w_t0.flipped_x);
+
+        let w_tex_set: HashSet<u32> = w_t0.layers.iter().map(|l| l.texture_id).collect();
+        assert!(w_tex_set.len() >= 3, "expected base + equipped override textures, got {w_tex_set:?}");
+
+        let deerclops = cache
+            .load_mob_package("deerclops")
+            .expect("load deerclops package")
+            .clone();
+        let d_t0 = evaluator
+            .evaluate_named(&cache, &deerclops, "walk_loop", 0.0, true, FacingDir::Down, &SymbolOverrideMap::new(), [1.0; 4])
+            .expect("evaluate deerclops walk_loop t=0");
+        let d_t1 = evaluator
+            .evaluate_named(&cache, &deerclops, "walk_loop", 0.5, true, FacingDir::Down, &SymbolOverrideMap::new(), [1.0; 4])
+            .expect("evaluate deerclops walk_loop t=0.5");
+        assert!(d_t0.layers.len() > 5, "deerclops layers={}", d_t0.layers.len());
+        assert_ne!(d_t0.bounds, d_t1.bounds, "deerclops frame bounds should evolve across walk_loop");
+
+        let mut verts = Vec::new();
+        let mut batches = Vec::new();
+        emit_sprite_vertices(Vec3::ZERO, Vec3::X, Vec3::Y, 1.0 / 150.0, [1.0; 4], &w_t0.layers, &mut verts, &mut batches);
+        assert!(!verts.is_empty() && !batches.is_empty());
+        let uploaded = cache.drain_pending_textures();
+        assert!(uploaded.len() >= 5, "expected decoded atlas uploads, got {}", uploaded.len());
+        eprintln!(
+            "SKELETON_STEAM_OK wilson_layers={} wilson_tex_ids={} deerclops_layers={} uploads={} wilson_bounds={:?} deerclops_bounds={:?}",
+            w_t0.layers.len(),
+            w_tex_set.len(),
+            d_t0.layers.len(),
+            uploaded.len(),
+            w_t0.bounds,
+            d_t0.bounds
+        );
+    }
+}

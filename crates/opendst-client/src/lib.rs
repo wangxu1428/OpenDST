@@ -7,3 +7,4 @@ pub mod renderer;
 pub mod timing;
 pub mod network;
 pub mod minimap;
+pub mod skeleton;

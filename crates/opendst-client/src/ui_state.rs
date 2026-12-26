@@ -547,17 +547,29 @@ impl UiState {
         !prefab.is_empty() && opendst_sim::cooking_full::ingredient_tags(prefab).is_some()
     }
 
+    pub fn reset_crockpot_state(&mut self) {
+        self.crockpot.slots = [None; 4];
+        self.crockpot.predicted_dish = None;
+        self.crockpot.progress_01 = 0.0;
+        self.crockpot.cooking = false;
+    }
+
+    pub fn finish_crockpot_cook(&mut self) {
+        self.reset_crockpot_state();
+    }
+
     pub fn open_crockpot(&mut self) {
         self.container.open = false;
         self.open_container = None;
         self.world_map.open = false;
         self.minimap_open = false;
+        self.reset_crockpot_state();
         self.crockpot.open = true;
-        self.update_crockpot_prediction();
     }
 
     pub fn close_crockpot(&mut self) {
         self.crockpot.open = false;
+        self.reset_crockpot_state();
     }
 
     pub fn update_crockpot_prediction(&mut self) {
@@ -938,7 +950,7 @@ impl UiState {
                 Vec::new()
             }
             UiKey::Escape if self.screen == ClientScreen::InGame && self.crockpot.open => {
-                self.crockpot.open = false;
+                self.close_crockpot();
                 Vec::new()
             }
             UiKey::Escape if self.screen == ClientScreen::InGame && self.container.open => {
@@ -1283,11 +1295,60 @@ mod tests {
         state.crockpot.set_progress(f32::NAN);
         assert_eq!(state.crockpot.progress_01, 0.0);
 
-        // Close button closes panel
+        // Close button closes panel and cleanly resets crockpot state
         let close_btn = ready_ui.find_target(UiHitTarget::CrockpotClose).expect("close button").rect.center();
         state.handle_pointer_down(PointerButton::Left, close_btn.0, close_btn.1, &ready_ui);
         state.handle_pointer_up(PointerButton::Left, close_btn.0, close_btn.1, &ready_ui);
         assert!(!state.crockpot.open);
+        assert!(!state.crockpot.cooking);
+        assert_eq!(state.crockpot.slots, [None; 4]);
+        assert_eq!(state.crockpot.predicted_dish, None);
+    }
+
+    #[test]
+    fn crockpot_consecutive_cooks_and_error_recovery() {
+        let mut state = UiState::default();
+        state.screen = ClientScreen::InGame;
+        state.inventory[0] = InventoryItem { item_code: 5, stack: 12, durability_pct: None, freshness_pct: Some(100) };
+        state.refresh_inventory_counts();
+        state.open_crockpot();
+
+        // First cook succeeds and finish_crockpot_cook unlocks a second cook.
+        for _ in 0..4 {
+            assert!(state.crockpot_insert_from_inventory(0));
+        }
+        assert_eq!(state.crockpot_try_cook(), Some([5, 5, 5, 5]));
+        assert!(state.crockpot.cooking);
+        assert_eq!(state.take_extended_actions(), vec![ExtendedUiAction::CookCrockpot([5, 5, 5, 5])]);
+        state.finish_crockpot_cook();
+        assert!(!state.crockpot.cooking);
+        assert_eq!(state.crockpot.slots, [None; 4]);
+        assert_eq!(state.crockpot.predicted_dish, None);
+        assert_eq!(state.crockpot.progress_01, 0.0);
+
+        // Second cook in the same session works cleanly.
+        for _ in 0..4 {
+            assert!(state.crockpot_insert_from_inventory(0));
+        }
+        assert_eq!(state.crockpot_try_cook(), Some([5, 5, 5, 5]));
+        assert!(state.crockpot.cooking);
+        let _ = state.take_extended_actions();
+
+        // Simulating a send/disconnect error resets cooking so retry is possible.
+        state.crockpot.cooking = false;
+        assert_eq!(state.crockpot_try_cook(), Some([5, 5, 5, 5]));
+        let _ = state.take_extended_actions();
+
+        // Closing/re-opening resets cooking, progress, slots, and prediction.
+        state.crockpot.set_progress(0.7);
+        state.close_crockpot();
+        assert!(!state.crockpot.open && !state.crockpot.cooking);
+        assert_eq!(state.crockpot.progress_01, 0.0);
+        assert_eq!(state.crockpot.slots, [None; 4]);
+        assert_eq!(state.crockpot.predicted_dish, None);
+        state.crockpot.cooking = true;
+        state.open_crockpot();
+        assert!(state.crockpot.open && !state.crockpot.cooking);
     }
 
     #[test]

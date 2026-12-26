@@ -47,6 +47,14 @@ struct SceneEntity {
     light: Option<(f32, [f32; 3], f32)>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SceneBuildStats {
+    pub boss_skeletons_rendered: u32,
+    pub mob_skeletons_rendered: u32,
+    pub structure_skeletons_rendered: u32,
+    pub skeleton_layers_rendered: u32,
+}
+
 pub struct WorldScene {
     pub world_label: String,
     pub world_span: f32,
@@ -72,6 +80,7 @@ pub struct WorldScene {
     player_equipment: (u8, u8, u8),
     skeleton_layers_rendered: u32,
     paperdoll_swaps_active: u32,
+    last_build_stats: SceneBuildStats,
 }
 
 impl WorldScene {
@@ -223,6 +232,7 @@ impl WorldScene {
             player_equipment: (0, 0, 0),
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
+            last_build_stats: SceneBuildStats::default(),
         }
     }
 
@@ -292,6 +302,7 @@ impl WorldScene {
             player_equipment: (0, 0, 0),
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
+            last_build_stats: SceneBuildStats::default(),
         }
     }
 
@@ -370,6 +381,7 @@ impl WorldScene {
             player_equipment: (0, 0, 0),
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
+            last_build_stats: SceneBuildStats::default(),
         }
     }
 
@@ -452,6 +464,7 @@ impl WorldScene {
             player_equipment: (0, 0, 0),
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
+            last_build_stats: SceneBuildStats::default(),
         };
         (scene, server_map, (sx, sz))
     }
@@ -531,6 +544,7 @@ impl WorldScene {
             player_equipment: (0, 0, 0),
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
+            last_build_stats: SceneBuildStats::default(),
         }
     }
 
@@ -599,6 +613,7 @@ impl WorldScene {
             player_equipment: (0, 0, 0),
             skeleton_layers_rendered: 0,
             paperdoll_swaps_active: 0,
+            last_build_stats: SceneBuildStats::default(),
         }
     }
 
@@ -625,6 +640,10 @@ impl WorldScene {
 
     pub fn skeleton_layers_rendered(&self) -> u32 {
         self.skeleton_layers_rendered
+    }
+
+    pub fn last_build_stats(&self) -> SceneBuildStats {
+        self.last_build_stats
     }
 
     pub fn paperdoll_swaps_active(&self) -> u32 {
@@ -658,9 +677,22 @@ impl WorldScene {
             } else {
                 raw_key
             };
-            let Some(spec) = prefab_spec(key).or_else(|| {
-                (state.prefab_id == 1).then(|| prefab_spec("wilson")).flatten()
-            }) else {
+            let spec = prefab_spec(key)
+                .or_else(|| (state.prefab_id == 1).then(|| prefab_spec("wilson")).flatten())
+                .or_else(|| {
+                    entity_skeleton_spec(key).map(|sk| crate::catalog::PrefabSpec {
+                        key: sk.key,
+                        build_zip: sk.build_zip,
+                        extra_build_zip: None,
+                        anim_zip: sk.bank_zips.first().copied().unwrap_or(sk.build_zip),
+                        clip: "idle_loop",
+                        symbol_override: None,
+                        preferred_facing: 0x04,
+                        scale: if sk.category == SkeletonCategory::Boss { 1.15 } else { 1.0 },
+                        light: None,
+                    })
+                });
+            let Some(spec) = spec else {
                 continue;
             };
             let (x, z) = QuantizedEntityNetState::to_world_pos(state.x_q16, state.z_q16);
@@ -750,6 +782,8 @@ impl WorldScene {
                 1.14
             } else if key == "deerclops" || key == "bearger" {
                 1.08
+            } else if matches!(key, "dragonfly" | "moose" | "antlion" | "beequeen" | "minotaur" | "klaus" | "toadstool") {
+                1.15
             } else if key == "cave_entrance" || key == "cave_exit" {
                 1.12
             } else {
@@ -808,7 +842,7 @@ impl WorldScene {
                     | "cave_entrance" | "cave_exit" | "flower_cave" | "batcave"
                     | "cavein_boulder" | "bat" | "worm" | "monkey"
                     | "ground_lantern" | "quake_falling_debris"
-            );
+            ) || entity_skeleton_spec(key).is_some();
             self.spatial.insert(index, x, z, if is_major { 1 } else { 2 });
             self.entities.push(SceneEntity {
                 entity_id: state.entity_id,
@@ -1112,6 +1146,7 @@ impl WorldScene {
         let empty_overrides = SymbolOverrideMap::new();
         self.skeleton_layers_rendered = 0;
         self.paperdoll_swaps_active = 0;
+        self.last_build_stats = SceneBuildStats::default();
         for &(_, idx) in &visible {
             let ent = self.entities[idx].clone();
             if self.use_skeletons && self.skeleton_cache.is_some() && skeleton_allowed.contains(&idx)
@@ -1183,6 +1218,23 @@ impl WorldScene {
                                 self.skeleton_layers_rendered = self
                                     .skeleton_layers_rendered
                                     .saturating_add(layer_count as u32);
+                                self.last_build_stats.skeleton_layers_rendered =
+                                    self.skeleton_layers_rendered;
+                                match spec.category {
+                                    SkeletonCategory::Boss => {
+                                        self.last_build_stats.boss_skeletons_rendered =
+                                            self.last_build_stats.boss_skeletons_rendered.saturating_add(1);
+                                    }
+                                    SkeletonCategory::Mob => {
+                                        self.last_build_stats.mob_skeletons_rendered =
+                                            self.last_build_stats.mob_skeletons_rendered.saturating_add(1);
+                                    }
+                                    SkeletonCategory::Structure => {
+                                        self.last_build_stats.structure_skeletons_rendered =
+                                            self.last_build_stats.structure_skeletons_rendered.saturating_add(1);
+                                    }
+                                    SkeletonCategory::Character | SkeletonCategory::Boat => {}
+                                }
                                 self.paperdoll_swaps_active =
                                     self.paperdoll_swaps_active.max(swaps);
                                 self.anim_clips_played
@@ -1447,6 +1499,18 @@ pub fn prefab_name(prefab_id: u16) -> Option<&'static str> {
         115 => Some("researchlab4"),
         116 => Some("tent"),
         117 => Some("abigail"),
+        118 => Some("dragonfly"),
+        119 => Some("moose"),
+        120 => Some("antlion"),
+        121 => Some("beequeen"),
+        122 => Some("minotaur"),
+        123 => Some("klaus"),
+        124 => Some("toadstool"),
+        125 => Some("beefalo"),
+        126 => Some("bunnyman"),
+        127 => Some("knight"),
+        128 => Some("tallbird"),
+        129 => Some("walrus"),
         _ => None,
     }
 }
@@ -1550,6 +1614,18 @@ fn fallback_prefab_tint(key: &str) -> [f32; 4] {
         "icehound" => [0.44, 0.82, 0.98, 1.0],
         "deerclops" => [0.82, 0.90, 0.96, 1.0],
         "bearger" => [0.34, 0.30, 0.28, 1.0],
+        "dragonfly" => [0.92, 0.42, 0.18, 1.0],
+        "moose" => [0.54, 0.62, 0.68, 1.0],
+        "antlion" => [0.84, 0.62, 0.36, 1.0],
+        "beequeen" => [0.94, 0.78, 0.24, 1.0],
+        "minotaur" => [0.56, 0.48, 0.42, 1.0],
+        "klaus" => [0.76, 0.28, 0.26, 1.0],
+        "toadstool" => [0.56, 0.34, 0.68, 1.0],
+        "beefalo" => [0.46, 0.34, 0.24, 1.0],
+        "bunnyman" => [0.86, 0.80, 0.76, 1.0],
+        "knight" => [0.68, 0.70, 0.74, 1.0],
+        "tallbird" => [0.22, 0.22, 0.28, 1.0],
+        "walrus" => [0.52, 0.56, 0.62, 1.0],
         "resurrectionstone" => [0.68, 0.72, 0.78, 1.0],
         "ghost_player" => [0.76, 0.92, 1.0, 0.68],
         "lightbulb" | "flower_cave" => [0.84, 0.96, 0.56, 1.0],
@@ -1818,6 +1894,11 @@ mod tests {
             "skeleton layers exceeded budget: {}",
             scene.skeleton_layers_rendered()
         );
+        let bstats = scene.last_build_stats();
+        assert_eq!(bstats.skeleton_layers_rendered, scene.skeleton_layers_rendered());
+        assert!(bstats.boss_skeletons_rendered >= 1, "bosses={}", bstats.boss_skeletons_rendered);
+        assert!(bstats.mob_skeletons_rendered >= 1, "mobs={}", bstats.mob_skeletons_rendered);
+        assert!(bstats.structure_skeletons_rendered >= 1, "structs={}", bstats.structure_skeletons_rendered);
         assert!(scene.paperdoll_swaps_active() >= 3, "swaps={}", scene.paperdoll_swaps_active());
         assert!(pkt.visible_entities > 20, "visible={}", pkt.visible_entities);
         eprintln!(

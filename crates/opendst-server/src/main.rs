@@ -2750,7 +2750,7 @@ fn day1_v10_parity_snapshot(world: &Day1World, player_slot: u32) -> Option<V10Pa
 }
 
 fn day1_entity_candidates(world: &Day1World) -> Vec<EntityNetSnapshot> {
-    world
+    let mut out: Vec<EntityNetSnapshot> = world
         .iter_net_entities()
         .into_iter()
         .map(|entity| {
@@ -2764,7 +2764,109 @@ fn day1_entity_candidates(world: &Day1World) -> Vec<EntityNetSnapshot> {
                 hp_pct: entity.hp_pct,
             }
         })
-        .collect()
+        .collect();
+    if let Some(p2) = world.phase2.as_ref() {
+        use opendst_sim::bosses_ext::ExtendedBossKind;
+        use opendst_sim::ecosystem::ClockworkKind;
+        for boss in p2.extended_bosses.bosses.values() {
+            if !boss.alive {
+                continue;
+            }
+            let prefab_id = match boss.kind {
+                ExtendedBossKind::Dragonfly => 118,
+                ExtendedBossKind::MooseGoose => 119,
+                ExtendedBossKind::Antlion => 120,
+                ExtendedBossKind::BeeQueen => 121,
+                ExtendedBossKind::AncientGuardian => 122,
+                ExtendedBossKind::Klaus => 123,
+                ExtendedBossKind::Toadstool => 124,
+            };
+            let (x_q16, z_q16) = QuantizedEntityNetState::from_world_pos(boss.x, boss.z);
+            let hp_pct = ((boss.hp / boss.max_hp.max(1.0)).clamp(0.0, 1.0) * 100.0).round() as u8;
+            out.push(EntityNetSnapshot {
+                entity_id: boss.id,
+                x_q16,
+                z_q16,
+                prefab_id,
+                sg_and_facing: 0,
+                hp_pct,
+            });
+        }
+        for beef in &p2.ecosystem.beefalo_herd {
+            if beef.health <= 0.0 {
+                continue;
+            }
+            let (x_q16, z_q16) = QuantizedEntityNetState::from_world_pos(beef.pos.0, beef.pos.1);
+            let hp_pct = ((beef.health / opendst_sim::ecosystem::tuning::BEEFALO_HEALTH)
+                .clamp(0.0, 1.0)
+                * 100.0)
+                .round() as u8;
+            out.push(EntityNetSnapshot {
+                entity_id: 40_000u32.saturating_add(beef.id),
+                x_q16,
+                z_q16,
+                prefab_id: 125,
+                sg_and_facing: 0,
+                hp_pct,
+            });
+        }
+        for bunny in &p2.ecosystem.bunnymen {
+            if bunny.health <= 0.0 {
+                continue;
+            }
+            let (x_q16, z_q16) = QuantizedEntityNetState::from_world_pos(bunny.pos.0, bunny.pos.1);
+            let hp_pct = ((bunny.health / opendst_sim::ecosystem::tuning::BUNNYMAN_HEALTH)
+                .clamp(0.0, 1.0)
+                * 100.0)
+                .round() as u8;
+            out.push(EntityNetSnapshot {
+                entity_id: 41_000u32.saturating_add(bunny.id),
+                x_q16,
+                z_q16,
+                prefab_id: 126,
+                sg_and_facing: 0,
+                hp_pct,
+            });
+        }
+        for cw in &p2.ecosystem.clockworks {
+            if cw.health <= 0.0 || cw.kind != ClockworkKind::Knight {
+                continue;
+            }
+            let (x_q16, z_q16) = QuantizedEntityNetState::from_world_pos(cw.pos.0, cw.pos.1);
+            let hp_pct = ((cw.health / opendst_sim::ecosystem::tuning::KNIGHT_HEALTH)
+                .clamp(0.0, 1.0)
+                * 100.0)
+                .round() as u8;
+            out.push(EntityNetSnapshot {
+                entity_id: 42_000u32.saturating_add(cw.id),
+                x_q16,
+                z_q16,
+                prefab_id: 127,
+                sg_and_facing: 0,
+                hp_pct,
+            });
+        }
+        for (idx, tb) in p2.ecosystem.tallbirds.iter().enumerate() {
+            if tb.parent_hp <= 0.0 {
+                continue;
+            }
+            let (x_q16, z_q16) =
+                QuantizedEntityNetState::from_world_pos(tb.nest_pos.0, tb.nest_pos.1);
+            let hp_pct = ((tb.parent_hp / opendst_sim::ecosystem::tuning::TALLBIRD_HEALTH)
+                .clamp(0.0, 1.0)
+                * 100.0)
+                .round() as u8;
+            out.push(EntityNetSnapshot {
+                entity_id: 43_000u32.saturating_add(idx as u32),
+                x_q16,
+                z_q16,
+                prefab_id: 128,
+                sg_and_facing: 0,
+                hp_pct,
+            });
+        }
+    }
+    out
 }
 
 fn send_day1_snapshots(

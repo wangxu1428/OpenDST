@@ -9,12 +9,12 @@ pub mod impairment;
 
 pub use protocol::{
     decode_packet, encode_packet, AoiDeltaSnapshot, CaveStatusSnapshot, ClientHello, ClientInput,
-    ClientShardJoin, NetError, PacketHeader, PacketKind, PlayerHudSnapshot,
+    ClientShardJoin, NetError, PacketHeader, PacketKind, Phase2WorldSnapshot, PlayerHudSnapshot,
     QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerWelcome, ShardRedirect,
     ShardTransferAck, V10ParitySnapshot, CAVE_STATUS_SNAPSHOT_SIZE, CLIENT_SHARD_JOIN_SIZE,
     ENTITY_NET_SIZE, FLAG_ATTACK, FLAG_SMART_ACTION, FLAG_USE_SLOT, HEADER_SIZE,
-    MAX_AOI_ENTITIES_PER_SNAPSHOT, MAX_UDP_PACKET, PROTO_MAGIC, PROTO_VERSION,
-    SHARD_REDIRECT_SIZE, SHARD_TRANSFER_ACK_SIZE, V10_PARITY_SNAPSHOT_SIZE,
+    MAX_AOI_ENTITIES_PER_SNAPSHOT, MAX_UDP_PACKET, PHASE2_WORLD_SNAPSHOT_SIZE, PROTO_MAGIC,
+    PROTO_VERSION, SHARD_REDIRECT_SIZE, SHARD_TRANSFER_ACK_SIZE, V10_PARITY_SNAPSHOT_SIZE,
 };
 pub use transport::{
     ClientTransport, DeliveryMode, PeerId, ServerTransport, TransportError, TransportEvent,
@@ -55,7 +55,127 @@ mod tests {
             let _ = ShardTransferAck::decode(&bytes);
             let _ = CaveStatusSnapshot::decode(&bytes);
             let _ = V10ParitySnapshot::decode(&bytes);
+            let _ = Phase2WorldSnapshot::decode(&bytes);
         }
+    }
+
+    #[test]
+    fn phase2_world_snapshot_and_commands_roundtrip_and_reject_invalid() {
+        assert!(matches!(
+            PacketKind::from_u8(3),
+            Err(NetError::UnknownPacketKind(3))
+        ));
+        let snap = Phase2WorldSnapshot {
+            server_tick: 12_345,
+            full_character_id: 17,
+            active_boss_kind: 0,
+            active_boss_hp: 25_000.0,
+            active_boss_max_hp: 27_500.0,
+            active_boss_phase: 2,
+            bosses_defeated_mask: 0x0155,
+            beefalo_mounted: true,
+            beefalo_domestication_permille: 750,
+            cooked_dishes_count: 14,
+            giant_crops_harvested: 3,
+            nightmare_phase: 2,
+            ancient_altar_repaired: true,
+            on_boat: true,
+            boat_hull_hp: 185.5,
+            boat_leaks: 1,
+            moon_phase: 2,
+            enlightenment_pct: 90,
+            fuelweaver_hp: 16_000.0,
+            champion_phase: 3,
+            champion_hp: 11_000.0,
+            deployed_structures_count: 7,
+        };
+        let encoded = snap.encode();
+        assert_eq!(encoded.len(), PHASE2_WORLD_SNAPSHOT_SIZE);
+        let pkt = encode_packet(PacketKind::Phase2WorldSnapshot, 42, 12_345, &encoded).unwrap();
+        let (hdr, body) = decode_packet(&pkt).unwrap();
+        assert_eq!(hdr.kind, PacketKind::Phase2WorldSnapshot);
+        assert_eq!(Phase2WorldSnapshot::decode(body).unwrap(), snap);
+
+        let mut bad_char = snap.clone();
+        bad_char.full_character_id = 18;
+        assert!(Phase2WorldSnapshot::decode(&bad_char.encode()).is_err());
+
+        let mut bad_boss = snap.clone();
+        bad_boss.active_boss_kind = 6;
+        assert!(Phase2WorldSnapshot::decode(&bad_boss.encode()).is_err());
+
+        let mut bad_nan = snap.clone();
+        bad_nan.boat_hull_hp = f32::NAN;
+        assert!(Phase2WorldSnapshot::decode(&bad_nan.encode()).is_err());
+
+        let mut bad_dom = snap.clone();
+        bad_dom.beefalo_domestication_permille = 1001;
+        assert!(Phase2WorldSnapshot::decode(&bad_dom.encode()).is_err());
+
+        let mut bad_mask = snap.clone();
+        bad_mask.bosses_defeated_mask = 0x0200;
+        assert!(Phase2WorldSnapshot::decode(&bad_mask.encode()).is_err());
+
+        let valid_cmds = [
+            NetCommandKind::DeployStructureAt { recipe_id: 2, x: 3.5, z: -2.0 },
+            NetCommandKind::SelectFullCharacter { character_id: 17 },
+            NetCommandKind::UseExtendedPerk { action: 1, param: 0 },
+            NetCommandKind::CookFullPot { ing0: 0, ing1: 1, ing2: 2, ing3: 3, portable: true },
+            NetCommandKind::EcosystemAction { action: 3, target_id: 1, param: 0 },
+            NetCommandKind::FarmingRuinsAction { action: 1, x_q: -2, z_q: 4, param: 3 },
+            NetCommandKind::OceanBoatAction { action: 2, dir_x_q: 100, dir_z_q: -50, param: 0 },
+            NetCommandKind::LunarEndgameAction { action: 5, param: 0 },
+        ];
+        let mut validator = InputValidator::new(32);
+        for (idx, kind) in valid_cmds.into_iter().enumerate() {
+            let pkt = ClientCommandPacket {
+                client_seq: (idx + 1) as u32,
+                client_tick: 10,
+                kind: kind.clone(),
+            };
+            let decoded = ClientCommandPacket::decode(&pkt.encode()).unwrap();
+            assert_eq!(decoded.kind, kind);
+            assert!(validator.validate(decoded, 10).is_ok());
+        }
+
+        let invalid_cmds = [
+            NetCommandKind::DeployStructureAt { recipe_id: 2, x: f32::NAN, z: 0.0 },
+            NetCommandKind::DeployStructureAt { recipe_id: 0, x: 0.0, z: 0.0 },
+            NetCommandKind::DeployStructureAt { recipe_id: 2, x: 999.0, z: 0.0 },
+            NetCommandKind::SelectFullCharacter { character_id: 18 },
+            NetCommandKind::UseExtendedPerk { action: 9, param: 0 },
+            NetCommandKind::CookFullPot { ing0: 128, ing1: 0, ing2: 0, ing3: 0, portable: false },
+            NetCommandKind::EcosystemAction { action: 8, target_id: 1, param: 0 },
+            NetCommandKind::FarmingRuinsAction { action: 9, x_q: 0, z_q: 0, param: 0 },
+            NetCommandKind::OceanBoatAction { action: 8, dir_x_q: 0, dir_z_q: 0, param: 0 },
+            NetCommandKind::LunarEndgameAction { action: 8, param: 0 },
+        ];
+        for (idx, kind) in invalid_cmds.into_iter().enumerate() {
+            let pkt = ClientCommandPacket {
+                client_seq: (100 + idx) as u32,
+                client_tick: 11,
+                kind,
+            };
+            assert!(matches!(
+                validator.validate(pkt, 11),
+                Err(CommandRejectReason::InvalidBounds)
+            ));
+        }
+
+        let mut bad_portable = ClientCommandPacket {
+            client_seq: 1,
+            client_tick: 1,
+            kind: NetCommandKind::CookFullPot {
+                ing0: 0,
+                ing1: 0,
+                ing2: 0,
+                ing3: 0,
+                portable: true,
+            },
+        }
+        .encode();
+        bad_portable[13] = 2;
+        assert!(ClientCommandPacket::decode(&bad_portable).is_err());
     }
 
     #[test]

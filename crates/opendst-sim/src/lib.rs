@@ -34,8 +34,9 @@ pub use sim::{
 pub use survival::{
     craft_recipe_from_code, pack_sg_facing, v09_player_id_to_slot, AudioEvent, AudioEventKind,
     CraftRecipe, Day1World, DayPhase, EntityAnimState, InventorySlot, ItemKind, PendingOutFreeze,
-    PlayerLightState, PlayerSurvivalState, PromptKind, ShardWalRecord, ShardWalState,
-    SurvivalCommand, SurvivalEntity, SurvivalEntityKind, SurvivalNetEntity, SurvivalScenario,
-    V07HudFields, V07WorldData, V08CasOutcome, V08RaidData, V08RaidHudFields, V09CaveHudFields,
-    V09ShardData, V10ParityData, V10ParityHudFields, WorldClock,
+    Phase2WorldData, Phase2WorldHudFields, PlayerLightState, PlayerSurvivalState, PromptKind,
+    ShardWalRecord, ShardWalState, SurvivalCommand, SurvivalEntity, SurvivalEntityKind,
+    SurvivalNetEntity, SurvivalScenario, V07HudFields, V07WorldData, V08CasOutcome, V08RaidData,
+    V08RaidHudFields, V09CaveHudFields, V09ShardData, V10ParityData, V10ParityHudFields,
+    WorldClock,
 };

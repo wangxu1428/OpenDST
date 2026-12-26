@@ -116,6 +116,10 @@ numeric_enum!(SurvivalScenario {
     V09CavesMaster = 4,
     V09CavesUnder = 5,
     V10Parity = 6,
+    V21RosterBosses = 7,
+    V22EcoRuins = 8,
+    V23OceanLunar = 9,
+    FullDst = 10,
 });
 
 impl Default for SurvivalScenario {
@@ -1264,6 +1268,369 @@ pub enum SurvivalCommand {
         action: u8,
         param: u8,
     },
+    DeployStructureAt {
+        player_slot: u32,
+        recipe_id: u8,
+        x: f32,
+        z: f32,
+    },
+    SelectFullCharacter {
+        player_slot: u32,
+        character_id: u8,
+    },
+    UseExtendedPerk {
+        player_slot: u32,
+        action: u8,
+        param: u8,
+    },
+    CookFullPot {
+        player_slot: u32,
+        ing0: u8,
+        ing1: u8,
+        ing2: u8,
+        ing3: u8,
+        portable: bool,
+    },
+    EcosystemAction {
+        player_slot: u32,
+        action: u8,
+        target_id: u32,
+        param: u8,
+    },
+    FarmingRuinsAction {
+        player_slot: u32,
+        action: u8,
+        x_q: i16,
+        z_q: i16,
+        param: u8,
+    },
+    OceanBoatAction {
+        player_slot: u32,
+        action: u8,
+        dir_x_q: i16,
+        dir_z_q: i16,
+        param: u8,
+    },
+    LunarEndgameAction {
+        player_slot: u32,
+        action: u8,
+        param: u8,
+    },
+}
+
+/// Phase 2 (`v2.1`–`v2.3` / `full_dst`) HUD & wire snapshot fields.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Phase2WorldHudFields {
+    pub full_character_id: u8,
+    pub active_boss_kind: u8,
+    pub active_boss_hp: f32,
+    pub active_boss_max_hp: f32,
+    pub active_boss_phase: u8,
+    pub bosses_defeated_mask: u16,
+    pub beefalo_mounted: bool,
+    pub beefalo_domestication_permille: u16,
+    pub cooked_dishes_count: u32,
+    pub giant_crops_harvested: u16,
+    pub nightmare_phase: u8,
+    pub ancient_altar_repaired: bool,
+    pub on_boat: bool,
+    pub boat_hull_hp: f32,
+    pub boat_leaks: u8,
+    pub moon_phase: u8,
+    pub enlightenment_pct: u8,
+    pub fuelweaver_hp: f32,
+    pub champion_phase: u8,
+    pub champion_hp: f32,
+    pub deployed_structures_count: u32,
+}
+
+mod farm_world_json_serde {
+    use super::{Deserialize, Deserializer, Serialize, Serializer};
+    use crate::farming_full::{FarmPlant, FarmRng, FarmWorld, SoilTile, SoilTileCoord};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize)]
+    struct FarmWorldSurrogate {
+        rng: FarmRng,
+        next_plant_id: u64,
+        tiles: Vec<(SoilTileCoord, SoilTile)>,
+        plants: BTreeMap<u64, FarmPlant>,
+    }
+
+    pub fn serialize<S: Serializer>(world: &FarmWorld, serializer: S) -> Result<S::Ok, S::Error> {
+        let surrogate = FarmWorldSurrogate {
+            rng: world.rng.clone(),
+            next_plant_id: world.next_plant_id,
+            tiles: world.tiles.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            plants: world.plants.clone(),
+        };
+        surrogate.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<FarmWorld, D::Error> {
+        let surrogate = FarmWorldSurrogate::deserialize(deserializer)?;
+        let tiles: BTreeMap<SoilTileCoord, SoilTile> = surrogate.tiles.into_iter().collect();
+        Ok(FarmWorld {
+            rng: surrogate.rng,
+            next_plant_id: surrogate.next_plant_id,
+            tiles,
+            plants: surrogate.plants,
+        })
+    }
+}
+
+/// Phase 2 (`v2.1`–`v2.3` / `full_dst`) deterministic simulation container.
+/// Stored as `Option<Phase2WorldData>` on `Day1World` with `#[serde(default)]`
+/// so all ODSV v3–v8 saves deserialize cleanly with bit-exact digests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Phase2WorldData {
+    pub extended_characters: std::collections::BTreeMap<u8, crate::characters_ext::ExtendedCharacterState>,
+    pub extended_bosses: crate::bosses_ext::ExtendedBossManager,
+    pub ecosystem: crate::ecosystem::EcosystemWorld,
+    #[serde(with = "farm_world_json_serde")]
+    pub farming_full: crate::farming_full::FarmWorld,
+    pub ruins: crate::ruins::RuinsWorld,
+    pub ocean: crate::ocean::OceanWorldState,
+    pub lunar: crate::lunar::LunarWorldState,
+    pub bosses_defeated_mask: u16,
+    pub giant_crops_harvested: u16,
+    pub cooked_dishes_count: u32,
+    pub last_cooked_dish_code: u16,
+    pub deployed_structures_count: u32,
+    pub ancient_crafted_count: u32,
+    pub last_action_ok: bool,
+}
+
+impl PartialEq for Phase2WorldData {
+    fn eq(&self, other: &Self) -> bool {
+        self.extended_characters == other.extended_characters
+            && self.extended_bosses == other.extended_bosses
+            && self.ecosystem == other.ecosystem
+            && self.farming_full.state_digest() == other.farming_full.state_digest()
+            && self.ruins.state_digest() == other.ruins.state_digest()
+            && self.ocean == other.ocean
+            && self.lunar == other.lunar
+            && self.bosses_defeated_mask == other.bosses_defeated_mask
+            && self.giant_crops_harvested == other.giant_crops_harvested
+            && self.cooked_dishes_count == other.cooked_dishes_count
+            && self.last_cooked_dish_code == other.last_cooked_dish_code
+            && self.deployed_structures_count == other.deployed_structures_count
+            && self.ancient_crafted_count == other.ancient_crafted_count
+            && self.last_action_ok == other.last_action_ok
+    }
+}
+
+impl Phase2WorldData {
+    pub fn new(seed: u64, scenario: SurvivalScenario) -> Self {
+        use crate::bosses_ext::ExtendedBossKind;
+        use crate::characters_ext::{ExtendedCharacterState, FullRosterId};
+        use crate::ecosystem::{
+            BeefaloState, BunnymanState, ClockworkKind, ClockworkMob, HiveKind, PigKingState,
+            PondState, RockLobsterState, TallbirdEcosystem, WalrusCampState,
+        };
+        use crate::farming_full::{FarmCropKind, SoilTileCoord};
+        use crate::lunar::{MoonGlassNode, StoneFruitBush, StoneFruitStage};
+        use crate::ocean::{BoatEntity, BoatKind};
+
+        let mut extended_characters = std::collections::BTreeMap::new();
+        extended_characters.insert(0, ExtendedCharacterState::new(FullRosterId::Wilson));
+
+        let mut extended_bosses = crate::bosses_ext::ExtendedBossManager::new(seed ^ 0x21B0_5501);
+        if matches!(
+            scenario,
+            SurvivalScenario::V21RosterBosses | SurvivalScenario::FullDst
+        ) {
+            let spawns = [
+                (ExtendedBossKind::Dragonfly, 24.0, 0.0),
+                (ExtendedBossKind::MooseGoose, -24.0, 0.0),
+                (ExtendedBossKind::Antlion, 0.0, 26.0),
+                (ExtendedBossKind::BeeQueen, 0.0, -26.0),
+                (ExtendedBossKind::AncientGuardian, 22.0, 22.0),
+                (ExtendedBossKind::Klaus, -22.0, -22.0),
+            ];
+            for (kind, x, z) in spawns {
+                extended_bosses.spawn_boss(kind, x, z);
+            }
+        }
+
+        let mut ecosystem = crate::ecosystem::EcosystemWorld::default();
+        let mut farming_full = crate::farming_full::FarmWorld::new(seed ^ 0x22FA_0001);
+        let ruins = crate::ruins::RuinsWorld::new(seed ^ 0x22A1_0001);
+        if matches!(
+            scenario,
+            SurvivalScenario::V22EcoRuins | SurvivalScenario::FullDst
+        ) {
+            ecosystem.beefalo_herd.push(BeefaloState::new(1, (8.0, 0.0)));
+            ecosystem.pig_king = Some(PigKingState::new((-10.0, 6.0)));
+            ecosystem.walrus_camps.push(WalrusCampState::new((-14.0, -10.0)));
+            ecosystem.bees.add_hive(1, HiveKind::Beebox, (6.0, -8.0), 4);
+            ecosystem.tallbirds.push(TallbirdEcosystem::new((16.0, -10.0)));
+            ecosystem.ponds.push(PondState::new(1, (-8.0, 12.0), false));
+            ecosystem
+                .clockworks
+                .push(ClockworkMob::new(1, ClockworkKind::Knight, (18.0, 12.0)));
+            ecosystem.bunnymen.push(BunnymanState::new(1, (-16.0, 14.0)));
+            ecosystem
+                .rock_lobsters
+                .push(RockLobsterState::new(1, (14.0, -16.0)));
+
+            let tile = SoilTileCoord { x: 0, z: 0 };
+            farming_full.till_tile(tile);
+            let _ = farming_full.plant_crop(FarmCropKind::Carrot, tile, 0.5, 0.5);
+        }
+
+        let mut ocean = crate::ocean::OceanWorldState::new(seed ^ 0x230C_0001);
+        let mut lunar = crate::lunar::LunarWorldState::new(seed ^ 0x231A_0001);
+        if matches!(
+            scenario,
+            SurvivalScenario::V23OceanLunar | SurvivalScenario::FullDst
+        ) {
+            ocean.add_boat(BoatEntity::new_standard(1, BoatKind::Wood, 0.0, 0.0));
+            ocean.spawn_malbatross(1, 20.0, 12.0);
+            lunar
+                .hot_springs
+                .insert(1, crate::lunar::HotSpringState::new(1, -6.0, 4.0));
+            lunar.stone_fruit_bushes.insert(
+                1,
+                StoneFruitBush::new(1, 6.0, 4.0, StoneFruitStage::Ripe),
+            );
+            lunar
+                .moon_glass_nodes
+                .insert(1, MoonGlassNode::new(1, 8.0, -4.0));
+            lunar.spawn_fuelweaver(1);
+            lunar.spawn_celestial_champion(1);
+        }
+
+        Self {
+            extended_characters,
+            extended_bosses,
+            ecosystem,
+            farming_full,
+            ruins,
+            ocean,
+            lunar,
+            bosses_defeated_mask: 0,
+            giant_crops_harvested: 0,
+            cooked_dishes_count: 0,
+            last_cooked_dish_code: 0,
+            deployed_structures_count: 0,
+            ancient_crafted_count: 0,
+            last_action_ok: true,
+        }
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        if self.bosses_defeated_mask > 0x01FF {
+            return Err("phase2 bosses_defeated_mask out of range".into());
+        }
+        for (&slot, ch) in &self.extended_characters {
+            if (ch.id as u8) > 17
+                || !ch.health.is_finite()
+                || !ch.max_health.is_finite()
+                || !ch.hunger.is_finite()
+                || !ch.sanity.is_finite()
+            {
+                return Err(format!("phase2 extended_character slot {slot} invalid"));
+            }
+        }
+        for (&id, boss) in &self.extended_bosses.bosses {
+            if !boss.x.is_finite()
+                || !boss.z.is_finite()
+                || !boss.hp.is_finite()
+                || !boss.max_hp.is_finite()
+                || boss.hp < 0.0
+                || boss.max_hp <= 0.0
+            {
+                return Err(format!("phase2 extended boss {id} has invalid numeric state"));
+            }
+        }
+        for b in &self.ecosystem.beefalo_herd {
+            if !b.pos.0.is_finite()
+                || !b.pos.1.is_finite()
+                || !b.domestication.is_finite()
+                || !(0.0..=1.0).contains(&b.domestication)
+                || !b.hunger.is_finite()
+            {
+                return Err(format!("phase2 beefalo {} has invalid state", b.id));
+            }
+        }
+        if !self.ocean.sim_time_s.is_finite() || self.ocean.sim_time_s < 0.0 {
+            return Err("phase2 ocean sim_time_s invalid".into());
+        }
+        for (&id, boat) in &self.ocean.boats {
+            if !boat.x.is_finite()
+                || !boat.z.is_finite()
+                || !boat.vx.is_finite()
+                || !boat.vz.is_finite()
+                || !boat.heading_rad.is_finite()
+                || !boat.hull_hp.is_finite()
+                || !boat.max_hull_hp.is_finite()
+                || boat.hull_hp < 0.0
+                || boat.max_hull_hp <= 0.0
+            {
+                return Err(format!("phase2 boat {id} has invalid numeric state"));
+            }
+        }
+        if let Some(mal) = &self.ocean.malbatross {
+            if !mal.hp.is_finite() || mal.hp < 0.0 || !mal.x.is_finite() || !mal.z.is_finite() {
+                return Err("phase2 malbatross has invalid numeric state".into());
+            }
+        }
+        if !self.lunar.sim_time_s.is_finite()
+            || self.lunar.sim_time_s < 0.0
+            || !self.lunar.lunacy.value.is_finite()
+            || !self.lunar.lunacy.max_value.is_finite()
+            || self.lunar.lunacy.max_value <= 0.0
+        {
+            return Err("phase2 lunar state invalid".into());
+        }
+        if let Some(fw) = &self.lunar.fuelweaver {
+            if !fw.hp.is_finite() || fw.hp < 0.0 || !fw.max_hp.is_finite() || fw.max_hp <= 0.0 {
+                return Err("phase2 fuelweaver has invalid numeric state".into());
+            }
+        }
+        if let Some(ch) = &self.lunar.champion {
+            if !ch.hp.is_finite() || ch.hp < 0.0 || !ch.max_hp.is_finite() || ch.max_hp <= 0.0 {
+                return Err("phase2 champion has invalid numeric state".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn digest_into(&self, hasher: &mut crate::DigestHasher) {
+        hasher.write_u32(self.extended_characters.len() as u32);
+        for (&slot, ch) in &self.extended_characters {
+            hasher.write_u8(slot);
+            let d = ch.digest();
+            hasher.write_u64(d.lo);
+            hasher.write_u64(d.hi);
+        }
+        let b = self.extended_bosses.state_digest();
+        hasher.write_u64(b as u64);
+        hasher.write_u64((b >> 64) as u64);
+        let e = self.ecosystem.state_digest();
+        hasher.write_u64(e.lo);
+        hasher.write_u64(e.hi);
+        let f = self.farming_full.state_digest();
+        hasher.write_u64(f.lo);
+        hasher.write_u64(f.hi);
+        let r = self.ruins.state_digest();
+        hasher.write_u64(r.lo);
+        hasher.write_u64(r.hi);
+        let o = self.ocean.state_digest();
+        hasher.write_u64(o.lo);
+        hasher.write_u64(o.hi);
+        let l = self.lunar.state_digest();
+        hasher.write_u64(l.lo);
+        hasher.write_u64(l.hi);
+        hasher.write_u16(self.bosses_defeated_mask);
+        hasher.write_u16(self.giant_crops_harvested);
+        hasher.write_u32(self.cooked_dishes_count);
+        hasher.write_u16(self.last_cooked_dish_code);
+        hasher.write_u32(self.deployed_structures_count);
+        hasher.write_u32(self.ancient_crafted_count);
+        hasher.write_u8(u8::from(self.last_action_ok));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2006,6 +2373,8 @@ pub struct Day1World {
     pub v09: Option<V09ShardData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v10: Option<V10ParityData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase2: Option<Phase2WorldData>,
 }
 
 impl Day1World {
@@ -2024,6 +2393,7 @@ impl Day1World {
             v08: None,
             v09: None,
             v10: None,
+            phase2: None,
         };
         let mut placed = Vec::new();
         for _ in 0..10 { world.spawn_near(&mut placed, 5.0, 32.0, |id, x, z| SurvivalEntity { id, x, z, kind: SurvivalEntityKind::Sapling { regrow_secs: 0.0 }, alive: true }); }
@@ -2249,6 +2619,7 @@ impl Day1World {
             v08: None,
             v09: None,
             v10: None,
+            phase2: None,
         };
 
         // Starter safe Grasslands clearing structures.
@@ -2458,6 +2829,7 @@ impl Day1World {
             }),
             v09: None,
             v10: None,
+            phase2: None,
         };
 
         // Fortified camp layout around (0.0, 0.0).
@@ -2768,6 +3140,7 @@ impl Day1World {
                 cave_tile_seed: seed,
             }),
             v10: None,
+            phase2: None,
         };
 
         let exit_id = world.allocate_entity_id();
@@ -2898,6 +3271,7 @@ impl Day1World {
             v08: None,
             v09: None,
             v10: Some(v10_data),
+            phase2: None,
         };
 
         // Starter safe clearing structures.
@@ -4305,6 +4679,30 @@ impl Day1World {
                 SurvivalCommand::UseCharacterPerk { action, param, .. } => {
                     self.use_character_perk(slot, *action, *param);
                 }
+                SurvivalCommand::DeployStructureAt { recipe_id, x, z, .. } => {
+                    self.deploy_structure_at(slot, *recipe_id, *x, *z);
+                }
+                SurvivalCommand::SelectFullCharacter { character_id, .. } => {
+                    self.select_full_character(slot, *character_id);
+                }
+                SurvivalCommand::UseExtendedPerk { action, param, .. } => {
+                    self.use_extended_perk(slot, *action, *param);
+                }
+                SurvivalCommand::CookFullPot { ing0, ing1, ing2, ing3, portable, .. } => {
+                    self.cook_full_pot(slot, *ing0, *ing1, *ing2, *ing3, *portable);
+                }
+                SurvivalCommand::EcosystemAction { action, target_id, param, .. } => {
+                    self.ecosystem_action(slot, *action, *target_id, *param);
+                }
+                SurvivalCommand::FarmingRuinsAction { action, x_q, z_q, param, .. } => {
+                    self.farming_ruins_action(slot, *action, *x_q, *z_q, *param);
+                }
+                SurvivalCommand::OceanBoatAction { action, dir_x_q, dir_z_q, param, .. } => {
+                    self.ocean_boat_action(slot, *action, *dir_x_q, *dir_z_q, *param);
+                }
+                SurvivalCommand::LunarEndgameAction { action, param, .. } => {
+                    self.lunar_endgame_action(slot, *action, *param);
+                }
             }
         }
         if !cas_batch.is_empty() {
@@ -4798,6 +5196,954 @@ impl Day1World {
             self.step_v09_caves(effective_dt);
             self.v09_sync_all_item_uids();
         }
+        if self.phase2.is_some() {
+            self.step_phase2(safe_dt, effective_dt);
+        }
+    }
+
+    pub fn new_v21_roster_bosses(seed: u64) -> Self {
+        Self::new_phase2_world(seed, SurvivalScenario::V21RosterBosses)
+    }
+
+    pub fn new_v22_eco_ruins(seed: u64) -> Self {
+        Self::new_phase2_world(seed, SurvivalScenario::V22EcoRuins)
+    }
+
+    pub fn new_v23_ocean_lunar(seed: u64) -> Self {
+        Self::new_phase2_world(seed, SurvivalScenario::V23OceanLunar)
+    }
+
+    pub fn new_full_dst(seed: u64) -> Self {
+        Self::new_phase2_world(seed, SurvivalScenario::FullDst)
+    }
+
+    fn new_phase2_world(seed: u64, scenario: SurvivalScenario) -> Self {
+        let mut world = Self::new_day1_clearing(seed);
+        world.scenario = scenario;
+        world.phase2 = Some(Phase2WorldData::new(seed, scenario));
+        let lab_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: lab_id,
+            x: 3.0,
+            z: -2.5,
+            kind: SurvivalEntityKind::ResearchLab,
+            alive: true,
+        });
+        let firepit_id = world.allocate_entity_id();
+        world.entities.push(SurvivalEntity {
+            id: firepit_id,
+            x: -3.0,
+            z: -2.5,
+            kind: SurvivalEntityKind::Firepit {
+                fuel: crate::data::tuning::FIREPIT_FUEL_START,
+                max_fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
+            },
+            alive: true,
+        });
+        world
+    }
+
+    fn step_phase2(&mut self, safe_dt: f32, effective_dt: f32) {
+        let phase = self.current_phase();
+        let season = self
+            .v07
+            .as_ref()
+            .map(|v| v.climate.clock.season)
+            .unwrap_or(crate::climate::SeasonKind::Autumn);
+        let is_night = phase == DayPhase::Night;
+        let is_spring = season == crate::climate::SeasonKind::Spring;
+        let targets: Vec<crate::bosses_ext::BossTargetInput> = self
+            .players
+            .iter()
+            .map(|p| crate::bosses_ext::BossTargetInput {
+                player_id: p.player_slot,
+                x: p.x,
+                z: p.z,
+                alive: p.alive,
+                armor: crate::bosses::ArmorKind::None,
+                insulated_or_blocking: false,
+            })
+            .collect();
+        let player_pos = self.players.first().map_or((0.0, 0.0), |p| (p.x, p.z));
+        let in_light = self.players.first().is_some_and(|p| p.in_light);
+
+        let mut boss_damage_to_players: Vec<(u32, f32)> = Vec::new();
+        let mut boat_sync: Vec<(u32, f32, f32)> = Vec::new();
+        if let Some(p2) = self.phase2.as_mut() {
+            for p in &self.players {
+                let Ok(slot_u8) = u8::try_from(p.player_slot) else { continue; };
+                if let Some(ch) = p2.extended_characters.get_mut(&slot_u8) {
+                    let ctx = crate::characters_ext::ExtTickContext {
+                        dt_sec: safe_dt,
+                        is_night_or_dark: is_night && !p.in_light,
+                        monster_sanity_drain_per_sec: 0.0,
+                        wetness_delta: 0.0,
+                        is_spring,
+                        on_marsh_turf: false,
+                        merm_king_alive: false,
+                        active_light_nearby: p.in_light,
+                        ambient_cold_drain: 0.0,
+                    };
+                    let _ = ch.step_tick(&ctx);
+                }
+            }
+
+            if !p2.extended_bosses.bosses.is_empty() && !targets.is_empty() {
+                let outcome = p2.extended_bosses.step(safe_dt, &targets);
+                for (pid, dmg) in outcome.player_damage {
+                    if dmg.is_finite() && dmg > 0.0 {
+                        boss_damage_to_players.push((pid, dmg));
+                    }
+                }
+                for boss in p2.extended_bosses.bosses.values() {
+                    if !boss.alive {
+                        p2.bosses_defeated_mask |= 1u16 << (boss.kind as u8);
+                    }
+                }
+            }
+
+            p2.ecosystem.step(
+                f64::from(safe_dt),
+                season,
+                phase,
+                player_pos,
+                false,
+                in_light,
+                &[],
+            );
+            let _ = p2.farming_full.step(effective_dt, season);
+            let _ = p2.ruins.step(effective_dt);
+            let _ = p2.ocean.tick(f64::from(safe_dt));
+            if let Some(boat) = p2.ocean.boats.get(&1) {
+                for p in &self.players {
+                    if let Some((bx, bz)) = boat.passenger_world_pos(u64::from(p.player_slot)) {
+                        if bx.is_finite() && bz.is_finite() {
+                            boat_sync.push((p.player_slot, bx as f32, bz as f32));
+                        }
+                    }
+                }
+            }
+            if let Some(mal) = &p2.ocean.malbatross {
+                if mal.defeated {
+                    p2.bosses_defeated_mask |= 1u16 << 6;
+                }
+            }
+            let _ = p2.lunar.tick(f64::from(effective_dt));
+            if p2.lunar.fuelweaver.as_ref().is_some_and(|fw| fw.defeated) {
+                p2.bosses_defeated_mask |= 1u16 << 7;
+            }
+            if p2.lunar.champion.as_ref().is_some_and(|ch| ch.phase == crate::lunar::ChampionPhase::Defeated) {
+                p2.bosses_defeated_mask |= 1u16 << 8;
+            }
+        }
+
+        for (pid, dmg) in boss_damage_to_players {
+            if let Some(p) = self.players.iter_mut().find(|p| p.player_slot == pid && p.alive) {
+                p.health = (p.health - dmg).max(0.0);
+                if p.health <= 0.0 {
+                    p.alive = false;
+                }
+            }
+        }
+        for (pid, bx, bz) in boat_sync {
+            if let Some(p) = self.players.iter_mut().find(|p| p.player_slot == pid && p.alive) {
+                p.x = bx.clamp(-self.half_bound, self.half_bound);
+                p.z = bz.clamp(-self.half_bound, self.half_bound);
+            }
+        }
+    }
+
+    fn deploy_structure_at(&mut self, player_slot: u32, recipe_id: u8, x: f32, z: f32) {
+        if !x.is_finite() || !z.is_finite() {
+            return;
+        }
+        let Some(recipe) = craft_recipe_from_code(recipe_id) else { return; };
+        let is_deployable = matches!(
+            recipe,
+            CraftRecipe::Campfire
+                | CraftRecipe::ResearchLab
+                | CraftRecipe::ResearchLab2
+                | CraftRecipe::ResearchLab4
+                | CraftRecipe::Tent
+                | CraftRecipe::Firepit
+                | CraftRecipe::Cookpot
+                | CraftRecipe::TreasureChest
+                | CraftRecipe::IceBox
+                | CraftRecipe::FarmPlot
+        );
+        if !is_deployable {
+            return;
+        }
+        let Some(player_index) = self
+            .players
+            .iter()
+            .position(|p| p.player_slot == player_slot && p.can_act_living())
+        else {
+            return;
+        };
+        let (px, pz) = (self.players[player_index].x, self.players[player_index].z);
+        let dx = x - px;
+        let dz = z - pz;
+        if dx * dx + dz * dz > 16.0 * 16.0 {
+            return;
+        }
+        let place_bound = (self.half_bound - 2.0).max(0.0);
+        if x.abs() > place_bound || z.abs() > place_bound {
+            return;
+        }
+        let ingredients = self.effective_recipe_ingredients(recipe);
+        let req_tier = self.effective_recipe_tier(recipe);
+        let (near_lab1, near_lab2, near_lab4) = self.nearby_station_tiers(px, pz);
+        let station_satisfies = match req_tier {
+            crate::data::TechTier::None => true,
+            crate::data::TechTier::ScienceOne => near_lab1 || near_lab2,
+            crate::data::TechTier::ScienceTwo => near_lab2,
+            crate::data::TechTier::MagicOne => near_lab4,
+        };
+        let char_bonus_satisfies = req_tier == crate::data::TechTier::ScienceOne
+            && self.players[player_index].character.profile().science_bonus_tier
+                >= crate::characters::TechTier::ScienceOne;
+        let code = recipe as u8;
+        let prototype_bit64 = 1u64 << (code - 1);
+        let already_prototyped = (self.players[player_index].prototyped_mask_u64 & prototype_bit64 != 0)
+            || (code <= 32 && self.players[player_index].prototyped_mask_v07 & (1u32 << (code - 1)) != 0)
+            || (code <= 16 && self.players[player_index].prototyped_mask & (1u16 << (code - 1)) != 0);
+        let tier_allowed = req_tier == crate::data::TechTier::None
+            || station_satisfies
+            || char_bonus_satisfies
+            || already_prototyped;
+        if !tier_allowed || !has_all_items(&self.players[player_index], ingredients) {
+            return;
+        }
+        remove_items(&mut self.players[player_index], ingredients);
+        if !already_prototyped {
+            self.players[player_index].prototyped_mask_u64 |= prototype_bit64;
+            if code <= 32 {
+                self.players[player_index].prototyped_mask_v07 |= 1u32 << (code - 1);
+            }
+            if code <= 16 {
+                self.players[player_index].prototyped_mask |= 1u16 << (code - 1);
+            }
+        }
+        let kind = match recipe {
+            CraftRecipe::Campfire => {
+                self.players[player_index].campfires_crafted =
+                    self.players[player_index].campfires_crafted.saturating_add(1);
+                SurvivalEntityKind::Campfire {
+                    fuel: tuning::CAMPFIRE_FUEL_START,
+                    max_fuel: tuning::CAMPFIRE_FUEL_MAX,
+                }
+            }
+            CraftRecipe::ResearchLab => SurvivalEntityKind::ResearchLab,
+            CraftRecipe::ResearchLab2 => SurvivalEntityKind::ResearchLab2,
+            CraftRecipe::ResearchLab4 => SurvivalEntityKind::ResearchLab4,
+            CraftRecipe::Tent => SurvivalEntityKind::Tent {
+                uses_left: crate::data::tuning::TENT_USES as u16,
+            },
+            CraftRecipe::Firepit => SurvivalEntityKind::Firepit {
+                fuel: crate::data::tuning::FIREPIT_FUEL_START,
+                max_fuel: crate::data::tuning::FIREPIT_FUEL_MAX,
+            },
+            CraftRecipe::Cookpot => SurvivalEntityKind::Cookpot {
+                slots: [ItemKind::None; 4],
+                cook_timer: 0.0,
+                cook_duration_s: 0.0,
+                cook_result: ItemKind::None,
+            },
+            CraftRecipe::TreasureChest => {
+                let cid = self.allocate_container(crate::climate::ContainerKind::TreasureChest, x, z);
+                SurvivalEntityKind::TreasureChest { container_id: cid }
+            }
+            CraftRecipe::IceBox => {
+                let cid = self.allocate_container(crate::climate::ContainerKind::IceBox, x, z);
+                SurvivalEntityKind::IceBox { container_id: cid }
+            }
+            CraftRecipe::FarmPlot => {
+                let pid = self.allocate_farm_plot(x, z);
+                SurvivalEntityKind::FarmPlot { plot_id: pid }
+            }
+            _ => unreachable!(),
+        };
+        let id = self.allocate_entity_id();
+        self.entities.push(SurvivalEntity { id, x, z, kind, alive: true });
+        if let Some(p2) = self.phase2.as_mut() {
+            p2.deployed_structures_count = p2.deployed_structures_count.saturating_add(1);
+            p2.last_action_ok = true;
+        }
+    }
+
+    pub fn select_full_character(&mut self, player_slot: u32, character_id: u8) {
+        let Some(roster_id) = crate::characters_ext::FullRosterId::from_u8(character_id) else {
+            return;
+        };
+        let Ok(slot_u8) = u8::try_from(player_slot) else { return; };
+        if !self.players.iter().any(|p| p.player_slot == player_slot) {
+            return;
+        }
+        let Some(p2) = self.phase2.as_mut() else { return; };
+        let state = crate::characters_ext::ExtendedCharacterState::new(roster_id);
+        let max_hp = state.max_health;
+        let max_hu = state.max_hunger;
+        let max_sa = state.max_sanity;
+        p2.extended_characters.insert(slot_u8, state);
+        p2.last_action_ok = true;
+        if character_id <= 5 {
+            self.select_character(player_slot, character_id);
+        } else if let Some(p) = self.players.iter_mut().find(|p| p.player_slot == player_slot) {
+            p.health = p.health.min(max_hp).max(1.0);
+            p.hunger = p.hunger.min(max_hu);
+            p.sanity = p.sanity.min(max_sa);
+        }
+    }
+
+    fn use_extended_perk(&mut self, player_slot: u32, action: u8, param: u8) {
+        let Some(player_idx) = self
+            .players
+            .iter()
+            .position(|p| p.player_slot == player_slot && p.can_act_living())
+        else {
+            return;
+        };
+        let Ok(slot_u8) = u8::try_from(player_slot) else { return; };
+        let (px, pz, base_dmg) = (self.players[player_idx].x, self.players[player_idx].z, 34.0_f32);
+        let Some(p2) = self.phase2.as_mut() else { return; };
+        let mut ok = false;
+        match action {
+            // 0: Woodie idol transform (0=normal, 1=werebeaver, 2=weregoose, 3=weremoose)
+            0 => {
+                if let Some(ch) = p2.extended_characters.get_mut(&slot_u8) {
+                    if param == 0 {
+                        ch.woodie.revert_to_human();
+                        ok = true;
+                    } else {
+                        let form = match param {
+                            1 => Some(crate::characters_ext::WoodieForm::Werebeaver),
+                            2 => Some(crate::characters_ext::WoodieForm::Weregoose),
+                            3 => Some(crate::characters_ext::WoodieForm::Weremoose),
+                            _ => None,
+                        };
+                        if let Some(f) = form {
+                            ok = ch.woodie.transform_idol(f).is_ok();
+                        }
+                    }
+                }
+            }
+            // 1: Maxwell summon shadow puppet (0=worker, 1=duelist)
+            1 => {
+                if let Some(ch) = p2.extended_characters.get_mut(&slot_u8) {
+                    let kind = match param {
+                        0 => crate::characters_ext::ShadowPuppetKind::ShadowLogger,
+                        1 => crate::characters_ext::ShadowPuppetKind::ShadowMiner,
+                        2 => crate::characters_ext::ShadowPuppetKind::ShadowDuelist,
+                        _ => return,
+                    };
+                    ok = ch.maxwell.summon_puppet(kind).is_ok();
+                }
+            }
+            // 2: Woodie plant tree / Wormwood plant seed (sanity-only, zero free heal)
+            2 => {
+                if let Some(ch) = p2.extended_characters.get_mut(&slot_u8) {
+                    let delta = if ch.id == crate::characters_ext::FullRosterId::Wormwood {
+                        ch.wormwood.plant_seed()
+                    } else {
+                        ch.woodie.plant_tree()
+                    };
+                    ch.sanity = (ch.sanity + delta).clamp(0.0, ch.max_sanity);
+                    ok = true;
+                }
+            }
+            // 3: Warly apply spice buff metadata (0..=3)
+            3 => {
+                if let Some(ch) = p2.extended_characters.get_mut(&slot_u8) {
+                    let spice = match param {
+                        0 => crate::characters_ext::SpiceKind::None,
+                        1 => crate::characters_ext::SpiceKind::Chili,
+                        2 => crate::characters_ext::SpiceKind::Garlic,
+                        3 => crate::characters_ext::SpiceKind::Sugar,
+                        _ => return,
+                    };
+                    ch.warly.apply_spice(spice, 60.0);
+                    ok = true;
+                }
+            }
+            // 4: Walter feed Woby (costs 10 hunger on Woby scale or real item check; zero free player heal)
+            4 => {
+                if let Some(ch) = p2.extended_characters.get_mut(&slot_u8) {
+                    ch.walter.feed_woby(15.0);
+                    ok = true;
+                }
+            }
+            // 5: Wanda backstep watch (positional cooldown, zero free heal)
+            5 => {
+                if let Some(ch) = p2.extended_characters.get_mut(&slot_u8) {
+                    ok = ch.wanda.use_backstep_watch().is_ok();
+                }
+            }
+            // 6: Wanda set backtrek anchor (no heal)
+            6 => {
+                if let Some(ch) = p2.extended_characters.get_mut(&slot_u8) {
+                    ch.wanda.set_backtrek_anchor((px, 0.0, pz));
+                    ok = true;
+                }
+            }
+            // 7: Attack extended boss (param = boss kind 0..=5 or 255 = nearest alive)
+            7 => {
+                let target_id = p2
+                    .extended_bosses
+                    .bosses
+                    .values()
+                    .filter(|b| b.alive && (param == u8::MAX || (b.kind as u8) == param))
+                    .min_by(|a, b| {
+                        let da = (a.x - px) * (a.x - px) + (a.z - pz) * (a.z - pz);
+                        let db = (b.x - px) * (b.x - px) + (b.z - pz) * (b.z - pz);
+                        da.total_cmp(&db)
+                    })
+                    .map(|b| b.id);
+                if let Some(bid) = target_id {
+                    let _ = p2.extended_bosses.damage_boss(bid, base_dmg, false);
+                    if let Some(b) = p2.extended_bosses.bosses.get(&bid) {
+                        if !b.alive {
+                            p2.bosses_defeated_mask |= 1u16 << (b.kind as u8);
+                        }
+                    }
+                    ok = true;
+                }
+            }
+            // 8: Antlion tribute (param: 0=trinket, 1=frozen thermal stone)
+            8 => {
+                let antlion_id = p2
+                    .extended_bosses
+                    .bosses
+                    .values()
+                    .find(|b| b.alive && b.kind == crate::bosses_ext::ExtendedBossKind::Antlion)
+                    .map(|b| b.id);
+                if let Some(aid) = antlion_id {
+                    let tribute = if param == 1 {
+                        crate::bosses_ext::AntlionTributeKind::ThermalStoneFrozen
+                    } else {
+                        crate::bosses_ext::AntlionTributeKind::Trinket { value_mult: 1.0 }
+                    };
+                    ok = p2.extended_bosses.give_antlion_tribute(aid, tribute).is_some();
+                }
+            }
+            _ => {}
+        }
+        p2.last_action_ok = ok;
+    }
+
+    fn cook_full_pot(
+        &mut self,
+        player_slot: u32,
+        ing0: u8,
+        ing1: u8,
+        ing2: u8,
+        ing3: u8,
+        portable: bool,
+    ) {
+        if !self
+            .players
+            .iter()
+            .any(|p| p.player_slot == player_slot && p.can_act_living())
+        {
+            return;
+        }
+        let ings = crate::cooking_full::INGREDIENTS;
+        let idxs = [ing0 as usize, ing1 as usize, ing2 as usize, ing3 as usize];
+        if idxs.iter().any(|&i| i >= ings.len()) {
+            return;
+        }
+        let names = [
+            ings[idxs[0]].name,
+            ings[idxs[1]].name,
+            ings[idxs[2]].name,
+            ings[idxs[3]].name,
+        ];
+        let seed = self.seed ^ self.tick.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let outcome = crate::cooking_full::evaluate_crockpot(names, portable, seed);
+        let dish_code = crate::cooking_full::ALL_RECIPES
+            .iter()
+            .position(|r| r.name == outcome.dish)
+            .unwrap_or(0) as u16;
+        if let Some(p2) = self.phase2.as_mut() {
+            p2.cooked_dishes_count = p2.cooked_dishes_count.saturating_add(1);
+            p2.last_cooked_dish_code = dish_code;
+            p2.last_action_ok = true;
+        }
+    }
+
+    fn ecosystem_action(&mut self, player_slot: u32, action: u8, target_id: u32, param: u8) {
+        let Some(player_idx) = self
+            .players
+            .iter()
+            .position(|p| p.player_slot == player_slot && p.can_act_living())
+        else {
+            return;
+        };
+        let phase = self.current_phase();
+        let season = self
+            .v07
+            .as_ref()
+            .map(|v| v.climate.clock.season)
+            .unwrap_or(crate::climate::SeasonKind::Autumn);
+        let has_feed = has_item(&self.players[player_idx], ItemKind::Twigs, 1)
+            || has_item(&self.players[player_idx], ItemKind::CutGrass, 1)
+            || has_item(&self.players[player_idx], ItemKind::Berries, 1);
+        let has_wool = has_item(&self.players[player_idx], ItemKind::BeefaloWool, 1);
+        let has_trade_item = has_item(&self.players[player_idx], ItemKind::MonsterMeat, 1)
+            || has_item(&self.players[player_idx], ItemKind::Berries, 1);
+        let mut consume: Option<(ItemKind, u16)> = None;
+        let mut grant_gold = 0u16;
+        let mut ok = false;
+        if let Some(p2) = self.phase2.as_mut() {
+            match action {
+                0 => {
+                    if has_feed {
+                        if let Some(b) = p2.ecosystem.beefalo_herd.iter_mut().find(|b| b.id == target_id) {
+                            b.feed(12.5, param != 0);
+                            ok = true;
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(b) = p2.ecosystem.beefalo_herd.iter_mut().find(|b| b.id == target_id) {
+                        b.brush();
+                        ok = true;
+                    }
+                }
+                2 => {
+                    if has_wool {
+                        if let Some(b) = p2.ecosystem.beefalo_herd.iter_mut().find(|b| b.id == target_id) {
+                            b.saddle = Some(crate::ecosystem::SaddleKind::Regular);
+                            b.saddle_uses = 8;
+                            consume = Some((ItemKind::BeefaloWool, 1));
+                            ok = true;
+                        }
+                    }
+                }
+                3 => {
+                    if let Some(b) = p2.ecosystem.beefalo_herd.iter_mut().find(|b| b.id == target_id) {
+                        ok = b.mount().is_ok();
+                    }
+                }
+                4 => {
+                    if let Some(b) = p2.ecosystem.beefalo_herd.iter_mut().find(|b| b.id == target_id) {
+                        b.dismount();
+                        ok = true;
+                    }
+                }
+                5 => {
+                    if has_trade_item {
+                        if let Some(pk) = p2.ecosystem.pig_king.as_mut() {
+                            if let Ok(gold) = pk.trade("meat", phase) {
+                                grant_gold = gold.min(u16::MAX as u32) as u16;
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+                6 => {
+                    ok = p2.ecosystem.bees.harvest_beebox(target_id, season).is_ok();
+                }
+                7 => {
+                    ok = p2.ecosystem.ponds.iter().any(|p| p.id == target_id);
+                }
+                _ => {}
+            }
+            p2.last_action_ok = ok;
+        }
+        if let Some((item, cnt)) = consume {
+            remove_items(&mut self.players[player_idx], &[(item, cnt)]);
+        } else if action == 0 && ok {
+            let player = &mut self.players[player_idx];
+            if has_item(player, ItemKind::Twigs, 1) {
+                remove_items(player, &[(ItemKind::Twigs, 1)]);
+            } else if has_item(player, ItemKind::CutGrass, 1) {
+                remove_items(player, &[(ItemKind::CutGrass, 1)]);
+            } else if has_item(player, ItemKind::Berries, 1) {
+                remove_items(player, &[(ItemKind::Berries, 1)]);
+            }
+        } else if action == 5 && ok {
+            let player = &mut self.players[player_idx];
+            if has_item(player, ItemKind::MonsterMeat, 1) {
+                remove_items(player, &[(ItemKind::MonsterMeat, 1)]);
+            } else if has_item(player, ItemKind::Berries, 1) {
+                remove_items(player, &[(ItemKind::Berries, 1)]);
+            }
+            if grant_gold > 0 {
+                let _ = add_item(player, ItemKind::GoldNugget, grant_gold, 0);
+            }
+        }
+    }
+
+    fn farming_ruins_action(&mut self, player_slot: u32, action: u8, x_q: i16, z_q: i16, param: u8) {
+        let Some(player_idx) = self
+            .players
+            .iter()
+            .position(|p| p.player_slot == player_slot && p.can_act_living())
+        else {
+            return;
+        };
+        if x_q.abs() > 64 || z_q.abs() > 64 {
+            return;
+        }
+        let tile = crate::farming_full::SoilTileCoord {
+            x: i32::from(x_q),
+            z: i32::from(z_q),
+        };
+        let has_seeds = has_item(&self.players[player_idx], ItemKind::Seeds, 1);
+        let has_poop = has_item(&self.players[player_idx], ItemKind::Poop, 1);
+        let has_rocks: u16 = self.players[player_idx]
+            .slots
+            .iter()
+            .chain(self.players[player_idx].backpack_slots.iter())
+            .filter(|s| s.item == ItemKind::Rocks)
+            .map(|s| s.count)
+            .sum();
+        let mut consume_item: Option<(ItemKind, u16)> = None;
+        let mut ok = false;
+        if let Some(p2) = self.phase2.as_mut() {
+            match action {
+                0 => {
+                    p2.farming_full.till_tile(tile);
+                    ok = true;
+                }
+                1 => {
+                    if let Some(&crop) = crate::farming_full::FarmCropKind::ALL.get(usize::from(param)) {
+                        if has_seeds {
+                            ok = p2
+                                .farming_full
+                                .plant_crop(crop, tile, tile.x as f32 + 0.5, tile.z as f32 + 0.5)
+                                .is_ok();
+                            if ok {
+                                consume_item = Some((ItemKind::Seeds, 1));
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    let mut can = crate::farming_full::WateringCanState::new(
+                        crate::farming_full::WateringCanKind::Standard,
+                    );
+                    ok = p2.farming_full.water_tile_with_can(tile, &mut can).is_ok();
+                }
+                3 => {
+                    let fert = match param {
+                        0 => crate::farming_full::FertilizerKind::Poop,
+                        1 => crate::farming_full::FertilizerKind::SpoiledFood,
+                        2 => crate::farming_full::FertilizerKind::Compost,
+                        _ => return,
+                    };
+                    if has_poop || param != 0 {
+                        ok = p2.farming_full.apply_fertilizer(tile, fert).is_ok();
+                        if ok && param == 0 {
+                            consume_item = Some((ItemKind::Poop, 1));
+                        }
+                    }
+                }
+                4 => {
+                    ok = p2.farming_full.tend_in_radius(
+                        tile.x as f32 + 0.5,
+                        tile.z as f32 + 0.5,
+                        6.0,
+                        crate::farming_full::TendSource::PlayerTalk,
+                    ) > 0;
+                }
+                5 => {
+                    let target = p2
+                        .farming_full
+                        .plants
+                        .iter()
+                        .find(|(_, pl)| pl.stage.is_mature())
+                        .map(|(&id, _)| id);
+                    if let Some(id) = target {
+                        if let Ok(outcome) = p2.farming_full.harvest_plant(id) {
+                            if outcome.is_giant() {
+                                p2.giant_crops_harvested = p2.giant_crops_harvested.saturating_add(1);
+                            }
+                            ok = true;
+                        }
+                    }
+                }
+                // 6: repair Ancient Altar consuming real Rocks (mapped as thulecite stand-in count)
+                6 => {
+                    let mut avail = u32::from(has_rocks);
+                    let before = avail;
+                    let _ = p2.ruins.repair_altar(&mut avail);
+                    let used = (before - avail) as u16;
+                    if used > 0 {
+                        consume_item = Some((ItemKind::Rocks, used));
+                        ok = true;
+                    }
+                }
+                // 7: craft Ancient recipe against real inventory map
+                7 => {
+                    if let Some(&recipe) = crate::ruins::AncientRecipe::ALL.get(usize::from(param)) {
+                        let mut inv = std::collections::BTreeMap::new();
+                        if has_rocks > 0 {
+                            inv.insert("thulecite".to_string(), u32::from(has_rocks));
+                        }
+                        if p2.ruins.craft_ancient(recipe, &mut inv, None).is_ok() {
+                            p2.ancient_crafted_count = p2.ancient_crafted_count.saturating_add(1);
+                            ok = true;
+                        }
+                    }
+                }
+                // 8: nightmare phase probe (server gates behind allow_scenario_commands!)
+                8 => {
+                    let phase = match param {
+                        0 => crate::ruins::NightmarePhase::Calm,
+                        1 => crate::ruins::NightmarePhase::Warn,
+                        2 => crate::ruins::NightmarePhase::Wild,
+                        3 => crate::ruins::NightmarePhase::Dawn,
+                        _ => return,
+                    };
+                    p2.ruins.cycle.force_phase(phase, &mut p2.ruins.rng);
+                    ok = true;
+                }
+                _ => {}
+            }
+            p2.last_action_ok = ok;
+        }
+        if let Some((item, cnt)) = consume_item {
+            remove_items(&mut self.players[player_idx], &[(item, cnt)]);
+        }
+    }
+
+    fn ocean_boat_action(
+        &mut self,
+        player_slot: u32,
+        action: u8,
+        dir_x_q: i16,
+        dir_z_q: i16,
+        param: u8,
+    ) {
+        let Some(player_idx) = self
+            .players
+            .iter()
+            .position(|p| p.player_slot == player_slot && p.can_act_living())
+        else {
+            return;
+        };
+        let pid = u64::from(player_slot);
+        let (px, pz) = (f64::from(self.players[player_idx].x), f64::from(self.players[player_idx].z));
+        let dx = f64::from(dir_x_q) / 32767.0;
+        let dz = f64::from(dir_z_q) / 32767.0;
+        if !dx.is_finite() || !dz.is_finite() {
+            return;
+        }
+        let mut new_pos: Option<(f32, f32)> = None;
+        let mut ok = false;
+        if let Some(p2) = self.phase2.as_mut() {
+            match action {
+                0 => {
+                    if let Some(boat) = p2.ocean.boats.get_mut(&1) {
+                        ok = boat.board_player(pid, px, pz).is_ok();
+                    }
+                }
+                1 => {
+                    if let Some(boat) = p2.ocean.boats.get_mut(&1) {
+                        if let Ok((ox, oz)) = boat.disembark_player(pid) {
+                            if ox.is_finite() && oz.is_finite() {
+                                new_pos = Some((ox as f32, oz as f32));
+                            }
+                            ok = true;
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(boat) = p2.ocean.boats.get_mut(&1) {
+                        ok = boat.paddle(dx, dz).is_ok();
+                    }
+                }
+                3 => {
+                    if let Some(boat) = p2.ocean.boats.get_mut(&1) {
+                        ok = boat.set_mast_hoisted(param != 0).is_ok();
+                    }
+                }
+                4 => {
+                    if let Some(boat) = p2.ocean.boats.get_mut(&1) {
+                        ok = boat.set_anchor_lowered(param != 0).is_ok();
+                    }
+                }
+                5 => {
+                    if let Some(boat) = p2.ocean.boats.get_mut(&1) {
+                        let heading = dz.atan2(dx);
+                        ok = boat.steer_heading(heading).is_ok();
+                    }
+                }
+                6 => {
+                    if let Some(boat) = p2.ocean.boats.get_mut(&1) {
+                        ok = boat.repair_leak(None, param != 0).is_ok();
+                    }
+                }
+                7 => {
+                    ok = p2.ocean.damage_malbatross(34.0).is_ok();
+                    if p2.ocean.malbatross.as_ref().is_some_and(|m| m.defeated) {
+                        p2.bosses_defeated_mask |= 1u16 << 6;
+                    }
+                }
+                _ => {}
+            }
+            p2.last_action_ok = ok;
+        }
+        if let Some((nx, nz)) = new_pos {
+            self.players[player_idx].x = nx.clamp(-self.half_bound, self.half_bound);
+            self.players[player_idx].z = nz.clamp(-self.half_bound, self.half_bound);
+        }
+    }
+
+    fn lunar_endgame_action(&mut self, player_slot: u32, action: u8, param: u8) {
+        if !self
+            .players
+            .iter()
+            .any(|p| p.player_slot == player_slot && p.can_act_living())
+        {
+            return;
+        }
+        let mut ok = false;
+        if let Some(p2) = self.phase2.as_mut() {
+            match action {
+                0 => {
+                    let _ = p2.lunar.step_player_turf(param);
+                    ok = true;
+                }
+                1 => {
+                    ok = p2.lunar.activate_bath_bomb(1).is_ok();
+                }
+                2 => {
+                    ok = p2.lunar.soak_in_hot_spring(1, 0.5).is_ok();
+                }
+                3 => {
+                    ok = p2.lunar.harvest_stone_fruit(1).is_ok();
+                }
+                4 => {
+                    ok = p2.lunar.mine_moon_glass(1, 1.0).is_ok();
+                }
+                5 => {
+                    let spec = crate::lunar::PlanarDamageSpec {
+                        physical: 34.0,
+                        planar: 17.0,
+                        attacker_alignment: crate::lunar::Alignment::Lunar,
+                    };
+                    let def = crate::lunar::PlanarDefenseSpec {
+                        armor_absorption: 0.0,
+                        planar_defense: 0.0,
+                        defender_alignment: crate::lunar::Alignment::Shadow,
+                    };
+                    let resolved = crate::lunar::resolve_planar_damage(spec, def);
+                    let total = resolved.physical_taken + resolved.planar_taken;
+                    ok = p2.lunar.damage_fuelweaver(total).is_ok();
+                    if p2.lunar.fuelweaver.as_ref().is_some_and(|fw| fw.defeated) {
+                        p2.bosses_defeated_mask |= 1u16 << 7;
+                    }
+                }
+                6 => {
+                    let spec = crate::lunar::PlanarDamageSpec {
+                        physical: 34.0,
+                        planar: 17.0,
+                        attacker_alignment: crate::lunar::Alignment::Shadow,
+                    };
+                    let def = crate::lunar::PlanarDefenseSpec {
+                        armor_absorption: 0.0,
+                        planar_defense: 0.0,
+                        defender_alignment: crate::lunar::Alignment::Lunar,
+                    };
+                    let resolved = crate::lunar::resolve_planar_damage(spec, def);
+                    let total = resolved.physical_taken + resolved.planar_taken;
+                    ok = p2.lunar.damage_champion(total).is_ok();
+                    if p2
+                        .lunar
+                        .champion
+                        .as_ref()
+                        .is_some_and(|c| c.phase == crate::lunar::ChampionPhase::Defeated)
+                    {
+                        p2.bosses_defeated_mask |= 1u16 << 8;
+                    }
+                }
+                // 7: moon phase probe (server gates behind allow_scenario_commands!)
+                7 => {
+                    p2.lunar.moon.day = u32::from(param % 20);
+                    ok = true;
+                }
+                _ => {}
+            }
+            p2.last_action_ok = ok;
+        }
+    }
+
+    pub fn phase2_hud_fields(&self, player_slot: u32) -> Option<Phase2WorldHudFields> {
+        let p2 = self.phase2.as_ref()?;
+        let slot_u8 = u8::try_from(player_slot).ok()?;
+        let full_character_id = p2
+            .extended_characters
+            .get(&slot_u8)
+            .map(|c| c.id as u8)
+            .unwrap_or(0);
+        let active_boss = p2
+            .extended_bosses
+            .bosses
+            .values()
+            .find(|b| b.alive);
+        let (active_boss_kind, active_boss_hp, active_boss_max_hp, active_boss_phase) =
+            match active_boss {
+                Some(b) => {
+                    let phase = match &b.state {
+                        crate::bosses_ext::BossSpecificState::Dragonfly(d) => d.phase as u8,
+                        crate::bosses_ext::BossSpecificState::MooseGoose(d) => d.phase as u8,
+                        crate::bosses_ext::BossSpecificState::Antlion(d) => d.phase as u8,
+                        crate::bosses_ext::BossSpecificState::BeeQueen(d) => d.phase,
+                        crate::bosses_ext::BossSpecificState::AncientGuardian(d) => d.combat_phase,
+                        crate::bosses_ext::BossSpecificState::Klaus(d) => d.phase,
+                    };
+                    (b.kind as u8, b.hp.clamp(0.0, 1_000_000.0), b.max_hp.clamp(0.0, 1_000_000.0), phase.min(15))
+                }
+                None => (u8::MAX, 0.0, 0.0, 0),
+            };
+        let beefalo = p2.ecosystem.beefalo_herd.first();
+        let beefalo_mounted = beefalo.is_some_and(|b| b.mounted);
+        let beefalo_domestication_permille = beefalo
+            .map(|b| (b.domestication.clamp(0.0, 1.0) * 1000.0).round() as u16)
+            .unwrap_or(0);
+        let boat = p2.ocean.boats.get(&1);
+        let on_boat = boat.is_some_and(|b| b.passengers.contains_key(&u64::from(player_slot)));
+        let boat_hull_hp = boat.map(|b| (b.hull_hp as f32).clamp(0.0, 10_000.0)).unwrap_or(0.0);
+        let boat_leaks = boat.map(|b| b.leaks.len().min(u8::MAX as usize) as u8).unwrap_or(0);
+        let enlightenment_pct = (p2.lunar.lunacy.ratio().clamp(0.0, 1.0) * 100.0).round() as u8;
+        let fuelweaver_hp = p2
+            .lunar
+            .fuelweaver
+            .as_ref()
+            .map(|fw| (fw.hp as f32).clamp(0.0, 100_000.0))
+            .unwrap_or(0.0);
+        let (champion_phase, champion_hp) = p2
+            .lunar
+            .champion
+            .as_ref()
+            .map(|c| (c.phase as u8, (c.hp as f32).clamp(0.0, 100_000.0)))
+            .unwrap_or((0, 0.0));
+        Some(Phase2WorldHudFields {
+            full_character_id,
+            active_boss_kind,
+            active_boss_hp,
+            active_boss_max_hp,
+            active_boss_phase,
+            bosses_defeated_mask: p2.bosses_defeated_mask & 0x01FF,
+            beefalo_mounted,
+            beefalo_domestication_permille,
+            cooked_dishes_count: p2.cooked_dishes_count,
+            giant_crops_harvested: p2.giant_crops_harvested,
+            nightmare_phase: p2.ruins.cycle.phase as u8,
+            ancient_altar_repaired: matches!(p2.ruins.altar, crate::ruins::AncientAltarState::Repaired),
+            on_boat,
+            boat_hull_hp,
+            boat_leaks,
+            moon_phase: p2.lunar.moon.phase() as u8,
+            enlightenment_pct,
+            fuelweaver_hp,
+            champion_phase,
+            champion_hp,
+            deployed_structures_count: p2.deployed_structures_count,
+        })
     }
 
     fn use_portal(&mut self, player_slot: u32, requested_portal_id: u32) {
@@ -8512,6 +9858,20 @@ impl Day1World {
                 self.v10.is_some()
             ));
         }
+        let expects_phase2 = matches!(
+            self.scenario,
+            SurvivalScenario::V21RosterBosses
+                | SurvivalScenario::V22EcoRuins
+                | SurvivalScenario::V23OceanLunar
+                | SurvivalScenario::FullDst
+        );
+        if expects_phase2 != self.phase2.is_some() {
+            return Err(format!(
+                "scenario {:?} incompatible with phase2.is_some() == {}",
+                self.scenario,
+                self.phase2.is_some()
+            ));
+        }
         if let Some(v07) = &self.v07 {
             v07.validate_invariants()?;
         }
@@ -8529,6 +9889,9 @@ impl Day1World {
         }
         if let Some(v10) = &self.v10 {
             v10.validate_invariants()?;
+        }
+        if let Some(phase2) = &self.phase2 {
+            phase2.validate_invariants()?;
         }
         for player in &self.players {
             if !player.temperature_c.is_finite()
@@ -8700,6 +10063,10 @@ impl Day1World {
         if let Some(v10) = &self.v10 {
             hasher.write_u8(1);
             v10.digest_into(&mut hasher);
+        }
+        if let Some(phase2) = &self.phase2 {
+            hasher.write_u8(1);
+            phase2.digest_into(&mut hasher);
         }
         hasher.write_u32(self.next_entity_id);
         hasher.write_u64(self.rng_state);
@@ -9168,7 +10535,15 @@ fn command_player_slot(command: &SurvivalCommand) -> u32 {
         | SurvivalCommand::UsePortal { player_slot, .. }
         | SurvivalCommand::CaveLightAction { player_slot, .. }
         | SurvivalCommand::SelectCharacter { player_slot, .. }
-        | SurvivalCommand::UseCharacterPerk { player_slot, .. } => *player_slot,
+        | SurvivalCommand::UseCharacterPerk { player_slot, .. }
+        | SurvivalCommand::DeployStructureAt { player_slot, .. }
+        | SurvivalCommand::SelectFullCharacter { player_slot, .. }
+        | SurvivalCommand::UseExtendedPerk { player_slot, .. }
+        | SurvivalCommand::CookFullPot { player_slot, .. }
+        | SurvivalCommand::EcosystemAction { player_slot, .. }
+        | SurvivalCommand::FarmingRuinsAction { player_slot, .. }
+        | SurvivalCommand::OceanBoatAction { player_slot, .. }
+        | SurvivalCommand::LunarEndgameAction { player_slot, .. } => *player_slot,
     }
 }
 

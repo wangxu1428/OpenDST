@@ -3,13 +3,51 @@ use std::time::Instant;
 
 use wgpu::util::DeviceExt;
 
+use crate::colour_cube::{ColourCubeGpuData, LUT_HEIGHT, LUT_WIDTH};
 use crate::hud::{build_hud_vertices, HudVertex};
 use crate::types::{
     CameraUniform, FrameRenderPacket, HudStats, PointLightGpu, SpriteVertex, TerrainVertex,
-    TextureUpload,
+    TextureUpload, UiIconVertex,
 };
+use crate::ui_layout::UiLayout;
 
 const MAX_LIGHTS: usize = 16;
+
+const UI_ICON_WGSL: &str = r#"
+@group(0) @binding(0) var ui_icon_tex: texture_2d<f32>;
+@group(0) @binding(1) var ui_icon_sampler: sampler;
+
+struct UiIconVsIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct UiIconVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_ui_icon(in: UiIconVsIn) -> UiIconVsOut {
+    var out: UiIconVsOut;
+    out.clip_pos = vec4<f32>(in.pos, 0.0, 1.0);
+    out.uv = in.uv;
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_ui_icon(in: UiIconVsOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(ui_icon_tex, ui_icon_sampler, in.uv);
+    let alpha = tex.a * in.color.a;
+    if (alpha < 0.04) {
+        discard;
+    }
+    return vec4<f32>(tex.rgb * in.color.rgb, alpha);
+}
+"#;
 
 struct DynamicVertexBuffer {
     buffer: wgpu::Buffer,
@@ -79,6 +117,10 @@ pub struct WgpuRenderer {
     shadow_pipeline: wgpu::RenderPipeline,
     sprite_pipeline: wgpu::RenderPipeline,
     hud_pipeline: wgpu::RenderPipeline,
+    ui_icon_pipeline: wgpu::RenderPipeline,
+
+    colour_cube_tex: wgpu::Texture,
+    colour_cube_strength: f32,
 
     ground_bgl: wgpu::BindGroupLayout,
     ground_sampler: wgpu::Sampler,
@@ -87,6 +129,7 @@ pub struct WgpuRenderer {
     sprite_bgl: wgpu::BindGroupLayout,
     sprite_sampler: wgpu::Sampler,
     sprite_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
+    ui_icon_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
     fallback_sprite_bg: wgpu::BindGroup,
 
     terrain_vb: Option<wgpu::Buffer>,
@@ -95,6 +138,7 @@ pub struct WgpuRenderer {
     shadow_vb: DynamicVertexBuffer,
     sprite_vb: DynamicVertexBuffer,
     hud_vb: DynamicVertexBuffer,
+    ui_icon_vb: DynamicVertexBuffer,
     vram_allocated_bytes: u64,
     vram_peak_bytes: u64,
     timestamp_queries: Option<wgpu::QuerySet>,
@@ -227,6 +271,43 @@ impl WgpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let identity_lut = ColourCubeGpuData::identity();
+        let colour_cube_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ColourCubeLUT"),
+            size: wgpu::Extent3d { width: LUT_WIDTH, height: LUT_HEIGHT, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &colour_cube_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &identity_lut.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(LUT_WIDTH * 4),
+                rows_per_image: Some(LUT_HEIGHT),
+            },
+            wgpu::Extent3d { width: LUT_WIDTH, height: LUT_HEIGHT, depth_or_array_layers: 1 },
+        );
+        let colour_cube_view = colour_cube_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let colour_cube_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ColourCubeSampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
         let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("GlobalBGL"),
             entries: &[
@@ -250,6 +331,22 @@ impl WgpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -258,6 +355,8 @@ impl WgpuRenderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: camera_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: lights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&colour_cube_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&colour_cube_sampler) },
             ],
         });
 
@@ -516,14 +615,60 @@ impl WgpuRenderer {
             cache: None,
         });
 
+        let ui_icon_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("OpenDST UI Icon Shader"),
+            source: wgpu::ShaderSource::Wgsl(UI_ICON_WGSL.into()),
+        });
+        let ui_icon_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("UiIconPipelineLayout"),
+            bind_group_layouts: &[&sprite_bgl],
+            push_constant_ranges: &[],
+        });
+        let ui_icon_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("UiIconPipeline"),
+            layout: Some(&ui_icon_layout),
+            vertex: wgpu::VertexState {
+                module: &ui_icon_shader,
+                entry_point: Some("vs_ui_icon"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<UiIconVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 8, shader_location: 1 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 2 },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &ui_icon_shader,
+                entry_point: Some("fs_ui_icon"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let shadow_vb = DynamicVertexBuffer::new(&device, "ShadowVB", 64 * 1024);
         let sprite_vb = DynamicVertexBuffer::new(&device, "SpriteVB", 256 * 1024);
         let hud_vb = DynamicVertexBuffer::new(&device, "HudVB", 64 * 1024);
+        let ui_icon_vb = DynamicVertexBuffer::new(&device, "UiIconVB", 32 * 1024);
         let mut vram_allocated_bytes = shadow_vb.capacity_bytes
             + sprite_vb.capacity_bytes
             + hud_vb.capacity_bytes
+            + ui_icon_vb.capacity_bytes
             + std::mem::size_of::<CameraUniform>() as u64
             + (MAX_LIGHTS * std::mem::size_of::<PointLightGpu>()) as u64
+            + (LUT_WIDTH as u64 * LUT_HEIGHT as u64 * 4)
             + (512u64 * 512 * 4 * 4)
             + 16;
         if headless_color.is_some() {
@@ -536,6 +681,7 @@ impl WgpuRenderer {
             shadow_vb,
             sprite_vb,
             hud_vb,
+            ui_icon_vb,
             device,
             queue,
             adapter_label,
@@ -554,12 +700,16 @@ impl WgpuRenderer {
             shadow_pipeline,
             sprite_pipeline,
             hud_pipeline,
+            ui_icon_pipeline,
+            colour_cube_tex,
+            colour_cube_strength: 0.0,
             ground_bgl,
             ground_sampler,
             ground_bg: default_ground_bg,
             sprite_bgl,
             sprite_sampler,
             sprite_textures: HashMap::new(),
+            ui_icon_textures: HashMap::new(),
             fallback_sprite_bg,
             terrain_vb: None,
             terrain_vertex_count: 0,
@@ -761,6 +911,39 @@ impl WgpuRenderer {
         }
     }
 
+    pub fn upload_ui_icon_textures(&mut self, uploads: &[TextureUpload]) {
+        for up in uploads {
+            if self.ui_icon_textures.contains_key(&up.id) || up.width == 0 || up.height == 0 {
+                continue;
+            }
+            let entry = create_sprite_texture_bg(&self.device, &self.queue, &self.sprite_bgl, &self.sprite_sampler, up);
+            self.ui_icon_textures.insert(up.id, entry);
+            self.account_allocation(up.width as u64 * up.height as u64 * 4);
+        }
+    }
+
+    pub fn upload_colour_cube(&mut self, lut: &ColourCubeGpuData, strength: f32) {
+        if !lut.validate() {
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.colour_cube_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &lut.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(LUT_WIDTH * 4),
+                rows_per_image: Some(LUT_HEIGHT),
+            },
+            wgpu::Extent3d { width: LUT_WIDTH, height: LUT_HEIGHT, depth_or_array_layers: 1 },
+        );
+        self.colour_cube_strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
     fn record_frame(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -769,7 +952,24 @@ impl WgpuRenderer {
         hud: &HudStats,
         timestamps: Option<(&wgpu::QuerySet, u32, u32)>,
     ) -> (usize, usize) {
-        self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&packet.camera));
+        self.record_frame_with_ui(encoder, color_view, packet, hud, None, &[], false, timestamps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_frame_with_ui(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        ui_layout: Option<&UiLayout>,
+        extra_hud_verts: &[HudVertex],
+        replace_debug_hud: bool,
+        timestamps: Option<(&wgpu::QuerySet, u32, u32)>,
+    ) -> (usize, usize) {
+        let mut cam_uniform = packet.camera;
+        cam_uniform.light_count_pad[1] = (self.colour_cube_strength.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        self.queue.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&cam_uniform));
         let mut lights_arr = [PointLightGpu { pos_radius: [0.0; 4], color_intensity: [0.0; 4] }; MAX_LIGHTS];
         for (i, l) in packet.point_lights.iter().take(MAX_LIGHTS).enumerate() {
             lights_arr[i] = *l;
@@ -864,15 +1064,72 @@ impl WgpuRenderer {
             }
         }
 
-        let mut hud_with_stats = hud.clone();
-        hud_with_stats.draw_calls = draw_calls + 1;
-        hud_with_stats.triangles = triangles;
-        let hud_verts = build_hud_vertices(&hud_with_stats, self.width, self.height);
+        let mut hud_verts = if let Some(layout) = ui_layout {
+            if replace_debug_hud {
+                let mut v = Vec::with_capacity(layout.vertices.len() + extra_hud_verts.len());
+                v.extend_from_slice(&layout.vertices);
+                v.extend_from_slice(extra_hud_verts);
+                v
+            } else {
+                let mut hud_with_stats = hud.clone();
+                hud_with_stats.draw_calls = draw_calls + 1;
+                hud_with_stats.triangles = triangles;
+                let mut v = build_hud_vertices(&hud_with_stats, self.width, self.height);
+                v.extend_from_slice(&layout.vertices);
+                v.extend_from_slice(extra_hud_verts);
+                v
+            }
+        } else {
+            let mut hud_with_stats = hud.clone();
+            hud_with_stats.draw_calls = draw_calls + 1;
+            hud_with_stats.triangles = triangles;
+            let mut v = build_hud_vertices(&hud_with_stats, self.width, self.height);
+            v.extend_from_slice(extra_hud_verts);
+            v
+        };
+        let mut ui_icon_verts: Vec<UiIconVertex> = Vec::new();
+        let mut ui_icon_batches: Vec<(u32, u32, u32)> = Vec::new();
+        if let Some(layout) = ui_layout {
+            let vw = self.width.max(1) as f32;
+            let vh = self.height.max(1) as f32;
+            for q in &layout.textured_quads {
+                let x0 = q.rect.x / vw * 2.0 - 1.0;
+                let x1 = (q.rect.x + q.rect.w) / vw * 2.0 - 1.0;
+                let y0 = 1.0 - q.rect.y / vh * 2.0;
+                let y1 = 1.0 - (q.rect.y + q.rect.h) / vh * 2.0;
+                let color = [1.0, 1.0, 1.0, 1.0];
+                let tl = UiIconVertex { pos: [x0, y0], uv: [q.u0, q.v0], color };
+                let tr = UiIconVertex { pos: [x1, y0], uv: [q.u1, q.v0], color };
+                let bl = UiIconVertex { pos: [x0, y1], uv: [q.u0, q.v1], color };
+                let br = UiIconVertex { pos: [x1, y1], uv: [q.u1, q.v1], color };
+                let vstart = ui_icon_verts.len() as u32;
+                ui_icon_verts.extend_from_slice(&[tl, bl, br, tl, br, tr]);
+                if let Some(last) = ui_icon_batches.last_mut() {
+                    if last.0 == q.texture_id && last.1 + last.2 == vstart {
+                        last.2 += 6;
+                        continue;
+                    }
+                }
+                ui_icon_batches.push((q.texture_id, vstart, 6));
+            }
+        }
+        if hud_verts.is_empty() && ui_icon_verts.is_empty() {
+            return (draw_calls, triangles);
+        }
         if !hud_verts.is_empty() {
             if let Some((old_bytes, new_bytes)) = self.hud_vb.write(&self.device, &self.queue, "HudVB", bytemuck::cast_slice(&hud_verts)) {
                 self.account_allocation(new_bytes);
                 self.account_release(old_bytes);
             }
+        }
+        if !ui_icon_verts.is_empty() {
+            if let Some((old_bytes, new_bytes)) = self.ui_icon_vb.write(&self.device, &self.queue, "UiIconVB", bytemuck::cast_slice(&ui_icon_verts)) {
+                self.account_allocation(new_bytes);
+                self.account_release(old_bytes);
+            }
+        }
+        hud_verts.shrink_to_fit();
+        {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("OpenDST HUD Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -888,11 +1145,28 @@ impl WgpuRenderer {
                 }),
                 occlusion_query_set: None,
             });
-            rp.set_pipeline(&self.hud_pipeline);
-            rp.set_vertex_buffer(0, self.hud_vb.buffer.slice(..));
-            rp.draw(0..hud_verts.len() as u32, 0..1);
-            draw_calls += 1;
-            triangles += hud_verts.len() / 3;
+            if !hud_verts.is_empty() {
+                rp.set_pipeline(&self.hud_pipeline);
+                rp.set_vertex_buffer(0, self.hud_vb.buffer.slice(..));
+                rp.draw(0..hud_verts.len() as u32, 0..1);
+                draw_calls += 1;
+                triangles += hud_verts.len() / 3;
+            }
+            if !ui_icon_verts.is_empty() {
+                rp.set_pipeline(&self.ui_icon_pipeline);
+                rp.set_vertex_buffer(0, self.ui_icon_vb.buffer.slice(..));
+                for &(tex_id, vstart, vcount) in &ui_icon_batches {
+                    let bg = self
+                        .ui_icon_textures
+                        .get(&tex_id)
+                        .map(|(_, b)| b)
+                        .unwrap_or(&self.fallback_sprite_bg);
+                    rp.set_bind_group(0, bg, &[]);
+                    rp.draw(vstart..vstart + vcount, 0..1);
+                    draw_calls += 1;
+                    triangles += (vcount / 3) as usize;
+                }
+            }
         }
 
         (draw_calls, triangles)
@@ -902,6 +1176,17 @@ impl WgpuRenderer {
         &mut self,
         packet: &FrameRenderPacket,
         hud: &HudStats,
+    ) -> Result<(usize, usize), String> {
+        self.render_to_surface_with_ui(packet, hud, None, &[], false)
+    }
+
+    pub fn render_to_surface_with_ui(
+        &mut self,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        ui_layout: Option<&UiLayout>,
+        extra_hud_verts: &[HudVertex],
+        replace_debug_hud: bool,
     ) -> Result<(usize, usize), String> {
         let frame = {
             let surf = self
@@ -919,7 +1204,16 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("SurfaceEncoder"),
             });
-        let stats = self.record_frame(&mut encoder, &view, packet, hud, None);
+        let stats = self.record_frame_with_ui(
+            &mut encoder,
+            &view,
+            packet,
+            hud,
+            ui_layout,
+            extra_hud_verts,
+            replace_debug_hud,
+            None,
+        );
         self.queue.submit(Some(encoder.finish()));
         frame.present();
         Ok(stats)
@@ -1041,6 +1335,17 @@ impl WgpuRenderer {
         packet: &FrameRenderPacket,
         hud: &HudStats,
     ) -> Result<(Vec<u8>, usize, usize), String> {
+        self.render_headless_rgba_with_ui(packet, hud, None, &[], false)
+    }
+
+    pub fn render_headless_rgba_with_ui(
+        &mut self,
+        packet: &FrameRenderPacket,
+        hud: &HudStats,
+        ui_layout: Option<&UiLayout>,
+        extra_hud_verts: &[HudVertex],
+        replace_debug_hud: bool,
+    ) -> Result<(Vec<u8>, usize, usize), String> {
         let tex = self
             .headless_color
             .clone()
@@ -1064,7 +1369,16 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("HeadlessReadbackEncoder"),
             });
-        let (dc, tris) = self.record_frame(&mut encoder, &view, packet, hud, None);
+        let (dc, tris) = self.record_frame_with_ui(
+            &mut encoder,
+            &view,
+            packet,
+            hud,
+            ui_layout,
+            extra_hud_verts,
+            replace_debug_hud,
+            None,
+        );
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,

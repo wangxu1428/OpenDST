@@ -11,6 +11,10 @@ use opendst_vfs::{DstInstallation, VirtualFs};
 use crate::camera::DstCamera;
 use crate::catalog::{fallback_ground_textures, load_ground_textures, prefab_spec, tile_visual, SpriteLibrary};
 use crate::minimap::{AnimFrameClock, AnimPlaybackMode};
+use crate::skeleton::{
+    emit_sprite_vertices, EquipmentPaperdollSpec, FacingDir, SkeletonCache, SkeletonEvaluator,
+};
+use crate::terrain_blend::build_blended_terrain_mesh;
 use crate::types::{
     CameraMode, CameraUniform, FrameRenderPacket, PointLightGpu, SpriteBatch, SpriteVertex,
     TerrainVertex, TextureUpload, TimeOfDay,
@@ -52,6 +56,12 @@ pub struct WorldScene {
     entity_anim_clocks: HashMap<u32, (&'static str, AnimFrameClock)>,
     anim_clips_played: BTreeSet<String>,
     last_anim_time_sec: Option<f32>,
+    skeleton_cache: Option<SkeletonCache>,
+    skeleton_evaluator: SkeletonEvaluator,
+    use_skeletons: bool,
+    player_equipment: (u8, u8, u8),
+    skeleton_layers_rendered: u32,
+    paperdoll_swaps_active: u32,
 }
 
 impl WorldScene {
@@ -62,7 +72,8 @@ impl WorldScene {
         let default_focus = find_best_focus(&map);
         let total_raw_entities = map.entities.len();
 
-        let mut sprites = SpriteLibrary::new(vfs);
+        let mut sprites = SpriteLibrary::new(vfs.clone());
+        let skeleton_cache = Some(SkeletonCache::new(vfs));
         let mut entities = Vec::with_capacity(map.entities.len().min(65536));
         let mut spatial = SpatialGrid2D::new(8.0);
 
@@ -196,6 +207,12 @@ impl WorldScene {
             entity_anim_clocks: HashMap::new(),
             anim_clips_played: BTreeSet::new(),
             last_anim_time_sec: None,
+            skeleton_cache,
+            skeleton_evaluator: SkeletonEvaluator::new(),
+            use_skeletons: false,
+            player_equipment: (0, 0, 0),
+            skeleton_layers_rendered: 0,
+            paperdoll_swaps_active: 0,
         }
     }
 
@@ -239,11 +256,12 @@ impl WorldScene {
             world_name: "OPENDST_DAY1_CLEARING".to_string(),
         };
         let sprites = vfs.clone().map_or_else(SpriteLibrary::fallback, SpriteLibrary::new);
+        let skeleton_cache = vfs.clone().map(SkeletonCache::new);
         Self {
             world_label: "DAY1_FOREST".to_string(),
             world_span: 240.0,
             default_focus: (0.0, 0.0),
-            terrain_vertices: build_terrain_mesh(&map),
+            terrain_vertices: build_blended_terrain_mesh(&map).into_combined_vertices(),
             ground_textures,
             entities: Vec::new(),
             spatial: SpatialGrid2D::new(8.0),
@@ -258,6 +276,12 @@ impl WorldScene {
             entity_anim_clocks: HashMap::new(),
             anim_clips_played: BTreeSet::new(),
             last_anim_time_sec: None,
+            skeleton_cache,
+            skeleton_evaluator: SkeletonEvaluator::new(),
+            use_skeletons: false,
+            player_equipment: (0, 0, 0),
+            skeleton_layers_rendered: 0,
+            paperdoll_swaps_active: 0,
         }
     }
 
@@ -330,6 +354,12 @@ impl WorldScene {
             entity_anim_clocks: HashMap::new(),
             anim_clips_played: BTreeSet::new(),
             last_anim_time_sec: None,
+            skeleton_cache: None,
+            skeleton_evaluator: SkeletonEvaluator::new(),
+            use_skeletons: false,
+            player_equipment: (0, 0, 0),
+            skeleton_layers_rendered: 0,
+            paperdoll_swaps_active: 0,
         }
     }
 
@@ -380,8 +410,11 @@ impl WorldScene {
         let sprites = vfs
             .clone()
             .map_or_else(SpriteLibrary::fallback, SpriteLibrary::new);
-        let ground_textures = fallback_ground_textures();
-        let terrain_vertices = build_terrain_mesh(&world_map);
+        let skeleton_cache = vfs.clone().map(SkeletonCache::new);
+        let ground_textures = vfs
+            .as_ref()
+            .map_or_else(fallback_ground_textures, |fs| load_ground_textures(fs));
+        let terrain_vertices = build_blended_terrain_mesh(&world_map).into_combined_vertices();
         let world_span = (w.max(h) as f32) * server_map.tile_scale();
 
         let scene = Self {
@@ -403,6 +436,12 @@ impl WorldScene {
             entity_anim_clocks: HashMap::new(),
             anim_clips_played: BTreeSet::new(),
             last_anim_time_sec: None,
+            skeleton_cache,
+            skeleton_evaluator: SkeletonEvaluator::new(),
+            use_skeletons: false,
+            player_equipment: (0, 0, 0),
+            skeleton_layers_rendered: 0,
+            paperdoll_swaps_active: 0,
         };
         (scene, server_map, (sx, sz))
     }
@@ -476,6 +515,12 @@ impl WorldScene {
             entity_anim_clocks: HashMap::new(),
             anim_clips_played: BTreeSet::new(),
             last_anim_time_sec: None,
+            skeleton_cache: None,
+            skeleton_evaluator: SkeletonEvaluator::new(),
+            use_skeletons: false,
+            player_equipment: (0, 0, 0),
+            skeleton_layers_rendered: 0,
+            paperdoll_swaps_active: 0,
         }
     }
 
@@ -538,6 +583,12 @@ impl WorldScene {
             entity_anim_clocks: HashMap::new(),
             anim_clips_played: BTreeSet::new(),
             last_anim_time_sec: None,
+            skeleton_cache: None,
+            skeleton_evaluator: SkeletonEvaluator::new(),
+            use_skeletons: false,
+            player_equipment: (0, 0, 0),
+            skeleton_layers_rendered: 0,
+            paperdoll_swaps_active: 0,
         }
     }
 
@@ -550,8 +601,37 @@ impl WorldScene {
     }
 
     pub fn set_active_character(&mut self, character_id: u8, wolfgang_form: u8) {
-        self.active_character_id = character_id.min(5);
+        self.active_character_id = character_id.min(17);
         self.active_wolfgang_form = wolfgang_form.min(2);
+    }
+
+    pub fn enable_skeleton_rendering(&mut self) {
+        self.use_skeletons = true;
+    }
+
+    pub fn set_player_equipment(&mut self, hand_item: u8, body_item: u8, head_item: u8) {
+        self.player_equipment = (hand_item, body_item, head_item);
+    }
+
+    pub fn skeleton_layers_rendered(&self) -> u32 {
+        self.skeleton_layers_rendered
+    }
+
+    pub fn paperdoll_swaps_active(&self) -> u32 {
+        self.paperdoll_swaps_active
+    }
+
+    pub fn append_particle_batch(packet: &mut FrameRenderPacket, vertices: &[SpriteVertex]) {
+        if vertices.is_empty() {
+            return;
+        }
+        let vstart = packet.sprite_vertices.len() as u32;
+        packet.sprite_vertices.extend_from_slice(vertices);
+        packet.sprite_batches.push(SpriteBatch {
+            texture_id: u32::MAX,
+            vertex_start: vstart,
+            vertex_count: vertices.len() as u32,
+        });
     }
 
     pub fn anim_clips_played(&self) -> Vec<String> {
@@ -870,7 +950,11 @@ impl WorldScene {
     }
 
     pub fn drain_pending_sprite_textures(&mut self) -> Vec<TextureUpload> {
-        self.sprites.drain_pending_textures()
+        let mut uploads = self.sprites.drain_pending_textures();
+        if let Some(ref mut skel) = self.skeleton_cache {
+            uploads.extend(skel.drain_pending_textures());
+        }
+        uploads
     }
 
     pub fn total_entity_count(&self) -> usize {
@@ -965,8 +1049,110 @@ impl WorldScene {
         self.last_anim_time_sec = Some(anim_time_sec);
 
         let mut rendered_count = 0usize;
+        self.skeleton_layers_rendered = 0;
+        self.paperdoll_swaps_active = 0;
         for &(_, idx) in &visible {
             let ent = self.entities[idx].clone();
+            if self.use_skeletons {
+                let is_player = matches!(
+                    ent.prefab_key,
+                    "wilson" | "willow" | "wolfgang" | "wendy" | "wx78" | "wickerbottom"
+                );
+                let is_skel_mob = matches!(
+                    ent.prefab_key,
+                    "deerclops" | "spider" | "pigman" | "hound" | "beefalo" | "bearger" | "abigail"
+                );
+                if (is_player || is_skel_mob) && self.skeleton_cache.is_some() {
+                    let clip_name = match (is_player, ent.anim_clip_state) {
+                        (true, "run") => "run_loop",
+                        (true, "chop") => "chop_loop",
+                        (true, "attack") => "atk",
+                        (true, _) => "idle_loop",
+                        (false, "run") => "run_loop",
+                        (false, "attack") => "atk",
+                        (false, _) => "idle_loop",
+                    };
+                    let facing = FacingDir::from_net_facing(ent.facing);
+                    let skel_res = {
+                        let cache = self.skeleton_cache.as_mut().unwrap();
+                        if is_player {
+                            let char_id = self.active_character_id.min(5);
+                            let paperdoll = EquipmentPaperdollSpec::from_equipment(
+                                char_id,
+                                self.player_equipment.0,
+                                self.player_equipment.1,
+                                self.player_equipment.2,
+                            );
+                            let swap_count = paperdoll.overrides().len() as u32;
+                            let overrides = paperdoll.build_override_map(cache);
+                            let pkg = cache.load_character_package(char_id).cloned();
+                            pkg.and_then(|p| {
+                                self.skeleton_evaluator
+                                    .evaluate_named(
+                                        cache,
+                                        &p,
+                                        clip_name,
+                                        anim_time_sec + ent.phase_offset,
+                                        true,
+                                        facing,
+                                        &overrides,
+                                        ent.tint,
+                                    )
+                                    .map(|ev| (ev, swap_count))
+                            })
+                        } else {
+                            let empty_overrides = crate::skeleton::SymbolOverrideMap::new();
+                            let pkg = cache.load_mob_package(ent.prefab_key).cloned();
+                            pkg.and_then(|p| {
+                                self.skeleton_evaluator
+                                    .evaluate_named(
+                                        cache,
+                                        &p,
+                                        clip_name,
+                                        anim_time_sec + ent.phase_offset,
+                                        true,
+                                        facing,
+                                        &empty_overrides,
+                                        ent.tint,
+                                    )
+                                    .map(|ev| (ev, 0u32))
+                            })
+                        }
+                    };
+                    if let Some((evaluated, swaps)) = skel_res {
+                        if !evaluated.layers.is_empty() {
+                            let scale = ANIM_PIXEL_TO_WU * ent.scale_mul;
+                            rendered_count += 1;
+                            self.skeleton_layers_rendered = self
+                                .skeleton_layers_rendered
+                                .saturating_add(evaluated.layers.len() as u32);
+                            self.paperdoll_swaps_active = self.paperdoll_swaps_active.max(swaps);
+                            self.anim_clips_played.insert(ent.anim_clip_state.to_string());
+                            emit_directional_shadow(
+                                &mut shadow_vertices,
+                                ent.x,
+                                ent.z,
+                                (evaluated.bounds.width() * scale * 0.45).clamp(0.45, 2.2),
+                                (evaluated.bounds.height() * scale).clamp(0.6, 5.5),
+                                proj_x,
+                                proj_z,
+                                shadow_alpha,
+                            );
+                            emit_sprite_vertices(
+                                Vec3::new(ent.x, 0.0, ent.z),
+                                cam_right,
+                                Vec3::Y,
+                                scale,
+                                [1.0, 1.0, 1.0, 1.0],
+                                &evaluated.layers,
+                                &mut sprite_vertices,
+                                &mut sprite_batches,
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
             let Some(cached) = self.sprites.get_or_load_for_state(ent.prefab_key, ent.anim_clip_state) else {
                 continue;
             };

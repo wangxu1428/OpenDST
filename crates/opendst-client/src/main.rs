@@ -5,28 +5,35 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
+use opendst_client::atlas_icons::IconAtlasCatalog;
+use opendst_client::audio::{AmbientBed, AudioEngine, FoleyKind};
 use opendst_client::camera::{fixed_camera_path, DstCamera};
+use opendst_client::colour_cube::ColourCubeManager;
+use opendst_client::input::{screen_to_world_ground, MouseInputController, MoveWaypoint, PlacementGhost};
 use opendst_client::minimap::MinimapFogOfWar;
 use opendst_client::network::{
     build_v07_minimap_overlay, build_v10_minimap_overlay, gameplay_hud, gameplay_hud_v07,
     gameplay_hud_v08, gameplay_hud_v09, gameplay_hud_v10, phase_time, spawn_host_server,
-    NetworkClient,
+    sync_ui_state_from_hud, NetworkClient,
 };
 use opendst_client::renderer::WgpuRenderer;
 use opendst_client::scene::WorldScene;
 use opendst_client::timing::{percentile_summary, PresentationClock, WORLD_SIM_HZ};
 use opendst_client::types::{CameraMode, HudStats, TimeOfDay};
+use opendst_client::ui_layout::{build_ui_layout, UiLayout};
+use opendst_client::ui_state::{ClientScreen, PointerButton, UiAction, UiKey, UiState};
+use opendst_client::weather_fx::{WeatherEnv, WeatherFxSystem};
 use opendst_formats::save::parse_dst_save_bytes;
 use opendst_vfs::{discover_local_saves, DstInstallation, SaveClusterInfo, VirtualFs};
 use opendst_world::ServerMap;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const WINDOW_TITLE: &str = "OpenDST v0.6 Playable Vulkan Client";
+const WINDOW_TITLE: &str = "OpenDST v2.0 — Pure Rust Don't Starve Together";
 const DEFAULT_ANIM_TIME_SEC: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -123,6 +130,12 @@ struct Args {
     /// Start an in-process authoritative Day-1 UDP server and play immediately
     #[arg(long)]
     host_play: bool,
+    /// Open on the interactive v2.0 Main Menu screen
+    #[arg(long)]
+    menu: bool,
+    /// Mute audio output (used for automated/headless E2E)
+    #[arg(long)]
+    mute: bool,
     /// Run the real UDP and Vulkan Day-1 playthrough driver
     #[arg(long)]
     play_day1_e2e: bool,
@@ -162,8 +175,20 @@ struct Args {
     /// Verify restored v1.0 live state & Schema v8 digest parity after cold restart
     #[arg(long)]
     play_v10_reconnect_check: bool,
-    /// Output directory for E2E PNG captures
+    /// Run the real UDP and Vulkan v2.0 playable client UX E2E driver
     #[arg(long)]
+    play_v20_e2e: bool,
+    /// Verify restored v2.0 live state & ODSV v9 digest parity after cold restart
+    #[arg(long)]
+    play_v20_reconnect_check: bool,
+    /// Run the real UDP and Vulkan v2.1-v2.3 Phase 2 E2E driver
+    #[arg(long)]
+    play_v21_v23_e2e: bool,
+    /// Verify restored v2.1-v2.3 Phase 2 ODSV v9 digest parity after cold restart
+    #[arg(long)]
+    play_v21_v23_reconnect_check: bool,
+    /// Output directory for E2E PNG captures
+    #[arg(long, alias = "screenshot-dir")]
     screenshots_dir: Option<PathBuf>,
     /// Output PNG path for the reconnect check
     #[arg(long)]
@@ -620,9 +645,135 @@ struct InteractiveApp {
     v07_minimap: Option<(ServerMap, MinimapFogOfWar)>,
     show_minimap: bool,
     last_move_sent: Instant,
+    ui: UiState,
+    last_ui_layout: UiLayout,
+    icons: IconAtlasCatalog,
+    colour_cubes: ColourCubeManager,
+    weather_fx: WeatherFxSystem,
+    mouse_ctrl: MouseInputController,
+    audio: AudioEngine,
+    last_v10_audio_emitted: u32,
+    use_v20_ui: bool,
     _host_server: Option<JoinHandle<()>>,
     window: Option<Arc<Window>>,
     renderer: Option<WgpuRenderer>,
+}
+
+impl InteractiveApp {
+    fn dispatch_ui_actions(&mut self, actions: Vec<UiAction>, event_loop: &ActiveEventLoop) {
+        for action in actions {
+            match action {
+                UiAction::StartHostPlay => {
+                    if self.network.is_none() {
+                        match spawn_host_server(1337) {
+                            Ok((address, handle)) => {
+                                self._host_server = Some(handle);
+                                match NetworkClient::connect(&address.to_string(), "opendst-client", Duration::from_secs(12)) {
+                                    Ok(cli) => {
+                                        self.scene = WorldScene::build_day1_ground_scene(None);
+                                        self.scene.enable_skeleton_rendering();
+                                        if let Some(ref mut r) = self.renderer {
+                                            let ground = self.scene.take_ground_textures();
+                                            r.upload_ground_textures(&ground);
+                                            r.upload_terrain_mesh(self.scene.terrain_vertices());
+                                        }
+                                        self.network = Some(cli);
+                                        self.ui.screen = ClientScreen::InGame;
+                                        self.audio.play_ui_click();
+                                    }
+                                    Err(e) => eprintln!("[OpenDST] host connect failed: {e}"),
+                                }
+                            }
+                            Err(e) => eprintln!("[OpenDST] spawn_host_server failed: {e}"),
+                        }
+                    } else {
+                        self.ui.screen = ClientScreen::InGame;
+                    }
+                }
+                UiAction::ConnectServer(addr) => {
+                    match NetworkClient::connect(addr.trim(), "opendst-client", Duration::from_secs(12)) {
+                        Ok(cli) => {
+                            self.network = Some(cli);
+                            self.ui.screen = ClientScreen::InGame;
+                            self.audio.play_ui_click();
+                        }
+                        Err(e) => eprintln!("[OpenDST] connect {addr} failed: {e}"),
+                    }
+                }
+                UiAction::SelectCharacter(cid) => {
+                    self.ui.selected_character = cid;
+                    self.scene.set_active_character(cid, 1);
+                    if let Some(net) = &mut self.network {
+                        let _ = net.send_command(opendst_net::NetCommandKind::SelectFullCharacter { character_id: cid });
+                    }
+                    self.audio.play_ui_click();
+                }
+                UiAction::CraftRecipe(recipe_id) => {
+                    if let Some(net) = &mut self.network {
+                        let _ = net.send_command(opendst_net::NetCommandKind::CraftRecipe { recipe_id });
+                    }
+                    self.audio.play_foley(FoleyKind::Craft, (self.camera.target_x, self.camera.target_z), (self.camera.target_x, self.camera.target_z), 0.8);
+                }
+                UiAction::StartPlacement(recipe_code) => {
+                    self.ui.placement_ghost = Some(PlacementGhost {
+                        recipe_code,
+                        world_x: self.camera.target_x,
+                        world_z: self.camera.target_z,
+                        valid: true,
+                        reason: None,
+                    });
+                    self.audio.play_ui_click();
+                }
+                UiAction::DeployAt { recipe_code, x, z } => {
+                    if let Some(net) = &mut self.network {
+                        let _ = net.send_command(opendst_net::NetCommandKind::DeployStructureAt { recipe_id: recipe_code, x, z });
+                    }
+                    self.audio.play_foley(FoleyKind::Craft, (x, z), (self.camera.target_x, self.camera.target_z), 0.9);
+                }
+                UiAction::UseInventorySlot(slot) => {
+                    if let Some(net) = &mut self.network {
+                        let _ = net.send_command(opendst_net::NetCommandKind::UseItem { slot });
+                    }
+                    self.audio.play_ui_click();
+                }
+                UiAction::TriggerSave => {
+                    if let Some(net) = &mut self.network {
+                        let _ = net.send_command(opendst_net::NetCommandKind::RequestSave);
+                    }
+                    self.audio.play_ui_click();
+                }
+                UiAction::ToggleMute => {
+                    let muted = !self.audio.is_muted();
+                    self.audio.set_muted(muted);
+                    self.ui.muted = muted;
+                }
+                UiAction::ToggleMinimap => {
+                    self.show_minimap = !self.show_minimap;
+                    self.ui.minimap_open = self.show_minimap;
+                }
+                UiAction::ReturnToMenu => {
+                    self.ui.screen = ClientScreen::MainMenu;
+                    self.audio.play_ui_click();
+                }
+                UiAction::QuitApp => event_loop.exit(),
+                UiAction::WorldClick { x, y, button } => {
+                    if let Some(ref r) = self.renderer {
+                        let (vw, vh) = r.size();
+                        if let Some((wx, wz)) = screen_to_world_ground(x, y, vw as f32, vh as f32, &self.camera) {
+                            if button == PointerButton::Left {
+                                self.mouse_ctrl.set_click_waypoint(MoveWaypoint { x: wx, z: wz, stop_dist: 0.4 });
+                            } else if let Some(net) = &mut self.network {
+                                let _ = net.send_command(opendst_net::NetCommandKind::SmartAction);
+                            }
+                        }
+                    }
+                }
+                UiAction::EquipOrSwapSlots { .. }
+                | UiAction::TransferContainerSlot { .. }
+                | UiAction::TakeContainerSlot { .. } => {}
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for InteractiveApp {
@@ -646,6 +797,9 @@ impl ApplicationHandler for InteractiveApp {
         let ground = self.scene.take_ground_textures();
         renderer.upload_ground_textures(&ground);
         renderer.upload_terrain_mesh(self.scene.terrain_vertices());
+        renderer.upload_ui_icon_textures(self.icons.texture_uploads());
+        let init_lut = self.colour_cubes.snap_to(self.time_of_day, 0, false, 1.0).clone();
+        renderer.upload_colour_cube(&init_lut, 1.0);
         eprintln!("[OpenDST] Vulkan GPU 就绪: {}", renderer.adapter_name());
         self.renderer = Some(renderer);
         self.window = Some(window);
@@ -658,6 +812,33 @@ impl ApplicationHandler for InteractiveApp {
                 if let Some(ref mut r) = self.renderer {
                     r.resize(new_size.width, new_size.height);
                 }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (mx, my) = (position.x as f32, position.y as f32);
+                let actions = self.ui.handle_pointer_move(mx, my, &self.last_ui_layout);
+                if self.ui.placement_ghost.is_some() {
+                    if let Some(ref r) = self.renderer {
+                        let (vw, vh) = r.size();
+                        if let Some((wx, wz)) = screen_to_world_ground(mx, my, vw as f32, vh as f32, &self.camera) {
+                            self.ui.set_placement_position(wx, wz, true, None);
+                        }
+                    }
+                }
+                self.dispatch_ui_actions(actions, event_loop);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let btn = match button {
+                    MouseButton::Left => PointerButton::Left,
+                    MouseButton::Right => PointerButton::Right,
+                    _ => return,
+                };
+                let (mx, my) = self.ui.pointer_position.unwrap_or((0.0, 0.0));
+                let actions = if state == ElementState::Pressed {
+                    self.ui.handle_pointer_down(btn, mx, my, &self.last_ui_layout)
+                } else {
+                    self.ui.handle_pointer_up(btn, mx, my, &self.last_ui_layout)
+                };
+                self.dispatch_ui_actions(actions, event_loop);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let y = match delta {
@@ -756,6 +937,7 @@ impl ApplicationHandler for InteractiveApp {
                         KeyCode::KeyM if pressed => {
                             if self.v07_minimap.is_some() {
                                 self.show_minimap = !self.show_minimap;
+                                self.ui.minimap_open = self.show_minimap;
                             } else {
                                 self.mode = match self.mode {
                                     CameraMode::Base => CameraMode::Overview,
@@ -766,7 +948,14 @@ impl ApplicationHandler for InteractiveApp {
                                     .set_mode(self.mode, self.scene.default_focus, self.scene.world_span);
                             }
                         }
-                        KeyCode::Escape if pressed => event_loop.exit(),
+                        KeyCode::KeyV if pressed && self.ui.screen == ClientScreen::InGame => {
+                            let acts = self.ui.handle_key_down(UiKey::V);
+                            self.dispatch_ui_actions(acts, event_loop);
+                        }
+                        KeyCode::Escape if pressed => {
+                            let acts = self.ui.handle_key_down(UiKey::Escape);
+                            self.dispatch_ui_actions(acts, event_loop);
+                        }
                         _ => {}
                     }
                 }
@@ -794,14 +983,33 @@ impl ApplicationHandler for InteractiveApp {
                     if self.last_move_sent.elapsed() >= Duration::from_millis(33) {
                         let screen_right = (self.keys_held[3] as i32 - self.keys_held[2] as i32) as f32;
                         let screen_forward = (self.keys_held[0] as i32 - self.keys_held[1] as i32) as f32;
-                        let right = self.camera.camera_right();
-                        let heading = self.camera.heading_deg.to_radians();
-                        let fwd_x = -heading.sin();
-                        let fwd_z = -heading.cos();
-                        let wx = right.x * screen_right + fwd_x * screen_forward;
-                        let wz = right.z * screen_right + fwd_z * screen_forward;
-                        let len = (wx * wx + wz * wz).sqrt().max(1.0);
-                        if let Err(error) = network.send_command(opendst_net::NetCommandKind::MoveIntent { x: wx / len, z: wz / len }) {
+                        if screen_right != 0.0 || screen_forward != 0.0 {
+                            self.mouse_ctrl.clear_click_waypoint();
+                        }
+                        let (mx, mz) = if screen_right != 0.0 || screen_forward != 0.0 {
+                            let right = self.camera.camera_right();
+                            let heading = self.camera.heading_deg.to_radians();
+                            let fwd_x = -heading.sin();
+                            let fwd_z = -heading.cos();
+                            let wx = right.x * screen_right + fwd_x * screen_forward;
+                            let wz = right.z * screen_right + fwd_z * screen_forward;
+                            let len = (wx * wx + wz * wz).sqrt().max(1.0);
+                            (wx / len, wz / len)
+                        } else if let (Some(wp), Some(hud)) = (self.mouse_ctrl.click_waypoint(), network.last_hud.as_ref()) {
+                            let (px, pz) = opendst_net::QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+                            let dx = wp.x - px;
+                            let dz = wp.z - pz;
+                            let dist = dx.hypot(dz);
+                            if dist <= wp.stop_dist.max(0.3) {
+                                self.mouse_ctrl.clear_click_waypoint();
+                                (0.0, 0.0)
+                            } else {
+                                (dx / dist, dz / dist)
+                            }
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        if let Err(error) = network.send_command(opendst_net::NetCommandKind::MoveIntent { x: mx, z: mz }) {
                             eprintln!("[OpenDST] MoveIntent send failed: {error}");
                         }
                         self.last_move_sent = Instant::now();
@@ -812,12 +1020,26 @@ impl ApplicationHandler for InteractiveApp {
                         let blend = 1.0 - (-8.0 * dt).exp();
                         self.camera.target_x += (px - self.camera.target_x) * blend;
                         self.camera.target_z += (pz - self.camera.target_z) * blend;
+                        self.audio.set_listener((px, pz));
                         if let Some((map, fog)) = &mut self.v07_minimap {
                             fog.reveal_world_radius(map, px, pz, 28.0);
                         }
-                        if let Some(v10) = &network.last_v10 {
+                        if let Some(p2) = &network.last_phase2 {
+                            self.scene.set_active_character(p2.full_character_id, 1);
+                        } else if let Some(v10) = &network.last_v10 {
                             self.scene.set_active_character(v10.character_id, v10.wolfgang_form);
                         }
+                        if let Some(v10) = &network.last_v10 {
+                            self.audio.ingest_v10_delta(
+                                self.last_v10_audio_emitted,
+                                v10.audio_events_emitted,
+                                v10.last_audio_event_kind,
+                                (px, pz),
+                            );
+                            self.last_v10_audio_emitted = v10.audio_events_emitted;
+                        }
+                        self.scene.set_player_equipment(hud.hands_item, hud.body_item, 0);
+                        sync_ui_state_from_hud(&mut self.ui, hud, network.last_v10.as_ref());
                         self.scene.sync_from_net_entities(&network.client_replica);
                     }
                 } else {
@@ -847,13 +1069,21 @@ impl ApplicationHandler for InteractiveApp {
                 if let Some(ref mut r) = self.renderer {
                     let (w, h) = r.size();
                     let aspect = w as f32 / h.max(1) as f32;
-                    let pkt = self.scene.build_frame_packet(
+                    let mut pkt = self.scene.build_frame_packet(
                         &self.camera,
                         aspect,
                         self.time_of_day,
                         DEFAULT_ANIM_TIME_SEC + self.sim_clock.presentation_time_seconds() as f32,
                         self.mode,
                     );
+                    let sanity_ratio = self.ui.vitals.sanity;
+                    let is_cave = self.network.as_ref().and_then(|n| n.last_cave.as_ref()).is_some_and(|c| c.shard_kind == 1);
+                    let lut = self.colour_cubes.resolve_blended(self.time_of_day, 0, is_cave, sanity_ratio, dt).clone();
+                    r.upload_colour_cube(&lut, 1.0);
+                    let w_env = WeatherEnv::from_hud(0, 180, 0, 0, is_cave, self.camera.target_x, self.camera.target_z);
+                    let mut w_verts = Vec::new();
+                    self.weather_fx.step_and_emit(dt, &w_env, &pkt.point_lights, [self.camera.camera_right().x, 0.0, self.camera.camera_right().z], &mut w_verts);
+                    WorldScene::append_particle_batch(&mut pkt, &w_verts);
                     let uploads = self.scene.drain_pending_sprite_textures();
                     if !uploads.is_empty() {
                         r.upload_sprite_textures(&uploads);
@@ -916,7 +1146,13 @@ impl ApplicationHandler for InteractiveApp {
                         world_label: self.scene.world_label.clone(),
                         gameplay,
                     };
-                    if let Ok((dc, tris)) = r.render_to_surface(&pkt, &hud) {
+                    let ui_opt = if self.use_v20_ui {
+                        self.last_ui_layout = build_ui_layout(&self.ui, w, h, Some(&self.icons));
+                        Some(&self.last_ui_layout)
+                    } else {
+                        None
+                    };
+                    if let Ok((dc, tris)) = r.render_to_surface_with_ui(&pkt, &hud, ui_opt, &[], self.use_v20_ui) {
                         self.last_draw_calls = dc;
                         self.last_triangles = tris;
                     }
@@ -957,7 +1193,11 @@ fn main() {
         + usize::from(args.play_v09_shard_e2e)
         + usize::from(args.play_v09_reconnect_check)
         + usize::from(args.play_v10_e2e)
-        + usize::from(args.play_v10_reconnect_check);
+        + usize::from(args.play_v10_reconnect_check)
+        + usize::from(args.play_v20_e2e)
+        + usize::from(args.play_v20_reconnect_check)
+        + usize::from(args.play_v21_v23_e2e)
+        + usize::from(args.play_v21_v23_reconnect_check);
     if driver_count > 1 {
         eprintln!("[OpenDST] choose only one E2E driver mode");
         std::process::exit(2);
@@ -971,7 +1211,9 @@ fn main() {
         || args.play_v07_e2e
         || args.play_v08_coop_p1
         || args.play_v09_shard_e2e
-        || args.play_v10_e2e)
+        || args.play_v10_e2e
+        || args.play_v20_e2e
+        || args.play_v21_v23_e2e)
         && args.screenshots_dir.is_none()
     {
         eprintln!("[OpenDST] E2E playthrough mode requires --screenshots-dir <PATH>");
@@ -999,6 +1241,13 @@ fn main() {
     }
     if args.play_v10_reconnect_check && args.screenshots_dir.is_none() && args.screenshot_out.is_none() {
         eprintln!("[OpenDST] --play-v10-reconnect-check requires --screenshots-dir <PATH> or --screenshot-out <PATH>");
+        std::process::exit(2);
+    }
+    if (args.play_v20_reconnect_check || args.play_v21_v23_reconnect_check)
+        && args.screenshots_dir.is_none()
+        && args.screenshot_out.is_none()
+    {
+        eprintln!("[OpenDST] v2.0/v2.1-v2.3 reconnect check requires --screenshot-dir <PATH> or --screenshot-out <PATH>");
         std::process::exit(2);
     }
     if args.host_play && args.connect.is_some() {
@@ -1183,6 +1432,62 @@ fn main() {
         }
         return;
     }
+    if args.play_v20_e2e {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v20_e2e(address, args.screenshots_dir.as_deref().unwrap(), args.mute) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] v2.0 E2E failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v20_reconnect_check {
+        let address = args.connect.as_deref().unwrap_or_default();
+        let shot_path = args.screenshot_out.clone().unwrap_or_else(|| {
+            args.screenshots_dir
+                .as_ref()
+                .expect("checked above")
+                .join("06_reconnected_v20.png")
+        });
+        match opendst_client::network::run_v20_reconnect_check(address, &shot_path, args.mute) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] v2.0 reconnect check failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v21_v23_e2e {
+        let address = args.connect.as_deref().unwrap_or_default();
+        match opendst_client::network::run_v21_v23_e2e(address, args.screenshots_dir.as_deref().unwrap(), args.mute) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] v2.1-v2.3 E2E failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
+    if args.play_v21_v23_reconnect_check {
+        let address = args.connect.as_deref().unwrap_or_default();
+        let shot_path = args.screenshot_out.clone().unwrap_or_else(|| {
+            args.screenshots_dir
+                .as_ref()
+                .expect("checked above")
+                .join("06_reconnected_phase2.png")
+        });
+        match opendst_client::network::run_v21_v23_reconnect_check(address, &shot_path, args.mute) {
+            Ok(report) => println!("{}", if args.json { serde_json::to_string_pretty(&report).unwrap_or_else(|_| report.to_string()) } else { report.to_string() }),
+            Err(error) => {
+                eprintln!("[OpenDST] v2.1-v2.3 reconnect check failed: {error}");
+                std::process::exit(6);
+            }
+        }
+        return;
+    }
 
     let legacy_render = args.screenshot.is_some() || args.bench_frames.is_some();
     let networked_window = !legacy_render && (args.host_play || args.connect.is_some());
@@ -1270,6 +1575,38 @@ fn main() {
 
     let event_loop = EventLoop::new().expect("create winit event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
+    let optional_vfs = args
+        .dst_dir
+        .as_ref()
+        .and_then(|p| DstInstallation::from_root(p).ok())
+        .or_else(|| if args.dst_dir.is_none() { DstInstallation::discover().ok() } else { None })
+        .and_then(|inst| VirtualFs::open(inst).ok());
+    let icons = optional_vfs
+        .as_ref()
+        .map(IconAtlasCatalog::load)
+        .unwrap_or_else(IconAtlasCatalog::procedural_fallback);
+    let colour_cubes = ColourCubeManager::new(optional_vfs.as_ref());
+    let mut audio = AudioEngine::new(args.mute);
+    if let Some(ref fs) = optional_vfs {
+        audio.mount_vfs(fs);
+    }
+    audio.set_ambient(AmbientBed::DayBreeze, 0.45);
+    let mut ui = UiState::default();
+    ui.muted = args.mute;
+    ui.minimap_open = true;
+    ui.screen = if args.menu {
+        ClientScreen::MainMenu
+    } else if networked_window {
+        ClientScreen::InGame
+    } else {
+        ClientScreen::MainMenu
+    };
+    let use_v20_ui = networked_window || args.menu;
+    let mut scene = scene;
+    if use_v20_ui {
+        scene.enable_skeleton_rendering();
+    }
+    let last_ui_layout = build_ui_layout(&ui, args.width, args.height, Some(&icons));
     let mut app = InteractiveApp {
         scene,
         camera,
@@ -1289,6 +1626,15 @@ fn main() {
         v07_minimap,
         show_minimap: true,
         last_move_sent: Instant::now() - Duration::from_millis(33),
+        ui,
+        last_ui_layout,
+        icons,
+        colour_cubes,
+        weather_fx: WeatherFxSystem::new(1337),
+        mouse_ctrl: MouseInputController::new(),
+        audio,
+        last_v10_audio_emitted: 0,
+        use_v20_ui,
         _host_server: host_server,
         window: None,
         renderer: None,

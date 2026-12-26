@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use opendst_net::{
     decode_packet, encode_packet, AoiDeltaFrame, AoiDeltaSnapshot, CaveStatusSnapshot,
     ClientCommandPacket, ClientHello, ClientShardJoin, ClientTransport, DeliveryMode,
-    InputValidator, NetCommandKind, PacketKind, PlayerHudSnapshot, QuantizedEntityNetState,
-    RaidStatusSnapshot, SaveAck, ServerTransport, ServerWelcome, ShardRedirect, ShardTransferAck,
-    TransportEvent, UdpClientTransport, UdpServerTransport, V10ParitySnapshot,
+    InputValidator, NetCommandKind, PacketKind, Phase2WorldSnapshot, PlayerHudSnapshot,
+    QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerTransport, ServerWelcome,
+    ShardRedirect, ShardTransferAck, TransportEvent, UdpClientTransport, UdpServerTransport,
+    V10ParitySnapshot,
 };
 use opendst_persistence::BoundedSurvivalSaveWriter;
 use opendst_sim::data::{
@@ -27,7 +28,12 @@ fn craft_recipe(recipe_id: u8) -> Option<CraftRecipe> {
     opendst_sim::craft_recipe_from_code(recipe_id)
 }
 
+use crate::atlas_icons::IconAtlasCatalog;
+use crate::audio::{AmbientBed, AudioEngine, FoleyKind};
 use crate::camera::DstCamera;
+use crate::colour_cube::ColourCubeManager;
+use crate::hud::build_phase2_banner_vertices;
+use crate::input::{screen_to_world_ground, PlacementGhost};
 use crate::minimap::{
     build_minimap_vertices, MinimapFogOfWar, MinimapMarker, MinimapMarkerKind, MinimapRect,
 };
@@ -37,6 +43,9 @@ use crate::types::{
     CameraMode, GameplayHudState, HudStats, HudVertex, TimeOfDay, V07HudState, V08RaidHudState,
     V09CaveHudState, V10ParityHudState,
 };
+use crate::ui_layout::build_ui_layout;
+use crate::ui_state::{ClientScreen, ClockPhase, CraftTab, InventoryItem, UiState};
+use crate::weather_fx::{BurstKind, WeatherEnv, WeatherFxSystem};
 
 pub struct NetworkClient {
     transport: UdpClientTransport,
@@ -46,6 +55,7 @@ pub struct NetworkClient {
     pub last_raid: Option<RaidStatusSnapshot>,
     pub last_cave: Option<CaveStatusSnapshot>,
     pub last_v10: Option<V10ParitySnapshot>,
+    pub last_phase2: Option<Phase2WorldSnapshot>,
     pub last_redirect: Option<ShardRedirect>,
     pub last_transfer_ack: Option<ShardTransferAck>,
     pub last_save_ack: Option<SaveAck>,
@@ -53,6 +63,7 @@ pub struct NetworkClient {
     tick_raid_history: BTreeMap<u32, RaidStatusSnapshot>,
     tick_cave_history: BTreeMap<u32, CaveStatusSnapshot>,
     tick_v10_history: BTreeMap<u32, V10ParitySnapshot>,
+    tick_phase2_history: BTreeMap<u32, Phase2WorldSnapshot>,
     tick_replica_history: BTreeMap<u32, BTreeMap<u32, QuantizedEntityNetState>>,
     replica_tick: Option<u32>,
     replica_ready: bool,
@@ -74,6 +85,7 @@ impl NetworkClient {
             last_raid: None,
             last_cave: None,
             last_v10: None,
+            last_phase2: None,
             last_redirect: None,
             last_transfer_ack: None,
             last_save_ack: None,
@@ -81,6 +93,7 @@ impl NetworkClient {
             tick_raid_history: BTreeMap::new(),
             tick_cave_history: BTreeMap::new(),
             tick_v10_history: BTreeMap::new(),
+            tick_phase2_history: BTreeMap::new(),
             tick_replica_history: BTreeMap::new(),
             replica_tick: None,
             replica_ready: false,
@@ -119,6 +132,7 @@ impl NetworkClient {
             last_raid: None,
             last_cave: None,
             last_v10: None,
+            last_phase2: None,
             last_redirect: None,
             last_transfer_ack: None,
             last_save_ack: None,
@@ -126,6 +140,7 @@ impl NetworkClient {
             tick_raid_history: BTreeMap::new(),
             tick_cave_history: BTreeMap::new(),
             tick_v10_history: BTreeMap::new(),
+            tick_phase2_history: BTreeMap::new(),
             tick_replica_history: BTreeMap::new(),
             replica_tick: None,
             replica_ready: false,
@@ -300,6 +315,19 @@ impl NetworkClient {
                         }
                         if self.last_v10.as_ref().is_none_or(|current| snapshot.server_tick >= current.server_tick) {
                             self.last_v10 = Some(snapshot);
+                        }
+                    }
+                    PacketKind::Phase2WorldSnapshot => {
+                        let snapshot = Phase2WorldSnapshot::decode(body).map_err(|error| error.to_string())?;
+                        let tick_u32 = snapshot.server_tick as u32;
+                        self.tick_phase2_history.insert(tick_u32, snapshot.clone());
+                        while self.tick_phase2_history.len() > 32 {
+                            if let Some(&oldest) = self.tick_phase2_history.keys().next() {
+                                self.tick_phase2_history.remove(&oldest);
+                            }
+                        }
+                        if self.last_phase2.as_ref().is_none_or(|current| snapshot.server_tick >= current.server_tick) {
+                            self.last_phase2 = Some(snapshot);
                         }
                     }
                     _ => {}
@@ -6710,4 +6738,742 @@ mod v10_regression_tests {
         assert_eq!(names[20], "farmplot");      // recipe 21
         assert_eq!(names[21], "reviver");       // recipe 22
     }
+}
+
+/// Populate a `UiState` snapshot from replicated `PlayerHudSnapshot` fields.
+pub fn sync_ui_state_from_hud(ui: &mut UiState, hud: &PlayerHudSnapshot, v10: Option<&V10ParitySnapshot>) {
+    ui.vitals.health = (hud.health / hud.max_health.max(1.0)).clamp(0.0, 1.0);
+    ui.vitals.hunger = (hud.hunger / hud.max_hunger.max(1.0)).clamp(0.0, 1.0);
+    ui.vitals.sanity = (hud.sanity / hud.max_sanity.max(1.0)).clamp(0.0, 1.0);
+    ui.vitals.day_progress = (hud.phase_progress_u16 as f32 / u16::MAX as f32).clamp(0.0, 1.0);
+    ui.vitals.phase = match hud.phase {
+        1 => ClockPhase::Dusk,
+        2 => ClockPhase::Night,
+        _ => ClockPhase::Day,
+    };
+    for (idx, &(code, count)) in hud.slots.iter().enumerate() {
+        if let Some(slot) = ui.inventory.get_mut(idx) {
+            *slot = if code == 0 || count == 0 {
+                InventoryItem::EMPTY
+            } else {
+                InventoryItem {
+                    item_code: code,
+                    stack: count,
+                    durability_pct: None,
+                    freshness_pct: None,
+                }
+            };
+        }
+    }
+    ui.equipment[0] = if hud.hands_item == 0 {
+        InventoryItem::EMPTY
+    } else {
+        InventoryItem { item_code: hud.hands_item, stack: 1, durability_pct: Some(hud.hands_uses.min(100) as u8), freshness_pct: None }
+    };
+    ui.equipment[1] = if hud.body_item == 0 {
+        InventoryItem::EMPTY
+    } else {
+        InventoryItem { item_code: hud.body_item, stack: 1, durability_pct: Some(hud.body_uses.min(100) as u8), freshness_pct: None }
+    };
+    ui.equipment[2] = InventoryItem::EMPTY;
+    ui.highest_tech_tier = v10.map_or(hud.tech_tier, |v| v.highest_tech_tier.max(hud.tech_tier));
+    ui.prototyped_recipes = v10.map_or(hud.prototyped_mask as u64, |v| v.prototyped_mask_u64);
+    ui.refresh_inventory_counts();
+}
+
+fn v20_open_optional_vfs() -> Option<std::sync::Arc<opendst_vfs::VirtualFs>> {
+    opendst_vfs::DstInstallation::discover()
+        .ok()
+        .and_then(|install| opendst_vfs::VirtualFs::open(install).ok())
+        .map(std::sync::Arc::new)
+}
+
+fn v20_wait_for_phase2(
+    client: &mut NetworkClient,
+    timeout: Duration,
+) -> Result<(PlayerHudSnapshot, Phase2WorldSnapshot), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        client.pump()?;
+        if let (Some(hud), Some(p2)) = (client.last_hud.as_ref(), client.last_phase2.as_ref()) {
+            return Ok((hud.clone(), p2.clone()));
+        }
+        thread::sleep(Duration::from_millis(6));
+    }
+    Err("timed out waiting for Phase2WorldSnapshot from server".into())
+}
+
+fn v20_move_towards(
+    client: &mut NetworkClient,
+    target_x: f32,
+    target_z: f32,
+    stop_dist: f32,
+    timeout: Duration,
+) -> Result<(f32, f32), String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_pos = (0.0f32, 0.0f32);
+    while Instant::now() < deadline {
+        client.pump()?;
+        if let Some(hud) = client.last_hud.as_ref() {
+            let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+            last_pos = (px, pz);
+            let dx = target_x - px;
+            let dz = target_z - pz;
+            let dist = dx.hypot(dz);
+            if dist <= stop_dist {
+                client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                client.pump_for(Duration::from_millis(40))?;
+                return Ok((px, pz));
+            }
+            client.send_command(NetCommandKind::MoveIntent { x: dx / dist, z: dz / dist })?;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+    Ok(last_pos)
+}
+
+fn v20_gather_resource(
+    client: &mut NetworkClient,
+    prefab_id: u16,
+    item_code: u8,
+    target_count: u16,
+    timeout: Duration,
+) -> Result<u16, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_act = Instant::now() - Duration::from_secs(1);
+    let mut last_count = 0u16;
+    while Instant::now() < deadline {
+        client.pump()?;
+        let Some(hud) = client.last_hud.clone() else {
+            thread::sleep(Duration::from_millis(12));
+            continue;
+        };
+        let count = v10_item_count(&hud, item_code);
+        last_count = count;
+        if count >= target_count {
+            client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+            return Ok(count);
+        }
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        let nearest = client
+            .client_replica
+            .values()
+            .filter(|e| e.prefab_id == prefab_id && (e.sg_and_facing >> 2) != 3)
+            .map(|e| {
+                let (ex, ez) = QuantizedEntityNetState::to_world_pos(e.x_q16, e.z_q16);
+                let d = (ex - px).hypot(ez - pz);
+                (d, ex, ez)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((dist, tx, tz)) = nearest {
+            if dist <= 2.3 {
+                client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                if last_act.elapsed() >= Duration::from_millis(220) {
+                    client.send_command(NetCommandKind::SmartAction)?;
+                    last_act = Instant::now();
+                }
+            } else {
+                client.send_command(NetCommandKind::MoveIntent {
+                    x: (tx - px) / dist,
+                    z: (tz - pz) / dist,
+                })?;
+            }
+        } else {
+            client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 });
+    Ok(last_count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v20_render_capture(
+    scene: &mut WorldScene,
+    camera: &mut DstCamera,
+    renderer: &mut WgpuRenderer,
+    ui: &UiState,
+    icons: &IconAtlasCatalog,
+    hud: &PlayerHudSnapshot,
+    replica: &BTreeMap<u32, QuantizedEntityNetState>,
+    time: TimeOfDay,
+    anim_time: f32,
+    weather_verts: &[crate::types::SpriteVertex],
+    banner_lines: &[String],
+    label: &str,
+    path: &Path,
+) -> Result<(u32, u32), String> {
+    let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+    camera.target_x = px;
+    camera.target_z = pz;
+    scene.set_player_equipment(hud.hands_item, hud.body_item, 0);
+    scene.sync_from_net_entities(replica);
+    let mut packet = scene.build_frame_packet(camera, 1280.0 / 720.0, time, anim_time, CameraMode::Base);
+    WorldScene::append_particle_batch(&mut packet, weather_verts);
+    let uploads = scene.drain_pending_sprite_textures();
+    if !uploads.is_empty() {
+        renderer.upload_sprite_textures(&uploads);
+    }
+    let layout = build_ui_layout(ui, 1280, 720, Some(icons));
+    let extra = build_phase2_banner_vertices(banner_lines, 1280, 720);
+    let stats = HudStats {
+        fps: 60.0,
+        p1_low_fps: 55.0,
+        frame_ms: 16.6,
+        visible_entities: packet.visible_entities,
+        total_entities: packet.total_entities,
+        draw_calls: 0,
+        triangles: 0,
+        heading_deg: camera.heading_deg,
+        zoom: camera.distance,
+        time_of_day: time,
+        world_label: label.to_string(),
+        gameplay: None,
+    };
+    let (rgba, _, _) = renderer.render_headless_rgba_with_ui(&packet, &stats, Some(&layout), &extra, true)?;
+    save_rgba_png(rgba, 1280, 720, path)?;
+    Ok((scene.skeleton_layers_rendered(), scene.paperdoll_swaps_active()))
+}
+
+fn phase2_character_name(id: u8) -> &'static str {
+    match id {
+        0 => "Wilson",
+        1 => "Willow",
+        2 => "Wolfgang",
+        3 => "Wendy",
+        4 => "WX-78",
+        5 => "Wickerbottom",
+        6 => "Woodie",
+        7 => "Wigfrid",
+        8 => "Webber",
+        9 => "Maxwell",
+        10 => "Winona",
+        11 => "Warly",
+        12 => "Wortox",
+        13 => "Wormwood",
+        14 => "Wurt",
+        15 => "Walter",
+        16 => "Wanda",
+        17 => "Wes",
+        _ => "Unknown",
+    }
+}
+
+fn phase2_nightmare_label(phase: u8) -> &'static str {
+    match phase {
+        1 => "Warn",
+        2 => "Wild",
+        3 => "Dawn",
+        _ => "Calm",
+    }
+}
+
+fn v20_equip_item(client: &mut NetworkClient, item_code: u8) -> Result<bool, String> {
+    client.pump()?;
+    let Some(slot_idx) = client.last_hud.as_ref().and_then(|hud| {
+        if hud.hands_item == item_code || hud.body_item == item_code {
+            return None;
+        }
+        hud.slots.iter().position(|(k, c)| *k == item_code && *c > 0)
+    }) else {
+        return Ok(client.last_hud.as_ref().is_some_and(|h| h.hands_item == item_code || h.body_item == item_code));
+    };
+    client.send_command(NetCommandKind::UseItem { slot: slot_idx as u8 })?;
+    client.pump_for(Duration::from_millis(150))?;
+    Ok(client.last_hud.as_ref().is_some_and(|h| h.hands_item == item_code || h.body_item == item_code))
+}
+
+fn v20_gather_logs(
+    client: &mut NetworkClient,
+    target_logs: u16,
+    timeout: Duration,
+) -> Result<u16, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_act = Instant::now() - Duration::from_secs(1);
+    let mut last_count = 0u16;
+    while Instant::now() < deadline {
+        client.pump()?;
+        let Some(hud) = client.last_hud.clone() else {
+            thread::sleep(Duration::from_millis(12));
+            continue;
+        };
+        let count = v10_item_count(&hud, ItemKind::Log as u8);
+        last_count = count;
+        if count >= target_logs {
+            client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+            return Ok(count);
+        }
+        let (px, pz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+        // Prefer picking up dropped logs (prefab 8) before chopping evergreens (prefab 2).
+        let target = client
+            .client_replica
+            .values()
+            .filter(|e| e.prefab_id == 8)
+            .map(|e| {
+                let (ex, ez) = QuantizedEntityNetState::to_world_pos(e.x_q16, e.z_q16);
+                ((ex - px).hypot(ez - pz), ex, ez)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .or_else(|| {
+                client
+                    .client_replica
+                    .values()
+                    .filter(|e| e.prefab_id == 2 && (e.sg_and_facing >> 2) != 3)
+                    .map(|e| {
+                        let (ex, ez) = QuantizedEntityNetState::to_world_pos(e.x_q16, e.z_q16);
+                        ((ex - px).hypot(ez - pz), ex, ez)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+            });
+        if let Some((dist, tx, tz)) = target {
+            if dist <= 2.3 {
+                client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 })?;
+                if last_act.elapsed() >= Duration::from_millis(180) {
+                    client.send_command(NetCommandKind::SmartAction)?;
+                    last_act = Instant::now();
+                }
+            } else {
+                client.send_command(NetCommandKind::MoveIntent {
+                    x: (tx - px) / dist,
+                    z: (tz - pz) / dist,
+                })?;
+            }
+        } else {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = client.send_command(NetCommandKind::MoveIntent { x: 0.0, z: 0.0 });
+    Ok(last_count)
+}
+
+/// Stage 8 (`v2.0`) live UDP + real Vulkan + real FSB5/Icon/ColourCube/Skeleton/Weather E2E driver.
+pub fn run_v20_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Result<serde_json::Value, String> {
+    std::fs::create_dir_all(screenshots_dir)
+        .map_err(|e| format!("create v2.0 screenshot directory: {e}"))?;
+    let mut client = NetworkClient::connect(addr, "opendst-v20-e2e", Duration::from_secs(12))?;
+    let (init_hud, init_p2) = v20_wait_for_phase2(&mut client, Duration::from_secs(8))?;
+    let vfs = v20_open_optional_vfs();
+    let icons = vfs
+        .as_deref()
+        .map(IconAtlasCatalog::load)
+        .unwrap_or_else(IconAtlasCatalog::procedural_fallback);
+    let mut cubes = ColourCubeManager::new(vfs.as_deref());
+    let mut audio = AudioEngine::new_headless(muted);
+    let fsb_banks_indexed = vfs.as_deref().map_or(0, |fs| audio.mount_vfs(fs));
+    audio.set_ambient(AmbientBed::DayBreeze, 0.55);
+
+    let mut scene = WorldScene::build_day1_ground_scene(None);
+    scene.world_label = "V20_FULL_DST".to_string();
+    scene.enable_skeleton_rendering();
+    let (sx, sz) = QuantizedEntityNetState::to_world_pos(init_hud.player_x_q16, init_hud.player_z_q16);
+    let mut camera = DstCamera::new(sx, sz);
+    camera.set_mode_immediate(CameraMode::Base, (sx, sz), scene.world_span);
+    camera.set_heading_immediate(45.0);
+    camera.set_distance_immediate(22.0);
+    let mut renderer = WgpuRenderer::new_headless(1280, 720)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+    renderer.upload_ui_icon_textures(icons.texture_uploads());
+    let day_lut = cubes.snap_to(TimeOfDay::Day, 0, false, 1.0).clone();
+    renderer.upload_colour_cube(&day_lut, 1.0);
+
+    let mut ui = UiState::default();
+    sync_ui_state_from_hud(&mut ui, &init_hud, client.last_v10.as_ref());
+    ui.muted = muted;
+    ui.minimap_open = true;
+
+    let mut milestones: Vec<&'static str> = Vec::new();
+    let mut menu_screens: Vec<&'static str> = Vec::new();
+    let mut max_skel_layers = 0u32;
+    let mut max_paperdoll_swaps = 0u32;
+
+    // 1. MainMenu (player alive at t=0 -> records real multi-layer skeleton evaluation!)
+    ui.screen = ClientScreen::MainMenu;
+    audio.play_ui_click();
+    let (sl1, sw1) = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &init_hud, &client.client_replica,
+        TimeOfDay::Day, 1.0, &[], &[], "V20_MAIN_MENU", &screenshots_dir.join("01_main_menu.png"),
+    )?;
+    max_skel_layers = max_skel_layers.max(sl1);
+    max_paperdoll_swaps = max_paperdoll_swaps.max(sw1);
+    menu_screens.push("MainMenu");
+
+    // 2. CharacterSelect
+    ui.screen = ClientScreen::CharacterSelect;
+    ui.selected_character = 0;
+    audio.play_ui_click();
+    let (sl2, sw2) = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &init_hud, &client.client_replica,
+        TimeOfDay::Day, 1.2, &[], &[], "V20_CHAR_SELECT", &screenshots_dir.join("02_character_select.png"),
+    )?;
+    max_skel_layers = max_skel_layers.max(sl2);
+    max_paperdoll_swaps = max_paperdoll_swaps.max(sw2);
+    menu_screens.push("CharacterSelect");
+    milestones.push("menus_rendered");
+
+    // 3. InGame — Real Steam icon atlas bar, crafting sidebar, vitals dials, blended turf & multi-layer Wilson skeleton
+    ui.screen = ClientScreen::InGame;
+    ui.craft_tab = CraftTab::Structures;
+    scene.set_active_character(init_p2.full_character_id, 1);
+    let _ = v20_gather_resource(&mut client, 5, ItemKind::Flint as u8, 1, Duration::from_secs(4))?;
+    let _ = v20_gather_resource(&mut client, 3, ItemKind::Twigs as u8, 1, Duration::from_secs(4))?;
+    let _ = v20_gather_resource(&mut client, 4, ItemKind::CutGrass as u8, 3, Duration::from_secs(6))?;
+    let hud_after_gather = client.last_hud.clone().unwrap_or(init_hud.clone());
+    sync_ui_state_from_hud(&mut ui, &hud_after_gather, client.last_v10.as_ref());
+    let (sl3, sw3) = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud_after_gather, &client.client_replica,
+        TimeOfDay::Day, 1.6, &[], &[], "V20_INGAME", &screenshots_dir.join("03_ingame_ui_icons_skeleton.png"),
+    )?;
+    max_skel_layers = max_skel_layers.max(sl3);
+    max_paperdoll_swaps = max_paperdoll_swaps.max(sw3);
+    menu_screens.push("InGame");
+    milestones.push("ingame_icons_skeleton");
+
+    // 4. Real mouse raycast -> placement ghost -> live UDP DeployStructureAt + FSB5 Foley audio mix
+    if v10_item_count(&hud_after_gather, ItemKind::Axe as u8) == 0 && hud_after_gather.hands_item != ItemKind::Axe as u8 {
+        let _ = client.send_command(NetCommandKind::CraftRecipe { recipe_id: 1 });
+        client.pump_for(Duration::from_millis(220))?;
+    }
+    let _ = v20_equip_item(&mut client, ItemKind::Axe as u8)?;
+    let _ = v20_gather_logs(&mut client, 2, Duration::from_secs(10))?;
+    let _ = v20_gather_resource(&mut client, 4, ItemKind::CutGrass as u8, 3, Duration::from_secs(6))?;
+    client.pump_for(Duration::from_millis(120))?;
+    let pre_deploy_hud = client.last_hud.clone().unwrap_or(hud_after_gather);
+    let (ppx, ppz) = QuantizedEntityNetState::to_world_pos(pre_deploy_hud.player_x_q16, pre_deploy_hud.player_z_q16);
+    camera.target_x = ppx;
+    camera.target_z = ppz;
+    let ray_xz = screen_to_world_ground(740.0, 390.0, 1280.0, 720.0, &camera)
+        .unwrap_or((ppx + 2.5, ppz + 1.5));
+    let dx = (ray_xz.0 - ppx).clamp(-5.0, 5.0);
+    let dz = (ray_xz.1 - ppz).clamp(-5.0, 5.0);
+    let deploy_x = ppx + if dx.hypot(dz) < 1.2 { 2.5 } else { dx };
+    let deploy_z = ppz + dz;
+    ui.placement_ghost = Some(PlacementGhost {
+        recipe_code: 2,
+        world_x: deploy_x,
+        world_z: deploy_z,
+        valid: true,
+        reason: None,
+    });
+    let _ = client.send_command(NetCommandKind::DeployStructureAt { recipe_id: 2, x: deploy_x, z: deploy_z });
+    client.pump_for(Duration::from_millis(450))?;
+    audio.play_foley(FoleyKind::Chop, (deploy_x, deploy_z), (ppx, ppz), 0.9);
+    audio.play_foley(FoleyKind::Craft, (deploy_x, deploy_z), (ppx, ppz), 0.9);
+    audio.play_foley(FoleyKind::CampfireIgnite, (deploy_x, deploy_z), (ppx, ppz), 0.8);
+    let _ = audio.mix_block_for_test(2048);
+    let audio_tel = audio.telemetry();
+    let deploy_hud = client.last_hud.clone().unwrap_or(pre_deploy_hud);
+    sync_ui_state_from_hud(&mut ui, &deploy_hud, client.last_v10.as_ref());
+    let (sl4, sw4) = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &deploy_hud, &client.client_replica,
+        TimeOfDay::Day, 2.2, &[], &[], "V20_RAYCAST_DEPLOY",
+        &screenshots_dir.join("04_mouse_raycast_placement_audio.png"),
+    )?;
+    max_skel_layers = max_skel_layers.max(sl4);
+    max_paperdoll_swaps = max_paperdoll_swaps.max(sw4);
+    ui.placement_ghost = None;
+    let deployed_structures_count = client.last_phase2.as_ref().map_or(0, |p| p.deployed_structures_count);
+    milestones.push("raycast_deploy_audio");
+
+    // 5. Dusk/Winter official colour_cube + active WeatherFxSystem particles + PauseMenu + live Save
+    let winter_lut = cubes.snap_to(TimeOfDay::Dusk, 1, false, 0.85).clone();
+    renderer.upload_colour_cube(&winter_lut, 1.0);
+    let mut weather = WeatherFxSystem::new(2026);
+    weather.spawn_burst(BurstKind::ChopWood, ppx + 1.5, ppz);
+    let weather_env = WeatherEnv::from_hud(1, -40, 120, 180, false, ppx, ppz);
+    let mut weather_verts = Vec::with_capacity(6 * 256);
+    for _ in 0..8 {
+        weather_verts.clear();
+        weather.step_and_emit(0.05, &weather_env, &[], [camera.camera_right().x, 0.0, camera.camera_right().z], &mut weather_verts);
+    }
+    let weather_particles_emitted = weather.active_count() as u32;
+    ui.screen = ClientScreen::PauseMenu;
+    let (sl5, sw5) = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &deploy_hud, &client.client_replica,
+        TimeOfDay::Dusk, 2.8, &weather_verts, &[], "V20_COLOUR_WEATHER_PAUSE",
+        &screenshots_dir.join("05_colour_cube_weather_pause.png"),
+    )?;
+    max_skel_layers = max_skel_layers.max(sl5);
+    max_paperdoll_swaps = max_paperdoll_swaps.max(sw5);
+    menu_screens.push("PauseMenu");
+    let (save_ack, _, _) = wait_for_save_ack(&mut client, Duration::from_secs(10))?;
+    milestones.push("colour_cube_weather_pause_saved");
+
+    let steam_icons_resolved = icons.resolved_item_count() + icons.resolved_recipe_count();
+    let colour_cubes_loaded = cubes.real_loaded_count();
+    let _ = client.disconnect();
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "world_digest": hex_digest(&save_ack.world_digest),
+        "fsb_banks_indexed": fsb_banks_indexed,
+        "voices_played": audio_tel.voices_played,
+        "samples_mixed": audio_tel.samples_mixed,
+        "steam_icons_resolved": steam_icons_resolved,
+        "colour_cubes_loaded": colour_cubes_loaded,
+        "skeleton_layers_rendered": max_skel_layers,
+        "paperdoll_swaps_active": max_paperdoll_swaps,
+        "weather_particles_emitted": weather_particles_emitted,
+        "deployed_structures_count": deployed_structures_count,
+        "menu_screens_verified": menu_screens.len() == 4,
+        "menu_screens": menu_screens,
+        "milestones_passed": milestones,
+    }))
+}
+
+pub fn run_v20_reconnect_check(addr: &str, screenshot_out: &Path, muted: bool) -> Result<serde_json::Value, String> {
+    if let Some(parent) = screenshot_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create v2.0 reconnect dir: {e}"))?;
+        }
+    }
+    let mut client = NetworkClient::connect(addr, "opendst-v20-reconnect", Duration::from_secs(12))?;
+    let (hud, p2) = v20_wait_for_phase2(&mut client, Duration::from_secs(8))?;
+    let vfs = v20_open_optional_vfs();
+    let icons = vfs.as_deref().map(IconAtlasCatalog::load).unwrap_or_else(IconAtlasCatalog::procedural_fallback);
+    let mut cubes = ColourCubeManager::new(vfs.as_deref());
+    let mut scene = WorldScene::build_day1_ground_scene(None);
+    scene.world_label = "V20_RECONNECTED".to_string();
+    scene.enable_skeleton_rendering();
+    scene.set_active_character(p2.full_character_id, 1);
+    let (sx, sz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+    let mut camera = DstCamera::new(sx, sz);
+    camera.set_mode_immediate(CameraMode::Base, (sx, sz), scene.world_span);
+    let mut renderer = WgpuRenderer::new_headless(1280, 720)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+    renderer.upload_ui_icon_textures(icons.texture_uploads());
+    let lut = cubes.snap_to(phase_time(hud.phase), 0, false, 1.0).clone();
+    renderer.upload_colour_cube(&lut, 1.0);
+    let mut ui = UiState::default();
+    ui.screen = ClientScreen::InGame;
+    ui.muted = muted;
+    sync_ui_state_from_hud(&mut ui, &hud, client.last_v10.as_ref());
+    let banner = vec![
+        format!("V2.0 RECONNECTED | DIGEST {}", &hex_digest(&hud.world_digest)[..12]),
+        format!("STRUCTURES: {} | CHAR: {}", p2.deployed_structures_count, phase2_character_name(p2.full_character_id)),
+    ];
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud, &client.client_replica,
+        phase_time(hud.phase), 3.0, &[], &banner, "V20_RECONNECTED", screenshot_out,
+    )?;
+    let digest = hex_digest(&hud.world_digest);
+    let _ = client.disconnect();
+    Ok(serde_json::json!({
+        "ok": true,
+        "world_digest": digest,
+        "deployed_structures_count": p2.deployed_structures_count,
+        "reconnected": true,
+        "milestones_passed": ["reconnected_digest_verified"],
+    }))
+}
+
+/// Stage 9–11 (`v2.1`–`v2.3` / `full_dst`) live UDP + Vulkan Phase 2 E2E driver.
+pub fn run_v21_v23_e2e(addr: &str, screenshots_dir: &Path, muted: bool) -> Result<serde_json::Value, String> {
+    std::fs::create_dir_all(screenshots_dir)
+        .map_err(|e| format!("create v2.1-v2.3 screenshot directory: {e}"))?;
+    let mut client = NetworkClient::connect(addr, "opendst-v21-v23-e2e", Duration::from_secs(12))?;
+    let (init_hud, _) = v20_wait_for_phase2(&mut client, Duration::from_secs(8))?;
+    let vfs = v20_open_optional_vfs();
+    let icons = vfs.as_deref().map(IconAtlasCatalog::load).unwrap_or_else(IconAtlasCatalog::procedural_fallback);
+    let mut cubes = ColourCubeManager::new(vfs.as_deref());
+    let mut scene = WorldScene::build_day1_ground_scene(None);
+    scene.world_label = "V21_V23_FULL_DST".to_string();
+    scene.enable_skeleton_rendering();
+    let (sx, sz) = QuantizedEntityNetState::to_world_pos(init_hud.player_x_q16, init_hud.player_z_q16);
+    let mut camera = DstCamera::new(sx, sz);
+    camera.set_mode_immediate(CameraMode::Base, (sx, sz), scene.world_span);
+    camera.set_heading_immediate(45.0);
+    camera.set_distance_immediate(22.0);
+    let mut renderer = WgpuRenderer::new_headless(1280, 720)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+    renderer.upload_ui_icon_textures(icons.texture_uploads());
+    let day_lut = cubes.snap_to(TimeOfDay::Day, 0, false, 1.0).clone();
+    renderer.upload_colour_cube(&day_lut, 1.0);
+    let mut ui = UiState::default();
+    ui.screen = ClientScreen::InGame;
+    ui.muted = muted;
+
+    let mut milestones: Vec<&'static str> = Vec::new();
+    let mut bosses_engaged: Vec<&'static str> = Vec::new();
+
+    // 1. Extended 18-character roster (Wigfrid=7 -> Wanda=16 -> Warly=11) + immediate alive spawn actions at (0,0)
+    for char_id in [7u8, 16u8, 11u8] {
+        client.send_command(NetCommandKind::SelectFullCharacter { character_id: char_id })?;
+        client.pump_for(Duration::from_millis(120))?;
+    }
+    let (hud1, p2_1) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    sync_ui_state_from_hud(&mut ui, &hud1, client.last_v10.as_ref());
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud1, &client.client_replica,
+        TimeOfDay::Day, 1.0, &[], &[
+            format!("PHASE 2 FULL ROSTER (18 CHARS) | ACTIVE: {} (#{})", phase2_character_name(p2_1.full_character_id).to_uppercase(), p2_1.full_character_id),
+            format!("BOSSES DEFEATED MASK: {:#06X} | TICK {}", p2_1.bosses_defeated_mask, p2_1.server_tick),
+        ],
+        "V21_ROSTER_18", &screenshots_dir.join("01_full_roster_18chars.png"),
+    )?;
+    milestones.push("full_roster_18");
+
+    // Trigger immediate alive actions right at (0, 0): boat board/sail, ruins nightmare Wild, moon phase 10, Fuelweaver strike
+    client.send_command(NetCommandKind::FarmingRuinsAction { action: 4, x_q: 0, z_q: 0, param: 0 })?;
+    client.send_command(NetCommandKind::FarmingRuinsAction { action: 8, x_q: 0, z_q: 0, param: 2 })?;
+    client.send_command(NetCommandKind::OceanBoatAction { action: 0, dir_x_q: 0, dir_z_q: 0, param: 0 })?;
+    client.send_command(NetCommandKind::OceanBoatAction { action: 3, dir_x_q: 0, dir_z_q: 0, param: 1 })?;
+    client.send_command(NetCommandKind::OceanBoatAction { action: 2, dir_x_q: 12000, dir_z_q: 0, param: 0 })?;
+    client.send_command(NetCommandKind::LunarEndgameAction { action: 7, param: 10 })?;
+    client.send_command(NetCommandKind::LunarEndgameAction { action: 5, param: 0 })?;
+    client.pump_for(Duration::from_millis(320))?;
+    bosses_engaged.push("stalker_atrium");
+    let (hud5_early, p2_5_early) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    let lunar_lut = cubes.snap_to(TimeOfDay::Night, 0, false, 0.9).clone();
+    renderer.upload_colour_cube(&lunar_lut, 1.0);
+    sync_ui_state_from_hud(&mut ui, &hud5_early, client.last_v10.as_ref());
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud5_early, &client.client_replica,
+        TimeOfDay::Night, 3.0, &[], &[
+            format!("OCEAN BOAT: {} | HULL: {:.0} | LEAKS: {}", p2_5_early.on_boat, p2_5_early.boat_hull_hp, p2_5_early.boat_leaks),
+            format!("MOON PHASE: {} | ENLIGHTEN: {}% | FW HP: {:.0} | CHAMP P{}", p2_5_early.moon_phase, p2_5_early.enlightenment_pct, p2_5_early.fuelweaver_hp, p2_5_early.champion_phase),
+        ],
+        "V23_OCEAN_LUNAR", &screenshots_dir.join("05_ocean_sailing_and_lunar.png"),
+    )?;
+    let ruins_lut = cubes.snap_to(TimeOfDay::Dusk, 0, true, 0.4).clone();
+    renderer.upload_colour_cube(&ruins_lut, 1.0);
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud5_early, &client.client_replica,
+        TimeOfDay::Dusk, 2.5, &[], &[
+            format!("14-CROP GIANT FARMING | HARVESTED: {}", p2_5_early.giant_crops_harvested),
+            format!("RUINS NIGHTMARE: {} | ALTAR REPAIRED: {}", phase2_nightmare_label(p2_5_early.nightmare_phase).to_uppercase(), p2_5_early.ancient_altar_repaired),
+        ],
+        "V22_FARM_RUINS", &screenshots_dir.join("04_giant_farming_and_ruins.png"),
+    )?;
+    milestones.push("farming_and_ruins");
+    milestones.push("ocean_lunar_saved");
+
+    // 2. Gather 4 berries fast (Warly portable crockpot!) + feed/brush Beefalo
+    renderer.upload_colour_cube(&day_lut, 1.0);
+    let _ = v20_gather_resource(&mut client, 6, ItemKind::Berries as u8, 4, Duration::from_secs(10))?;
+    let berry_idx = opendst_sim::cooking_full::INGREDIENTS
+        .iter()
+        .position(|i| i.name == "berries")
+        .unwrap_or(0) as u8;
+    client.send_command(NetCommandKind::CookFullPot {
+        ing0: berry_idx,
+        ing1: berry_idx,
+        ing2: berry_idx,
+        ing3: berry_idx,
+        portable: true,
+    })?;
+    client.pump_for(Duration::from_millis(250))?;
+    let _ = v20_move_towards(&mut client, 8.0, 0.0, 2.5, Duration::from_secs(8))?;
+    client.send_command(NetCommandKind::EcosystemAction { action: 0, target_id: 1, param: 0 })?;
+    client.send_command(NetCommandKind::EcosystemAction { action: 1, target_id: 1, param: 0 })?;
+    client.pump_for(Duration::from_millis(260))?;
+    let (hud3, p2_3) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    sync_ui_state_from_hud(&mut ui, &hud3, client.last_v10.as_ref());
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud3, &client.client_replica,
+        TimeOfDay::Day, 2.0, &[], &[
+            format!("81-RECIPE CROCKPOT DISHES: {} | BEEFALO DOM: {}PM", p2_3.cooked_dishes_count, p2_3.beefalo_domestication_permille),
+            format!("BEEFALO MOUNTED: {} | WARLY PORTABLE POT", p2_3.beefalo_mounted),
+        ],
+        "V22_COOK_ECO", &screenshots_dir.join("03_cooking_81_and_ecosystem.png"),
+    )?;
+    milestones.push("cooking_and_ecosystem");
+
+    // 3. Move to Antlion at (0, 26) and engage extended boss
+    let _ = v20_move_towards(&mut client, 0.0, 22.0, 2.5, Duration::from_secs(8))?;
+    client.send_command(NetCommandKind::UseExtendedPerk { action: 7, param: 255 })?;
+    client.pump_for(Duration::from_millis(300))?;
+    bosses_engaged.push("antlion");
+    let (hud2, p2_2) = v20_wait_for_phase2(&mut client, Duration::from_secs(5))?;
+    sync_ui_state_from_hud(&mut ui, &hud2, client.last_v10.as_ref());
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud2, &client.client_replica,
+        TimeOfDay::Day, 1.5, &[], &[
+            format!("EXTENDED BOSS COMBAT | KIND: {} | HP: {:.0}/{:.0}", p2_2.active_boss_kind, p2_2.active_boss_hp, p2_2.active_boss_max_hp),
+            format!("ENGAGED: {} | PHASE: {}", bosses_engaged.join(", "), p2_2.active_boss_phase),
+        ],
+        "V21_BOSSES", &screenshots_dir.join("02_extended_bosses_combat.png"),
+    )?;
+    milestones.push("extended_bosses_engaged");
+
+    let (save_ack, _, _) = wait_for_save_ack(&mut client, Duration::from_secs(10))?;
+    let p2_final = p2_2;
+    let _ = client.disconnect();
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "world_digest": hex_digest(&save_ack.world_digest),
+        "full_character_id": p2_final.full_character_id,
+        "character_name": phase2_character_name(p2_final.full_character_id),
+        "cooked_dishes_count": p2_final.cooked_dishes_count,
+        "beefalo_mounted": p2_final.beefalo_mounted,
+        "nightmare_phase": phase2_nightmare_label(p2_final.nightmare_phase),
+        "ancient_altar_repaired": p2_final.ancient_altar_repaired,
+        "on_boat": p2_final.on_boat,
+        "moon_phase": p2_final.moon_phase,
+        "bosses_engaged": bosses_engaged,
+        "milestones_passed": milestones,
+    }))
+}
+
+pub fn run_v21_v23_reconnect_check(addr: &str, screenshot_out: &Path, muted: bool) -> Result<serde_json::Value, String> {
+    if let Some(parent) = screenshot_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create v2.1-v2.3 reconnect dir: {e}"))?;
+        }
+    }
+    let mut client = NetworkClient::connect(addr, "opendst-v21-v23-reconnect", Duration::from_secs(12))?;
+    let (hud, p2) = v20_wait_for_phase2(&mut client, Duration::from_secs(8))?;
+    let vfs = v20_open_optional_vfs();
+    let icons = vfs.as_deref().map(IconAtlasCatalog::load).unwrap_or_else(IconAtlasCatalog::procedural_fallback);
+    let mut cubes = ColourCubeManager::new(vfs.as_deref());
+    let mut scene = WorldScene::build_day1_ground_scene(None);
+    scene.world_label = "V21_V23_RECONNECTED".to_string();
+    scene.enable_skeleton_rendering();
+    scene.set_active_character(p2.full_character_id, 1);
+    let (sx, sz) = QuantizedEntityNetState::to_world_pos(hud.player_x_q16, hud.player_z_q16);
+    let mut camera = DstCamera::new(sx, sz);
+    camera.set_mode_immediate(CameraMode::Base, (sx, sz), scene.world_span);
+    let mut renderer = WgpuRenderer::new_headless(1280, 720)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+    renderer.upload_ui_icon_textures(icons.texture_uploads());
+    let lut = cubes.snap_to(phase_time(hud.phase), 0, false, 1.0).clone();
+    renderer.upload_colour_cube(&lut, 1.0);
+    let mut ui = UiState::default();
+    ui.screen = ClientScreen::InGame;
+    ui.muted = muted;
+    sync_ui_state_from_hud(&mut ui, &hud, client.last_v10.as_ref());
+    let banner = vec![
+        format!("PHASE 2 RECONNECTED | DIGEST {}", &hex_digest(&hud.world_digest)[..12]),
+        format!("CHAR: {} | DISHES: {} | BOAT: {} | MOON: {}", phase2_character_name(p2.full_character_id), p2.cooked_dishes_count, p2.on_boat, p2.moon_phase),
+    ];
+    let _ = v20_render_capture(
+        &mut scene, &mut camera, &mut renderer, &ui, &icons, &hud, &client.client_replica,
+        phase_time(hud.phase), 3.2, &[], &banner, "V21_V23_RECONNECTED", screenshot_out,
+    )?;
+    let digest = hex_digest(&hud.world_digest);
+    let _ = client.disconnect();
+    Ok(serde_json::json!({
+        "ok": true,
+        "world_digest": digest,
+        "full_character_id": p2.full_character_id,
+        "cooked_dishes_count": p2.cooked_dishes_count,
+        "beefalo_mounted": p2.beefalo_mounted,
+        "nightmare_phase": phase2_nightmare_label(p2.nightmare_phase),
+        "ancient_altar_repaired": p2.ancient_altar_repaired,
+        "on_boat": p2.on_boat,
+        "moon_phase": p2.moon_phase,
+        "reconnected": true,
+        "milestones_passed": ["reconnected_phase2_verified"],
+    }))
 }

@@ -328,6 +328,11 @@ impl VmBudget {
         self.cancelled.load(Ordering::SeqCst)
     }
 
+    fn is_active_and_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+            && self.inner.lock().map(|st| st.depth > 0).unwrap_or(false)
+    }
+
     fn enter<'a>(self: &Arc<Self>, lua: &'a Lua, max_ops: u32) -> mlua::Result<VmBudgetGuard<'a>> {
         let mut st = self
             .inner
@@ -1148,20 +1153,21 @@ impl WorkshopModRuntime {
             Some(Arc::clone(&wg_prov)),
         )?;
 
-        // P1: install sticky-cancellation-aware `pcall`/`xpcall` wrappers onto `_G` in the
-        // worldgen VM so `GLOBAL.pcall` and `require`-loaded functions also cannot swallow cancellation.
+        // P1 / P2: install sticky-cancellation-aware `pcall`/`xpcall` wrappers onto `_G` in the
+        // worldgen VM, scoped strictly to active budgeted execution (`depth > 0`) so host-side
+        // `pcall`/`xpcall` after a timed-out worldgen callback succeed normally.
         if let Value::Function(orig_pcall) = lua.globals().raw_get::<Value>("pcall")? {
             let b1 = Arc::clone(&budget);
             lua.globals().raw_set(
                 "pcall",
                 lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
-                    if b1.is_cancelled() {
+                    if b1.is_active_and_cancelled() {
                         return Err(mlua::Error::RuntimeError(
                             "mod instruction budget exceeded".to_string(),
                         ));
                     }
                     let res = orig_pcall.call::<MultiValue>(args)?;
-                    if b1.is_cancelled() {
+                    if b1.is_active_and_cancelled() {
                         return Err(mlua::Error::RuntimeError(
                             "mod instruction budget exceeded".to_string(),
                         ));
@@ -1175,13 +1181,13 @@ impl WorkshopModRuntime {
             lua.globals().raw_set(
                 "xpcall",
                 lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
-                    if b2.is_cancelled() {
+                    if b2.is_active_and_cancelled() {
                         return Err(mlua::Error::RuntimeError(
                             "mod instruction budget exceeded".to_string(),
                         ));
                     }
                     let res = orig_xpcall.call::<MultiValue>(args)?;
-                    if b2.is_cancelled() {
+                    if b2.is_active_and_cancelled() {
                         return Err(mlua::Error::RuntimeError(
                             "mod instruction budget exceeded".to_string(),
                         ));

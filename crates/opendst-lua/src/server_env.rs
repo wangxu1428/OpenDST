@@ -381,6 +381,51 @@ impl UserData for MapHandle {
         });
 
         methods.add_method(
+            "SetTileNodeId",
+            |_, this, (tx, ty, node_id): (f64, f64, f64)| {
+                if !tx.is_finite()
+                    || !ty.is_finite()
+                    || !node_id.is_finite()
+                    || tx < 0.0
+                    || ty < 0.0
+                    || tx > (i32::MAX as f64)
+                    || ty > (i32::MAX as f64)
+                    || node_id < 0.0
+                    || node_id > (u16::MAX as f64)
+                {
+                    return Ok(());
+                }
+                let mut g = this.lock()?;
+                let (w, h) = g.get_size();
+                let (ux, uy) = (tx.floor() as u32, ty.floor() as u32);
+                if ux < w && uy < h {
+                    g.set_node_id(ux as i32, uy as i32, node_id.floor() as u16);
+                }
+                Ok(())
+            },
+        );
+
+        methods.add_method("GetTileNodeId", |_, this, (tx, ty): (f64, f64)| {
+            if !tx.is_finite()
+                || !ty.is_finite()
+                || tx < 0.0
+                || ty < 0.0
+                || tx > (u32::MAX as f64)
+                || ty > (u32::MAX as f64)
+            {
+                return Ok(0_i64);
+            }
+            let g = this.lock()?;
+            let (w, h) = g.get_size();
+            let (ux, uy) = (tx.floor() as u32, ty.floor() as u32);
+            if ux >= w || uy >= h {
+                return Ok(0_i64);
+            }
+            let (cx, cz) = g.tile_to_world_center(ux, uy);
+            Ok(g.get_node_id_at_point(cx, 0.0, cz) as i64)
+        });
+
+        methods.add_method(
             "GetTileAtPoint",
             |_, this, (x, y, z): (f32, f32, f32)| {
                 Ok(this.lock()?.get_tile_at_point(x, y, z) as i64)
@@ -2132,11 +2177,17 @@ fn install_the_net(
     the_net.set("IsConsecutiveMatchForPlayer", ret_false)?;
 
     // Stateful shard/server metadata.
+    // Every authoritative dedicated shard (both Master Forest and Secondary Caves)
+    // runs the master simulation (`TheWorld.ismastersim == true`); only
+    // `TheShard:IsMaster()` distinguishes Master vs Secondary shards.
     {
         let st = Arc::clone(&state);
         the_net.set(
             "GetIsMasterSimulation",
-            lua.create_function(move |_, _self: Value| Ok(lock_state(&st)?.is_master()))?,
+            lua.create_function(move |_, _self: Value| {
+                drop(lock_state(&st)?);
+                Ok(true)
+            })?,
         )?;
     }
     {
@@ -3032,7 +3083,7 @@ mod tests {
             assert(TheNet:IsDedicated() == true)
             assert(TheNet:GetIsServer() == true)
             assert(TheNet:GetIsClient() == false)
-            assert(TheNet:GetIsMasterSimulation() == false)
+            assert(TheNet:GetIsMasterSimulation() == true)
             assert(TheShard:GetShardId() == "2")
             assert(TheShard:IsMaster() == false)
             assert(TheShard:IsSecondary() == true)

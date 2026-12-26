@@ -877,7 +877,7 @@ impl WorldScene {
             let z = if ent.pos[2].is_finite() { ent.pos[2] } else { 0.0 };
             let facing = if ent.facing_rad.cos() < 0.0 { 1u8 } else { 0u8 };
             let scale_mul = if let Some(m) = meta {
-                hybrid_uniform_scale(ent.scale, m.scale_xyz)
+                hybrid_uniform_scale(1.0, m.scale_xyz)
             } else if ent.scale.is_finite() && ent.scale > 0.0 {
                 ent.scale
             } else {
@@ -1318,6 +1318,13 @@ impl WorldScene {
         uploads
     }
 
+    pub fn drain_evicted_sprite_textures(&mut self) -> Vec<u32> {
+        self.skeleton_cache
+            .as_mut()
+            .map(SkeletonCache::drain_evicted_textures)
+            .unwrap_or_default()
+    }
+
     pub fn total_entity_count(&self) -> usize {
         self.total_raw_entities.max(self.entities.len())
     }
@@ -1362,8 +1369,9 @@ impl WorldScene {
         };
         self.spatial.query_radius_into(camera.target_x, camera.target_z, radius, must_tags, 0, &mut self.query_buf);
 
-        // Sort back-to-front along camera forward vector for crisp painter's alpha blending
-        let mut visible: Vec<(f32, usize)> = self
+        // Sort by (layer, sort_order, -depth) so hybrid layer/sort_order control draw order
+        // while preserving back-to-front painter's blending within the same layer bucket.
+        let mut visible: Vec<(i32, i32, f32, usize)> = self
             .query_buf
             .iter()
             .filter_map(|&id| {
@@ -1373,23 +1381,27 @@ impl WorldScene {
                 if depth < -4.0 {
                     return None;
                 }
-                Some((depth, idx))
+                let (layer, sort_order) = self
+                    .hybrid_entries
+                    .get(&idx)
+                    .map(|e| (e.meta.layer, e.meta.sort_order))
+                    .unwrap_or((0, 0));
+                Some((layer, sort_order, depth, idx))
             })
             .collect();
 
         if visible.len() > max_visible {
-            visible.sort_by(|a, b| a.0.total_cmp(&b.0));
+            visible.sort_by(|a, b| a.2.total_cmp(&b.2));
             visible.truncate(max_visible);
         }
-        // Painter's order: largest depth (farthest) first -> smallest depth (closest) last
-        visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+        visible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.total_cmp(&a.2)));
 
         // Use pre-packed dynamic lights when an interpolated lighting override is active.
         let point_lights: Vec<PointLightGpu> = if let Some((_, ref override_lights)) = self.lighting_override {
             override_lights.iter().copied().take(16).collect()
         } else {
             let mut light_candidates: Vec<(f32, PointLightGpu)> = Vec::new();
-            for &(_, idx) in &visible {
+            for &(_, _, _, idx) in &visible {
                 let ent = &self.entities[idx];
                 if let Some((rad, col, base_intensity)) = ent.light {
                     let d2 = (ent.x - camera.target_x).powi(2) + (ent.z - camera.target_z).powi(2);
@@ -1428,7 +1440,7 @@ impl WorldScene {
             std::collections::HashSet::new();
         if self.use_skeletons && self.skeleton_cache.is_some() {
             let mut candidates: Vec<(f32, usize)> = Vec::new();
-            for &(_, idx) in &visible {
+            for &(_, _, _, idx) in &visible {
                 let ent = &self.entities[idx];
                 let dx = ent.x - camera.target_x;
                 let dz = ent.z - camera.target_z;
@@ -1482,7 +1494,7 @@ impl WorldScene {
         self.hybrid_stats.skeleton_rendered_entities = 0;
         self.hybrid_stats.sprite_fallback_entities = 0;
         self.hybrid_stats.override_swaps_applied = 0;
-        for &(_, idx) in &visible {
+        for &(_, _, _, idx) in &visible {
             let ent = self.entities[idx].clone();
             if self.hybrid_mode && self.use_skeletons && skeleton_allowed.contains(&idx) {
                 if let Some(entry) = self.hybrid_entries.get(&idx) {
@@ -2334,5 +2346,119 @@ mod tests {
             pkt.sprite_vertices.len(),
             pkt.sprite_batches.len()
         );
+    }
+
+    #[test]
+    fn hybrid_scale_is_not_squared_and_sort_key_orders_layer_and_sort_order() {
+        let mut scene = WorldScene {
+            world_label: "HYBRID_UNIT".to_string(),
+            world_span: 64.0,
+            default_focus: (0.0, 0.0),
+            terrain_vertices: Vec::new(),
+            ground_textures: Vec::new(),
+            entities: Vec::new(),
+            spatial: SpatialGrid2D::new(8.0),
+            sprites: SpriteLibrary::fallback(),
+            total_raw_entities: 0,
+            query_buf: Vec::new(),
+            procedural_sprites: true,
+            cave_mood: false,
+            player_light_override: None,
+            active_character_id: 0,
+            active_wolfgang_form: 0,
+            entity_anim_clocks: HashMap::new(),
+            anim_clips_played: BTreeSet::new(),
+            last_anim_time_sec: None,
+            skeleton_cache: None,
+            skeleton_evaluator: SkeletonEvaluator::new(),
+            use_skeletons: false,
+            player_equipment: (0, 0, 0),
+            skeleton_layers_rendered: 0,
+            paperdoll_swaps_active: 0,
+            last_build_stats: SceneBuildStats::default(),
+            lighting_override: None,
+            hybrid_mode: true,
+            hybrid_entries: HashMap::new(),
+            hybrid_stats: HybridSceneStats::default(),
+            active_season: Arc::from("autumn"),
+        };
+
+        let frame = InterpolatedFrame {
+            prev_tick: 1,
+            curr_tick: 2,
+            alpha: 0.5,
+            sim_time_sec: 0.1,
+            anim_phase_sec: 0.1,
+            day_phase_01: 0.25,
+            camera_target: [0.0; 3],
+            camera_yaw: 0.0,
+            camera_zoom: 16.0,
+            entities: vec![
+                crate::interp::InterpolatedEntity {
+                    entity_id: 1,
+                    prefab_id: 1,
+                    pos: [0.0, 0.0, 2.0], // closer to camera
+                    facing_rad: 0.0,
+                    scale: 2.0,
+                    anim_speed: 1.0,
+                    tint: [1.0; 4],
+                    snapped: false,
+                },
+                crate::interp::InterpolatedEntity {
+                    entity_id: 2,
+                    prefab_id: 1,
+                    pos: [0.0, 0.0, -5.0], // farther, higher layer -> must sort after entity 1
+                    facing_rad: 0.0,
+                    scale: 1.5,
+                    anim_speed: 1.0,
+                    tint: [1.0; 4],
+                    snapped: false,
+                },
+            ],
+            lights: Vec::new(),
+            hybrid_meta: vec![
+                HybridAnimMeta {
+                    entity_id: 1,
+                    prefab: Arc::from("wilson"),
+                    scale_xyz: [2.0, 2.0, 2.0],
+                    layer: 0,
+                    sort_order: 1,
+                    ..Default::default()
+                },
+                HybridAnimMeta {
+                    entity_id: 2,
+                    prefab: Arc::from("wilson"),
+                    scale_xyz: [1.5, 1.5, 1.5],
+                    layer: 2,
+                    sort_order: -5,
+                    ..Default::default()
+                },
+            ],
+            ambient_light: None,
+            season: Arc::from("autumn"),
+        };
+        let ls = crate::lighting::DayNightLightingCurve::evaluate(0.25, false);
+        let packed = crate::lighting::pack_dynamic_lights(&[], [0.0, 0.0], 0.0);
+        scene.apply_hybrid_interpolated_frame(&frame, ls, packed);
+
+        assert!((scene.entities[0].scale_mul - 2.0).abs() < 1e-6, "scale must be 2.0, got {}", scene.entities[0].scale_mul);
+        assert!((scene.entities[1].scale_mul - 1.5).abs() < 1e-6, "scale must be 1.5, got {}", scene.entities[1].scale_mul);
+
+        let cam = DstCamera::new(0.0, 0.0);
+        let eye = cam.eye_position();
+        let cam_forward = (Vec3::ZERO - eye).normalize_or_zero();
+        let mut order: Vec<(i32, i32, f32, u32)> = scene
+            .entities
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let d = Vec3::new(e.x - eye.x, 0.0, e.z - eye.z).dot(cam_forward);
+                let m = &scene.hybrid_entries[&i].meta;
+                (m.layer, m.sort_order, d, e.entity_id)
+            })
+            .collect();
+        order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.total_cmp(&a.2)));
+        assert_eq!(order[0].3, 1);
+        assert_eq!(order[1].3, 2);
     }
 }

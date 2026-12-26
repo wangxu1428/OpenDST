@@ -1478,7 +1478,21 @@ impl ApplicationHandler for InteractiveApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if let Some(ref mut sim) = self.hybrid_sim {
+                    match sim.shutdown() {
+                        Ok(summary) => eprintln!(
+                            "[OpenDST] hybrid-live sim shutdown cleanly: ticks={} sounds_fwd={} sounds_drop={} phase={}",
+                            summary.ticks_executed,
+                            summary.sound_events_forwarded,
+                            summary.sound_events_dropped,
+                            summary.final_phase
+                        ),
+                        Err(e) => eprintln!("[OpenDST] hybrid-live sim shutdown error: {e}"),
+                    }
+                }
+                event_loop.exit();
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(ref mut r) = self.renderer {
                     r.resize(new_size.width, new_size.height);
@@ -1673,7 +1687,9 @@ impl ApplicationHandler for InteractiveApp {
                     }
                     self.audio.set_listener((self.camera.target_x, self.camera.target_z));
                     if self.hybrid_last_cam_send.elapsed() >= Duration::from_millis(33) {
-                        let _ = hybrid_sim.move_camera_target([self.camera.target_x, self.camera.target_z]);
+                        if let Err(e) = hybrid_sim.move_camera_target([self.camera.target_x, self.camera.target_z]) {
+                            eprintln!("[OpenDST] hybrid-live move_camera_target failed: {e}");
+                        }
                         self.hybrid_last_cam_send = Instant::now();
                     }
                     if let Some(ref mut consumer) = self.hybrid_consumer {
@@ -1824,6 +1840,10 @@ impl ApplicationHandler for InteractiveApp {
                     let mut w_verts = Vec::new();
                     self.weather_fx.step_and_emit(dt, &w_env, &pkt.point_lights, [self.camera.camera_right().x, 0.0, self.camera.camera_right().z], &mut w_verts);
                     WorldScene::append_particle_batch(&mut pkt, &w_verts);
+                    let evicted = self.scene.drain_evicted_sprite_textures();
+                    if !evicted.is_empty() {
+                        r.remove_sprite_textures(&evicted);
+                    }
                     let uploads = self.scene.drain_pending_sprite_textures();
                     if !uploads.is_empty() {
                         r.upload_sprite_textures(&uploads);

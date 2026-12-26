@@ -2528,21 +2528,61 @@ mod tests {
         for (tag, mut world) in cases {
             let path = day1_test_path(tag);
             remove_day1_test_files(&path);
+            let meat_idx = opendst_sim::cooking_full::INGREDIENTS
+                .iter()
+                .position(|i| i.name == "meat")
+                .unwrap() as u8;
+            let berry_idx = opendst_sim::cooking_full::INGREDIENTS
+                .iter()
+                .position(|i| i.name == "berries")
+                .unwrap() as u8;
+            world.players[0].slots[0] = opendst_sim::survival::InventorySlot {
+                item: opendst_sim::survival::ItemKind::Meat,
+                count: 1,
+                uses: 0,
+                freshness_permille: 0,
+                freshness_remainder: 0.0,
+            };
+            world.players[0].slots[1] = opendst_sim::survival::InventorySlot {
+                item: opendst_sim::survival::ItemKind::Berries,
+                count: 3,
+                uses: 0,
+                freshness_permille: 0,
+                freshness_remainder: 0.0,
+            };
             world.step_tick(
                 1.0 / 30.0,
                 1.0,
                 &[
                     SurvivalCommand::SelectFullCharacter {
                         player_slot: 0,
-                        character_id: 17, // Wanda
+                        character_id: opendst_sim::characters_ext::FullRosterId::Warly as u8,
                     },
                     SurvivalCommand::CookFullPot {
                         player_slot: 0,
-                        ing0: 0,
-                        ing1: 1,
-                        ing2: 2,
-                        ing3: 3,
+                        ing0: meat_idx,
+                        ing1: berry_idx,
+                        ing2: berry_idx,
+                        ing3: berry_idx,
                         portable: true,
+                    },
+                    SurvivalCommand::SelectFullCharacter {
+                        player_slot: 0,
+                        character_id: 17, // Wanda
+                    },
+                    SurvivalCommand::FarmingRuinsAction {
+                        player_slot: 0,
+                        action: 0,
+                        x_q: 0,
+                        z_q: 0,
+                        param: 0,
+                    },
+                    SurvivalCommand::FarmingRuinsAction {
+                        player_slot: 0,
+                        action: 2,
+                        x_q: 0,
+                        z_q: 0,
+                        param: 0,
                     },
                 ],
             );

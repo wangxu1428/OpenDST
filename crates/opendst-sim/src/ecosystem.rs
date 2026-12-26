@@ -384,6 +384,9 @@ impl BeefaloState {
         player_pos: (f32, f32),
         wearing_beefalo_hat: bool,
     ) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
         let mut bucked_off = false;
         self.in_heat = season == SeasonKind::Spring;
         self.sleeping = phase == DayPhase::Night && !self.mounted && !self.aggro;
@@ -563,6 +566,9 @@ impl WalrusCampState {
     }
 
     pub fn tick(&mut self, dt: f64, season: SeasonKind, player_pos: (f32, f32)) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         if season != SeasonKind::Winter {
             if self.active {
                 self.despawn_party();
@@ -667,6 +673,9 @@ impl BeeEcosystem {
     }
 
     pub fn tick(&mut self, dt: f64, season: SeasonKind, phase: DayPhase) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         for hive in &mut self.hives {
             hive.spring_aggro = season == SeasonKind::Spring || hive.kind == HiveKind::KillerBeeHive;
             if hive.kind == HiveKind::Beebox
@@ -758,6 +767,9 @@ impl TallbirdEcosystem {
     }
 
     pub fn tick(&mut self, dt: f64, player_pos: (f32, f32), near_fire: bool) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         if !self.has_egg {
             self.egg_regen_timer = (self.egg_regen_timer - dt).max(0.0);
             if self.egg_regen_timer == 0.0 && self.parent_hp > 0.0 {
@@ -865,6 +877,9 @@ impl PondState {
     }
 
     pub fn tick(&mut self, dt: f64, season: SeasonKind, phase: DayPhase) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         if self.is_cave || season == SeasonKind::Winter {
             self.frogs_out = 0;
             self.mosquitoes_out = 0;
@@ -1113,6 +1128,9 @@ impl RockLobsterState {
     }
 
     pub fn tick(&mut self, dt: f64) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         self.loyalty = (self.loyalty - dt).max(0.0);
         if self.shell_hidden {
             self.shell_timer = (self.shell_timer - dt).max(0.0);
@@ -1154,6 +1172,9 @@ impl EcosystemWorld {
         near_fire: bool,
         player_items: &[&str],
     ) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         for b in &mut self.beefalo_herd {
             b.tick(dt, season, phase, player_pos, wearing_beefalo_hat);
         }

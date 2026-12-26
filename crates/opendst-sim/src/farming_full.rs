@@ -583,6 +583,8 @@ pub struct FarmPlant {
     pub tended_this_stage: bool,
     pub happy_source: Option<TendSource>,
     pub giant_weight_kg: Option<f32>,
+    #[serde(default)]
+    pub giant_harvested: bool,
     pub waxed: bool,
     pub dry_time_secs: f32,
 }
@@ -653,6 +655,7 @@ pub enum FarmFullError {
     NotMature,
     NotGiant,
     AlreadyWaxed,
+    AlreadyHarvested,
     WateringCanEmpty,
     TileOverLimit,
 }
@@ -732,6 +735,7 @@ impl FarmWorld {
             tended_this_stage: false,
             happy_source: None,
             giant_weight_kg: None,
+            giant_harvested: false,
             waxed: false,
             dry_time_secs: 0.0,
         };
@@ -884,7 +888,7 @@ impl FarmWorld {
     /// Advance all growing plants by `dt_secs` under `season`.
     pub fn step(&mut self, dt_secs: f32, season: SeasonKind) -> Vec<FarmEvent> {
         let mut events = Vec::new();
-        if dt_secs <= 0.0 {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return events;
         }
 
@@ -1000,17 +1004,28 @@ impl FarmWorld {
     }
 
     pub fn harvest_plant(&mut self, id: u64) -> Result<HarvestOutcome, FarmFullError> {
-        let plant = self.plants.get(&id).ok_or(FarmFullError::PlantNotFound)?;
-        if !plant.stage.is_mature() {
-            return Err(FarmFullError::NotMature);
-        }
-        let outcome = match plant.species {
-            PlantSpecies::Crop(crop) => {
-                Self::harvest_outcome_for(crop, plant.stress_points, plant.giant_weight_kg)
+        let (outcome, is_giant) = {
+            let plant = self.plants.get(&id).ok_or(FarmFullError::PlantNotFound)?;
+            if !plant.stage.is_mature() {
+                return Err(FarmFullError::NotMature);
             }
-            PlantSpecies::Weed(weed) => HarvestOutcome::WeedHarvest { weed },
+            let outcome = match plant.species {
+                PlantSpecies::Crop(crop) => {
+                    Self::harvest_outcome_for(crop, plant.stress_points, plant.giant_weight_kg)
+                }
+                PlantSpecies::Weed(weed) => HarvestOutcome::WeedHarvest { weed },
+            };
+            let is_giant = outcome.is_giant();
+            if is_giant && plant.giant_harvested {
+                return Err(FarmFullError::AlreadyHarvested);
+            }
+            (outcome, is_giant)
         };
-        if !outcome.is_giant() {
+        if is_giant {
+            if let Some(plant) = self.plants.get_mut(&id) {
+                plant.giant_harvested = true;
+            }
+        } else {
             self.plants.remove(&id);
         }
         Ok(outcome)
@@ -1072,7 +1087,18 @@ impl FarmWorld {
             h.write_u8(plant.stage as u8);
             h.write_f32(plant.stage_progress);
             h.write_u8(plant.stress_points);
+            let ls = plant.last_stress;
+            let stress_bits = (ls.nutrient_deficit as u8)
+                | ((ls.moisture_deficit as u8) << 1)
+                | ((ls.killjoy_nearby as u8) << 2)
+                | ((ls.missing_family as u8) << 3)
+                | ((ls.overcrowded as u8) << 4)
+                | ((ls.wrong_season as u8) << 5)
+                | ((ls.unhappy as u8) << 6);
+            h.write_u8(stress_bits);
             h.write_u8(plant.tended_this_stage as u8);
+            h.write_u8(plant.happy_source.map_or(u8::MAX, |s| s as u8));
+            h.write_u8(plant.giant_harvested as u8);
             h.write_u8(plant.waxed as u8);
             h.write_f32(plant.dry_time_secs);
             if let Some(w) = plant.giant_weight_kg {
@@ -1186,6 +1212,7 @@ mod tests {
         let giant_id = ids[0];
         let harvest = world.harvest_plant(giant_id).unwrap();
         assert!(harvest.is_giant());
+        assert_eq!(world.harvest_plant(giant_id), Err(FarmFullError::AlreadyHarvested));
         world.wax_giant(giant_id).unwrap();
         assert_eq!(world.wax_giant(giant_id), Err(FarmFullError::AlreadyWaxed));
         let smash = world.smash_giant(giant_id).unwrap();
@@ -1241,5 +1268,26 @@ mod tests {
             w.state_digest()
         };
         assert_eq!(build(), build());
+    }
+
+    #[test]
+    fn non_finite_step_noop_and_digest_covers_happy_and_stress() {
+        let mut w = FarmWorld::new(77);
+        let t = SoilTileCoord::new(0, 0);
+        w.till_tile(t);
+        let pid = w.plant_crop(FarmCropKind::Carrot, t, 0.5, 0.5).unwrap();
+        let before = w.state_digest();
+        assert!(w.step(f32::NAN, SeasonKind::Autumn).is_empty());
+        assert!(w.step(f32::INFINITY, SeasonKind::Autumn).is_empty());
+        assert!(w.step(-1.0, SeasonKind::Autumn).is_empty());
+        assert_eq!(w.state_digest(), before);
+
+        w.plants.get_mut(&pid).unwrap().happy_source = Some(TendSource::OneManBand);
+        let d_happy = w.state_digest();
+        assert_ne!(before, d_happy);
+
+        w.plants.get_mut(&pid).unwrap().last_stress.moisture_deficit = true;
+        let d_stress = w.state_digest();
+        assert_ne!(d_happy, d_stress);
     }
 }

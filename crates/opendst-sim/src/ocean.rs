@@ -344,7 +344,10 @@ impl OceanWind {
 
     /// Gently rotates dynamic wind direction deterministically over time.
     pub fn step(&mut self, dt: f64) {
-        self.phase_s += dt.max(0.0);
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.phase_s += dt;
         let angle = (self.phase_s * 0.025).sin() * 0.85;
         self.dir_x = angle.cos();
         self.dir_z = angle.sin();

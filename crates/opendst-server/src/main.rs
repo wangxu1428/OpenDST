@@ -1690,7 +1690,7 @@ fn day1_hud_snapshot(world: &Day1World, player_slot: u32) -> Option<PlayerHudSna
         player_x_q16,
         player_z_q16,
         health: player.health,
-        max_health: player.effective_max_health(),
+        max_health: world.player_effective_max_health(player),
         hunger: player.hunger,
         max_hunger: opendst_sim::survival::tuning::WILSON_HUNGER,
         sanity: player.sanity,
@@ -2591,7 +2591,7 @@ fn send_day1_snapshots(
         let self_state = AoiSelfState {
             x_q16: QuantizedEntityNetState::from_world_pos(player.x, player.z).0,
             z_q16: QuantizedEntityNetState::from_world_pos(player.x, player.z).1,
-            hp_pct: ((player.health / player.effective_max_health())
+            hp_pct: ((player.health / world.player_effective_max_health(player))
                 .clamp(0.0, 1.0)
                 * 100.0) as u8,
             hunger_pct: ((player.hunger / player.effective_max_hunger())
@@ -7235,10 +7235,12 @@ mod live_tests {
             seq += 1;
         }
         let updated = wait_snap(&mut client, &|s| {
-            s.full_character_id == 17 && s.cooked_dishes_count >= 1 && s.moon_phase == 2
+            s.full_character_id == 17 && s.moon_phase == 2
         });
         assert_eq!(updated.full_character_id, 17);
         assert_eq!(updated.moon_phase, 2);
+        // Wanda without CookPot or ingredients must NOT cook out of thin air.
+        assert_eq!(updated.cooked_dishes_count, 0);
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let res = handle.join().unwrap();

@@ -187,7 +187,7 @@ impl NightmareCycle {
 
     pub fn step(&mut self, dt_secs: f32, rng: &mut RuinsRng) -> Vec<NightmarePhase> {
         let mut transitions = Vec::new();
-        if dt_secs <= 0.0 {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return transitions;
         }
         self.elapsed_secs += dt_secs;
@@ -561,7 +561,7 @@ impl ThuleciteCrownState {
     }
 
     pub fn step(&mut self, dt_secs: f32) {
-        if dt_secs <= 0.0 {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
         if self.shield_active {
@@ -937,6 +937,9 @@ impl RuinsWorld {
     /// Advance the Nightmare Cycle, emitter emissions, shadow spawns, and Splumonkey transforms.
     pub fn step(&mut self, dt_secs: f32) -> Vec<RuinsEvent> {
         let mut events = Vec::new();
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return events;
+        }
         let transitions = self.cycle.step(dt_secs, &mut self.rng);
         for phase in transitions {
             events.push(RuinsEvent::PhaseChanged {

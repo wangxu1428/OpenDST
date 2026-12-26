@@ -147,6 +147,8 @@ mod tests {
             NetCommandKind::CookFullPot { ing0: 128, ing1: 0, ing2: 0, ing3: 0, portable: false },
             NetCommandKind::EcosystemAction { action: 8, target_id: 1, param: 0 },
             NetCommandKind::FarmingRuinsAction { action: 9, x_q: 0, z_q: 0, param: 0 },
+            NetCommandKind::FarmingRuinsAction { action: 0, x_q: i16::MIN, z_q: 0, param: 0 },
+            NetCommandKind::FarmingRuinsAction { action: 0, x_q: 0, z_q: i16::MIN, param: 0 },
             NetCommandKind::OceanBoatAction { action: 8, dir_x_q: 0, dir_z_q: 0, param: 0 },
             NetCommandKind::LunarEndgameAction { action: 8, param: 0 },
         ];

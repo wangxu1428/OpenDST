@@ -271,8 +271,11 @@ impl MoonCycle {
 
     /// Advances the moon cycle clock and returns `Some(new_phase)` when a day flips phase.
     pub fn step(&mut self, dt: f64) -> Option<MoonPhase> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return None;
+        }
         let prev = self.phase();
-        self.elapsed_in_day_s += dt.max(0.0);
+        self.elapsed_in_day_s += dt;
         while self.elapsed_in_day_s >= tuning::TOTAL_DAY_TIME {
             self.elapsed_in_day_s -= tuning::TOTAL_DAY_TIME;
             self.day = self.day.wrapping_add(1);
@@ -487,6 +490,9 @@ impl LunacyState {
 
     /// Adjusts meter value deterministically within `[0, max_value]`.
     pub fn add_delta(&mut self, delta: f64) {
+        if !delta.is_finite() || !self.max_value.is_finite() || self.max_value < 0.0 {
+            return;
+        }
         self.value = (self.value + delta).clamp(0.0, self.max_value);
     }
 }
@@ -1009,14 +1015,17 @@ impl LunarWorldState {
     }
 
     pub fn soak_in_hot_spring(&mut self, spring_id: u64, dt: f64) -> Result<Vec<LunarEvent>, LunarError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(LunarError::InvalidInput("soak dt must be finite and positive"));
+        }
+        if !self.hot_springs.contains_key(&spring_id) {
+            return Err(LunarError::HotSpringNotFound(spring_id));
+        }
         let roll = self.next_rand_f64();
         let spring = self
             .hot_springs
             .get_mut(&spring_id)
             .ok_or(LunarError::HotSpringNotFound(spring_id))?;
-        if dt <= 0.0 {
-            return Err(LunarError::InvalidInput("soak dt must be positive"));
-        }
         spring.tick_accum_s += dt;
         let mut events = Vec::new();
         while spring.tick_accum_s >= tuning::HOTSPRING_TICK_PERIOD {
@@ -1622,5 +1631,44 @@ mod tests {
                 assert_eq!(extract_json_number(slice, "ALTERGUARDIAN_PHASE3_STARTHEALTH"), Some(tuning::ALTERGUARDIAN_PHASE3_STARTHEALTH));
             }
         }
+    }
+
+    #[test]
+    fn non_finite_dt_and_missing_spring_do_not_corrupt_state_or_rng() {
+        let mut world = LunarWorldState::new(42);
+        world.hot_springs.insert(1, HotSpringState::new(1, 0.0, 0.0));
+        let rng_before = world.rng_state;
+        assert!(world.soak_in_hot_spring(1, f64::NAN).is_err());
+        assert!(world.soak_in_hot_spring(1, f64::INFINITY).is_err());
+        assert!(world.soak_in_hot_spring(1, 0.0).is_err());
+        assert!(world.soak_in_hot_spring(1, -1.0).is_err());
+        assert!(world.soak_in_hot_spring(999, 1.0).is_err());
+        assert_eq!(world.rng_state, rng_before);
+        assert_eq!(world.hot_springs.get(&1).unwrap().tick_accum_s, 0.0);
+
+        let mut moon = MoonCycle {
+            day: 1,
+            ..MoonCycle::default()
+        };
+        let moon_before = moon.elapsed_in_day_s;
+        assert_eq!(moon.step(f64::NAN), None);
+        assert_eq!(moon.step(f64::INFINITY), None);
+        assert_eq!(moon.step(-5.0), None);
+        assert_eq!(moon.elapsed_in_day_s, moon_before);
+
+        let mut lunacy = LunacyState {
+            value: 50.0,
+            ..LunacyState::default()
+        };
+        lunacy.add_delta(f64::NAN);
+        lunacy.add_delta(f64::INFINITY);
+        lunacy.add_delta(f64::NEG_INFINITY);
+        assert_eq!(lunacy.value, 50.0);
+        lunacy.max_value = -1.0;
+        lunacy.add_delta(10.0);
+        assert_eq!(lunacy.value, 50.0);
+        lunacy.max_value = f64::NAN;
+        lunacy.add_delta(10.0);
+        assert_eq!(lunacy.value, 50.0);
     }
 }

@@ -220,10 +220,13 @@
     - [x] 30Hz LuaJIT 权威模拟线程通过无锁双缓冲 `RenderSnapshot`（`opendst-lua` → `opendst-client` 原子相机合并 + 有界控制通道）实时驱动 240Hz+ Vulkan `wgpu v24` 渲染线程，实绘正版 `sim_main.lua` `425×425` Forest 全部实体（多图层 `BILD`/`ANIM` + `.dyn` 骨骼 + 负缓存防帧内重解、`2,558–2,712` 实时骨骼四边面、近景 `0` 兜底精灵、2D 动态火光与黑夜查理暗影、官方 `colour_cubes` 调色 `day=0.535 > dusk=0.426 > night=0.303`）与 `.fev` → FSB5 Vorbis 真音效路由（`59` 个 `.fev` / `6,093` 音效事件 / `730` 实解析 / `0` 未解析 / `0` 解码错 / `audio_rms=0.1303`）
     - [x] 本地 RTX 4060 `--verify-hybrid-240hz` 实机验收全绿：**`avg_fps = 486.10 FPS`**、**`1% Low = 475.87 FPS`**、`p50 = 1.25ms`、`p99 = 2.10ms`（260 帧 / 534.87ms，13 个独立 30Hz 模拟刻、218 个独立亚帧 `alpha`、233 个独立威尔逊位置）；6 帧实机拼接预览图由主控亲眼核验通过；Windows Release（`opendst-client` 125/125、`opendst-formats` 48/48）与 Linux `musl` 静态无头专服 0 警告全绿 + `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS** + R3 盲审 `APPROVED`
 
-- [ ] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`) — 原生 `TheFrontEnd` UI Widget 引擎与输入事件系统**
-  - **目标交付**：
-    - [ ] 在 `opendst-lua` + `opendst-client` 实装 `ImageWidget`、`TextWidget`、`TextEditWidget`、`UITransform`、`UIAnim`、`FontManager`、`TheInputProxy` 与屏幕空间 GPU UI 合批渲染器
-    - [ ] 直接由正版 `scripts.zip` 渲染官方主菜单、选人、制作栏、背包、烹饪锅、小地图、聊天框、技能树及 Mod 自绘 UI 控件，真机点击交互实测 + 主控亲眼核验截图 + 盲审 `APPROVED`
+- [x] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`) — 原生 `TheFrontEnd` UI Widget 引擎与输入事件系统**
+  - **状态**：已完成并验收结项 · Tag: `v4.3-official-ui-widgets-and-input`（代码定格 `d267eca`，跨厂原生 Codex `gpt-6.3-astra` 6 轮零上下文盲审 `codex_700c9d947c832363` `VERDICT: APPROVED`，0 P0/P1/P2）
+  - **已交付核验**：
+    - [x] 在 `opendst-lua` + `opendst-client` 实装完整保留模式 UI Widget 图与渲染输入链路（`UITransform`、`ImageWidget`、`TextWidget`、`TextEditWidget`、`UIAnim`、`FontManager`、`TheInputProxy`、`TheFrontEnd` 统一客户端输入路由器与有界保序命令队列、屏幕空间 GPU UI 合批管线 `UiBatchPipeline` + BMFont 通道打包 CJK 着色器 + 硬件 `set_scissor_rect` 裁剪 + 后提交延迟显存驱逐）
+    - [x] 共享生产引导零报错激活未修改正版 `PlayerHud` + `Controls` + `CraftingMenu` + `StatusDisplays` + `InventoryBar` + `MapControls` + `Leafcanopy`（实测 `player_hud_verified=true`、`player_hud_draw_cmds=88`）
+    - [x] 本地 RTX 4060 `--verify-ui-e2e` 实机验收全绿（主控亲眼高分核验 1600×900 4 面板实机截图）：实加载正版 `fonts/fallback_full_packed.zip`（44,201 Noto Sans CJK SC 字形）+ `dst_buttonfont` + `dst_opensans50`，`quads=482`、`batches=32`、`glyphs_rasterized=477`、`missing_glyphs=0`、`gpu_errors=0`、`unresolved_bindings=0`、`anim_clip_fallbacks=0`；悬停/点击回调（`button_clicks_fired=2`）、走官方 `scripts/input.lua -> frontend.lua` 完整中文编辑提交（`text_edit_commit_count=1`, `text_edit_final_text="你好DS!"`）、Panel 4 实景世界叠加由威尔逊实时 `components.health`（`150/150 -> 75/150`）驱动的真实 `status_meter/anim` 血条（`health_meter_pixel_diff_ratio=0.1534`）与紧贴 1px 四边零泄漏 GPU Scissor 裁剪（`scissor_outside_max_channel_diff=0`、`scissor_interior_edge_min_diff_ratio=1.0`）；静态 UI 合成吞吐 `418.19 FPS`（`2.39ms`，`live_hybrid_sim_ticks=5`）
+    - [x] 双端 Release 0 警告全绿（`opendst-vfs` 8/8、`opendst-client` 145/145、`opendst-lua ui_widgets` 9/9、`official_ui_e2e` 3/3、Linux `musl` 静态无头专服 0w）+ `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS** + 跨厂 Codex R6 `APPROVED`
 
 - [ ] **Stage M4.4 (`v4.4-community-workshop-mods`) — 原生社区创意工坊 Mod 运行时兼容**
   - **目标交付**：

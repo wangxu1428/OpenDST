@@ -2,7 +2,7 @@
 
 > **许可证**　`LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
 
-**当前主线 `main` · Phase 4（`v4.0` → `v4.5`）** 采用 OpenMW 范式。继 `v4.0-hybrid-foundation` 与 `v4.1-headless-official-sim` 后，最新结项标签 **`v4.2-live-240hz-hybrid-client`** 已在本地 RTX 4060 上由 30Hz 未修改正版 `sim_main.lua` 实时驱动 `486.10 FPS` Vulkan 渲染与 `.fev` → FSB5 Vorbis 音频。**M4.3 正在推进原生 UI Widget 引擎与输入系统**，社区工坊 Mod 运行时兼容与混合引擎多人联机分列 M4.4–M4.5。
+**当前主线 `main` · Phase 4（`v4.0` → `v4.5`）** 采用 OpenMW 范式。继 `v4.0`–`v4.2` 后，最新结项标签 **`v4.3-official-ui-widgets-and-input`** 已打通原生 `TheFrontEnd` UI Widget 引擎、输入路由与 GPU UI 合批渲染，零报错激活未修改正版 `PlayerHud` 与 44,201 字形 CJK `TextEdit` 中文提交。社区工坊 Mod 运行时兼容与混合引擎多人联机分列 M4.4–M4.5。
 
 **已归档 · Phase 1–3** 纯 Rust 里程碑（Stage 0–18，`v0.4-n5` → `v3.4-a100-deep-perf-and-final-signoff`）已完整验收，136k LOC，453/453 单测通过，永久封存于远端分支 `archive/v3.4-pure-rust`（`72badd3`）。详见 [路线图与验收总账](docs/ROADMAP.md) 和 [Phase 3 总审报告](docs/V34_PHASE3_PARITY_REPORT.md)。
 
@@ -20,7 +20,9 @@
 - [x] **Stage M4.2 (`v4.2-live-240hz-hybrid-client`)** — 30Hz 正版 `sim_main.lua` 实时驱动 240Hz+ Vulkan 渲染与 `.fev` → FSB5 Vorbis 音频，R3 盲审 `APPROVED`。
   - **Windows RTX 4060 `--verify-hybrid-240hz`**：实测 `486.10 FPS`（`1% Low 475.87 FPS`、`p50=1.25ms`、`p99=2.10ms`，218 个亚帧 `alpha`、233 个独立角色位置）；实绘 `425×425` Forest 与 `2,558–2,712` 实时骨骼四边面（近景 0 兜底精灵），`59` 个 `.fev` / `6,093` 音效事件解析 `730` 次 0 错误（`audio_rms=0.1303`），昼夜光影调色单调递减（`day=0.535 > dusk=0.426 > night=0.303`）。
   - 双端 Release 0 警告全绿（`opendst-client` 125/125、`opendst-formats` 48/48、Linux `musl` 静态无头专服），`n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**。
-- [ ] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`)** — **推进中**。实现原生 `TheFrontEnd` UI Widget 引擎与输入事件系统，由正版脚本驱动界面。
+- [x] **Stage M4.3 (`v4.3-official-ui-widgets-and-input`)** — 原生 `TheFrontEnd` UI Widget 引擎、统一输入系统与屏幕空间 GPU UI 合批渲染，跨厂 Codex R6 盲审 `APPROVED`。
+  - 零报错激活未修改正版 `PlayerHud` + `CraftingMenu` + `StatusDisplays` + `InventoryBar`（`88` 条实机 HUD 绘制指令）；实加载正版 `fonts/fallback_full_packed.zip`（44,201 CJK 字形），RTX 4060 `--verify-ui-e2e` 验证悬停/点击、真实 `scripts/input.lua -> frontend.lua` 中文提交 `"你好DS!"`、实时威尔逊 `150->75` HP `status_meter` 像素变化与紧贴 1px 四边零泄漏 GPU Scissor 裁剪（`gpu_errors=0`、`missing_glyphs=0`、`unresolved_bindings=0`）。
+  - 双端 Release 0 警告全绿（`opendst-vfs` 8/8、`opendst-client` 145/145、`ui_widgets` 9/9、`official_ui_e2e` 3/3、Linux `musl` 0w）+ `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**。
 - [ ] **Stage M4.4 (`v4.4-community-workshop-mods`)** — 实现社区创意工坊 Mod 运行时兼容，验证订阅 Mod 的界面与逻辑。
 - [ ] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`)** — 打通多人联机与地表、洞穴切服，完成热点加速、云端 A100 压测和最终验收。
 

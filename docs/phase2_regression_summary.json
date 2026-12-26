@@ -1,0 +1,757 @@
+{
+  "tool": "phase2_full_regression.py",
+  "overall": "PASS",
+  "suite": "all",
+  "repo_root": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+  "report_dir": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression",
+  "build_jobs": 4,
+  "timestamp_utc": "2026-12-26T11:51:27.335993+00:00",
+  "total_duration_s": 355.782,
+  "counts": {
+    "PASS": 15,
+    "FAIL": 0,
+    "SKIPPED": 0,
+    "UNKNOWN": 0
+  },
+  "gates": [
+    {
+      "gate_id": "unit_workspace_tests",
+      "group": "unit",
+      "title": "Workspace release unit & integration tests",
+      "status": "PASS",
+      "command": [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\cargo_run.ps1",
+        "test",
+        "--workspace",
+        "--release"
+      ],
+      "started_utc": "2026-12-26T11:45:31.548810+00:00",
+      "duration_s": 23.938,
+      "returncode": 0,
+      "reason": "418 passed, 0 failed, 0 warnings",
+      "stdout_tail": "test worldgen::tests::zero_spawn_in_ocean_across_many_seeds ... ok\ntest worldsim::tests::realistic_forest_graph_layout_raster_and_encoded_streams ... ok\n\ntest result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "stderr_tail": "Compiling opendst-client v0.4.0 (C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\crates\\opendst-client)\n    Finished `release` profile [optimized] target(s) in 7.53s\n     Running unittests src\\main.rs (target\\release\\build\\opendst-bench/ff9fe3a7988db2c9\\out\\opendst_bench-ff9fe3a7988db2c9.exe)\n     Running unittests src\\lib.rs (target\\release\\build\\opendst-client/bf07bfd92b911221\\out\\opendst_client-bf07bfd92b911221.exe)\n     Running unittests src\\main.rs (target\\release\\build\\opendst-client/85f3c11c3d3c0c1d\\out\\opendst_client-85f3c11c3d3c0c1d.exe)\n     Running unittests src\\lib.rs (target\\release\\build\\opendst-formats/84fa2e7a2d3a8418\\out\\opendst_formats-84fa2e7a2d3a8418.exe)\n     Running unittests src\\lib.rs (target\\release\\build\\opendst-net/dc29f1eb856283dc\\out\\opendst_net-dc29f1eb856283dc.exe)\n     Running unittests src\\lib.rs (target\\release\\build\\opendst-persistence/0bb5b3f61bc65a33\\out\\opendst_persistence-0bb5b3f61bc65a33.exe)\n     Running unittests src\\main.rs (target\\release\\build\\opendst-server/d6ae97351f715435\\out\\opendst_server-d6ae97351f715435.exe)\n     Running unittests src\\lib.rs (target\\release\\build\\opendst-sim/897ea1c69622d30d\\out\\opendst_sim-897ea1c69622d30d.exe)\n     Running unittests src\\lib.rs (target\\release\\build\\opendst-vfs/a729d58a147b28c3\\out\\opendst_vfs-a729d58a147b28c3.exe)\n     Running unittests src\\lib.rs (target\\release\\build\\opendst-world/bcde34364fce5b9c\\out\\opendst_world-bcde34364fce5b9c.exe)\n   Doc-tests opendst_client\n   Doc-tests opendst_formats\n   Doc-tests opendst_net\n   Doc-tests opendst_persistence\n   Doc-tests opendst_sim\n   Doc-tests opendst_vfs\n   Doc-tests opendst_world",
+      "report_json": null,
+      "details": {
+        "summary_blocks": 17,
+        "passed": 418,
+        "failed": 0,
+        "ignored": 0,
+        "warnings": 0
+      },
+      "pre_cleanup": null,
+      "post_cleanup": null
+    },
+    {
+      "gate_id": "odsv_compat_v1_v9",
+      "group": "unit",
+      "title": "ODSV schema v1..v9 backward compatibility (opendst-persistence)",
+      "status": "PASS",
+      "command": [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\cargo_run.ps1",
+        "test",
+        "-p",
+        "opendst-persistence",
+        "--release"
+      ],
+      "started_utc": "2026-12-26T11:45:55.478277+00:00",
+      "duration_s": 0.547,
+      "returncode": 0,
+      "reason": "ODSV v1..v9 verified (28 passed, 0 warnings)",
+      "stdout_tail": "running 28 tests\ntest tests::day1_save_verifies_digest_tick_and_schema_header_fields ... ok\ntest tests::rejects_truncated_and_corrupted_snapshots ... ok\ntest tests::netvar_values_and_ids_survive_snapshot_restore ... ok\ntest tests::day1_save_loads_real_legacy_v3_file ... ok\ntest tests::day1_save_loads_real_legacy_v4_file ... ok\ntest tests::day1_save_loads_real_legacy_v6_file ... ok\ntest tests::day1_save_rejects_truncated_primary_without_backup ... ok\ntest tests::snapshot_restores_slot_columns_interner_and_reuse_order ... ok\ntest tests::day1_save_roundtrip_preserves_world_and_digest ... ok\ntest tests::schema_one_snapshot_migrates_with_legacy_digest_and_default_columns ... ok\ntest tests::v09_caves_odsv_v7_float_roundtrip_bit_exact_across_ticks ... ok\ntest tests::day1_save_rejects_oversized_file_before_reading ... ok\ntest tests::atomic_snapshot_roundtrip_preserves_exact_digest ... ok\ntest tests::day1_save_loads_real_legacy_v7_file ... ok\ntest tests::failed_atomic_write_preserves_previous_snapshot ... ok\ntest tests::day1_save_ignores_corrupt_backup_when_primary_is_valid ... ok\ntest tests::v1_migration_and_v2_rollback_are_version_checked ... ok\ntest tests::bounded_survival_writer_reports_success_and_failure_completions ... ok\ntest tests::v08_raid_coop_schema_v6_roundtrip_and_invariant_validation ... ok\ntest tests::bounded_writer_flushes_and_reports_async_failures ... ok\ntest tests::day1_save_loads_real_legacy_v5_file ... ok\ntest tests::day1_save_recovers_from_corrupt_primary_using_backup ... ok\ntest tests::v09_caves_dual_shard_schema_v7_roundtrip_and_invariant_validation ... ok\ntest tests::v10_parity_schema_v8_roundtrip_and_invariant_validation ... ok\ntest tests::phase2_schema_v9_roundtrip_and_invariant_validation ... ok\ntest tests::v07_world_schema_v5_roundtrip_and_corrupt_crc_recovery ... ok\ntest tests::multi_shard_manifest_recovers_corrupt_committed_copy_and_temp ... ok\ntest tests::day1_save_rejects_v07_invariant_violations ... ok\n\ntest result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "stderr_tail": "Finished `release` profile [optimized] target(s) in 0.09s\n     Running unittests src\\lib.rs (target\\release\\build\\opendst-persistence/88613ead1cb03e6f\\out\\opendst_persistence-88613ead1cb03e6f.exe)\n   Doc-tests opendst_persistence",
+      "report_json": null,
+      "details": {
+        "summary_blocks": 2,
+        "passed": 28,
+        "failed": 0,
+        "ignored": 0,
+        "warnings": 0,
+        "odsv_versions": {
+          "v1": {
+            "status": "PASS",
+            "tests": {
+              "tests::schema_one_snapshot_migrates_with_legacy_digest_and_default_columns": "ok",
+              "tests::v1_migration_and_v2_rollback_are_version_checked": "ok"
+            }
+          },
+          "v2": {
+            "status": "PASS",
+            "tests": {
+              "tests::v1_migration_and_v2_rollback_are_version_checked": "ok"
+            }
+          },
+          "v3": {
+            "status": "PASS",
+            "tests": {
+              "tests::day1_save_loads_real_legacy_v3_file": "ok"
+            }
+          },
+          "v4": {
+            "status": "PASS",
+            "tests": {
+              "tests::day1_save_loads_real_legacy_v4_file": "ok"
+            }
+          },
+          "v5": {
+            "status": "PASS",
+            "tests": {
+              "tests::day1_save_loads_real_legacy_v5_file": "ok",
+              "tests::v07_world_schema_v5_roundtrip_and_corrupt_crc_recovery": "ok"
+            }
+          },
+          "v6": {
+            "status": "PASS",
+            "tests": {
+              "tests::day1_save_loads_real_legacy_v6_file": "ok",
+              "tests::v08_raid_coop_schema_v6_roundtrip_and_invariant_validation": "ok"
+            }
+          },
+          "v7": {
+            "status": "PASS",
+            "tests": {
+              "tests::day1_save_loads_real_legacy_v7_file": "ok",
+              "tests::v09_caves_dual_shard_schema_v7_roundtrip_and_invariant_validation": "ok"
+            }
+          },
+          "v8": {
+            "status": "PASS",
+            "tests": {
+              "tests::v10_parity_schema_v8_roundtrip_and_invariant_validation": "ok"
+            }
+          },
+          "v9": {
+            "status": "PASS",
+            "tests": {
+              "tests::phase2_schema_v9_roundtrip_and_invariant_validation": "ok"
+            }
+          }
+        },
+        "missing_versions": [],
+        "failed_versions": []
+      },
+      "pre_cleanup": null,
+      "post_cleanup": null
+    },
+    {
+      "gate_id": "oracle_parity_summary",
+      "group": "unit",
+      "title": "Oracle parity summary",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\oracle_parity_hub.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "parity-summary",
+        "--json"
+      ],
+      "started_utc": "2026-12-26T11:45:56.036931+00:00",
+      "duration_s": 0.094,
+      "returncode": 0,
+      "reason": "Oracle parity summary collected",
+      "stdout_tail": "},\n      {\n        \"subsystem\": \"inventory_and_containers\",\n        \"status\": \"unverified\",\n        \"rust_test\": null,\n        \"oracle_ref\": null\n      },\n      {\n        \"subsystem\": \"farming_and_cooking\",\n        \"status\": \"unverified\",\n        \"rust_test\": null,\n        \"oracle_ref\": null\n      },\n      {\n        \"subsystem\": \"bosses_and_raids\",\n        \"status\": \"unverified\",\n        \"rust_test\": null,\n        \"oracle_ref\": null\n      },\n      {\n        \"subsystem\": \"caves_and_shards\",\n        \"status\": \"unverified\",\n        \"rust_test\": null,\n        \"oracle_ref\": null\n      },\n      {\n        \"subsystem\": \"persistence_and_rollback\",\n        \"status\": \"unverified\",\n        \"rust_test\": null,\n        \"oracle_ref\": null\n      },\n      {\n        \"subsystem\": \"multiplayer_sync\",\n        \"status\": \"unverified\",\n        \"rust_test\": null,\n        \"oracle_ref\": null\n      }\n    ]\n  }\n}",
+      "stderr_tail": "",
+      "report_json": null,
+      "details": {
+        "keys": [
+          "checklist",
+          "roadmap"
+        ]
+      },
+      "pre_cleanup": null,
+      "post_cleanup": null
+    },
+    {
+      "gate_id": "v05_e2e",
+      "group": "historical",
+      "title": "Historical E2E regression: v0.5",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\v05_e2e_verify.py",
+        "--server-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--client-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--oracle-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\dst_oracle\\tuning_evaluated.json",
+        "--out-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v05_e2e.json",
+        "--out-report",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\V05_REPORT.md",
+        "--preview-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\opendst_v05_preview.png",
+        "--screenshots-dir",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\screenshots_v05",
+        "--round",
+        "1"
+      ],
+      "started_utc": "2026-12-26T11:45:56.123333+00:00",
+      "duration_s": 31.5,
+      "returncode": 0,
+      "reason": "PASS (8/8 gates)",
+      "stdout_tail": "{\n  \"verdict\": \"PASS\",\n  \"checks\": {\n    \"playthrough_steps_ok\": true,\n    \"charlie_night_survival_ok\": true,\n    \"save_atomic_and_ack_ok\": true,\n    \"reconnect_client_ok\": true,\n    \"cold_restart_digest_and_state_parity_ok\": true,\n    \"screenshots_5_valid_distinct_ok\": true,\n    \"preview_under_2mib_ok\": true,\n    \"oracle_day1_tuning_ok\": true\n  },\n  \"json\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\v05_e2e.json\",\n  \"report\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\V05_REPORT.md\"\n}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v05_e2e.json",
+      "details": {
+        "verdict": "PASS",
+        "report_status": null,
+        "ok_flag": true,
+        "failed_gates": [],
+        "gates_passed": 8,
+        "gates_total": 8
+      },
+      "pre_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      },
+      "post_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      }
+    },
+    {
+      "gate_id": "v06_e2e",
+      "group": "historical",
+      "title": "Historical E2E regression: v.06",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\v06_e2e_verify.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "--server-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--client-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--out-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v06_e2e.json",
+        "--out-report",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\V06_REPORT.md",
+        "--preview-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\opendst_v06_preview.png",
+        "--screenshots-dir",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\screenshots_v06",
+        "--round",
+        "1"
+      ],
+      "started_utc": "2026-12-26T11:46:27.862024+00:00",
+      "duration_s": 72.75,
+      "returncode": 0,
+      "reason": "PASS (9/9 gates)",
+      "stdout_tail": "{\n  \"verdict\": \"PASS\",\n  \"checks\": {\n    \"playthrough_steps_ok\": true,\n    \"v06_milestones_ok\": true,\n    \"charlie_zero_hits_ok\": true,\n    \"save_atomic_and_ack_ok\": true,\n    \"reconnect_client_ok\": true,\n    \"cold_restart_digest_and_state_parity_ok\": true,\n    \"screenshots_6_valid_distinct_ok\": true,\n    \"preview_under_2mib_ok\": true,\n    \"oracle_68_tuning_ok\": true\n  },\n  \"json\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\v06_e2e.json\",\n  \"report\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\V06_REPORT.md\"\n}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v06_e2e.json",
+      "details": {
+        "verdict": "PASS",
+        "report_status": null,
+        "ok_flag": true,
+        "failed_gates": [],
+        "gates_passed": 9,
+        "gates_total": 9
+      },
+      "pre_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      },
+      "post_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      }
+    },
+    {
+      "gate_id": "v07_e2e",
+      "group": "historical",
+      "title": "Historical E2E regression: v.07",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\v07_e2e_verify.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "--server-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--client-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--out-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v07_e2e.json",
+        "--out-report",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\V07_REPORT.md",
+        "--preview-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\opendst_v07_preview.png",
+        "--screenshots-dir",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\screenshots_v07",
+        "--round",
+        "1"
+      ],
+      "started_utc": "2026-12-26T11:47:40.834436+00:00",
+      "duration_s": 95.218,
+      "returncode": 0,
+      "reason": "PASS (10/10 gates)",
+      "stdout_tail": "{\"passed\": true, \"checks\": {\"client_e2e_ok\": true, \"client_reconnect_ok\": true, \"save_schema_v5_ok\": true, \"restart_parity_ok\": true, \"milestones_ok\": true, \"oracle_tuning_ok\": true, \"world_tiles_ok\": true, \"screenshots_valid_6\": true, \"screenshots_distinct_sha256\": true, \"preview_within_limit\": true}, \"out_json\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\v07_e2e.json\", \"out_report\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\V07_REPORT.md\"}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v07_e2e.json",
+      "details": {
+        "verdict": null,
+        "report_status": null,
+        "ok_flag": true,
+        "failed_gates": [],
+        "gates_passed": 10,
+        "gates_total": 10
+      },
+      "pre_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      },
+      "post_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      }
+    },
+    {
+      "gate_id": "v08_e2e",
+      "group": "historical",
+      "title": "Historical E2E regression: v.08",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\v08_e2e_verify.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "--server-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--client-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--out-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v08_e2e.json",
+        "--out-report",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\V08_REPORT.md",
+        "--preview-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\opendst_v08_preview.png",
+        "--screenshots-dir",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\screenshots_v08",
+        "--round",
+        "1"
+      ],
+      "started_utc": "2026-12-26T11:49:16.296705+00:00",
+      "duration_s": 70.657,
+      "returncode": 0,
+      "reason": "PASS (9/9 gates)",
+      "stdout_tail": "{\n  \"verdict\": \"PASS\",\n  \"checks\": {\n    \"both_clients_ok_and_concurrent\": true,\n    \"v08_coop_milestones_ok\": true,\n    \"charlie_zero_hits_both_ok\": true,\n    \"save_atomic_and_ack_ok\": true,\n    \"reconnect_client_ok\": true,\n    \"cold_restart_digest_and_state_parity_ok\": true,\n    \"screenshots_6_valid_distinct_ok\": true,\n    \"preview_under_2mib_ok\": true,\n    \"oracle_55_stage4_tuning_ok\": true\n  },\n  \"json\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\v08_e2e.json\",\n  \"report\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\V08_REPORT.md\"\n}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v08_e2e.json",
+      "details": {
+        "verdict": "PASS",
+        "report_status": null,
+        "ok_flag": true,
+        "failed_gates": [],
+        "gates_passed": 9,
+        "gates_total": 9
+      },
+      "pre_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      },
+      "post_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      }
+    },
+    {
+      "gate_id": "v09_e2e",
+      "group": "historical",
+      "title": "Historical E2E regression: v.09",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\v09_e2e_verify.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "--server-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--client-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--out-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v09_e2e.json",
+        "--out-report",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\V09_REPORT.md",
+        "--preview-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\opendst_v09_preview.png",
+        "--screenshots-dir",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\screenshots_v09",
+        "--round",
+        "1"
+      ],
+      "started_utc": "2026-12-26T11:50:27.192560+00:00",
+      "duration_s": 10.906,
+      "returncode": 0,
+      "reason": "PASS (13/13 gates)",
+      "stdout_tail": "{\"verdict\": \"PASS\", \"failed_gates\": [], \"out_json\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\v09_e2e.json\", \"out_report\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\.cache\\\\phase2_regression\\\\V09_REPORT.md\"}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v09_e2e.json",
+      "details": {
+        "verdict": "PASS",
+        "report_status": null,
+        "ok_flag": null,
+        "failed_gates": [],
+        "gates_passed": 13,
+        "gates_total": 13
+      },
+      "pre_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      },
+      "post_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      }
+    },
+    {
+      "gate_id": "v10_e2e",
+      "group": "historical",
+      "title": "Historical E2E regression: v1.0",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\v10_e2e_verify.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "--server-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--client-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--json-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v10_e2e.json",
+        "--report-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\V10_REPORT.md",
+        "--preview-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\opendst_v10_preview.png",
+        "--screenshots-dir",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\screenshots_v10",
+        "--round",
+        "1"
+      ],
+      "started_utc": "2026-12-26T11:50:38.316580+00:00",
+      "duration_s": 26.703,
+      "returncode": 0,
+      "reason": "PASS (10/10 gates)",
+      "stdout_tail": "},\n      \"stations_built\": [\n        \"icebox\",\n        \"researchlab\",\n        \"researchlab2\",\n        \"researchlab4\",\n        \"tent\"\n      ],\n      \"prototyped_recipes\": [\n        \"armorsanity\",\n        \"electricaldoodad\",\n        \"footballhat\",\n        \"hambat\",\n        \"icebox\",\n        \"nightsword\",\n        \"panflute\",\n        \"researchlab2\",\n        \"researchlab4\",\n        \"tent\",\n        \"tophat\"\n      ],\n      \"revealed_tiles\": 768,\n      \"anim_clips_played\": [\n        \"attack\",\n        \"chop\",\n        \"idle\",\n        \"run\",\n        \"sleep\"\n      ],\n      \"audio_hooks_emitted\": 32\n    }\n  },\n  \"restart_parity\": {\n    \"ok\": true,\n    \"world_digest_before\": \"2b91c60c427a55d6144747969f08a31a\",\n    \"world_digest_after\": \"2b91c60c427a55d6144747969f08a31a\",\n    \"mismatches\": []\n  },\n  \"distinct_shot_hashes\": 6\n}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v10_e2e.json",
+      "details": {
+        "verdict": null,
+        "report_status": null,
+        "ok_flag": true,
+        "failed_gates": [],
+        "gates_passed": 10,
+        "gates_total": 10
+      },
+      "pre_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      },
+      "post_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      }
+    },
+    {
+      "gate_id": "v20_e2e",
+      "group": "phase2",
+      "title": "Phase 2 E2E: v2.0",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\v20_e2e_verify.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "--server-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--client-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v20_e2e_report.json",
+        "--preview-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\opendst_v20_preview.png",
+        "--screenshot-dir",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\screenshots_v20",
+        "--round",
+        "1"
+      ],
+      "started_utc": "2026-12-26T11:51:05.226657+00:00",
+      "duration_s": 6.063,
+      "returncode": 0,
+      "reason": "PASS (15/15 gates)",
+      "stdout_tail": "\"reconnect_client_ok\": true,\n    \"save_odsv_v9_ok\": true,\n    \"world_digest_parity\": true,\n    \"fsb_banks_indexed_ge_100\": true,\n    \"voices_played_ge_1\": true,\n    \"steam_icons_resolved_ge_30\": true,\n    \"colour_cubes_loaded_ge_10\": true,\n    \"skeleton_layers_rendered_ge_10\": true,\n    \"weather_particles_emitted_ge_1\": true,\n    \"deployed_structures_count_ge_1\": true,\n    \"menu_screens_verified\": true,\n    \"milestones_passed\": true,\n    \"screenshots_6_valid_non_black_unique\": true,\n    \"preview_under_2mib\": true\n  },\n  \"failed_gates\": [],\n  \"digest_parity\": {\n    \"ok\": true,\n    \"world_digest_before\": \"6b331b43c99863671464fd2626bcca3e\",\n    \"world_digest_after\": \"6b331b43c99863671464fd2626bcca3e\"\n  },\n  \"v20_observed\": {\n    \"fsb_banks_indexed\": 157,\n    \"voices_played\": 5,\n    \"steam_icons_resolved\": 109,\n    \"colour_cubes_loaded\": 18,\n    \"skeleton_layers_rendered\": 130,\n    \"weather_particles_emitted\": 39,\n    \"deployed_structures_count\": 1,\n    \"menu_screens_verified\": true,\n    \"milestones_passed\": [\n      \"menus_rendered\",\n      \"ingame_icons_skeleton\",\n      \"raycast_deploy_audio\",\n      \"colour_cube_weather_pause_saved\"\n    ]\n  },\n  \"preview_bytes\": 1800230,\n  \"unique_screenshot_hashes\": 6\n}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v20_e2e_report.json",
+      "details": {
+        "verdict": null,
+        "report_status": null,
+        "ok_flag": true,
+        "failed_gates": [],
+        "gates_passed": 15,
+        "gates_total": 15
+      },
+      "pre_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      },
+      "post_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      }
+    },
+    {
+      "gate_id": "v21_v23_e2e",
+      "group": "phase2",
+      "title": "Phase 2 E2E: v2.1..v2.3",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\v21_v23_e2e_verify.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "--server-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--client-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v21_v23_e2e_report.json",
+        "--preview-out",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\opendst_v21_v23_preview.png",
+        "--screenshot-dir",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\screenshots_v21_v23",
+        "--round",
+        "1"
+      ],
+      "started_utc": "2026-12-26T11:51:11.498982+00:00",
+      "duration_s": 14.078,
+      "returncode": 0,
+      "reason": "PASS (15/15 gates)",
+      "stdout_tail": "\"phase2_observed\": {\n    \"full_character_id\": 12,\n    \"cooked_dishes_count\": 1,\n    \"beefalo_mounted\": true,\n    \"nightmare_phase\": \"Wild\",\n    \"ancient_altar_repaired\": true,\n    \"on_boat\": true,\n    \"moon_phase\": 2,\n    \"bosses_engaged\": [\n      \"antlion\",\n      \"stalker_atrium\"\n    ],\n    \"boss_server_deltas\": {\n      \"fuelweaver_hp_before\": 16000.0,\n      \"fuelweaver_hp_after\": 15972.7998046875,\n      \"antlion_tribute_before\": 2,\n      \"antlion_tribute_after\": 1,\n      \"active_boss_kind\": 0,\n      \"active_boss_hp\": 27500.0,\n      \"bosses_defeated_mask\": 0,\n      \"boss_snapshot_tick_before\": 222,\n      \"boss_snapshot_tick_after\": 312\n    },\n    \"milestones_passed\": [\n      \"full_roster_18\",\n      \"cooking_and_ecosystem\",\n      \"farming_and_ruins\",\n      \"extended_bosses_engaged\",\n      \"ocean_lunar_saved\"\n    ]\n  },\n  \"oracle_summary\": {\n    \"characters_count\": 18,\n    \"bosses_count\": 15,\n    \"foods_count\": 81,\n    \"errors\": []\n  },\n  \"preview_bytes\": 1835971,\n  \"unique_screenshot_hashes\": 6\n}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\v21_v23_e2e_report.json",
+      "details": {
+        "verdict": null,
+        "report_status": null,
+        "ok_flag": true,
+        "failed_gates": [],
+        "gates_passed": 15,
+        "gates_total": 15
+      },
+      "pre_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      },
+      "post_cleanup": {
+        "checked": true,
+        "platform": "Windows",
+        "lingering_processes": [],
+        "bound_endpoints": [],
+        "status": "PASS",
+        "error": null
+      }
+    },
+    {
+      "gate_id": "linux_target_check",
+      "group": "linux",
+      "title": "Linux musl target toolchain check",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\linux_headless_verify.py",
+        "--check-target",
+        "--out-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\linux_target_check.json"
+      ],
+      "started_utc": "2026-12-26T11:51:25.786591+00:00",
+      "duration_s": 0.172,
+      "returncode": 0,
+      "reason": "Exited 0",
+      "stdout_tail": "{\n  \"target\": \"x86_64-unknown-linux-musl\",\n  \"target_installed\": true,\n  \"installed_targets\": [\n    \"x86_64-pc-windows-gnu\",\n    \"x86_64-unknown-linux-musl\"\n  ],\n  \"rustup\": \"C:\\\\Users\\\\Administrator\\\\.cargo\\\\bin\\\\rustup.exe\",\n  \"cargo\": \"C:\\\\Users\\\\Administrator\\\\.cargo\\\\bin\\\\cargo.exe\",\n  \"zig\": null,\n  \"install_cmd\": \"rustup target add x86_64-unknown-linux-musl\",\n  \"error\": null\n}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\linux_target_check.json",
+      "details": {},
+      "pre_cleanup": null,
+      "post_cleanup": null
+    },
+    {
+      "gate_id": "linux_musl_build",
+      "group": "linux",
+      "title": "Linux static musl server build (opendst-server)",
+      "status": "PASS",
+      "command": [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\cargo_run.ps1",
+        "build",
+        "--release",
+        "--target",
+        "x86_64-unknown-linux-musl",
+        "-p",
+        "opendst-server"
+      ],
+      "started_utc": "2026-12-26T11:51:25.946420+00:00",
+      "duration_s": 0.39,
+      "returncode": 0,
+      "reason": "Build succeeded (0 warnings)",
+      "stdout_tail": "",
+      "stderr_tail": "Finished `release` profile [optimized] target(s) in 0.12s",
+      "report_json": null,
+      "details": {
+        "warnings": 0
+      },
+      "pre_cleanup": null,
+      "post_cleanup": null
+    },
+    {
+      "gate_id": "linux_elf_audit",
+      "group": "linux",
+      "title": "Linux ELF64 static import audit",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\linux_headless_verify.py",
+        "--elf",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\x86_64-unknown-linux-musl\\release\\opendst-server",
+        "--out-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\linux_elf_audit.json"
+      ],
+      "started_utc": "2026-12-26T11:51:26.341437+00:00",
+      "duration_s": 0.063,
+      "returncode": 0,
+      "reason": "Static x86_64 ELF64 musl binary verified",
+      "stdout_tail": "{\n  \"path\": \"C:\\\\Users\\\\Administrator\\\\.gemini\\\\antigravity\\\\scratch\\\\opendst\\\\target\\\\x86_64-unknown-linux-musl\\\\release\\\\opendst-server\",\n  \"size_bytes\": 9513752,\n  \"sha256\": \"e4e3a5ea14064812284b24d8a4e5049b3ff164a76d1cd95c0224b6943caf67e8\",\n  \"elf_class\": \"ELF64\",\n  \"endianness\": \"little\",\n  \"e_type\": 3,\n  \"e_version\": 1,\n  \"e_machine\": 62,\n  \"is_x86_64\": true,\n  \"entry\": \"0x1387c0\",\n  \"pt_interp\": null,\n  \"has_pt_dynamic\": true,\n  \"dt_needed\": [],\n  \"is_static_musl\": true,\n  \"forbidden_lua_libs\": [],\n  \"forbidden_gui_libs\": [],\n  \"pass\": true\n}",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\linux_elf_audit.json",
+      "details": {
+        "elf_class": "ELF64",
+        "is_x86_64": true,
+        "is_static_musl": true,
+        "pt_interp": null,
+        "dt_needed": [],
+        "size_bytes": 9513752,
+        "pass": true
+      },
+      "pre_cleanup": null,
+      "post_cleanup": null
+    },
+    {
+      "gate_id": "n0_isolation_audit",
+      "group": "n0",
+      "title": "N0 isolation & clean-room release gate (strict 5-gate)",
+      "status": "PASS",
+      "command": [
+        "C:\\Program Files\\Python312\\python.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\tools\\n0_isolation_audit.py",
+        "--repo",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst",
+        "--win-server",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "--win-bins",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-server.exe",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\release\\opendst-client.exe",
+        "--linux-bin",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\target\\x86_64-unknown-linux-musl\\release\\opendst-server",
+        "--out-json",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\n0_isolation_audit.json",
+        "--out-md",
+        "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\n0_isolation_audit.md"
+      ],
+      "started_utc": "2026-12-26T11:51:26.413235+00:00",
+      "duration_s": 0.922,
+      "returncode": 0,
+      "reason": "All 5 N0 gates PASS",
+      "stdout_tail": "N0 Isolation Audit: PASS (C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst)\n  [PASS] gate1_cargo_lockfile: Clean (10 Cargo.toml, 301 Cargo.lock packages)\n  [PASS] gate2_source_hygiene: Clean (73 source/build files scanned)\n  [PASS] gate3_license_cleanroom: Clean (10 Cargo.toml verified, 181 text files scanned (tracked+untracked), 0 Klei assets)\n  [PASS] gate4_binary_imports: Clean (2 Windows PE, 1 Linux ELF audited)\n  [PASS] gate5_headless_boot_smoke: Boot smoke passed with clean JSON and stderr",
+      "stderr_tail": "",
+      "report_json": "C:\\Users\\Administrator\\.gemini\\antigravity\\scratch\\opendst\\.cache\\phase2_regression\\n0_isolation_audit.json",
+      "details": {
+        "overall": "PASS",
+        "gates": {
+          "gate1_cargo_lockfile": "PASS",
+          "gate2_source_hygiene": "PASS",
+          "gate3_license_cleanroom": "PASS",
+          "gate4_binary_imports": "PASS",
+          "gate5_headless_boot_smoke": "PASS"
+        }
+      },
+      "pre_cleanup": null,
+      "post_cleanup": null
+    }
+  ]
+}

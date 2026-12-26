@@ -205,11 +205,14 @@
     - [x] 在 `opendst-client` 实装 **30Hz→240Hz+ 无锁三缓冲 `RenderSnapshotChannel` 亚帧插值管线**（RTX 4060 实测 `392.81 FPS`，`p99=4.03ms / 1% Low 247.9 FPS`，GPU `p99=0.342ms`，761 独立亚帧插值点）+ **2D 动态光照与黑夜查理暗影通道**（主控亲眼核验实机截图）
     - [x] 升级 `tools/n0_isolation_audit.py` 为 **v4 混合引擎净室审计**（42/42 自测全绿，主干带 `--run-cargo-tree` 5/5 PASS）+ 新增 `tools/v4_api_coverage.py`（17/17 自测全绿，全量扫描 4,119 官方脚本）+ 全仓 500/500 单测 0 警告 + 零上下文盲审 R4 `APPROVED`
 
-- [ ] **Stage M4.1 (`v4.1-headless-official-sim`) — 无头权威运行未修改正版 `sim_main.lua`（42 核心 C++ 组件 + `FlatSpatialGrid` O(1) 加速）**
+- [x] **Stage M4.1 (`v4.1-headless-official-sim`) — 无头权威运行未修改正版 `sim_main.lua`（42 核心 C++ 组件 + `FlatSpatialGrid` O(1) 加速）**
+  - **状态**：已完成并验收结项 · Tag: `v4.1-headless-official-sim`（代码定格 `5fe443e`，5 轮零上下文盲审全通过：A2 `31e5a310` + R5 `f8ed7197` `No findings. VERDICT: APPROVED`）
   - **目标交付**：
-    - [ ] 在 `crates/opendst-lua` 按实测调用频次补齐 42 个原生 `entity:Add*()` 组件与 ~450 个核心 userdata 方法（`TheSim` / `TheNet` / `TheShard` / `Entity` / `Transform` / `AnimState` / `Physics` / `Network` / `SoundEmitter` / `MiniMapEntity` / `Map` / `Pathfinder` / `Light` / `Follower` / `DynamicShadow` / `GroundCreep` / `VFXEffect` / `Label` / 只读皮肤桩 `TheInventory`/`TheItems`）
-    - [ ] 将 `TheSim:FindEntities` 原生下沉至 `opendst-world::FlatSpatialGrid` O(1) 空间哈希与原生 `Pathfinder`
-    - [ ] 硬验收：加载未修改正版 Steam `scripts.zip` `sim_main.lua`，在 `worldgen_main.lua` 生成的地表世界出生 Wilson，无报错跑满 **1 个完整饥荒日（14,400 ticks = 480s）**，验证原版 AI/刷怪/制作/烹饪/温湿气候 + 存盘冷重启 + 云端 A100 Linux 静态 `musl` 实跑全绿 + 盲审 `APPROVED`
+    - [x] 在 `crates/opendst-lua` 按实测调用频次补齐 42/42（100%）原生 `entity:Add*()` 组件与 1,079/1,179（91.52%，100% 全部 C++ 原生类方法；其余为运行期由 `components/map.lua` 等脚本动态挂载的 Lua 方法）核心绑定（`TheSim` 197/197、`TheNet` 179/179、`TheInventory` 68/68、`TheItems` 23/23、`WorldSim` 48/48、`PostProcessor` 42/42、`TheInputProxy` 29/29、`TheSystemService` 20/20、`TheShard` 7/7、`Entity` 45/45、`Transform` 22/22、`AnimState` 89/89、`Physics` 41/41、`Network` 14/14、`SoundEmitter` 8/8、`MiniMapEntity` 12/12、`Light` 13/13、`Follower` 29/29、`DynamicShadow` 2/2、`GroundCreep` 6/6、`VFXEffect` 28/28、`Label` 7/7、`Pathfinder` 11/11、`Map` 47 C++ 原生方法等），并加固 `debug.getmetatable` 锁保护、纯 Rust `RunInSandboxSafeCatchInfiniteLoops`（`maxops` + 暂停 JIT + `_G.string` RAII 隔离）、`compact_upper_const_upvalues_bytes`（适配官方 `weather.lua` >60 上值限制）与 VFS 原始字节读取（防 Latin-1 膨胀、拒 `\x1b` 字节码）
+    - [x] 将 `TheSim:FindEntities` / `CountEntities` / `FindEntities_Registered` 原生下沉至 `opendst-world::FlatSpatialGrid` O(1) 空间哈希与精确 3D 欧氏距离/`INLIMBO` 标签窄相过滤（含父子链世界坐标同步与局部空间物理积分），并与暴力全表扫描 100% 精确一致
+    - [x] 硬验收全绿（严格双端分表）：
+      - **本地 Windows Release（`5fe443e`/`3870bd3`）**：全仓 `529/529` 单测+E2E 0 警告 PASS；未修改正版 Steam `scripts.zip`（4,119 Lua 文件）完整跑满 `14,402 ticks`（480.07s = 1 完整饥荒日，穿过 `day/dusk/night` 达 `cycles=1`），`num_ents_lua=22,172 == live_entities_rust=22,172`，Wilson 原版出生/造斧（`crafted_axe=true`）/煮锅肉丸（`cooked_food_prefab="meatballs"`）/`hunger=75.00`/`sanity=139.93`/`temp=29.70°C`/`FindEntities=36==暴力36`，`SaveGame()` 存档并在全新 VM 冷重载通过；`n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**（0 Klei 资产、0 MIT、0 跨边界泄漏）
+      - **云端 A100 Linux `x86_64-unknown-linux-musl` 静态 ELF（`Linux 6.6.159+`, 12 vCPUs）**：`static-pie linked`、`HAS_PT_INTERP: False`、`DT_NEEDED: 0`、`ldd: statically linked`；`--check-boot` exit 0；`--hybrid-lua-day --hybrid-ticks 14400` 实跑未修改正版 `scripts.zip` **exit 0**（tick 墙钟 `158.4s` = **3.03x 实时**，`19,552` 实体 Lua/Rust 1:1 对齐，Wilson 造斧+煮锅肉丸全绿，跑完即焚 0 版权残留）
 
 - [ ] **Stage M4.2 (`v4.2-live-240hz-hybrid-client`) — 实时接通 `opendst-lua` 权威模拟到 240Hz Vulkan 渲染与 `.fev` 真音频**
   - **目标交付**：

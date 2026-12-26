@@ -8,6 +8,8 @@ pub mod bosses;
 pub mod caves;
 pub mod characters;
 pub mod climate;
+pub mod lunar;
+pub mod ocean;
 pub mod scheduler;
 pub mod shard;
 pub mod sim;

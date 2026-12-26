@@ -1,0 +1,427 @@
+// License: LicenseRef-Freeware-Non-Commercial
+//! Stage M4.4 E2E tests: synthetic Workshop mod sandbox/priority/hook execution
+//! plus real local Steam Workshop mods running against unmodified official `scripts.zip`.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use opendst_lua::{
+    DedicatedServerConfig, LuaRuntime, ModConfigOverride, ModdedSimHost, ScriptProvider,
+    WorldGenConfig, WorkshopModRuntime,
+};
+use opendst_vfs::{discover_workshop_root, DstInstallation, VirtualFs};
+use opendst_world::world::ShardKind;
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "opendst-m44-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create tempdir");
+    dir
+}
+
+fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let offset = out.len() as u32;
+        let len = data.len() as u32;
+        // Local file header (method 0 = stored).
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused for empty or minimal check below)
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+        // Central directory header.
+        central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    let mut f = File::create(path).expect("create zip");
+    f.write_all(&out).expect("write zip");
+}
+
+fn make_minimal_install(root: &Path) -> DstInstallation {
+    let bundles = root.join("data/databundles");
+    fs::create_dir_all(&bundles).expect("create databundles dir");
+    for bundle in ["scripts", "images", "anim_dynamic"] {
+        let p = bundles.join(format!("{bundle}.zip"));
+        if bundle == "scripts" {
+            write_stored_zip(&p, &[("scripts/empty.lua", b"")]);
+        } else {
+            write_stored_zip(&p, &[]);
+        }
+    }
+    DstInstallation::from_root(root).expect("open minimal DstInstallation")
+}
+
+#[test]
+fn synthetic_workshop_mods_config_modimport_priority_hooks_and_sandbox() {
+    let root = unique_temp_dir("synth");
+    let workshop_dir = root.join("workshop/content/322330");
+    fs::create_dir_all(&workshop_dir).unwrap();
+
+    // Mod A: high priority (+10), config override, modimport, Assets, all postinit hooks.
+    let mod_a = workshop_dir.join("100001");
+    fs::create_dir_all(mod_a.join("scripts")).unwrap();
+    fs::write(
+        mod_a.join("modinfo.lua"),
+        r#"
+name = "Synthetic High Priority Mod"
+author = "OpenDST-Test"
+version = "1.2.3"
+api_version = 10
+api_version_dst = 10
+dst_compatible = true
+client_only_mod = false
+all_clients_require_mod = true
+priority = 10
+configuration_options = {
+    { name = "DAMAGE_MULT", default = 1 },
+    { name = "GREETING", default = "default_hi" },
+    { name = "ENABLED", default = true },
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_a.join("scripts/helper_sub.lua"),
+        r#"
+HELPER_MARKER = "imported_ok"
+function MakeTag(cfg)
+    return "A:" .. tostring(cfg)
+end
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_a.join("modmain.lua"),
+        r#"
+Assets = { Asset("ATLAS", "images/fake.xml") }
+PrefabFiles = { "synth_item" }
+modimport("scripts/helper_sub")
+GLOBAL.MOD_ORDER = GLOBAL.MOD_ORDER or {}
+table.insert(GLOBAL.MOD_ORDER, "high:" .. tostring(HELPER_MARKER))
+local mult = GetModConfigData("DAMAGE_MULT")
+local greet = GetModConfigData("GREETING")
+local flag = GetModConfigData("ENABLED")
+GLOBAL.SYNTH_CFG = { mult = mult, greet = greet, flag = flag }
+
+AddPrefabPostInit("wilson", function(inst)
+    inst.mod_a_prefab_hit = MakeTag(mult)
+end)
+AddComponentPostInit("health", function(self)
+    self.mod_a_comp_hit = true
+end)
+AddClassPostConstruct("widgets/badge", function(self)
+    self.mod_a_class_hit = true
+end)
+AddSimPostInit(function(wilson)
+    GLOBAL.MOD_A_SIM_HIT = (wilson ~= nil and wilson.prefab == "wilson")
+end)
+"#,
+    )
+    .unwrap();
+
+    // Mod B: low priority (-5).
+    let mod_b = workshop_dir.join("100002");
+    fs::create_dir_all(&mod_b).unwrap();
+    fs::write(
+        mod_b.join("modinfo.lua"),
+        r#"
+name = "Synthetic Low Priority Mod"
+version = "0.1"
+api_version_dst = 10
+dst_compatible = true
+priority = -5
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mod_b.join("modmain.lua"),
+        r#"
+GLOBAL.MOD_ORDER = GLOBAL.MOD_ORDER or {}
+table.insert(GLOBAL.MOD_ORDER, "low")
+AddPrefabPostInit("wilson", function(inst)
+    inst.mod_b_prefab_hit = true
+end)
+"#,
+    )
+    .unwrap();
+
+    // Mod C: malicious `modinfo.lua` attempting `os.execute` escape.
+    let mod_c = workshop_dir.join("100003");
+    fs::create_dir_all(&mod_c).unwrap();
+    fs::write(
+        mod_c.join("modinfo.lua"),
+        r#"
+name = "Evil Os Escape"
+priority = 1
+os.execute("echo HACKED")
+"#,
+    )
+    .unwrap();
+
+    // Mod D: malicious `modinfo.lua` with infinite loop.
+    let mod_d = workshop_dir.join("100004");
+    fs::create_dir_all(&mod_d).unwrap();
+    fs::write(
+        mod_d.join("modinfo.lua"),
+        r#"
+name = "Evil Infinite Loop"
+priority = 1
+while true do end
+"#,
+    )
+    .unwrap();
+
+    let install = make_minimal_install(&root);
+    let mut vfs = VirtualFs::open(install).unwrap();
+
+    let mut mod_rt = WorkshopModRuntime::from_workshop_dir(&workshop_dir, None)
+        .expect("scan synthetic mods")
+        .with_config_override(
+            "100001",
+            ModConfigOverride::new()
+                .with_int("DAMAGE_MULT", 5)
+                .with_bool("ENABLED", false),
+        )
+        .with_modinfo_max_ops(50_000);
+
+    mod_rt.mount_into_vfs(&mut vfs).expect("mount mods in VFS");
+    let vfs = Arc::new(vfs);
+    let provider: Arc<dyn ScriptProvider> = Arc::clone(&vfs) as Arc<dyn ScriptProvider>;
+    let lua_rt = LuaRuntime::new(provider).expect("create LuaRuntime");
+
+    let report = mod_rt
+        .load_into_lua(lua_rt.lua(), vfs)
+        .expect("load synthetic mods without crashing host")
+        .clone();
+
+    let rep_a = report.find("100001").expect("mod A report");
+    assert!(rep_a.modinfo_loaded && rep_a.modmain_loaded && rep_a.error.is_none(), "{rep_a:?}");
+    assert_eq!(rep_a.assets_registered, 1);
+    assert_eq!(rep_a.prefab_files_registered, 1);
+    assert_eq!(rep_a.prefab_postinits, 1);
+    assert_eq!(rep_a.component_postinits, 1);
+    assert_eq!(rep_a.class_postconstructs, 1);
+    assert_eq!(rep_a.sim_postinits, 1);
+
+    let rep_b = report.find("100002").expect("mod B report");
+    assert!(rep_b.modinfo_loaded && rep_b.modmain_loaded && rep_b.error.is_none(), "{rep_b:?}");
+
+    let rep_c = report.find("100003").expect("mod C report");
+    assert!(!rep_c.modinfo_loaded);
+    assert!(rep_c.error.as_deref().is_some(), "expected os.execute blocked error");
+
+    let rep_d = report.find("100004").expect("mod D report");
+    assert!(!rep_d.modinfo_loaded);
+    assert!(
+        rep_d
+            .error
+            .as_deref()
+            .is_some_and(|e| e.to_lowercase().contains("infinite loop")),
+        "expected infinite loop termination error, got {:?}",
+        rep_d.error
+    );
+
+    // Fire registered postinits against synthetic wilson/health/badge instances.
+    let wilson_tbl = lua_rt.lua().create_table().unwrap();
+    wilson_tbl.raw_set("prefab", "wilson").unwrap();
+    mod_rt
+        .fire_post_inits(lua_rt.lua(), Some(mlua::Value::Table(wilson_tbl.clone())))
+        .expect("fire postinits");
+
+    let ok: bool = lua_rt
+        .lua()
+        .load(
+            r#"
+            local wilson = ...
+            assert(MOD_ORDER[1] == "high:imported_ok", "high priority must run first")
+            assert(MOD_ORDER[2] == "low", "low priority must run second")
+            assert(SYNTH_CFG.mult == 5, "override DAMAGE_MULT failed")
+            assert(SYNTH_CFG.greet == "default_hi", "default GREETING failed")
+            assert(SYNTH_CFG.flag == false, "override ENABLED=false failed")
+            assert(MOD_A_SIM_HIT == true, "AddSimPostInit did not fire")
+            for _, fn in ipairs(ModManager:GetPostInitFns("PrefabPostInit", "wilson")) do fn(wilson) end
+            assert(wilson.mod_a_prefab_hit == "A:5", "mod A prefab postinit mutation missing")
+            assert(wilson.mod_b_prefab_hit == true, "mod B prefab postinit mutation missing")
+            local hp = {}
+            for _, fn in ipairs(ModManager:GetPostInitFns("ComponentPostInit", "health")) do fn(hp) end
+            assert(hp.mod_a_comp_hit == true, "component postinit mutation missing")
+            local badge = {}
+            for _, fn in ipairs(ModManager:GetPostInitFns("ClassPostConstruct", "widgets/badge")) do fn(badge) end
+            assert(badge.mod_a_class_hit == true, "class postconstruct mutation missing")
+            return true
+            "#,
+        )
+        .call(wilson_tbl)
+        .expect("verify synthetic hooks mutated live instances");
+    assert!(ok);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn real_steam_workshop_five_popular_mods_e2e() {
+    let Ok(install) = DstInstallation::discover() else {
+        eprintln!("SKIP: Steam Don't Starve Together installation not found");
+        return;
+    };
+    let Some(workshop_root) = discover_workshop_root(&install) else {
+        eprintln!("SKIP: Steam Workshop 322330 directory not found");
+        return;
+    };
+
+    // Select the 5 target popular mods (Show Me New with fallback to Origin).
+    let show_me_id = if workshop_root.join("2287303119/modinfo.lua").is_file() {
+        "2287303119"
+    } else {
+        "666155465"
+    };
+    let target_ids = [
+        "1185229307", // Epic Healthbar
+        "376333686",  // Combined Status
+        "351325790",  // Geometric Placement
+        show_me_id,   // Show Me (New) or (Origin)
+        "1365141672", // Too Many Items Plus
+    ];
+    for id in target_ids {
+        if !workshop_root.join(id).join("modinfo.lua").is_file() {
+            eprintln!("SKIP: target workshop mod {id} missing under {}", workshop_root.display());
+            return;
+        }
+    }
+
+    let mut vfs = VirtualFs::open(install).expect("open read-only Steam VFS");
+    let mod_rt = WorkshopModRuntime::from_workshop_dir(&workshop_root, Some(&target_ids))
+        .expect("scan 5 target real Workshop mods")
+        .with_client_only_mods(true);
+    assert_eq!(mod_rt.mods().len(), 5, "expected all 5 target mods discovered");
+    mod_rt.mount_into_vfs(&mut vfs).expect("mount 5 mods in VFS");
+    let vfs = Arc::new(vfs);
+
+    let wg_cfg = WorldGenConfig::forest(20261226);
+    let srv_cfg = DedicatedServerConfig {
+        shard_kind: ShardKind::Master,
+        shard_id: "1".to_string(),
+        session_id: "M44_WORKSHOP_E2E".to_string(),
+        world_save_lua: "m44_e2e_forest.lua".to_string(),
+        world_name: "M44-Workshop-E2E".to_string(),
+        seed: 20261226,
+    };
+
+    let mut host = ModdedSimHost::boot_from_worldgen(vfs, &wg_cfg, &srv_cfg, mod_rt)
+        .expect("boot official Steam scripts.zip with 5 real Workshop mods");
+
+    let report = host.mod_report().clone();
+    println!(
+        "M44_MOD_RUNTIME_REPORT={}",
+        serde_json::to_string_pretty(&report).unwrap()
+    );
+
+    assert_eq!(report.mods.len(), 5);
+    for m in &report.mods {
+        println!(
+            "MOD {} ({}) prio={} ver={} modinfo={} modmain={} prefab_pi={} comp_pi={} class_pc={} sim_pi={} game_pi={} player_pi={} assets={} keys={} err={:?}",
+            m.workshop_id,
+            m.title,
+            m.priority,
+            m.version,
+            m.modinfo_loaded,
+            m.modmain_loaded,
+            m.prefab_postinits,
+            m.component_postinits,
+            m.class_postconstructs,
+            m.sim_postinits,
+            m.game_postinits,
+            m.player_postinits,
+            m.assets_registered,
+            m.key_handlers_added,
+            m.error
+        );
+        assert!(m.modinfo_loaded, "modinfo failed for {}: {:?}", m.workshop_id, m.error);
+        assert!(m.modmain_loaded, "modmain failed for {}: {:?}", m.workshop_id, m.error);
+        assert!(m.error.is_none(), "mod {} had error: {:?}", m.workshop_id, m.error);
+    }
+
+    let total_hooks = report.total_prefab_postinits
+        + report.total_component_postinits
+        + report.total_class_postconstructs
+        + report.total_sim_postinits
+        + report.total_game_postinits
+        + report.total_player_postinits;
+    assert!(total_hooks > 0, "expected real workshop mod hooks registered, got 0");
+
+    // Spawn Wilson + a boss entity (deerclops) to exercise real prefab/component/player postinits.
+    let wilson_guid = host
+        .spawn_player("wilson", "KU_M44_WILSON", "Wilson")
+        .expect("spawn Wilson with 5 mods active");
+    let boss_ok: bool = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local b = SpawnPrefab("deerclops")
+            return b ~= nil and b:IsValid()
+            "#,
+        )
+        .eval()
+        .expect("spawn deerclops with 5 mods active");
+    assert!(boss_ok, "expected deerclops spawn to succeed under active mod hooks");
+
+    // Tick 30 frames (1 full second) with zero Lua runtime errors.
+    let tel = host
+        .step_ticks(30, Some(wilson_guid))
+        .expect("step 30 ticks with 5 real Workshop mods");
+    println!(
+        "M44_SIM_TELEMETRY ticks={} ents={} rust_ents={} phase={} season={}",
+        tel.ticks_executed, tel.num_ents_lua, tel.live_entities_rust, tel.world_phase, tel.world_season
+    );
+    assert_eq!(tel.ticks_executed, 30);
+    assert!(tel.num_ents_lua > 500);
+}

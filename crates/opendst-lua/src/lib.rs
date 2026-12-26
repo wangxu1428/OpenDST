@@ -7,6 +7,7 @@
 pub mod anim_sound_net;
 pub mod entity_bridge;
 pub mod entity_store;
+pub mod mod_runtime;
 pub mod netvar_bindings;
 pub mod save_loader;
 pub mod server_env;
@@ -16,6 +17,10 @@ pub mod worldsim;
 
 pub use anim_sound_net::{install_anim_sound_net, tick_animations_and_dispatch};
 pub use entity_bridge::install_entity_bridge;
+pub use mod_runtime::{
+    ModConfigOverride, ModConfigValue, ModLoadReport, ModRuntimeReport, ModdedSimHost,
+    WorkshopModMetadata, WorkshopModRuntime,
+};
 pub use entity_store::{
     attach_to_lua_inst, extract_guid, install_class_table, lock_entities, make_component_instance,
     AnimStateData, DynamicShadowData, EntityRecord, EntityStore, FollowerData, GroundCreepData,

@@ -655,6 +655,11 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                         awaiting_func_params = false;
                         if let Some(fid) = awaiting_func_id.take() {
                             func_body_insert.insert(fid, tok.end);
+                            if let Some(frame) = stack.last_mut() {
+                                if frame.id == fid {
+                                    frame.start_tok = idx + 1;
+                                }
+                            }
                         }
                     }
                     idx += 1;
@@ -662,6 +667,13 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                 }
                 LexTokKind::Word(w) if func_paren_depth == 1 => {
                     forbidden.insert(w);
+                    idx += 1;
+                    continue;
+                }
+                LexTokKind::Word(w) if func_paren_depth == 0 => {
+                    if !is_field_access(idx) {
+                        forbidden.insert(w);
+                    }
                     idx += 1;
                     continue;
                 }
@@ -984,6 +996,18 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                 }
                 LexTokKind::Word(w) if !is_field_access(k) => {
                     let at_rhs_top = rhs_brace == 0 && rhs_paren == 0 && rhs_bracket == 0;
+                    if at_rhs_top && w == b"function" {
+                        if k + 1 < span_end
+                            && matches!(toks[k + 1].kind, LexTokKind::Punct(b'('))
+                        {
+                            // Unparenthesized anonymous function expression on RHS
+                            // (`local X = function() return X end` or
+                            // `local X = cond and function() ... end or X`):
+                            // conservatively forbid boxing so outer/self references stay intact.
+                            forbidden.insert(d.name);
+                        }
+                        break;
+                    }
                     if at_rhs_top
                         && matches!(
                             w,
@@ -997,7 +1021,6 @@ fn compact_upper_const_upvalues_bytes(src: &[u8], target_depth: usize) -> Option
                                 | b"repeat"
                                 | b"until"
                                 | b"end"
-                                | b"function"
                         )
                     {
                         break;
@@ -2131,6 +2154,45 @@ mod tests {
         assert_eq!(outer_cval00, 1000, "outer CVAL_00 must stay untouched");
         // CVAL_01 resolves to outer global 10 (instead of nil -> 2), delta +8.
         assert_eq!(edge_sum, (1..=65).sum::<i64>() + 8);
+
+        // Unparenthesized anonymous `function(...)` on RHS must NOT mis-box outer refs,
+        // and a depth-1 named function `function NAMED_FN(self)` must NOT rewrite its name.
+        let mut fn_rhs_src =
+            String::from("FN_SELF = 42\nFN_TRAIL = 77\nlocal FN_SELF = function() return FN_SELF end\nlocal FN_TRAIL = false and function() return 1 end or FN_TRAIL\n");
+        for i in 0..65 {
+            fn_rhs_src.push_str(&format!("local FVAL_{i:02} = {}\n", i + 1));
+        }
+        fn_rhs_src.push_str("return function()\n    return FN_SELF(), FN_TRAIL, 0");
+        for i in 0..65 {
+            fn_rhs_src.push_str(&format!(" + FVAL_{i:02}"));
+        }
+        fn_rhs_src.push_str("\nend\n");
+        let fn_rhs_chunk =
+            load_lua_bytes_with_upval_compat(lua, fn_rhs_src.as_bytes(), "@test_fn_rhs.lua")
+                .expect("compile chunk with function RHS expressions");
+        let fn_rhs_inner: Function = fn_rhs_chunk.call(()).expect("load fn_rhs inner");
+        let (fn_self_v, fn_trail_v, fn_sum): (i64, i64, i64) =
+            fn_rhs_inner.call(()).expect("call fn_rhs inner");
+        assert_eq!(fn_self_v, 42, "closure must read outer global FN_SELF, not itself");
+        assert_eq!(fn_trail_v, 77, "trailing `or FN_TRAIL` must read outer global");
+        assert_eq!(fn_sum, (1..=65).sum::<i64>());
+
+        let mut named_src = String::from("function NAMED_FN(self)\n    local NAMED_FN = 99\n");
+        for i in 0..65 {
+            named_src.push_str(&format!("    local NVAL_{i:02} = {}\n", i + 1));
+        }
+        named_src.push_str("    return function()\n        return NAMED_FN");
+        for i in 0..65 {
+            named_src.push_str(&format!(" + NVAL_{i:02}"));
+        }
+        named_src.push_str("\n    end\nend\nreturn NAMED_FN\n");
+        let named_chunk =
+            load_lua_bytes_with_upval_compat(lua, named_src.as_bytes(), "@test_named_fn.lua")
+                .expect("compile named depth-1 function with >60 upvalues");
+        let named_outer: Function = named_chunk.call(()).expect("register NAMED_FN");
+        let named_inner: Function = named_outer.call(Value::Nil).expect("call NAMED_FN");
+        let named_sum: i64 = named_inner.call(()).expect("call named inner");
+        assert_eq!(named_sum, 99 + (1..=65).sum::<i64>());
 
         // Original compile error must be preserved when rewrite cannot fix an invalid chunk.
         let bad_err =

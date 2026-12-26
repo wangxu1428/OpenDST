@@ -174,6 +174,8 @@ pub fn pack_dynamic_lights(
     camera_target_xz: [f32; 2],
     time_sec: f32,
 ) -> PackedLights {
+    let cam_x = if camera_target_xz[0].is_finite() { camera_target_xz[0] } else { 0.0 };
+    let cam_z = if camera_target_xz[1].is_finite() { camera_target_xz[1] } else { 0.0 };
     let mut ranked: Vec<(f32, u64, &DynamicLightSpec)> = lights
         .iter()
         .filter(|l| {
@@ -181,13 +183,15 @@ pub fn pack_dynamic_lights(
                 && l.intensity.is_finite()
                 && l.radius > 0.0
                 && l.intensity > 0.0
+                && l.pos.iter().all(|v| v.is_finite())
+                && l.color.iter().all(|v| v.is_finite())
         })
-        .map(|l| {
-            let dx = l.pos[0] - camera_target_xz[0];
-            let dz = l.pos[2] - camera_target_xz[1];
+        .filter_map(|l| {
+            let dx = l.pos[0] - cam_x;
+            let dz = l.pos[2] - cam_z;
             let dist_sq = dx * dx + dz * dz;
             let score = l.intensity / (1.0 + dist_sq * 0.008);
-            (score, l.id, l)
+            score.is_finite().then_some((score, l.id, l))
         })
         .collect();
 
@@ -353,5 +357,49 @@ mod tests {
         let cave = DayNightLightingCurve::evaluate(0.25, true);
         assert!(cave.charlie_danger_active);
         assert!(cave.darkness_veil >= 0.85);
+    }
+
+    #[test]
+    fn non_finite_lights_are_dropped_and_camera_target_is_guarded() {
+        let mut lights = vec![
+            DynamicLightSpec {
+                id: 900,
+                pos: [f32::NAN, 1.5, 0.0],
+                radius: 10.0,
+                intensity: 100.0,
+                color: [1.0, 0.8, 0.4],
+                flicker_amp: 0.0,
+                flicker_hz: 1.0,
+            },
+            DynamicLightSpec {
+                id: 901,
+                pos: [0.0, 1.5, 0.0],
+                radius: 10.0,
+                intensity: 100.0,
+                color: [f32::INFINITY, 0.8, 0.4],
+                flicker_amp: 0.0,
+                flicker_hz: 1.0,
+            },
+            DynamicLightSpec {
+                id: 902,
+                pos: [0.0, f32::NEG_INFINITY, 0.0],
+                radius: 10.0,
+                intensity: 100.0,
+                color: [1.0, 0.8, 0.4],
+                flicker_amp: 0.0,
+                flicker_hz: 1.0,
+            },
+        ];
+        for i in 0..MAX_DYNAMIC_LIGHTS as u64 {
+            lights.push(DynamicLightSpec::campfire(i + 1, [i as f32 * 0.5, 1.5, 0.0]));
+        }
+
+        let packed = pack_dynamic_lights(&lights, [f32::NAN, f32::INFINITY], 0.25);
+        assert_eq!(packed.active_count, MAX_DYNAMIC_LIGHTS);
+        for gpu in &packed.gpu_lights {
+            assert!(gpu.pos_radius.iter().all(|v| v.is_finite()));
+            assert!(gpu.color_intensity.iter().all(|v| v.is_finite()));
+            assert!(gpu.color_intensity[3] < 50.0, "poisoned high-intensity light leaked in");
+        }
     }
 }

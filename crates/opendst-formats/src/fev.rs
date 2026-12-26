@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::fsb5::{Fsb5Bank, Fsb5Sample};
 use crate::FormatError;
@@ -36,6 +37,11 @@ const MAX_STRINGS: usize = 262_144;
 const MAX_REVERBS: usize = 4_096;
 const MAX_LANGUAGES: usize = 256;
 const MAX_STRING_LEN: usize = 16_384;
+const MAX_TOTAL_STRR_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_PATH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EXPANDED_SAMPLE_REFS: usize = 1_048_576;
+const MAX_UNIQUE_RESOLVED_SAMPLES: usize = 1_048_576;
+const MAX_RESOLVED_SOUNDDEFS_PER_EVENT: usize = 4_096;
 const MAX_INITIAL_CAP: usize = 4_096;
 
 const EVENT_TYPE_COMPLEX: u32 = 0x08;
@@ -158,9 +164,38 @@ pub struct FevResolvedEvent {
     pub looping: bool,
     pub categories: Vec<String>,
     /// Deduplicated logical wavebank names referenced by this event's sound definitions.
-    pub wavebanks: Vec<String>,
-    /// Flattened wave sample references across all layers/sound definitions.
-    pub samples: Vec<FevResolvedSample>,
+    pub wavebanks: Arc<[String]>,
+    /// Shared per-sounddef wave sample slices referenced by this event.
+    /// Multiple events referencing the same sound definition share these allocations in O(1) memory.
+    pub sample_groups: Vec<Arc<[FevResolvedSample]>>,
+}
+
+impl FevResolvedEvent {
+    /// Total number of wave sample references across all referenced sound definitions.
+    pub fn sample_count(&self) -> usize {
+        self.sample_groups.iter().map(|g| g.len()).sum()
+    }
+
+    /// Returns `true` if this event references no wave samples.
+    pub fn is_samples_empty(&self) -> bool {
+        self.sample_groups.iter().all(|g| g.is_empty())
+    }
+
+    /// Returns the `index`-th resolved wave sample across all sound definition groups.
+    pub fn sample(&self, mut index: usize) -> Option<&FevResolvedSample> {
+        for group in &self.sample_groups {
+            if index < group.len() {
+                return Some(&group[index]);
+            }
+            index -= group.len();
+        }
+        None
+    }
+
+    /// Iterate over all resolved wave samples across all sound definition groups.
+    pub fn iter_samples(&self) -> impl Iterator<Item = &FevResolvedSample> {
+        self.sample_groups.iter().flat_map(|g| g.iter())
+    }
 }
 
 /// Multi-file index aggregating parsed `.fev` projects for fast event lookup.
@@ -170,6 +205,15 @@ pub struct FevIndex {
     lower_lookup: HashMap<String, String>,
     wavebanks: HashSet<String>,
     file_count: usize,
+    total_unique_samples: usize,
+    total_sample_group_refs: usize,
+    total_wavebank_refs: usize,
+}
+
+#[derive(Clone)]
+struct CachedSoundDef {
+    wavebanks: Arc<[String]>,
+    samples: Arc<[FevResolvedSample]>,
 }
 
 impl FevIndex {
@@ -192,18 +236,46 @@ impl FevIndex {
         &self.wavebanks
     }
 
-    /// Merge all wavebanks and events from a parsed [`FevFile`].
-    pub fn add_fev(&mut self, fev: &FevFile) {
+    /// Merge all wavebanks and events from a parsed [`FevFile`], sharing resolved samples
+    /// per sound definition and enforcing explicit expansion budgets.
+    pub fn add_fev(&mut self, fev: &FevFile) -> Result<(), FormatError> {
+        let mut sdef_cache: HashMap<u16, CachedSoundDef> = HashMap::new();
+        let mut seen_sdefs: HashSet<u16> = HashSet::new();
+        let mut resolved_events = Vec::with_capacity(fev.events.len().min(MAX_INITIAL_CAP));
+
+        let mut added_unique_samples = 0usize;
+        let mut added_group_refs = 0usize;
+        let mut added_wb_refs = 0usize;
+
+        for ev in &fev.events {
+            let resolved = build_resolved_event(
+                fev,
+                ev,
+                &mut sdef_cache,
+                &mut seen_sdefs,
+                self.total_unique_samples,
+                &mut added_unique_samples,
+                self.total_sample_group_refs,
+                &mut added_group_refs,
+                self.total_wavebank_refs,
+                &mut added_wb_refs,
+            )?;
+            resolved_events.push(resolved);
+        }
+
+        self.total_unique_samples += added_unique_samples;
+        self.total_sample_group_refs += added_group_refs;
+        self.total_wavebank_refs += added_wb_refs;
         self.file_count += 1;
         for wb in &fev.wavebanks {
             self.wavebanks.insert(wb.name.clone());
         }
-        for ev in &fev.events {
-            let resolved = build_resolved_event(fev, ev);
+        for resolved in resolved_events {
             let lower = resolved.path.to_ascii_lowercase();
             self.lower_lookup.insert(lower, resolved.path.clone());
             self.events.insert(resolved.path.clone(), resolved);
         }
+        Ok(())
     }
 
     /// Parse and aggregate every `*.fev` file directly inside `dir` (sorted by name).
@@ -226,7 +298,7 @@ impl FevIndex {
         let mut index = Self::new();
         for path in paths {
             let fev = FevFile::from_path(&path)?;
-            index.add_fev(&fev);
+            index.add_fev(&fev)?;
         }
         Ok(index)
     }
@@ -255,43 +327,166 @@ pub fn resolve_fsb_sample<'a>(
     bank.samples.get(sample.sample_index as usize)
 }
 
-fn build_resolved_event(fev: &FevFile, ev: &FevEvent) -> FevResolvedEvent {
+fn resolve_sounddef(
+    fev: &FevFile,
+    sdef_idx: u16,
+    base_unique_samples: usize,
+    added_unique_samples: &mut usize,
+) -> Result<CachedSoundDef, FormatError> {
+    let Some(sdef) = fev.sound_defs.get(sdef_idx as usize) else {
+        return Ok(CachedSoundDef {
+            wavebanks: Arc::from([]),
+            samples: Arc::from([]),
+        });
+    };
+
     let mut wavebanks = Vec::new();
     let mut seen_banks = HashSet::new();
     let mut samples = Vec::new();
 
-    for &sdef_idx in &ev.sound_def_indices {
-        let Some(sdef) = fev.sound_defs.get(sdef_idx as usize) else {
-            continue;
-        };
-        for entry in &sdef.entries {
-            if let FevSoundEntryKind::Wave {
-                source_path,
-                wavebank_name,
-                sample_index,
-                length_ms,
-                ..
-            } = &entry.kind
-            {
-                let Some(wb_name) = wavebank_name else {
-                    continue;
-                };
-                if seen_banks.insert(wb_name.as_str()) {
-                    wavebanks.push(wb_name.clone());
-                }
-                samples.push(FevResolvedSample {
-                    wavebank_name: wb_name.clone(),
-                    fsb_filename: format!("{wb_name}.fsb"),
-                    sample_index: *sample_index,
-                    source_path: source_path.clone(),
-                    length_ms: *length_ms,
-                    weight: entry.weight,
-                });
+    for entry in &sdef.entries {
+        if let FevSoundEntryKind::Wave {
+            source_path,
+            wavebank_name,
+            sample_index,
+            length_ms,
+            ..
+        } = &entry.kind
+        {
+            let Some(wb_name) = wavebank_name else {
+                continue;
+            };
+            let next_unique = base_unique_samples
+                .checked_add(*added_unique_samples)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| {
+                    FormatError::Invalid("FEV index unique sample count overflow".into())
+                })?;
+            if next_unique > MAX_UNIQUE_RESOLVED_SAMPLES {
+                return Err(FormatError::Invalid(format!(
+                    "FEV index unique resolved samples exceed limit {MAX_UNIQUE_RESOLVED_SAMPLES}"
+                )));
             }
+            *added_unique_samples += 1;
+
+            if seen_banks.insert(wb_name.as_str()) {
+                wavebanks.push(wb_name.clone());
+            }
+            samples.push(FevResolvedSample {
+                wavebank_name: wb_name.clone(),
+                fsb_filename: format!("{wb_name}.fsb"),
+                sample_index: *sample_index,
+                source_path: source_path.clone(),
+                length_ms: *length_ms,
+                weight: entry.weight,
+            });
         }
     }
 
-    FevResolvedEvent {
+    Ok(CachedSoundDef {
+        wavebanks: Arc::from(wavebanks),
+        samples: Arc::from(samples),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_resolved_event(
+    fev: &FevFile,
+    ev: &FevEvent,
+    sdef_cache: &mut HashMap<u16, CachedSoundDef>,
+    seen_sdefs: &mut HashSet<u16>,
+    base_unique_samples: usize,
+    added_unique_samples: &mut usize,
+    base_group_refs: usize,
+    added_group_refs: &mut usize,
+    base_wb_refs: usize,
+    added_wb_refs: &mut usize,
+) -> Result<FevResolvedEvent, FormatError> {
+    seen_sdefs.clear();
+    let mut unique_sdefs: Vec<u16> = Vec::with_capacity(ev.sound_def_indices.len().min(16));
+    for &sdef_idx in &ev.sound_def_indices {
+        if seen_sdefs.insert(sdef_idx) {
+            if unique_sdefs.len() >= MAX_RESOLVED_SOUNDDEFS_PER_EVENT {
+                return Err(FormatError::Invalid(format!(
+                    "event '{}' references more than {MAX_RESOLVED_SOUNDDEFS_PER_EVENT} unique sounddefs",
+                    ev.path
+                )));
+            }
+            unique_sdefs.push(sdef_idx);
+        }
+    }
+
+    for &sdef_idx in &unique_sdefs {
+        if !sdef_cache.contains_key(&sdef_idx) {
+            let cached =
+                resolve_sounddef(fev, sdef_idx, base_unique_samples, added_unique_samples)?;
+            sdef_cache.insert(sdef_idx, cached);
+        }
+    }
+
+    let mut sample_groups = Vec::with_capacity(unique_sdefs.len().min(16));
+    let wavebanks: Arc<[String]> = if unique_sdefs.len() == 1 {
+        let entry = &sdef_cache[&unique_sdefs[0]];
+        if !entry.samples.is_empty() {
+            let next_refs = base_group_refs
+                .checked_add(*added_group_refs)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| {
+                    FormatError::Invalid("FEV index sample group ref count overflow".into())
+                })?;
+            if next_refs > MAX_EXPANDED_SAMPLE_REFS {
+                return Err(FormatError::Invalid(format!(
+                    "FEV index expanded sample refs exceed limit {MAX_EXPANDED_SAMPLE_REFS}"
+                )));
+            }
+            *added_group_refs += 1;
+            sample_groups.push(Arc::clone(&entry.samples));
+        }
+        Arc::clone(&entry.wavebanks)
+    } else if unique_sdefs.is_empty() {
+        Arc::from([])
+    } else {
+        let mut seen_banks: HashSet<&str> = HashSet::new();
+        let mut merged_banks = Vec::new();
+        for &sdef_idx in &unique_sdefs {
+            let entry = &sdef_cache[&sdef_idx];
+            if !entry.samples.is_empty() {
+                let next_refs = base_group_refs
+                    .checked_add(*added_group_refs)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| {
+                        FormatError::Invalid("FEV index sample group ref count overflow".into())
+                    })?;
+                if next_refs > MAX_EXPANDED_SAMPLE_REFS {
+                    return Err(FormatError::Invalid(format!(
+                        "FEV index expanded sample refs exceed limit {MAX_EXPANDED_SAMPLE_REFS}"
+                    )));
+                }
+                *added_group_refs += 1;
+                sample_groups.push(Arc::clone(&entry.samples));
+            }
+            for wb in entry.wavebanks.iter() {
+                if seen_banks.insert(wb.as_str()) {
+                    let next_wb_refs = base_wb_refs
+                        .checked_add(*added_wb_refs)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or_else(|| {
+                            FormatError::Invalid("FEV index wavebank ref count overflow".into())
+                        })?;
+                    if next_wb_refs > MAX_EXPANDED_SAMPLE_REFS {
+                        return Err(FormatError::Invalid(format!(
+                            "FEV index expanded wavebank refs exceed limit {MAX_EXPANDED_SAMPLE_REFS}"
+                        )));
+                    }
+                    *added_wb_refs += 1;
+                    merged_banks.push(wb.clone());
+                }
+            }
+        }
+        Arc::from(merged_banks)
+    };
+
+    Ok(FevResolvedEvent {
         path: ev.path.clone(),
         project_name: fev.project_name.clone(),
         volume: ev.volume,
@@ -304,8 +499,8 @@ fn build_resolved_event(fev: &FevFile, ev: &FevEvent) -> FevResolvedEvent {
         looping: ev.looping,
         categories: ev.categories.clone(),
         wavebanks,
-        samples,
-    }
+        sample_groups,
+    })
 }
 
 impl FevFile {
@@ -429,21 +624,32 @@ impl FevFile {
 
         let mut categories = Vec::new();
         let mut cat_budget = MAX_CATEGORIES;
-        parse_category(&mut r, "", &mut categories, &mut cat_budget, 0)?;
+        let mut path_byte_budget = MAX_TOTAL_PATH_BYTES;
+        let mut cat_path_buf = String::new();
+        parse_category(
+            &mut r,
+            &mut cat_path_buf,
+            &mut categories,
+            &mut cat_budget,
+            &mut path_byte_budget,
+            0,
+        )?;
 
         let root_group_count = r.count("FEV root group count", MAX_GROUPS, 16)?;
         let mut events = Vec::new();
         let mut group_budget = MAX_GROUPS;
         let mut event_budget = MAX_EVENTS;
+        let mut group_path_buf = String::new();
         for _ in 0..root_group_count {
             parse_event_group(
                 &mut r,
                 &strings,
                 &project_name,
-                "",
+                &mut group_path_buf,
                 &mut events,
                 &mut group_budget,
                 &mut event_budget,
+                &mut path_byte_budget,
                 0,
             )?;
         }
@@ -615,7 +821,7 @@ fn read_riff_chunk(
     Ok((tag, &data[body_start..body_end], next))
 }
 
-fn parse_strr(data: &[u8]) -> Result<Vec<String>, FormatError> {
+fn parse_strr(data: &[u8]) -> Result<Vec<Arc<str>>, FormatError> {
     let mut r = Reader::new(data);
     let count = r.count("STRR count", MAX_STRINGS, 4)?;
     let mut offsets = Vec::with_capacity(count.min(MAX_INITIAL_CAP));
@@ -624,8 +830,14 @@ fn parse_strr(data: &[u8]) -> Result<Vec<String>, FormatError> {
     }
     let base = r.offset;
     let pool = &data[base..];
+    let mut cache: HashMap<usize, Arc<str>> = HashMap::with_capacity(count.min(MAX_INITIAL_CAP));
+    let mut total_unique_bytes = 0usize;
     let mut strings = Vec::with_capacity(count.min(MAX_INITIAL_CAP));
     for rel in offsets {
+        if let Some(cached) = cache.get(&rel) {
+            strings.push(Arc::clone(cached));
+            continue;
+        }
         if rel >= pool.len() {
             return Err(FormatError::Invalid(format!(
                 "STRR offset {rel} out of bounds ({})",
@@ -640,7 +852,13 @@ fn parse_strr(data: &[u8]) -> Result<Vec<String>, FormatError> {
             .ok_or_else(|| FormatError::Invalid("unterminated STRR string".into()))?;
         let text = std::str::from_utf8(&slice[..nul])
             .map_err(|_| FormatError::Invalid("invalid UTF-8 in STRR table".into()))?;
-        strings.push(text.to_owned());
+        total_unique_bytes = total_unique_bytes
+            .checked_add(text.len())
+            .filter(|&b| b <= MAX_TOTAL_STRR_BYTES)
+            .ok_or_else(|| FormatError::Invalid("STRR unique string bytes exceed limit".into()))?;
+        let shared: Arc<str> = Arc::from(text);
+        cache.insert(rel, Arc::clone(&shared));
+        strings.push(shared);
     }
     Ok(strings)
 }
@@ -657,9 +875,10 @@ fn parse_lang(data: &[u8]) -> Result<Vec<String>, FormatError> {
 
 fn parse_category(
     r: &mut Reader<'_>,
-    prefix: &str,
+    path_buf: &mut String,
     out: &mut Vec<String>,
     budget: &mut usize,
+    path_byte_budget: &mut usize,
     depth: usize,
 ) -> Result<(), FormatError> {
     if depth > MAX_GROUP_DEPTH {
@@ -672,17 +891,16 @@ fn parse_category(
 
     let name = r.len_string("FEV category name")?;
     let _body = r.take(16, "FEV category properties")?;
-    let full = if prefix.is_empty() {
-        name
-    } else {
-        format!("{prefix}/{name}")
-    };
-    out.push(full.clone());
+    let full_len = joined_path_len(path_buf, &name)?;
+    charge_path_bytes(path_byte_budget, full_len)?;
+    let prev_len = push_path_segment(path_buf, &name);
+    out.push(path_buf.clone());
 
     let sub_count = r.count("FEV subcategory count", MAX_CATEGORIES, 20)?;
     for _ in 0..sub_count {
-        parse_category(r, &full, out, budget, depth + 1)?;
+        parse_category(r, path_buf, out, budget, path_byte_budget, depth + 1)?;
     }
+    path_buf.truncate(prev_len);
     Ok(())
 }
 
@@ -711,12 +929,13 @@ fn skip_user_props(r: &mut Reader<'_>, ctx: &'static str) -> Result<(), FormatEr
 #[allow(clippy::too_many_arguments)]
 fn parse_event_group(
     r: &mut Reader<'_>,
-    strings: &[String],
+    strings: &[Arc<str>],
     project_name: &str,
-    prefix: &str,
+    rel_prefix_buf: &mut String,
     out: &mut Vec<FevEvent>,
     group_budget: &mut usize,
     event_budget: &mut usize,
+    path_byte_budget: &mut usize,
     depth: usize,
 ) -> Result<(), FormatError> {
     if depth > MAX_GROUP_DEPTH {
@@ -729,7 +948,9 @@ fn parse_event_group(
 
     let name_idx = r.u32("FEV group name index")?;
     let group_name = get_string(strings, name_idx, "group name")?;
-    let rel_prefix = join_path(prefix, group_name);
+    let rel_len = joined_path_len(rel_prefix_buf, group_name)?;
+    charge_path_bytes(path_byte_budget, rel_len)?;
+    let prev_len = push_path_segment(rel_prefix_buf, group_name);
 
     skip_user_props(r, "FEV group user property count")?;
 
@@ -741,10 +962,11 @@ fn parse_event_group(
             r,
             strings,
             project_name,
-            &rel_prefix,
+            rel_prefix_buf,
             out,
             group_budget,
             event_budget,
+            path_byte_budget,
             depth + 1,
         )?;
     }
@@ -754,17 +976,25 @@ fn parse_event_group(
             return Err(FormatError::Invalid("FEV total event count exceeds limit".into()));
         }
         *event_budget -= 1;
-        out.push(parse_event(r, strings, project_name, &rel_prefix)?);
+        out.push(parse_event(
+            r,
+            strings,
+            project_name,
+            rel_prefix_buf,
+            path_byte_budget,
+        )?);
     }
 
+    rel_prefix_buf.truncate(prev_len);
     Ok(())
 }
 
 fn parse_event(
     r: &mut Reader<'_>,
-    strings: &[String],
+    strings: &[Arc<str>],
     project_name: &str,
     rel_prefix: &str,
+    path_byte_budget: &mut usize,
 ) -> Result<FevEvent, FormatError> {
     let ev_type = r.u32("FEV event type")?;
     if ev_type != EVENT_TYPE_SIMPLE && ev_type != EVENT_TYPE_COMPLEX {
@@ -858,6 +1088,23 @@ fn parse_event(
         categories.push(r.len_string("FEV event category")?);
     }
 
+    let rel_len = joined_path_len(rel_prefix, &name)?;
+    let full_len = if rel_len == 0 {
+        project_name.len()
+    } else if project_name.is_empty() {
+        rel_len
+    } else {
+        project_name
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(rel_len))
+            .ok_or_else(|| FormatError::Invalid("FEV event path length overflow".into()))?
+    };
+    let pair_len = rel_len
+        .checked_add(full_len)
+        .ok_or_else(|| FormatError::Invalid("FEV event path length overflow".into()))?;
+    charge_path_bytes(path_byte_budget, pair_len)?;
+
     let relative_path = join_path(rel_prefix, &name);
     let path = join_path(project_name, &relative_path);
 
@@ -894,6 +1141,38 @@ fn skip_envelope(r: &mut Reader<'_>) -> Result<(), FormatError> {
     Ok(())
 }
 
+fn charge_path_bytes(budget: &mut usize, bytes: usize) -> Result<(), FormatError> {
+    *budget = budget
+        .checked_sub(bytes)
+        .ok_or_else(|| FormatError::Invalid("FEV cumulative path bytes exceed limit".into()))?;
+    Ok(())
+}
+
+fn joined_path_len(prefix: &str, leaf: &str) -> Result<usize, FormatError> {
+    if prefix.is_empty() {
+        Ok(leaf.len())
+    } else if leaf.is_empty() {
+        Ok(prefix.len())
+    } else {
+        prefix
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(leaf.len()))
+            .ok_or_else(|| FormatError::Invalid("FEV path length overflow".into()))
+    }
+}
+
+fn push_path_segment(buf: &mut String, leaf: &str) -> usize {
+    let prev_len = buf.len();
+    if !leaf.is_empty() {
+        if !buf.is_empty() {
+            buf.push('/');
+        }
+        buf.push_str(leaf);
+    }
+    prev_len
+}
+
 fn join_path(prefix: &str, leaf: &str) -> String {
     if prefix.is_empty() {
         leaf.to_owned()
@@ -905,13 +1184,13 @@ fn join_path(prefix: &str, leaf: &str) -> String {
 }
 
 fn get_string<'a>(
-    strings: &'a [String],
+    strings: &'a [Arc<str>],
     index: u32,
     ctx: &'static str,
 ) -> Result<&'a str, FormatError> {
     strings
         .get(index as usize)
-        .map(String::as_str)
+        .map(Arc::as_ref)
         .ok_or_else(|| FormatError::Invalid(format!("FEV {ctx} index {index} out of bounds")))
 }
 
@@ -1186,14 +1465,164 @@ mod tests {
         assert_eq!(fev.sound_defs[0].play_mode, 2);
 
         let mut index = FevIndex::new();
-        index.add_fev(&fev);
+        index.add_fev(&fev).expect("synthetic FEV should index");
         let resolved = index
             .resolve_event("SYNTH/HERO/ATTACK")
             .expect("case-insensitive lookup");
-        assert_eq!(resolved.wavebanks, vec!["synth_bank"]);
-        assert_eq!(resolved.samples.len(), 1);
-        assert_eq!(resolved.samples[0].sample_index, 2);
-        assert_eq!(resolved.samples[0].length_ms, 450);
+        assert_eq!(resolved.wavebanks.as_ref(), ["synth_bank"]);
+        assert_eq!(resolved.sample_count(), 1);
+        let first_sample = resolved.sample(0).expect("sample present");
+        assert_eq!(first_sample.sample_index, 2);
+        assert_eq!(first_sample.length_ms, 450);
+    }
+
+    #[test]
+    fn high_fanout_events_share_sounddef_samples_in_constant_memory() {
+        let entries: Vec<FevSoundEntry> = (0..512u32)
+            .map(|i| FevSoundEntry {
+                weight: 100,
+                kind: FevSoundEntryKind::Wave {
+                    source_path: format!("sfx/shared_{i}.wav"),
+                    wavebank_index: 0,
+                    wavebank_name: Some("shared_bank".into()),
+                    sample_index: i,
+                    length_ms: 250,
+                },
+            })
+            .collect();
+        let events: Vec<FevEvent> = (0..4_000u32)
+            .map(|i| FevEvent {
+                name: format!("ev_{i}"),
+                path: format!("fanout/g/ev_{i}"),
+                relative_path: format!("g/ev_{i}"),
+                is_simple: true,
+                volume: 1.0,
+                pitch: 0.0,
+                pitch_rand: 0.0,
+                volume_rand: 0.0,
+                min_distance: 1.0,
+                max_distance: 20.0,
+                is_3d: true,
+                looping: false,
+                priority: 128,
+                max_playbacks: 4,
+                categories: Vec::new(),
+                sound_def_indices: vec![0, 0, 0],
+            })
+            .collect();
+        let fev = FevFile {
+            version: FEV_VERSION_4_5,
+            project_name: "fanout".into(),
+            wavebanks: vec![FevWavebank {
+                name: "shared_bank".into(),
+                fsb_filename: "shared_bank.fsb".into(),
+                bank_type: 0,
+                max_streams: 8,
+                hash: 1,
+            }],
+            events,
+            sound_defs: vec![FevSoundRef {
+                name: "shared_sdef".into(),
+                props_index: 0,
+                play_mode: 0,
+                entries,
+            }],
+            categories: vec!["master".into()],
+            languages: vec!["default".into()],
+        };
+
+        let mut index = FevIndex::new();
+        index.add_fev(&fev).expect("high-fanout FEV should share samples cleanly");
+        assert_eq!(index.event_count(), 4_000);
+        assert_eq!(index.total_unique_samples, 512);
+        assert_eq!(index.total_sample_group_refs, 4_000);
+
+        let ev0 = index.resolve_event("fanout/g/ev_0").expect("ev_0 present");
+        let ev1 = index.resolve_event("fanout/g/ev_3999").expect("ev_3999 present");
+        assert_eq!(ev0.sample_groups.len(), 1);
+        assert_eq!(ev0.sample_count(), 512);
+        assert!(Arc::ptr_eq(&ev0.sample_groups[0], &ev1.sample_groups[0]));
+        assert!(Arc::ptr_eq(&ev0.wavebanks, &ev1.wavebanks));
+    }
+
+    #[test]
+    fn strr_deduplicates_repeated_offsets_to_single_allocation() {
+        let large = "a".repeat(MAX_STRING_LEN);
+        let repeat_count = 4_096u32;
+        let mut strr = Vec::with_capacity(4 + (repeat_count as usize) * 4 + large.len() + 1);
+        strr.extend_from_slice(&repeat_count.to_le_bytes());
+        for _ in 0..repeat_count {
+            strr.extend_from_slice(&0u32.to_le_bytes());
+        }
+        strr.extend_from_slice(large.as_bytes());
+        strr.push(0);
+
+        let parsed = parse_strr(&strr).expect("repeated STRR offsets should deduplicate");
+        assert_eq!(parsed.len(), repeat_count as usize);
+        assert_eq!(parsed[0].len(), MAX_STRING_LEN);
+        for s in &parsed[1..] {
+            assert!(Arc::ptr_eq(&parsed[0], s));
+        }
+    }
+
+    #[test]
+    fn rejects_excessive_cumulative_category_and_group_paths() {
+        let long_name = "c".repeat(MAX_STRING_LEN);
+        let depth = MAX_GROUP_DEPTH + 1;
+
+        // Category chain of depth 65 with 16 KiB segment names exceeds MAX_TOTAL_PATH_BYTES.
+        let mut cat_bytes = Vec::new();
+        for d in 0..depth {
+            push_lstr(&mut cat_bytes, &long_name);
+            cat_bytes.extend_from_slice(&[0u8; 16]);
+            let sub_count = if d + 1 < depth { 1u32 } else { 0u32 };
+            cat_bytes.extend_from_slice(&sub_count.to_le_bytes());
+        }
+        let mut cat_reader = Reader::new(&cat_bytes);
+        let mut categories = Vec::new();
+        let mut cat_budget = MAX_CATEGORIES;
+        let mut path_budget = MAX_TOTAL_PATH_BYTES;
+        let mut path_buf = String::new();
+        let cat_err = parse_category(
+            &mut cat_reader,
+            &mut path_buf,
+            &mut categories,
+            &mut cat_budget,
+            &mut path_budget,
+            0,
+        )
+        .expect_err("deep long category chain must be rejected");
+        assert!(matches!(cat_err, FormatError::Invalid(_)));
+
+        // Event group chain of depth 65 referencing a single 16 KiB STRR string exceeds MAX_TOTAL_PATH_BYTES.
+        let strings: Vec<Arc<str>> = vec![Arc::from(long_name.as_str())];
+        let mut grp_bytes = Vec::new();
+        for d in 0..depth {
+            grp_bytes.extend_from_slice(&0u32.to_le_bytes()); // name idx 0
+            grp_bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 user props
+            let sub_count = if d + 1 < depth { 1u32 } else { 0u32 };
+            grp_bytes.extend_from_slice(&sub_count.to_le_bytes());
+            grp_bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 events
+        }
+        let mut grp_reader = Reader::new(&grp_bytes);
+        let mut events = Vec::new();
+        let mut group_budget = MAX_GROUPS;
+        let mut event_budget = MAX_EVENTS;
+        let mut path_budget = MAX_TOTAL_PATH_BYTES;
+        let mut rel_buf = String::new();
+        let grp_err = parse_event_group(
+            &mut grp_reader,
+            &strings,
+            "proj",
+            &mut rel_buf,
+            &mut events,
+            &mut group_budget,
+            &mut event_budget,
+            &mut path_budget,
+            0,
+        )
+        .expect_err("deep long event group chain must be rejected");
+        assert!(matches!(grp_err, FormatError::Invalid(_)));
     }
 
     #[test]
@@ -1292,8 +1721,8 @@ mod tests {
             let ev = index
                 .resolve_event(canonical)
                 .unwrap_or_else(|| panic!("canonical event missing: {canonical}"));
-            assert!(!ev.samples.is_empty(), "event {canonical} should have wave samples");
-            for wb in &ev.wavebanks {
+            assert!(!ev.is_samples_empty(), "event {canonical} should have wave samples");
+            for wb in ev.wavebanks.iter() {
                 assert!(
                     fsb_stems.contains(&wb.to_ascii_lowercase()),
                     "event {canonical} references missing FSB '{wb}.fsb'"
@@ -1307,9 +1736,10 @@ mod tests {
         let wanda_ev = index
             .resolve_event("wanda1/wanda/portal_entrance_pre")
             .expect("wanda1 event");
-        let sample = resolve_fsb_sample(&wanda_ev.samples[0], &wanda_bank)
+        let first_wanda_sample = wanda_ev.sample(0).expect("wanda1 sample present");
+        let sample = resolve_fsb_sample(first_wanda_sample, &wanda_bank)
             .expect("wanda1 sample index must exist in wanda1.fsb");
-        assert_eq!(sample.index, wanda_ev.samples[0].sample_index as usize);
+        assert_eq!(sample.index, first_wanda_sample.sample_index as usize);
         println!(
             "FEV_STATS files=59 events={total_events} unique_events={} wb_refs={total_wb_refs} wb_resolved={resolved_wb_refs}",
             index.event_count()

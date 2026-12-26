@@ -5203,7 +5203,15 @@ fn run_hybrid_lua_day(cli: &Cli) -> Result<(), String> {
     }
     .map_err(|e| format!("failed to locate Steam DST installation: {e}"))?;
     let vfs = Arc::new(VirtualFs::open(install).map_err(|e| format!("failed to open VFS: {e}"))?);
-    let seed = cli.hybrid_seed.unwrap_or(cli.seed as u32);
+    let seed = match cli.hybrid_seed {
+        Some(s) => s,
+        None => u32::try_from(cli.seed).map_err(|_| {
+            format!(
+                "--seed {} exceeds u32::MAX; pass --hybrid-seed <u32>",
+                cli.seed
+            )
+        })?,
+    };
     let wg_cfg = opendst_lua::WorldGenConfig::forest(seed);
     let srv_cfg = opendst_lua::DedicatedServerConfig {
         shard_kind: ShardKind::Master,

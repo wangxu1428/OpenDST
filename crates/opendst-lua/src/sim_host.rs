@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mlua::{Function, Table, Value};
+use mlua::{Function, Lua, Table, Value};
 use opendst_vfs::VirtualFs;
 use opendst_world::map_grid::{Pathfinder, ServerMap};
 use opendst_world::netvars::NetVarStore;
@@ -71,36 +71,18 @@ pub struct OfficialSimHost {
 
 impl OfficialSimHost {
     /// Generates a fresh world via unmodified `scripts/worldgen_main.lua` in a
-    /// disposable clean [`LuaRuntime`] (retrying up to 3 deterministic seeds on
-    /// transient official `os.time()`/`pairs()` variance), then boots a fresh
-    /// simulation VM from the serialized Lua save string.
+    /// disposable clean [`LuaRuntime`] using the exact deterministic seed in
+    /// `worldgen_cfg`, then boots a fresh simulation VM from the serialized Lua
+    /// save string.
     pub fn boot_from_worldgen(
         vfs: Arc<VirtualFs>,
         worldgen_cfg: &WorldGenConfig,
         server_cfg: &DedicatedServerConfig,
     ) -> Result<Self, LuaError> {
-        let mut last_err: Option<LuaError> = None;
-        let mut save_lua: Option<String> = None;
-        for attempt in 0..3u32 {
-            let mut attempt_cfg = worldgen_cfg.clone();
-            attempt_cfg.seed = worldgen_cfg.seed.wrapping_add(attempt);
-            let provider: Arc<dyn ScriptProvider> = Arc::clone(&vfs) as Arc<dyn ScriptProvider>;
-            let wg_rt = LuaRuntime::new(provider)?;
-            match wg_rt.generate_world(&attempt_cfg) {
-                Ok(output) => {
-                    save_lua = Some(assemble_worldgen_save_lua(&output)?);
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                }
-            }
-        }
-        let world_save_lua = save_lua.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                LuaError::Runtime("worldgen_main.lua failed across all 3 seeds".to_string())
-            })
-        })?;
+        let provider: Arc<dyn ScriptProvider> = Arc::clone(&vfs) as Arc<dyn ScriptProvider>;
+        let wg_rt = LuaRuntime::new(provider)?;
+        let output = wg_rt.generate_world(worldgen_cfg)?;
+        let world_save_lua = assemble_worldgen_save_lua(&output)?;
         Self::boot_from_save_lua(vfs, &world_save_lua, server_cfg)
     }
 
@@ -140,20 +122,10 @@ impl OfficialSimHost {
         runtime.exec_script("scripts/main.lua")?;
 
         // `util.lua:834` calls `debug.sethook`, which OpenDST's sandbox intentionally
-        // keeps `nil`. Mirror `util.lua:823`'s own fallback to `RunInSandboxSafe` so
-        // `DecodeAndUnzipSaveData` (used by `vinebridgemanager:OnLoad`, etc.) succeeds
-        // on cold reload without weakening the `debug` sandbox.
-        lua.load(
-            r#"
-            if type(rawget(_G, "RunInSandboxSafe")) == "function"
-                and type(rawget(_G, "RunInSandboxSafeCatchInfiniteLoops")) == "function" then
-                RunInSandboxSafeCatchInfiniteLoops = function(untrusted_code, error_handler, _maxops)
-                    return RunInSandboxSafe(untrusted_code, error_handler)
-                end
-            end
-            "#,
-        )
-        .exec()?;
+        // keeps `nil`. Install a Rust host implementation with real instruction-count
+        // `maxops` termination AND temporary clearing/restoration of global `string`
+        // (matching `util.lua:826-841`) while keeping `debug.sethook` strictly `nil`.
+        install_sandbox_safe_catch_infinite_loops(lua)?;
 
         let start_fn: Function = lua.globals().get("Start").map_err(|e| {
             LuaError::Runtime(format!("missing global Start() after main.lua: {e}"))
@@ -173,10 +145,13 @@ impl OfficialSimHost {
             "#,
         )
         .exec()?;
-        if let Ok(mut st) = bridge.state.lock() {
-            st.paused = false;
-            st.debug_paused = false;
-        }
+        let mut st = bridge
+            .state
+            .lock()
+            .map_err(|_| LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string()))?;
+        st.paused = false;
+        st.debug_paused = false;
+        drop(st);
 
         // Verify world boot contract via real Lua globals.
         let (has_world, is_master, has_map, has_clock, num_ents): (bool, bool, bool, bool, i64) = lua
@@ -615,6 +590,132 @@ impl OfficialSimHost {
     }
 }
 
+/// Installs a hardened Rust implementation of `RunInSandboxSafeCatchInfiniteLoops`
+/// that keeps `debug.sethook` strictly `nil` in Lua while enforcing instruction-count
+/// termination (`maxops`) and unconditionally clearing/restoring `_G.string` via a
+/// `Drop` guard.
+fn install_sandbox_safe_catch_infinite_loops(lua: &Lua) -> mlua::Result<()> {
+    let f = lua.create_function(
+        |lua,
+         (code, error_handler, maxops): (
+            mlua::String,
+            Option<Function>,
+            Option<i64>,
+        )|
+         -> mlua::Result<(bool, Value)> {
+            let bytes = code.as_bytes();
+            if bytes.first() == Some(&0x1b) {
+                return Ok((false, Value::String(lua.create_string("binary bytecode prohibited")?)));
+            }
+            let empty_env = lua.create_table()?;
+            let chunk = match lua
+                .load(&*bytes)
+                .set_name("=sandbox")
+                .set_environment(empty_env)
+                .into_function()
+            {
+                Ok(func) => func,
+                Err(err) => {
+                    return Ok((false, Value::String(lua.create_string(err.to_string())?)));
+                }
+            };
+
+            let limit: u32 = maxops.unwrap_or(20_000).clamp(1, 10_000_000) as u32;
+            let string_tbl: Option<Table> = match lua.globals().raw_get::<Value>("string")? {
+                Value::Table(t) => Some(t),
+                _ => None,
+            };
+            let mut string_backup: Vec<(Value, Value)> = Vec::new();
+            if let Some(ref tbl) = string_tbl {
+                for pair in tbl.pairs::<Value, Value>() {
+                    let (k, v) = pair?;
+                    string_backup.push((k, v));
+                }
+                for (k, _) in &string_backup {
+                    tbl.raw_set(k.clone(), Value::Nil)?;
+                }
+            }
+
+            // Disable LuaJIT trace compilation during the untrusted sandboxed call
+            // so `LUA_MASKCOUNT` (`every_nth_instruction`) is guaranteed to fire even
+            // on tight empty loops (`while true do end`).
+            let jit_tbl: Option<Table> = match lua.globals().raw_get::<Value>("jit")? {
+                Value::Table(t) => Some(t),
+                _ => None,
+            };
+            let jit_was_on = if let Some(ref jt) = jit_tbl {
+                match jt.raw_get::<Value>("status")? {
+                    Value::Function(status_fn) => status_fn.call::<bool>(()).unwrap_or(false),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if jit_was_on {
+                if let Some(ref jt) = jit_tbl {
+                    if let Value::Function(off_fn) = jt.raw_get::<Value>("off")? {
+                        let _ = off_fn.call::<()>(());
+                    }
+                }
+            }
+
+            struct SandboxGuard<'a> {
+                lua: &'a Lua,
+                string_tbl: Option<Table>,
+                string_backup: Vec<(Value, Value)>,
+                jit_tbl: Option<Table>,
+                jit_was_on: bool,
+            }
+            impl Drop for SandboxGuard<'_> {
+                fn drop(&mut self) {
+                    self.lua.remove_hook();
+                    if self.jit_was_on {
+                        if let Some(ref jt) = self.jit_tbl {
+                            if let Ok(Value::Function(on_fn)) = jt.raw_get::<Value>("on") {
+                                let _ = on_fn.call::<()>(());
+                            }
+                        }
+                    }
+                    if let Some(ref tbl) = self.string_tbl {
+                        for (k, v) in self.string_backup.drain(..) {
+                            let _ = tbl.raw_set(k, v);
+                        }
+                    }
+                }
+            }
+
+            lua.set_hook(
+                mlua::HookTriggers::new().every_nth_instruction(limit),
+                |_, _| Err(mlua::Error::RuntimeError("infinite loop detected".to_string())),
+            );
+            let _guard = SandboxGuard {
+                lua,
+                string_tbl,
+                string_backup,
+                jit_tbl,
+                jit_was_on,
+            };
+
+            let res = chunk.call::<Value>(());
+            match res {
+                Ok(val) => Ok((true, val)),
+                Err(err) => {
+                    let err_str = Value::String(lua.create_string(err.to_string())?);
+                    let handled = if let Some(eh) = error_handler {
+                        eh.call::<Value>(err_str.clone()).unwrap_or(err_str)
+                    } else {
+                        err_str
+                    };
+                    Ok((false, handled))
+                }
+            }
+        },
+    )?;
+    lua.globals()
+        .raw_set("RunInSandboxSafeCatchInfiniteLoops", f)?;
+    Ok(())
+}
+
 /// Reassembles the complete official DST `savedata` Lua chunk from
 /// `worldgen_main.lua`'s raw serialized sections so `map.prefab`, `topology`,
 /// `roads`, `generated`, `meta`, `world_network`, and per-prefab entity records
@@ -795,5 +896,39 @@ mod tests {
         assert!(tel.live_entities_rust >= 505);
         let saved = host.save_world_to_string().expect("save");
         assert!(saved.contains("cycles = 1"));
+    }
+
+    #[test]
+    fn sandbox_catch_infinite_loops_aborts_and_blocks_string_then_restores() {
+        let provider: Arc<dyn ScriptProvider> = Arc::new(MapProvider(HashMap::new()));
+        let runtime = LuaRuntime::new(provider).expect("create runtime");
+        let lua = runtime.lua();
+        install_sandbox_safe_catch_infinite_loops(lua).expect("install sandbox fn");
+
+        let (ok_loop, err_loop, ok_str, err_str, after_ok, debug_hook_nil): (
+            bool,
+            String,
+            bool,
+            String,
+            String,
+            bool,
+        ) = lua
+            .load(
+                r#"
+                local ok1, e1 = RunInSandboxSafeCatchInfiniteLoops("while true do end", nil, 500)
+                local ok2, e2 = RunInSandboxSafeCatchInfiniteLoops("return ('a'):rep(5)", nil, 500)
+                local ok3, v3 = RunInSandboxSafeCatchInfiniteLoops("return { a = 42 }", nil, 500)
+                assert(ok3 == true and v3.a == 42)
+                return ok1, tostring(e1), ok2, tostring(e2), string.rep("x", 3), debug.sethook == nil
+                "#,
+            )
+            .eval()
+            .expect("verify sandbox");
+        assert!(!ok_loop);
+        assert!(err_loop.contains("infinite loop detected"), "got: {err_loop}");
+        assert!(!ok_str);
+        assert!(err_str.contains("rep") || err_str.contains("nil"), "got: {err_str}");
+        assert_eq!(after_ok, "xxx");
+        assert!(debug_hook_nil);
     }
 }

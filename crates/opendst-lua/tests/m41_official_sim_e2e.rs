@@ -184,9 +184,10 @@ fn m41_official_steam_forest_full_day_craft_cook_save_reload() {
         .call(pot_guid as i64)
         .expect("check cookpot done");
     let cooked_product = cooked_product.filter(|s| !s.is_empty());
-    assert!(
-        cooked_product.is_some(),
-        "expected cookpot dish to complete during 480s day"
+    assert_eq!(
+        cooked_product.as_deref(),
+        Some("meatballs"),
+        "expected cookpot dish 'meatballs' to complete during 480s day, got {cooked_product:?}"
     );
     host.set_cooked_food_prefab(cooked_product.clone());
     tel.cooked_food_prefab = cooked_product;
@@ -281,6 +282,27 @@ fn m41_official_steam_forest_full_day_craft_cook_save_reload() {
         reloaded_tel.num_ents_lua > 5_000,
         "expected reloaded NumEnts > 5000, got {}",
         reloaded_tel.num_ents_lua
+    );
+    assert_eq!(reloaded_tel.world_season, tel.world_season);
+    let reloaded_cookpot_count: usize = reloaded
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local n = 0
+            for _, e in pairs(Ents) do
+                if e ~= nil and e.prefab == "cookpot" and e.components ~= nil and e.components.stewer ~= nil then
+                    n = n + 1
+                end
+            end
+            return n
+            "#,
+        )
+        .eval()
+        .expect("count persisted cookpot entities");
+    assert!(
+        reloaded_cookpot_count >= 1,
+        "expected persisted cookpot entity with stewer component after cold reload"
     );
 
     println!(

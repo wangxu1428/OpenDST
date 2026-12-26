@@ -3549,13 +3549,20 @@ impl HybridShardNode {
             .collect();
         irrep_prefabs.sort();
 
-        // P1-04: capture transferable item GUIDs during preparation (excluding
-        // detached irreplaceables!) so absent-root commit recovery never orphans
-        // destination-committed items on source!
+        // P1-04 + P1-1 (R8): share the exact same detached-path exclusion
+        // predicate between `expected_inventory` and `transferable_removal_guids`
+        // so ordinary items inside a detached/dropped irreplaceable container
+        // are NEVER included in `transferable_removal_guids`!
+        let is_detached_or_descendant = |it: &InventorySnapshotItem| -> bool {
+            detached_keys.contains(&(it.guid, it.parity.path.clone()))
+                || detached_keys
+                    .iter()
+                    .any(|(_, dp)| it.parity.path.len() > dp.len() && it.parity.path.starts_with(dp))
+        };
         let mut transferable_removal_guids: BTreeMap<u32, bool> = BTreeMap::new();
         transferable_removal_guids.insert(guid, false);
-        for it in before.items.iter().filter(|it| !it.irreplaceable) {
-            if !seen_drop_guids.contains(&it.guid) {
+        for it in &before.items {
+            if !is_detached_or_descendant(it) && !seen_drop_guids.contains(&it.guid) {
                 transferable_removal_guids.insert(it.guid, false);
             }
         }
@@ -3665,16 +3672,11 @@ impl HybridShardNode {
             }
         };
 
-        // P2-01: subtract ONLY exact detached `(guid, path)` occurrences (and their descendants).
+        // P2-01 + P1-1 (R8): subtract ONLY exact detached `(guid, path)` occurrences (and their descendants).
         let mut expected_inventory: Vec<InventoryParityEntry> = before
             .items
             .iter()
-            .filter(|it| {
-                !detached_keys.contains(&(it.guid, it.parity.path.clone()))
-                    && !detached_keys
-                        .iter()
-                        .any(|(_, dp)| it.parity.path.len() > dp.len() && it.parity.path.starts_with(dp))
-            })
+            .filter(|it| !is_detached_or_descendant(it))
             .map(|it| it.parity.clone())
             .collect();
         expected_inventory.sort();
@@ -4036,22 +4038,31 @@ impl HybridShardNode {
         let dropped_irrep_guids: HashSet<u32> = drop_snapshot.iter().map(|d| d.guid).collect();
 
         if !already_despawned {
-            // P1-03 + P1-04: snapshot complete remaining removal_guids into
-            // persistent journal BEFORE clearing slots; if root is already absent,
-            // recover from transferable_removal_guids (excluding dropped
-            // irreplaceables and items owned by other live players!).
+            // P1-03 + P1-04 + P1-2 + P1-3 (R8): snapshot complete remaining
+            // removal_guids into persistent journal BEFORE clearing slots; if
+            // root is already absent (on initial commit OR retry) and
+            // transferable_removal_guids is available, recover from it and allow
+            // idempotent absent-root completion in ONE invocation. Always apply
+            // dropped-irreplaceable AND other-live-players ownership filters
+            // immediately before removal!
+            let root_live = self.is_entity_valid(guid)?;
+            let has_transferable_recovery = !self.pending_outbound[&transfer_id]
+                .transferable_removal_guids
+                .is_empty();
+            let allow_absent_idempotent =
+                despawn_started || (!root_live && has_transferable_recovery);
             let mut removal_guids = if !despawn_started {
-                let mut snap = if self.is_entity_valid(guid)? {
+                let mut snap = if root_live {
                     self.collect_player_tree_guids(guid)?
                 } else {
-                    let other_owned = self.collect_other_live_players_item_guids(&userid)?;
-                    let mut m = self.pending_outbound[&transfer_id]
+                    self.pending_outbound[&transfer_id]
                         .transferable_removal_guids
-                        .clone();
-                    m.retain(|g, _| !other_owned.contains(g));
-                    m
+                        .clone()
                 };
-                snap.retain(|g, _| !dropped_irrep_guids.contains(g));
+                let other_owned = self.collect_other_live_players_item_guids(&userid)?;
+                snap.retain(|g, _| {
+                    !dropped_irrep_guids.contains(g) && (*g == guid || !other_owned.contains(g))
+                });
                 if let Some(j) = self.pending_outbound.get_mut(&transfer_id) {
                     j.removal_guids = snap.clone();
                     j.despawn_started = true;
@@ -4059,16 +4070,17 @@ impl HybridShardNode {
                 snap
             } else {
                 let mut m = self.pending_outbound[&transfer_id].removal_guids.clone();
-                if !self.is_entity_valid(guid)? {
-                    let other_owned = self.collect_other_live_players_item_guids(&userid)?;
+                if !root_live {
                     for (&g, _) in &self.pending_outbound[&transfer_id].transferable_removal_guids {
-                        if !dropped_irrep_guids.contains(&g) && !other_owned.contains(&g) {
+                        if !dropped_irrep_guids.contains(&g) {
                             m.entry(g).or_insert(false);
                         }
                     }
-                    m.retain(|g, _| !other_owned.contains(g));
                 }
-                m.retain(|g, _| !dropped_irrep_guids.contains(g));
+                let other_owned = self.collect_other_live_players_item_guids(&userid)?;
+                m.retain(|g, _| {
+                    !dropped_irrep_guids.contains(g) && (*g == guid || !other_owned.contains(g))
+                });
                 m
             };
             let despawn_res = self.despawn_player_scoped(
@@ -4076,7 +4088,7 @@ impl HybridShardNode {
                 &userid,
                 generation,
                 &[OwnershipPhase::PendingOut],
-                despawn_started,
+                allow_absent_idempotent,
                 true,
                 Some((to_shard_id.clone(), transfer_id)),
                 Some(&mut removal_guids),
@@ -4462,13 +4474,11 @@ impl HybridShardNode {
                 &mut local_map
             }
         };
-        // P1-01: ALWAYS filter candidate removal GUIDs against other live players'
-        // currently owned items (even on pre_removal_guids / retry paths!) so an
-        // item transferred to Player B is NEVER deleted when Player A retires!
-        if !mark_migrated_away {
-            let other_owned = self.collect_other_live_players_item_guids(userid)?;
-            removal_map.retain(|g, _| *g == guid || !other_owned.contains(g));
-        }
+        // P1-01 + P1-2 (R8): ALWAYS filter candidate removal GUIDs against other
+        // live players' currently owned items immediately before removal (both
+        // retirement AND migration commit/retry, alive or absent root!).
+        let other_owned = self.collect_other_live_players_item_guids(userid)?;
+        removal_map.retain(|g, _| *g == guid || !other_owned.contains(g));
         removal_map.entry(guid).or_insert(false);
 
         if self.inject_disconnect_remove_error && !mark_migrated_away {

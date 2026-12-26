@@ -131,6 +131,7 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
         local function make_item(prefab, tags, is_container)
             local ent = CreateEntity()
             ent.Transform = ent.entity:AddTransform()
+            ent.entity:SetPrefabName(prefab)
             ent.GUID = ent.entity:GetGUID()
             ent.prefab = prefab
             ent._tags = {}
@@ -192,6 +193,7 @@ fn build_synthetic_vfs() -> (TempDirGuard, Arc<VirtualFs>) {
                 local p = CreateEntity()
                 p.Transform = p.entity:AddTransform()
                 p.AnimState = p.entity:AddAnimState()
+                p.entity:SetPrefabName(prefab)
                 p.GUID = p.entity:GetGUID()
                 p.prefab = prefab
                 p.components = {
@@ -1450,11 +1452,36 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     a.record_outbound_aborted_proof_from_ack(301, &cp2_abort2).unwrap();
     a.rollback_outbound_migration(301).unwrap();
 
-    // P0-02 + P1-02 + P1-03: post-failure snapshot enumeration error persists bounded
-    // tx_alloc_upper_bound + PendingIn fence; intervening unrelated Player B join &
-    // world spawn MUST survive delayed Abort!
+    // P0-02 + P1-02 + P1-03 + P2-1 (R8): post-failure snapshot enumeration error
+    // persists bounded tx_alloc_upper_bound + PendingIn fence; capture actual
+    // staged GUIDs from native entity-set diff (with real non-empty native
+    // prefab_name!) AND verify a positive visibility control entity IS present
+    // in the same broadcast while every staged GUID is quarantined!
+    let ctrl_302_g: u32 = b
+        .host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local c = SpawnPrefab("rock_dummy")
+            c.AnimState = c.entity:AddAnimState()
+            c.Transform:SetPosition(0, 0, 0)
+            return c.GUID
+            "#,
+        )
+        .eval::<i64>()
+        .unwrap() as u32;
     let (pkt_302, _, _) = a.prepare_outbound_migration(302, "2", 777, wg2, "KU_cp").unwrap();
     let b_302_pre = b.live_entity_count().unwrap();
+    let b_302_pre_native: HashSet<u32> = b
+        .host
+        .bridge()
+        .entities
+        .lock()
+        .unwrap()
+        .iter_live()
+        .map(|r| r.guid)
+        .collect();
     b.set_inject_dst_post_spawn_error(true);
     b.set_inject_prepare_post_fail_snapshot_error(true);
     let ack_302 = b.handle_inbound_prepare(&pkt_302);
@@ -1462,17 +1489,46 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     assert_eq!(ack_302.state, TransferState::CleanupPending);
     assert!(b.inbound_owned_guids("1", 302).unwrap().is_empty());
     assert_eq!(b.ownership_phase("KU_cp"), Some(OwnershipPhase::PendingIn));
-    // P1-03: verify broadcast_frame quarantines entities inside [pre_staging ..= ub]
-    // while enumeration_incomplete == true!
+    let staged_302: Vec<(u32, String)> = b
+        .host
+        .bridge()
+        .entities
+        .lock()
+        .unwrap()
+        .iter_live()
+        .filter(|r| !b_302_pre_native.contains(&r.guid))
+        .map(|r| (r.guid, r.prefab_name.clone()))
+        .collect();
+    assert!(!staged_302.is_empty(), "expected staged GUIDs in native entity-set diff");
+    assert!(
+        staged_302.iter().any(|(_, p)| p == "wilson"),
+        "expected staged wilson with real non-empty native prefab_name, got {staged_302:?}"
+    );
+    let staged_302_guids: HashSet<u32> = staged_302.iter().map(|(g, _)| *g).collect();
+    // P1-03 + P2-1: verify broadcast_frame quarantines staged GUIDs while the
+    // positive control entity IS visible in the very same broadcast!
     b.broadcast_frame().unwrap();
-    let inc_sees_leaked = match read_wire_frame::<ServerWireMessage>(&mut obs_s).unwrap() {
-        ServerWireMessage::FrameBroadcast { frame, .. } => frame
-            .entities
-            .iter()
-            .any(|e| e.prefab == "wilson" && e.guid != _obs_g),
-        other => panic!("{other:?}"),
-    };
-    assert!(!inc_sees_leaked, "incomplete enumeration record must remain quarantined from broadcasts");
+    let (ctrl_visible, leaked_staged): (bool, Vec<u32>) =
+        match read_wire_frame::<ServerWireMessage>(&mut obs_s).unwrap() {
+            ServerWireMessage::FrameBroadcast { frame, .. } => (
+                frame
+                    .entities
+                    .iter()
+                    .any(|e| e.guid == ctrl_302_g && e.prefab == "rock_dummy"),
+                frame
+                    .entities
+                    .iter()
+                    .filter(|e| staged_302_guids.contains(&e.guid))
+                    .map(|e| e.guid)
+                    .collect(),
+            ),
+            other => panic!("{other:?}"),
+        };
+    assert!(ctrl_visible, "positive visibility control entity ctrl_302_g must be present in broadcast");
+    assert!(
+        leaked_staged.is_empty(),
+        "incomplete enumeration staged GUIDs leaked into broadcast: {leaked_staged:?}"
+    );
     let intervening_player_g = b.host.spawn_player("willow", "KU_intervene", "WillowI").unwrap();
     let _gi = b.register_active_owner("KU_intervene", intervening_player_g).unwrap();
     let intervening_rock_g: u32 = b
@@ -1677,6 +1733,142 @@ fn mp_r4_ownership_fsm_reconcile_drop_alias_and_quarantine() {
     forged_abort.reservation_token = None;
     assert!(a.record_outbound_aborted_proof_from_ack(304, &forged_abort).is_err());
     a.commit_outbound_migration(304, "KU_cp", &pkt_304.payload_hash, pkt_304.ownership_generation).unwrap();
+
+    // R8 P1-1: ordinary item inside a detached/dropped irreplaceable container
+    // MUST NEVER enter transferable_removal_guids and MUST survive failed first
+    // despawn + absent-root commit retry!
+    let p11_g = a.host.spawn_player("wilson", "KU_r8_p11", "P11").unwrap();
+    let _p11_gen = a.register_active_owner("KU_r8_p11", p11_g).unwrap();
+    let (p11_bp, p11_inner_twig, p11_outer_flint): (u32, u32, u32) = a
+        .host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local p = Ents[...]
+            local bp = SpawnPrefab("backpack")
+            bp._tags["irreplaceable"] = true
+            local inner = SpawnPrefab("twigs")
+            bp.components.container:GiveItem(inner, 1)
+            local outer = SpawnPrefab("flint")
+            p.components.inventory:GiveItem(bp, 1)
+            p.components.inventory:GiveItem(outer, 2)
+            return bp.GUID, inner.GUID, outer.GUID
+            "#,
+        )
+        .call(p11_g as i64)
+        .unwrap();
+    let (pkt_p11, _, _) = a.prepare_outbound_migration(311, "2", 777, p11_g, "KU_r8_p11").unwrap();
+    a.mark_outbound_prepare_dispatched(311).unwrap();
+    let prep_p11 = b.handle_inbound_prepare(&pkt_p11);
+    assert_eq!(prep_p11.state, TransferState::PendingIn);
+    a.mark_outbound_prepared_remote(311, &prep_p11).unwrap();
+    a.mark_outbound_commit_dispatched(311).unwrap();
+    let com_p11 = b.handle_inbound_commit("1", "2", 311, "KU_r8_p11", &pkt_p11.payload_hash, pkt_p11.ownership_generation);
+    assert_eq!(com_p11.state, TransferState::Committed);
+    a.record_outbound_committed_proof_from_ack(311, &com_p11).unwrap();
+    a.host.runtime().lua().load("THROW_ON_REMOVE_ONCE_GUID = ...").call::<()>(p11_outer_flint as i64).unwrap();
+    assert!(a.commit_outbound_migration(311, "KU_r8_p11", &pkt_p11.payload_hash, pkt_p11.ownership_generation).is_err());
+    // Ensure root is absent on retry to exercise transferable_removal_guids recovery path!
+    a.host
+        .runtime()
+        .lua()
+        .load("local p = Ents[...]; if p ~= nil and p:IsValid() then p:Remove() end")
+        .call::<()>(p11_g as i64)
+        .unwrap();
+    a.commit_outbound_migration(311, "KU_r8_p11", &pkt_p11.payload_hash, pkt_p11.ownership_generation).unwrap();
+    assert!(!a.is_entity_valid(p11_g).unwrap(), "p11 player root must be retired");
+    assert!(!a.is_entity_valid(p11_outer_flint).unwrap(), "p11 outer transferable flint must be retired");
+    assert!(a.is_entity_valid(p11_bp).unwrap(), "p11 dropped irreplaceable backpack must stay alive");
+    assert!(a.is_entity_valid(p11_inner_twig).unwrap(), "p11 ordinary item inside dropped irreplaceable container must stay alive");
+    {
+        let st = a.host.bridge().entities.lock().unwrap();
+        assert!(st.is_valid(p11_bp), "p11 irreplaceable backpack native handle must stay valid");
+        assert!(st.is_valid(p11_inner_twig), "p11 inner ordinary item native handle must stay valid");
+    }
+
+    // R8 P1-2: migration commit retry MUST apply collect_other_live_players_item_guids
+    // filter even when source root is STILL ALIVE (`mark_migrated_away == true`)!
+    let p12a_g = a.host.spawn_player("wilson", "KU_r8_p12a", "P12A").unwrap();
+    let _p12a_gen = a.register_active_owner("KU_r8_p12a", p12a_g).unwrap();
+    let p12b_g = a.host.spawn_player("willow", "KU_r8_p12b", "P12B").unwrap();
+    let _p12b_gen = a.register_active_owner("KU_r8_p12b", p12b_g).unwrap();
+    let p12_twig: u32 = a
+        .host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local p = Ents[...]
+            local tw = SpawnPrefab("twigs")
+            p.components.inventory:GiveItem(tw, 1)
+            local orig_rm = p.Remove
+            local hold_once = true
+            p.Remove = function(self)
+                if hold_once then
+                    hold_once = false
+                    error("hold p12a root alive once", 0)
+                end
+                return orig_rm(self)
+            end
+            return tw.GUID
+            "#,
+        )
+        .call::<i64>(p12a_g as i64)
+        .unwrap() as u32;
+    let (pkt_p12, _, _) = a.prepare_outbound_migration(312, "2", 777, p12a_g, "KU_r8_p12a").unwrap();
+    a.mark_outbound_prepare_dispatched(312).unwrap();
+    let prep_p12 = b.handle_inbound_prepare(&pkt_p12);
+    assert_eq!(prep_p12.state, TransferState::PendingIn);
+    a.mark_outbound_prepared_remote(312, &prep_p12).unwrap();
+    a.mark_outbound_commit_dispatched(312).unwrap();
+    let com_p12 = b.handle_inbound_commit("1", "2", 312, "KU_r8_p12a", &pkt_p12.payload_hash, pkt_p12.ownership_generation);
+    assert_eq!(com_p12.state, TransferState::Committed);
+    a.record_outbound_committed_proof_from_ack(312, &com_p12).unwrap();
+    a.host.runtime().lua().load("THROW_ON_REMOVE_ONCE_GUID = ...").call::<()>(p12_twig as i64).unwrap();
+    assert!(a.commit_outbound_migration(312, "KU_r8_p12a", &pkt_p12.payload_hash, pkt_p12.ownership_generation).is_err());
+    assert!(a.is_entity_valid(p12a_g).unwrap(), "p12a root must still be alive before retry");
+    assert!(a.is_entity_valid(p12_twig).unwrap(), "p12 twig must still be alive before handoff");
+    // Move surviving twig to live Player B before retrying migration commit!
+    a.host
+        .runtime()
+        .lua()
+        .load("local pb, tw = Ents[...], Ents[select(2, ...)]; pb.components.inventory:GiveItem(tw, 1)")
+        .call::<()>((p12b_g as i64, p12_twig as i64))
+        .unwrap();
+    a.commit_outbound_migration(312, "KU_r8_p12a", &pkt_p12.payload_hash, pkt_p12.ownership_generation).unwrap();
+    assert!(!a.is_entity_valid(p12a_g).unwrap(), "p12a root must retire on retry");
+    assert!(a.is_entity_valid(p12_twig).unwrap(), "twig owned by Player B must survive p12a commit retry");
+    assert!(a.host.bridge().entities.lock().unwrap().is_valid(p12_twig));
+
+    // R8 P1-3: source root ALREADY absent on the INITIAL verified remote commit
+    // MUST succeed in ONE invocation using transferable_removal_guids recovery!
+    let p13_g = a.host.spawn_player("wilson", "KU_r8_p13", "P13").unwrap();
+    let _p13_gen = a.register_active_owner("KU_r8_p13", p13_g).unwrap();
+    let p13_twig: u32 = a
+        .host
+        .runtime()
+        .lua()
+        .load("local p = Ents[...]; local tw = SpawnPrefab('twigs'); p.components.inventory:GiveItem(tw, 1); return tw.GUID")
+        .call::<i64>(p13_g as i64)
+        .unwrap() as u32;
+    let (pkt_p13, _, _) = a.prepare_outbound_migration(313, "2", 777, p13_g, "KU_r8_p13").unwrap();
+    a.mark_outbound_prepare_dispatched(313).unwrap();
+    let prep_p13 = b.handle_inbound_prepare(&pkt_p13);
+    assert_eq!(prep_p13.state, TransferState::PendingIn);
+    a.mark_outbound_prepared_remote(313, &prep_p13).unwrap();
+    a.mark_outbound_commit_dispatched(313).unwrap();
+    let com_p13 = b.handle_inbound_commit("1", "2", 313, "KU_r8_p13", &pkt_p13.payload_hash, pkt_p13.ownership_generation);
+    assert_eq!(com_p13.state, TransferState::Committed);
+    a.record_outbound_committed_proof_from_ack(313, &com_p13).unwrap();
+    // Remove root BEFORE the very first commit_outbound_migration call!
+    a.host.runtime().lua().load("Ents[...]:Remove()").call::<()>(p13_g as i64).unwrap();
+    assert!(!a.is_entity_valid(p13_g).unwrap());
+    assert!(a.is_entity_valid(p13_twig).unwrap());
+    a.commit_outbound_migration(313, "KU_r8_p13", &pkt_p13.payload_hash, pkt_p13.ownership_generation)
+        .expect("absent source root on initial verified remote commit must complete in ONE invocation");
+    assert!(!a.is_entity_valid(p13_twig).unwrap(), "single-call absent-root recovery must retire transferable twig");
+    assert!(!a.host.bridge().entities.lock().unwrap().is_valid(p13_twig));
 }
 
 #[test]

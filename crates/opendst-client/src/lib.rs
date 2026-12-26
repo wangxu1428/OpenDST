@@ -9,3 +9,6 @@ pub mod timing;
 pub mod network;
 pub mod minimap;
 pub mod skeleton;
+pub mod colour_cube;
+pub mod weather_fx;
+pub mod terrain_blend;

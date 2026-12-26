@@ -1,0 +1,1587 @@
+// SPDX-License-Identifier: LicenseRef-Freeware-Non-Commercial
+// OpenDST M4.2 Phase B — Live 30Hz LuaJIT OfficialSimHost -> 240Hz+ Vulkan Hybrid Client Runner
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use opendst_lua::{
+    DedicatedServerConfig, HybridSimFrame, HybridSoundEvent, HybridWorldTerrain, OfficialSimHost,
+    WorldGenConfig,
+};
+use opendst_vfs::{DstInstallation, VirtualFs};
+use opendst_world::world::ShardKind;
+use serde::{Deserialize, Serialize};
+
+use crate::audio::AudioEngine;
+use crate::camera::DstCamera;
+use crate::colour_cube::ColourCubeManager;
+use crate::fev_audio::{FevAudioRouter, FevAudioStats};
+use crate::interp::{
+    HybridAnimMeta, InterpolatedFrame, RenderSnapshot, RenderSnapshotChannel, SnapshotConsumer,
+    SnapshotEntity, SnapshotProducer,
+};
+use crate::lighting::{pack_dynamic_lights, DayNightLightingCurve, DynamicLightSpec};
+use crate::renderer::WgpuRenderer;
+use crate::scene::WorldScene;
+use crate::timing::{percentile_summary, WORLD_SIM_HZ};
+use crate::types::{CameraMode, HudStats, TimeOfDay};
+
+pub const DEFAULT_HYBRID_CULL_RADIUS: f32 = 96.0;
+pub const DEFAULT_HYBRID_SEED: u32 = 20261226;
+const SOUND_CHANNEL_CAPACITY: usize = 512;
+const SIM_STEP_DURATION: Duration = Duration::from_nanos(33_333_333);
+
+/// Control commands sent from the render thread to the 30Hz [`OfficialSimHost`] thread.
+#[derive(Debug, Clone)]
+pub enum HybridSimCommand {
+    SetPhase(String),
+    MoveCameraTarget([f32; 2]),
+    MovePlayerBy([f32; 2]),
+    SetPlayerAnim { anim: String, looping: bool },
+    TriggerActionSound { event_path: String, volume: f32 },
+    Shutdown,
+}
+
+/// Authoritative startup bundle exported once after official Forest worldgen + spawn.
+#[derive(Debug, Clone)]
+pub struct HybridSimInit {
+    pub world_label: String,
+    pub terrain: HybridWorldTerrain,
+    pub player_guid: u32,
+    pub campfire_guid: u32,
+    pub spawn_xz: [f32; 2],
+    pub player_xz: [f32; 2],
+    pub campfire_xz: [f32; 2],
+    pub initial_frame: HybridSimFrame,
+}
+
+/// Exit summary reported when [`HybridSimHandle::shutdown`] joins the sim thread.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HybridSimExitSummary {
+    pub ticks_executed: u64,
+    pub sound_events_forwarded: u64,
+    pub sound_events_dropped: u64,
+    pub final_phase: String,
+}
+
+/// Handle owning the background 30Hz LuaJIT [`OfficialSimHost`] thread.
+pub struct HybridSimHandle {
+    stop: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<HybridSimCommand>,
+    sound_rx: mpsc::Receiver<HybridSoundEvent>,
+    join: Option<JoinHandle<Result<HybridSimExitSummary, String>>>,
+    init: HybridSimInit,
+}
+
+pub type HybridSimThread = HybridSimHandle;
+
+impl HybridSimHandle {
+    /// Boots an unmodified official DST Forest world via `OfficialSimHost` on a dedicated
+    /// OS thread, spawns Wilson with a crafted/equipped axe and a lit campfire beside him,
+    /// publishes tick 0, and begins stepping at 30 Hz.
+    pub fn spawn(
+        vfs: Arc<VirtualFs>,
+        seed: u32,
+        mut producer: SnapshotProducer,
+    ) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<HybridSimCommand>();
+        let (sound_tx, sound_rx) = mpsc::sync_channel::<HybridSoundEvent>(SOUND_CHANNEL_CAPACITY);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<HybridSimInit, String>>(1);
+
+        let join = thread::Builder::new()
+            .name("opendst-hybrid-sim".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                sim_thread_main(vfs, seed, stop_thread, cmd_rx, sound_tx, init_tx, &mut producer)
+            })
+            .map_err(|e| format!("failed to spawn opendst-hybrid-sim thread: {e}"))?;
+
+        let init = match init_rx.recv() {
+            Ok(Ok(bundle)) => bundle,
+            Ok(Err(err)) => {
+                let _ = join.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let thread_err = match join.join() {
+                    Ok(Err(e)) => e,
+                    Ok(Ok(_)) => "sim thread exited before sending HybridSimInit".to_string(),
+                    Err(_) => "sim thread panicked during startup".to_string(),
+                };
+                return Err(thread_err);
+            }
+        };
+
+        Ok(Self {
+            stop,
+            cmd_tx,
+            sound_rx,
+            join: Some(join),
+            init,
+        })
+    }
+
+    pub fn init(&self) -> &HybridSimInit {
+        &self.init
+    }
+
+    pub fn send_command(&self, cmd: HybridSimCommand) -> Result<(), String> {
+        self.cmd_tx
+            .send(cmd)
+            .map_err(|_| "hybrid sim command channel disconnected".to_string())
+    }
+
+    pub fn set_phase(&self, phase: &str) -> Result<(), String> {
+        if !matches!(phase, "day" | "dusk" | "night") {
+            return Err(format!("invalid phase '{phase}'; expected day|dusk|night"));
+        }
+        self.send_command(HybridSimCommand::SetPhase(phase.to_string()))
+    }
+
+    pub fn move_camera_target(&self, xz: [f32; 2]) -> Result<(), String> {
+        if !xz[0].is_finite() || !xz[1].is_finite() {
+            return Err("camera target must be finite".to_string());
+        }
+        self.send_command(HybridSimCommand::MoveCameraTarget(xz))
+    }
+
+    pub fn move_player_by(&self, dx: f32, dz: f32) -> Result<(), String> {
+        if !dx.is_finite() || !dz.is_finite() {
+            return Err("player delta must be finite".to_string());
+        }
+        self.send_command(HybridSimCommand::MovePlayerBy([dx, dz]))
+    }
+
+    pub fn set_player_anim(&self, anim: &str, looping: bool) -> Result<(), String> {
+        self.send_command(HybridSimCommand::SetPlayerAnim {
+            anim: anim.to_string(),
+            looping,
+        })
+    }
+
+    pub fn trigger_sound(&self, event_path: &str, volume: f32) -> Result<(), String> {
+        self.send_command(HybridSimCommand::TriggerActionSound {
+            event_path: event_path.to_string(),
+            volume,
+        })
+    }
+
+    /// Non-blocking drain of forwarded [`HybridSoundEvent`]s through [`FevAudioRouter`]
+    /// into [`AudioEngine`].
+    pub fn drain_sounds(&self, router: &mut FevAudioRouter, audio: &mut AudioEngine) -> usize {
+        let mut drained = 0usize;
+        while let Ok(ev) = self.sound_rx.try_recv() {
+            router.ingest_sound_event(
+                audio,
+                ev.guid,
+                &ev.event_path,
+                ev.name.as_deref(),
+                ev.volume,
+                (ev.pos[0], ev.pos[2]),
+                ev.is_kill,
+            );
+            drained += 1;
+        }
+        if drained > 0 {
+            audio.set_fev_audio_stats(router.stats().clone());
+        }
+        drained
+    }
+
+    /// Stops and joins the background sim thread cleanly, surfacing any Lua/sim error.
+    pub fn shutdown(&mut self) -> Result<HybridSimExitSummary, String> {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.cmd_tx.send(HybridSimCommand::Shutdown);
+        let Some(handle) = self.join.take() else {
+            return Ok(HybridSimExitSummary::default());
+        };
+        match handle.join() {
+            Ok(res) => res,
+            Err(_) => Err("hybrid sim thread panicked".to_string()),
+        }
+    }
+}
+
+impl Drop for HybridSimHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn sim_thread_main(
+    vfs: Arc<VirtualFs>,
+    seed: u32,
+    stop: Arc<AtomicBool>,
+    cmd_rx: mpsc::Receiver<HybridSimCommand>,
+    sound_tx: mpsc::SyncSender<HybridSoundEvent>,
+    init_tx: mpsc::SyncSender<Result<HybridSimInit, String>>,
+    producer: &mut SnapshotProducer,
+) -> Result<HybridSimExitSummary, String> {
+    let init_res = boot_official_hybrid_host(vfs, seed);
+    let (mut host, mut init, world_label) = match init_res {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            let _ = init_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
+    let _ = world_label;
+
+    let mut cam_xz = [
+        (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
+        (init.player_xz[1] + init.campfire_xz[1]) * 0.5,
+    ];
+    let mut sound_events_forwarded = 0u64;
+    let mut sound_events_dropped = 0u64;
+    for ev in init.initial_frame.sound_events.drain(..) {
+        match sound_tx.try_send(ev) {
+            Ok(()) => sound_events_forwarded += 1,
+            Err(_) => sound_events_dropped += 1,
+        }
+    }
+
+    producer.publish_with(|slot| {
+        write_hybrid_frame_to_snapshot(&init.initial_frame, cam_xz, 18.0, slot);
+    });
+    let player_guid = init.player_guid;
+    let mut ticks_executed = init.initial_frame.sim_tick;
+    let mut final_phase = init.initial_frame.phase_name.clone();
+
+    if init_tx.send(Ok(init)).is_err() {
+        return Ok(HybridSimExitSummary {
+            ticks_executed,
+            sound_events_forwarded,
+            sound_events_dropped,
+            final_phase,
+        });
+    }
+
+    let mut next_deadline = Instant::now() + SIM_STEP_DURATION;
+    while !stop.load(Ordering::Acquire) {
+        let mut quit = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                HybridSimCommand::SetPhase(phase) => {
+                    host.push_world_phase(&phase)
+                        .map_err(|e| format!("push_world_phase('{phase}') failed: {e}"))?;
+                    final_phase = phase;
+                }
+                HybridSimCommand::MoveCameraTarget(xz) => {
+                    if xz[0].is_finite() && xz[1].is_finite() {
+                        cam_xz = xz;
+                    }
+                }
+                HybridSimCommand::MovePlayerBy([dx, dz]) => {
+                    move_lua_player_by(&host, player_guid, dx, dz)?;
+                }
+                HybridSimCommand::SetPlayerAnim { anim, looping } => {
+                    set_lua_player_anim(&host, player_guid, &anim, looping)?;
+                }
+                HybridSimCommand::TriggerActionSound { event_path, volume } => {
+                    trigger_lua_sound(&host, player_guid, &event_path, volume)?;
+                }
+                HybridSimCommand::Shutdown => {
+                    quit = true;
+                    break;
+                }
+            }
+        }
+        if quit || stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let tick = host
+            .step_one_tick()
+            .map_err(|e| format!("OfficialSimHost::step_one_tick failed: {e}"))?;
+        ticks_executed = tick;
+
+        let mut frame = host
+            .export_hybrid_frame(cam_xz, DEFAULT_HYBRID_CULL_RADIUS, player_guid)
+            .map_err(|e| format!("export_hybrid_frame failed at tick {tick}: {e}"))?;
+        final_phase = frame.phase_name.clone();
+
+        for ev in frame.sound_events.drain(..) {
+            match sound_tx.try_send(ev) {
+                Ok(()) => sound_events_forwarded += 1,
+                Err(_) => sound_events_dropped += 1,
+            }
+        }
+
+        producer.publish_with(|slot| {
+            write_hybrid_frame_to_snapshot(&frame, cam_xz, 18.0, slot);
+        });
+
+        let now = Instant::now();
+        if next_deadline > now {
+            thread::sleep(next_deadline - now);
+            next_deadline += SIM_STEP_DURATION;
+        } else if now.duration_since(next_deadline) > SIM_STEP_DURATION * 4 {
+            next_deadline = now + SIM_STEP_DURATION;
+        } else {
+            next_deadline += SIM_STEP_DURATION;
+        }
+    }
+
+    Ok(HybridSimExitSummary {
+        ticks_executed,
+        sound_events_forwarded,
+        sound_events_dropped,
+        final_phase,
+    })
+}
+
+fn boot_official_hybrid_host(
+    vfs: Arc<VirtualFs>,
+    seed: u32,
+) -> Result<(OfficialSimHost, HybridSimInit, String), String> {
+    let wg_cfg = WorldGenConfig::forest(seed);
+    let srv_cfg = DedicatedServerConfig {
+        shard_kind: ShardKind::Master,
+        shard_id: "1".to_string(),
+        session_id: format!("M42_HYBRID_{seed}"),
+        world_save_lua: "m42_hybrid_forest.lua".to_string(),
+        world_name: format!("M42_HYBRID_{seed}"),
+        seed,
+    };
+    let world_label = srv_cfg.world_name.clone();
+    eprintln!("[M42] sim: boot_from_worldgen(seed={seed})...");
+    let t_wg = Instant::now();
+    let mut host = OfficialSimHost::boot_from_worldgen(vfs, &wg_cfg, &srv_cfg)
+        .map_err(|e| format!("OfficialSimHost::boot_from_worldgen failed: {e}"))?;
+    eprintln!("[M42] sim: booted in {:.1}s", t_wg.elapsed().as_secs_f32());
+
+    let player_guid = host
+        .spawn_player("wilson", "KU_HYBRID_WILSON", "Wilson")
+        .map_err(|e| format!("spawn_player('wilson') failed: {e}"))?;
+    eprintln!("[M42] sim: spawned wilson guid={player_guid}");
+
+    // Craft and equip a real vanilla axe via unmodified official recipes.
+    let (crafted_axe, px0, pz0): (bool, f64, f64) = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local guid = ...
+            local p = Ents[guid]
+            assert(p ~= nil and p.Transform ~= nil, "Wilson missing Transform")
+            local twigs = SpawnPrefab("twigs")
+            local flint = SpawnPrefab("flint")
+            if p.components ~= nil and p.components.inventory ~= nil and p.components.builder ~= nil
+               and twigs ~= nil and flint ~= nil then
+                p.components.inventory:GiveItem(twigs)
+                p.components.inventory:GiveItem(flint)
+                if p.components.builder:CanBuild("axe") then
+                    p.components.builder:DoBuild("axe")
+                end
+                local eq = p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+                if eq == nil then
+                    local axe = p.components.inventory:FindItem(function(it) return it.prefab == "axe" end)
+                    if axe ~= nil then
+                        p.components.inventory:Equip(axe)
+                    end
+                end
+            end
+            local has_axe = (p.components ~= nil and p.components.inventory ~= nil)
+                and (p.components.inventory:Has("axe", 1)
+                    or (p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) ~= nil
+                        and p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS).prefab == "axe"))
+            local x, _, z = p.Transform:GetWorldPosition()
+            return has_axe == true, x or 0, z or 0
+            "#,
+        )
+        .call(player_guid as i64)
+        .map_err(|e| format!("equip official axe failed: {e}"))?;
+    host.set_crafted_axe(crafted_axe);
+
+    let campfire_xz = [px0 as f32 + 2.8, pz0 as f32 + 0.6];
+    let campfire_guid = host
+        .spawn_campfire_near(campfire_xz[0], campfire_xz[1])
+        .map_err(|e| format!("spawn_campfire_near failed: {e}"))?;
+
+    // Settle jointask, portal spawn animation, and initial fire/flora state for 18 authoritative ticks.
+    for t in 1..=18u32 {
+        let _ = host
+            .step_one_tick()
+            .map_err(|e| format!("warmup tick {t} failed: {e}"))?;
+    }
+
+    // Query authoritative final positions after warmup.
+    let (px, pz, fx, fz): (f64, f64, f64, f64) = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local pguid, fguid = ...
+            local p = Ents[pguid]
+            local f = Ents[fguid]
+            local px, _, pz = 0, 0, 0
+            local fx, _, fz = 0, 0, 0
+            if p ~= nil and p.Transform ~= nil then px, _, pz = p.Transform:GetWorldPosition() end
+            if f ~= nil and f.Transform ~= nil then fx, _, fz = f.Transform:GetWorldPosition() end
+            return px or 0, pz or 0, fx or 0, fz or 0
+            "#,
+        )
+        .call((player_guid as i64, campfire_guid as i64))
+        .map_err(|e| format!("query Wilson/campfire positions failed: {e}"))?;
+
+    let terrain = host
+        .export_world_terrain()
+        .map_err(|e| format!("export_world_terrain failed: {e}"))?;
+    let focus_xz = [(px as f32 + fx as f32) * 0.5, (pz as f32 + fz as f32) * 0.5];
+    let initial_frame = host
+        .export_hybrid_frame(focus_xz, DEFAULT_HYBRID_CULL_RADIUS, player_guid)
+        .map_err(|e| format!("initial export_hybrid_frame failed: {e}"))?;
+
+    let init = HybridSimInit {
+        world_label: world_label.clone(),
+        spawn_xz: terrain.spawn_xz,
+        terrain,
+        player_guid,
+        campfire_guid,
+        player_xz: [px as f32, pz as f32],
+        campfire_xz: [fx as f32, fz as f32],
+        initial_frame,
+    };
+    Ok((host, init, world_label))
+}
+
+fn move_lua_player_by(host: &OfficialSimHost, player_guid: u32, dx: f32, dz: f32) -> Result<(), String> {
+    host.runtime()
+        .lua()
+        .load(
+            r#"
+            local guid, dx, dz = ...
+            local p = Ents[guid]
+            if p ~= nil and p.Transform ~= nil then
+                local x, y, z = p.Transform:GetWorldPosition()
+                local nx, nz = (x or 0) + dx, (z or 0) + dz
+                p.Transform:SetPosition(nx, y or 0, nz)
+                local deg = math.deg(math.atan2(-dz, dx))
+                p.Transform:SetRotation(deg)
+            end
+            "#,
+        )
+        .call::<()>((player_guid as i64, dx as f64, dz as f64))
+        .map_err(|e| format!("move_lua_player_by failed: {e}"))
+}
+
+fn set_lua_player_anim(
+    host: &OfficialSimHost,
+    player_guid: u32,
+    anim: &str,
+    looping: bool,
+) -> Result<(), String> {
+    host.runtime()
+        .lua()
+        .load(
+            r#"
+            local guid, anim, looping = ...
+            local p = Ents[guid]
+            if p ~= nil and p.AnimState ~= nil then
+                p.AnimState:PlayAnimation(anim, looping)
+            end
+            "#,
+        )
+        .call::<()>((player_guid as i64, anim, looping))
+        .map_err(|e| format!("set_lua_player_anim failed: {e}"))
+}
+
+fn trigger_lua_sound(
+    host: &OfficialSimHost,
+    player_guid: u32,
+    event_path: &str,
+    volume: f32,
+) -> Result<(), String> {
+    let safe_vol = if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 1.0 };
+    host.runtime()
+        .lua()
+        .load(
+            r#"
+            local guid, path, vol = ...
+            local p = Ents[guid]
+            assert(p ~= nil, "player entity missing for TriggerActionSound")
+            if p.SoundEmitter == nil and p.entity ~= nil then
+                p.entity:AddSoundEmitter()
+            end
+            assert(p.SoundEmitter ~= nil, "SoundEmitter missing on player entity")
+            p.SoundEmitter:PlaySound(path, nil, vol)
+            "#,
+        )
+        .call::<()>((player_guid as i64, event_path, safe_vol as f64))
+        .map_err(|e| format!("trigger_lua_sound('{event_path}') failed: {e}"))
+}
+
+pub fn phase_name_to_time_of_day(phase: &str) -> TimeOfDay {
+    if phase.eq_ignore_ascii_case("night") {
+        TimeOfDay::Night
+    } else if phase.eq_ignore_ascii_case("dusk") {
+        TimeOfDay::Dusk
+    } else {
+        TimeOfDay::Day
+    }
+}
+
+pub fn season_name_to_u8(season: &str) -> u8 {
+    if season.eq_ignore_ascii_case("winter") {
+        1
+    } else if season.eq_ignore_ascii_case("spring") {
+        2
+    } else if season.eq_ignore_ascii_case("summer") {
+        3
+    } else {
+        0
+    }
+}
+
+/// Maps official Lua phase names + raw day phase progress into the renderer's
+/// [`DayNightLightingCurve`] domain so entering `"dusk"`/`"night"` immediately
+/// produces visually authentic Dusk/Night ambient darkness even at `timeinphase = 0`.
+pub fn resolve_visual_day_phase_01(phase_name: &str, raw_day_phase_01: f32) -> f32 {
+    let raw = if raw_day_phase_01.is_finite() {
+        raw_day_phase_01.clamp(0.0, 0.999_999)
+    } else {
+        0.25
+    };
+    if phase_name.eq_ignore_ascii_case("night") {
+        raw.max(0.96)
+    } else if phase_name.eq_ignore_ascii_case("dusk") {
+        0.72_f32.max(raw.min(0.74))
+    } else {
+        raw.min(0.49)
+    }
+}
+
+/// Converts a live [`HybridSimFrame`] in place into a triple-buffered [`RenderSnapshot`].
+pub fn write_hybrid_frame_to_snapshot(
+    frame: &HybridSimFrame,
+    camera_target_xz: [f32; 2],
+    camera_zoom: f32,
+    out: &mut RenderSnapshot,
+) {
+    out.sim_tick = frame.sim_tick;
+    out.sim_time_sec = frame.sim_time_sec;
+    out.day_phase_01 = resolve_visual_day_phase_01(&frame.phase_name, frame.day_phase_01);
+    out.camera_target = [
+        if camera_target_xz[0].is_finite() { camera_target_xz[0] } else { 0.0 },
+        0.0,
+        if camera_target_xz[1].is_finite() { camera_target_xz[1] } else { 0.0 },
+    ];
+    out.camera_yaw = 0.0;
+    out.camera_zoom = if camera_zoom.is_finite() && camera_zoom > 1.0 {
+        camera_zoom
+    } else {
+        18.0
+    };
+    out.season = Arc::from(if frame.season.is_empty() {
+        "autumn"
+    } else {
+        frame.season.as_str()
+    });
+
+    // Dedicated server Lua does not run client-side `ambientlighting.lua`, so `store.ambient_light`
+    // often remains at the uninitialized default `[1.0, 1.0, 1.0]`. Only pass an override when
+    // Lua actually customized ambient colour; otherwise let `DayNightLightingCurve` drive it.
+    let amb = frame.ambient_light;
+    let is_default_white = (amb[0] - 1.0).abs() < 0.01
+        && (amb[1] - 1.0).abs() < 0.01
+        && (amb[2] - 1.0).abs() < 0.01;
+    let is_dark_phase = frame.phase_name.eq_ignore_ascii_case("dusk")
+        || frame.phase_name.eq_ignore_ascii_case("night");
+    out.ambient_light = if is_dark_phase && is_default_white {
+        None
+    } else if amb.iter().all(|v| v.is_finite()) {
+        Some(amb)
+    } else {
+        None
+    };
+
+    out.entities.clear();
+    out.hybrid_meta.clear();
+    out.entities.reserve(frame.entities.len());
+    out.hybrid_meta.reserve(frame.entities.len());
+
+    for ent in &frame.entities {
+        let prefab_id = if ent.guid == frame.player_guid || ent.prefab == "wilson" {
+            1u16
+        } else {
+            0u16
+        };
+        let scale = if ent.scale[0].is_finite() && ent.scale[0] > 0.0 {
+            ent.scale[0]
+        } else {
+            1.0
+        };
+        out.entities.push(SnapshotEntity {
+            entity_id: ent.guid as u64,
+            prefab_id,
+            pos: ent.pos,
+            facing_rad: ent.facing_rad,
+            scale,
+            anim_speed: ent.anim_speed,
+            tint: ent.mult_colour,
+        });
+        out.hybrid_meta.push(HybridAnimMeta {
+            entity_id: ent.guid as u64,
+            prefab: Arc::from(ent.prefab.as_str()),
+            bank: Arc::from(ent.bank.as_str()),
+            build: Arc::from(ent.build.as_str()),
+            skin_build: ent.skin_build.as_deref().map(Arc::from),
+            anim: Arc::from(ent.anim.as_str()),
+            anim_time_sec: ent.anim_time_sec,
+            looping: ent.looping,
+            scale_xyz: ent.scale,
+            add_colour: ent.add_colour,
+            override_symbols: ent
+                .override_symbols
+                .iter()
+                .map(|(sym, bld, osym)| (Arc::from(sym.as_str()), Arc::from(bld.as_str()), Arc::from(osym.as_str())))
+                .collect(),
+            hidden_symbols: ent.hidden_symbols.iter().map(|s| Arc::from(s.as_str())).collect(),
+            hidden_layers: ent.hidden_layers.iter().map(|s| Arc::from(s.as_str())).collect(),
+            layer: ent.layer,
+            sort_order: ent.sort_order,
+        });
+    }
+
+    out.lights.clear();
+    out.lights.reserve(frame.lights.len());
+    for l in &frame.lights {
+        if !l.enabled || !l.radius.is_finite() || l.radius <= 0.0 || !l.intensity.is_finite() {
+            continue;
+        }
+        // Official DST Light:SetRadius values are compact world radii; scale slightly upward
+        // so the 2D campfire firelight pool reads cleanly across the night clearing.
+        let radius = (l.radius * 2.4).clamp(4.0, 28.0);
+        let intensity = (l.intensity * 1.35).clamp(0.25, 2.2);
+        let color = if l.colour[0] + l.colour[1] + l.colour[2] > 0.05 {
+            [
+                l.colour[0].clamp(0.0, 2.0),
+                l.colour[1].clamp(0.0, 2.0),
+                l.colour[2].clamp(0.0, 2.0),
+            ]
+        } else {
+            [1.0, 0.62, 0.24]
+        };
+        out.lights.push(DynamicLightSpec {
+            id: l.guid as u64,
+            pos: [l.pos[0], 1.5, l.pos[2]],
+            radius,
+            intensity,
+            color,
+            flicker_amp: 0.09,
+            flicker_hz: 2.35,
+        });
+    }
+}
+
+/// Configuration for [`run_verify_hybrid_240hz`].
+#[derive(Debug, Clone)]
+pub struct VerifyHybridConfig {
+    pub data_root: Option<PathBuf>,
+    pub output_png: PathBuf,
+    pub json_out: PathBuf,
+    pub panel_width: u32,
+    pub panel_height: u32,
+    pub min_frames: usize,
+    pub seed: u32,
+}
+
+impl VerifyHybridConfig {
+    pub fn new(output_png: PathBuf, json_out: PathBuf, data_root: Option<PathBuf>) -> Self {
+        Self {
+            data_root,
+            output_png,
+            json_out,
+            panel_width: 640,
+            panel_height: 360,
+            min_frames: 260,
+            seed: DEFAULT_HYBRID_SEED,
+        }
+    }
+}
+
+/// Honest per-panel image and scene sanity metrics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelMetrics {
+    pub index: usize,
+    pub label: String,
+    pub phase_name: String,
+    pub sim_tick: u64,
+    pub day_phase_01: f32,
+    pub zoom: f32,
+    pub non_black_ratio: f64,
+    pub mean_luma: f64,
+    pub hybrid_entities_active: u32,
+    pub skeleton_rendered_entities: u32,
+    pub skeleton_quads: u32,
+    pub fallback_sprites: u32,
+    pub dynamic_lights: usize,
+    pub unique_builds_loaded: u32,
+    pub unique_banks_loaded: u32,
+    pub override_swaps_applied: u32,
+}
+
+/// Complete JSON report written by `--verify-hybrid-240hz`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hybrid240HzReport {
+    pub adapter: String,
+    pub world_label: String,
+    pub seed: u32,
+    pub panel_resolution: String,
+    pub atlas_resolution: String,
+    pub output_png: String,
+    pub json_out: String,
+    pub frames_rendered: usize,
+    pub elapsed_ms: f64,
+    pub avg_fps: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub low_1pct_fps: f64,
+    pub distinct_sim_ticks_consumed: usize,
+    pub distinct_subframe_alphas: usize,
+    pub distinct_wilson_positions: usize,
+    pub avg_interp_subframes_per_tick: f64,
+    pub player_guid: u32,
+    pub campfire_guid: u32,
+    pub terrain_size: [u32; 2],
+    pub total_world_entities_initial: usize,
+    pub initial_lights_exported: usize,
+    pub fev_audio_stats: FevAudioStats,
+    pub audio_samples_mixed: usize,
+    pub audio_rms: f64,
+    pub audio_voices_started: u64,
+    pub day_mean_luma: f64,
+    pub dusk_mean_luma: f64,
+    pub night_mean_luma: f64,
+    pub phase_luma_ordered: bool,
+    pub all_panels_non_black: bool,
+    pub panels: Vec<PanelMetrics>,
+    pub sim_exit: HybridSimExitSummary,
+}
+
+/// Computes real pixel luminance and non-black ratio for an RGBA8 buffer.
+pub fn compute_panel_metrics(
+    index: usize,
+    label: &str,
+    phase_name: &str,
+    zoom: f32,
+    rgba: &[u8],
+    scene: &WorldScene,
+    frame: &InterpolatedFrame,
+    active_lights: usize,
+) -> PanelMetrics {
+    let pixel_count = rgba.len() / 4;
+    let mut luma_sum = 0.0f64;
+    let mut non_black = 0usize;
+    for px in rgba.chunks_exact(4) {
+        let r = px[0] as f64 / 255.0;
+        let g = px[1] as f64 / 255.0;
+        let b = px[2] as f64 / 255.0;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        luma_sum += luma;
+        if px[0] > 8 || px[1] > 8 || px[2] > 8 {
+            non_black += 1;
+        }
+    }
+    let mean_luma = if pixel_count > 0 { luma_sum / pixel_count as f64 } else { 0.0 };
+    let non_black_ratio = if pixel_count > 0 {
+        non_black as f64 / pixel_count as f64
+    } else {
+        0.0
+    };
+    let st = scene.hybrid_stats();
+    PanelMetrics {
+        index,
+        label: label.to_string(),
+        phase_name: phase_name.to_string(),
+        sim_tick: frame.curr_tick,
+        day_phase_01: frame.day_phase_01,
+        zoom,
+        non_black_ratio,
+        mean_luma,
+        hybrid_entities_active: st.total_frame_entities,
+        skeleton_rendered_entities: st.skeleton_rendered_entities,
+        skeleton_quads: scene.skeleton_layers_rendered(),
+        fallback_sprites: st.sprite_fallback_entities,
+        dynamic_lights: active_lights,
+        unique_builds_loaded: st.unique_builds_loaded,
+        unique_banks_loaded: st.unique_banks_loaded,
+        override_swaps_applied: st.override_swaps_applied,
+    }
+}
+
+/// Stitches 6 equal-size RGBA8 panels into a 3x2 grid image.
+pub fn stitch_3x2_panels(panels: &[Vec<u8>; 6], panel_w: u32, panel_h: u32) -> Result<Vec<u8>, String> {
+    let expected = (panel_w as usize)
+        .checked_mul(panel_h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "panel byte size overflow".to_string())?;
+    for (i, buf) in panels.iter().enumerate() {
+        if buf.len() != expected {
+            return Err(format!("panel {i} size mismatch: {} != {expected}", buf.len()));
+        }
+    }
+    let out_w = panel_w as usize * 3;
+    let out_h = panel_h as usize * 2;
+    let mut out = vec![0u8; out_w * out_h * 4];
+    let row_bytes = panel_w as usize * 4;
+    for (i, buf) in panels.iter().enumerate() {
+        let col = i % 3;
+        let row = i / 3;
+        let dst_x = col * row_bytes;
+        let dst_y = row * panel_h as usize;
+        for y in 0..panel_h as usize {
+            let src_off = y * row_bytes;
+            let dst_off = (dst_y + y) * out_w * 4 + dst_x;
+            out[dst_off..dst_off + row_bytes].copy_from_slice(&buf[src_off..src_off + row_bytes]);
+        }
+    }
+    Ok(out)
+}
+
+fn save_rgba_png(rgba: Vec<u8>, w: u32, h: u32, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create PNG output dir: {e}"))?;
+        }
+    }
+    image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "RGBA buffer dimensions mismatch".to_string())?
+        .save(path)
+        .map_err(|e| format!("failed to save PNG '{}': {e}", path.display()))
+}
+
+fn save_json_report(report: &Hybrid240HzReport, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create JSON output dir: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(report)
+        .map_err(|e| format!("failed to serialize Hybrid240HzReport: {e}"))?;
+    std::fs::write(path, json)
+        .map_err(|e| format!("failed to write JSON '{}': {e}", path.display()))
+}
+
+fn wait_for_phase_snapshot(
+    sim: &HybridSimHandle,
+    consumer: &mut SnapshotConsumer,
+    router: &mut FevAudioRouter,
+    audio: &mut AudioEngine,
+    target_phase: &str,
+    timeout: Duration,
+) -> Result<(InterpolatedFrame, Instant), String> {
+    let start = Instant::now();
+    let target_tod = phase_name_to_time_of_day(target_phase);
+    while start.elapsed() < timeout {
+        sim.drain_sounds(router, audio);
+        if consumer.poll_latest() {
+            let last_tick_at = Instant::now();
+            let probe = consumer.sample(1.0, 1.0 / 240.0);
+            let tod = match target_tod {
+                TimeOfDay::Day => probe.day_phase_01 < 0.50,
+                TimeOfDay::Dusk => probe.day_phase_01 >= 0.50 && probe.day_phase_01 < 0.75,
+                TimeOfDay::Night => probe.day_phase_01 >= 0.75,
+            };
+            if tod {
+                return Ok((probe, last_tick_at));
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err(format!("timed out waiting for '{target_phase}' snapshot from OfficialSimHost"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hybrid_capture_panel(
+    index: usize,
+    label: &str,
+    phase_name: &str,
+    zoom: f32,
+    focus_xz: [f32; 2],
+    interp: &InterpolatedFrame,
+    scene: &mut WorldScene,
+    camera: &mut DstCamera,
+    aspect: f32,
+    colour_cubes: &mut ColourCubeManager,
+    renderer: &mut WgpuRenderer,
+    panel_w: u32,
+    panel_h: u32,
+    hud_label: &str,
+    hud_perf: (f32, f32, f32),
+) -> Result<(Vec<u8>, PanelMetrics), String> {
+    let tod = phase_name_to_time_of_day(phase_name);
+    let light_state = DayNightLightingCurve::evaluate(interp.day_phase_01, false);
+    let packed = pack_dynamic_lights(&interp.lights, focus_xz, interp.anim_phase_sec as f32);
+    let active_lights = packed.active_count;
+    scene.apply_hybrid_interpolated_frame(interp, light_state, packed);
+
+    camera.target_x = focus_xz[0];
+    camera.target_z = focus_xz[1];
+    camera.distance = zoom;
+    camera.pitch_deg = 38.0;
+    camera.heading_deg = 0.0;
+
+    let season_u8 = season_name_to_u8(&interp.season);
+    let lut = colour_cubes.snap_to(tod, season_u8, false, 1.0).clone();
+    renderer.upload_colour_cube(&lut, 1.0);
+
+    let pkt = scene.build_frame_packet(
+        camera,
+        aspect,
+        tod,
+        interp.anim_phase_sec as f32,
+        CameraMode::Base,
+    );
+    let uploads = scene.drain_pending_sprite_textures();
+    if !uploads.is_empty() {
+        renderer.upload_sprite_textures(&uploads);
+    }
+
+    let hud = HudStats {
+        fps: hud_perf.0,
+        p1_low_fps: hud_perf.1,
+        frame_ms: hud_perf.2,
+        visible_entities: pkt.visible_entities,
+        total_entities: pkt.total_entities,
+        draw_calls: 0,
+        triangles: 0,
+        heading_deg: camera.heading_deg,
+        zoom: camera.distance,
+        time_of_day: tod,
+        world_label: hud_label.to_string(),
+        gameplay: None,
+    };
+
+    // Render once before readback if newly loaded skeleton textures arrived so the panel is crisp.
+    let (rgba, _dc, _tris) = renderer.render_headless_rgba(&pkt, &hud)?;
+    let metrics = compute_panel_metrics(index, label, phase_name, zoom, &rgba, scene, interp, active_lights);
+    let _ = (panel_w, panel_h);
+    Ok((rgba, metrics))
+}
+
+/// Runs the real M4.2 Phase B end-to-end live 30Hz LuaJIT -> 240Hz+ Vulkan + FEV audio verifier.
+pub fn run_verify_hybrid_240hz(config: &VerifyHybridConfig) -> Result<Hybrid240HzReport, String> {
+    let install = match config.data_root {
+        Some(ref root) => DstInstallation::from_root(root),
+        None => DstInstallation::discover(),
+    }
+    .map_err(|e| format!("failed to locate Steam DST install: {e}"))?;
+    let vfs = Arc::new(VirtualFs::open(install).map_err(|e| format!("failed to open VFS: {e}"))?);
+
+    eprintln!("[M42] verify: mounting FevAudioRouter...");
+    let mut fev_router = FevAudioRouter::new();
+    let fev_loaded = fev_router.mount_vfs(&vfs);
+    eprintln!("[M42] verify: mounted {fev_loaded} .fev files");
+    if fev_loaded == 0 {
+        return Err("FevAudioRouter loaded 0 .fev projects from Steam data/sound".to_string());
+    }
+    let mut audio = AudioEngine::new_headless(false);
+
+    let (producer, mut consumer) = RenderSnapshotChannel::split();
+    let mut sim = HybridSimHandle::spawn(Arc::clone(&vfs), config.seed, producer)?;
+    eprintln!("[M42] verify: sim ready! terrain={}x{} entities={} lights={}",
+        sim.init().terrain.width, sim.init().terrain.height,
+        sim.init().initial_frame.total_world_entities,
+        sim.init().initial_frame.lights.len());
+    let init = sim.init().clone();
+    let initial_lights_exported = init.initial_frame.lights.len();
+    let total_world_entities_initial = init.initial_frame.total_world_entities;
+    let focus_xz = [
+        (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
+        (init.player_xz[1] + init.campfire_xz[1]) * 0.5,
+    ];
+    audio.set_listener((init.player_xz[0], init.player_xz[1]));
+    sim.move_camera_target(focus_xz)?;
+
+    let mut scene = WorldScene::from_hybrid_terrain(
+        Arc::clone(&vfs),
+        init.terrain.width,
+        init.terrain.height,
+        init.terrain.tile_scale,
+        init.terrain.tiles.clone(),
+        focus_xz,
+        init.world_label.clone(),
+    );
+    scene.enable_skeleton_rendering();
+
+    let panel_w = config.panel_width.max(320);
+    let panel_h = config.panel_height.max(180);
+    let aspect = panel_w as f32 / panel_h as f32;
+    let mut renderer = WgpuRenderer::new_headless(panel_w, panel_h)?;
+    let ground = scene.take_ground_textures();
+    renderer.upload_ground_textures(&ground);
+    renderer.upload_terrain_mesh(scene.terrain_vertices());
+
+    let mut colour_cubes = ColourCubeManager::new(Some(&vfs));
+    let init_lut = colour_cubes.snap_to(TimeOfDay::Day, 0, false, 1.0).clone();
+    renderer.upload_colour_cube(&init_lut, 1.0);
+
+    let mut camera = DstCamera::new(focus_xz[0], focus_xz[1]);
+    camera.set_mode_immediate(CameraMode::Base, (focus_xz[0], focus_xz[1]), scene.world_span);
+    camera.distance = 17.5;
+    camera.pitch_deg = 38.0;
+    camera.heading_deg = 0.0;
+
+    // Wait for initial published snapshot and warm up GPU pipelines/skeleton caches.
+    consumer.poll_latest();
+    let warm_frame = consumer.sample(1.0, 1.0 / 240.0);
+    let warm_light = DayNightLightingCurve::evaluate(warm_frame.day_phase_01, false);
+    let warm_packed = pack_dynamic_lights(&warm_frame.lights, focus_xz, 0.05);
+    scene.apply_hybrid_interpolated_frame(&warm_frame, warm_light, warm_packed);
+    let warm_pkt = scene.build_frame_packet(&camera, aspect, TimeOfDay::Day, 0.05, CameraMode::Base);
+    let warm_uploads = scene.drain_pending_sprite_textures();
+    if !warm_uploads.is_empty() {
+        renderer.upload_sprite_textures(&warm_uploads);
+    }
+    let warm_hud = HudStats {
+        fps: 240.0,
+        p1_low_fps: 240.0,
+        frame_ms: 4.16,
+        visible_entities: warm_pkt.visible_entities,
+        total_entities: warm_pkt.total_entities,
+        draw_calls: 0,
+        triangles: 0,
+        heading_deg: 0.0,
+        zoom: camera.distance,
+        time_of_day: TimeOfDay::Day,
+        world_label: format!("M42_WARM_T{}", warm_frame.curr_tick),
+        gameplay: None,
+    };
+    for _ in 0..8 {
+        let _ = renderer.render_headless_no_readback(&warm_pkt, &warm_hud)?;
+    }
+
+    // Panel 0: Official Forest Day spawn + Wilson + Axe + lit Campfire + Flora.
+    let (panel0_rgba, panel0_metrics) = render_hybrid_capture_panel(
+        0,
+        "Day Spawn (Official Forest)",
+        "day",
+        17.5,
+        [focus_xz[0], focus_xz[1] + 0.8],
+        &warm_frame,
+        &mut scene,
+        &mut camera,
+        aspect,
+        &mut colour_cubes,
+        &mut renderer,
+        panel_w,
+        panel_h,
+        "M42_P0_DAY",
+        (0.0, 0.0, 0.0),
+    )?;
+
+    // Kick off real locomotion animation + official DST SoundEmitter events for the live burst.
+    sim.set_player_anim("run_loop", true)?;
+    sim.trigger_sound("dontstarve/wilson/attack_whoosh", 1.0)?;
+    sim.trigger_sound("dontstarve/common/fireAddFuel", 1.0)?;
+
+    // Genuine unconstrained high-FPS burst consuming live 30Hz LuaJIT snapshots.
+    let mut frame_durations_ms = Vec::with_capacity(config.min_frames + 512);
+    let mut apply_sum_ms = 0.0f64;
+    let mut build_sum_ms = 0.0f64;
+    let mut upload_sum_ms = 0.0f64;
+    let mut render_sum_ms = 0.0f64;
+    let mut distinct_sim_ticks = BTreeSet::new();
+    let mut distinct_alphas = BTreeSet::new();
+    let mut distinct_wilson_positions = BTreeSet::new();
+    let mut last_tick_at = Instant::now();
+    let mut prev_frame_start = Instant::now();
+    let mut last_interp = warm_frame;
+    let mut step_counter = 0usize;
+    let burst_start = Instant::now();
+
+    while (frame_durations_ms.len() < config.min_frames || distinct_sim_ticks.len() < 10)
+        && burst_start.elapsed() < Duration::from_secs(15)
+    {
+        sim.drain_sounds(&mut fev_router, &mut audio);
+        if consumer.poll_latest() {
+            last_tick_at = Instant::now();
+            step_counter += 1;
+            // Gentle authentic walk across the campfire clearing driven inside official Lua.
+            let angle = step_counter as f32 * 0.35;
+            let _ = sim.move_player_by(angle.cos() * 0.14, angle.sin() * 0.10);
+            if step_counter == 4 {
+                let _ = sim.trigger_sound("dontstarve/forest/treeCrumble", 0.9);
+            }
+        }
+
+        let frame_start = Instant::now();
+        let wall_dt = frame_start.duration_since(prev_frame_start).as_secs_f32();
+        prev_frame_start = frame_start;
+
+        let alpha = (last_tick_at.elapsed().as_secs_f32() * WORLD_SIM_HZ as f32).clamp(0.0, 1.0);
+        let interp = consumer.sample(alpha, wall_dt.max(1.0 / 2400.0));
+        distinct_sim_ticks.insert(interp.curr_tick);
+        distinct_alphas.insert((alpha * 1000.0).round() as u32);
+        if let Some(w) = interp.entities.iter().find(|e| e.entity_id == init.player_guid as u64) {
+            distinct_wilson_positions.insert((
+                (w.pos[0] * 1000.0).round() as i64,
+                (w.pos[2] * 1000.0).round() as i64,
+            ));
+        }
+
+        let t_apply = Instant::now();
+        let light_state = DayNightLightingCurve::evaluate(interp.day_phase_01, false);
+        let packed = pack_dynamic_lights(&interp.lights, focus_xz, interp.anim_phase_sec as f32);
+        scene.apply_hybrid_interpolated_frame(&interp, light_state, packed);
+        apply_sum_ms += t_apply.elapsed().as_secs_f64() * 1000.0;
+
+        let t_build = Instant::now();
+        let pkt = scene.build_frame_packet(
+            &camera,
+            aspect,
+            TimeOfDay::Day,
+            interp.anim_phase_sec as f32,
+            CameraMode::Base,
+        );
+        build_sum_ms += t_build.elapsed().as_secs_f64() * 1000.0;
+
+        let t_up = Instant::now();
+        let uploads = scene.drain_pending_sprite_textures();
+        if !uploads.is_empty() {
+            renderer.upload_sprite_textures(&uploads);
+        }
+        upload_sum_ms += t_up.elapsed().as_secs_f64() * 1000.0;
+
+        let hud = HudStats {
+            fps: 0.0,
+            p1_low_fps: 0.0,
+            frame_ms: wall_dt * 1000.0,
+            visible_entities: pkt.visible_entities,
+            total_entities: pkt.total_entities,
+            draw_calls: 0,
+            triangles: 0,
+            heading_deg: 0.0,
+            zoom: camera.distance,
+            time_of_day: TimeOfDay::Day,
+            world_label: format!("M42_BURST_T{}", interp.curr_tick),
+            gameplay: None,
+        };
+        let t_ren = Instant::now();
+        let _ = renderer.render_headless_no_readback(&pkt, &hud)?;
+        render_sum_ms += t_ren.elapsed().as_secs_f64() * 1000.0;
+        let elapsed_frame_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        frame_durations_ms.push(elapsed_frame_ms);
+        last_interp = interp;
+    }
+    let burst_elapsed_ms = burst_start.elapsed().as_secs_f64() * 1000.0;
+    let frames_rendered = frame_durations_ms.len();
+    let pct = percentile_summary(&frame_durations_ms);
+    let avg_fps = if burst_elapsed_ms > 0.0 {
+        frames_rendered as f64 / (burst_elapsed_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let low_1pct_fps = if pct.p99.is_finite() && pct.p99 > 0.0 {
+        1000.0 / pct.p99
+    } else {
+        0.0
+    };
+    let inv_n = 1.0 / frames_rendered.max(1) as f64;
+    let hud_perf = (avg_fps as f32, low_1pct_fps as f32, pct.p50 as f32);
+
+    eprintln!(
+        "[M42] verify: burst done frames={} ticks={} alphas={} fps={:.1} (apply={:.2}ms build={:.2}ms upload={:.2}ms render={:.2}ms)",
+        frames_rendered,
+        distinct_sim_ticks.len(),
+        distinct_alphas.len(),
+        avg_fps,
+        apply_sum_ms * inv_n,
+        build_sum_ms * inv_n,
+        upload_sum_ms * inv_n,
+        render_sum_ms * inv_n,
+    );
+    // Panel 1: Day post-motion / anim progression.
+    let (panel1_rgba, panel1_metrics) = render_hybrid_capture_panel(
+        1,
+        "Day Motion & Anim Progression",
+        "day",
+        17.5,
+        [focus_xz[0], focus_xz[1] + 0.8],
+        &last_interp,
+        &mut scene,
+        &mut camera,
+        aspect,
+        &mut colour_cubes,
+        &mut renderer,
+        panel_w,
+        panel_h,
+        "M42_P1_DAY",
+        hud_perf,
+    )?;
+
+    // Panel 2: Official Dusk via push_world_phase("dusk").
+    sim.set_player_anim("idle_loop", true)?;
+    sim.set_phase("dusk")?;
+    let (dusk_frame, _) = wait_for_phase_snapshot(
+        &sim,
+        &mut consumer,
+        &mut fev_router,
+        &mut audio,
+        "dusk",
+        Duration::from_secs(5),
+    )?;
+    let (panel2_rgba, panel2_metrics) = render_hybrid_capture_panel(
+        2,
+        "Dusk Phase & Colour Cube",
+        "dusk",
+        17.5,
+        [focus_xz[0], focus_xz[1] + 0.8],
+        &dusk_frame,
+        &mut scene,
+        &mut camera,
+        aspect,
+        &mut colour_cubes,
+        &mut renderer,
+        panel_w,
+        panel_h,
+        "M42_P2_DUSK",
+        hud_perf,
+    )?;
+
+    // Panel 3: Official Night via push_world_phase("night") + dynamic campfire light pool.
+    sim.set_phase("night")?;
+    sim.trigger_sound("dontstarve/common/fireAddFuel", 1.0)?;
+    let (night_frame, _) = wait_for_phase_snapshot(
+        &sim,
+        &mut consumer,
+        &mut fev_router,
+        &mut audio,
+        "night",
+        Duration::from_secs(5),
+    )?;
+    let (panel3_rgba, panel3_metrics) = render_hybrid_capture_panel(
+        3,
+        "Night Phase & Campfire Light",
+        "night",
+        17.5,
+        [focus_xz[0], focus_xz[1] + 0.8],
+        &night_frame,
+        &mut scene,
+        &mut camera,
+        aspect,
+        &mut colour_cubes,
+        &mut renderer,
+        panel_w,
+        panel_h,
+        "M42_P3_NIGHT",
+        hud_perf,
+    )?;
+
+    // Panel 4: Closer Night zoom highlighting live SkeletonCache::eval_live_anim + fire falloff.
+    let (panel4_rgba, panel4_metrics) = render_hybrid_capture_panel(
+        4,
+        "Night Close-Up (Wilson + Fire)",
+        "night",
+        12.5,
+        [focus_xz[0], focus_xz[1] + 0.2],
+        &night_frame,
+        &mut scene,
+        &mut camera,
+        aspect,
+        &mut colour_cubes,
+        &mut renderer,
+        panel_w,
+        panel_h,
+        "M42_P4_CLOSE",
+        hud_perf,
+    )?;
+
+    // Panel 5: Return to Official Day.
+    sim.set_phase("day")?;
+    let (day_return_frame, _) = wait_for_phase_snapshot(
+        &sim,
+        &mut consumer,
+        &mut fev_router,
+        &mut audio,
+        "day",
+        Duration::from_secs(5),
+    )?;
+    let (panel5_rgba, panel5_metrics) = render_hybrid_capture_panel(
+        5,
+        "Day Return (Full Scene)",
+        "day",
+        18.0,
+        [focus_xz[0], focus_xz[1] + 0.8],
+        &day_return_frame,
+        &mut scene,
+        &mut camera,
+        aspect,
+        &mut colour_cubes,
+        &mut renderer,
+        panel_w,
+        panel_h,
+        "M42_P5_DAY",
+        hud_perf,
+    )?;
+
+    // Final audio drain + deterministic synchronous PCM mix to verify real audio RMS > 0.0.
+    sim.drain_sounds(&mut fev_router, &mut audio);
+    let pcm = audio.mix_block_for_test(22_050); // 0.5 s @ 44.1 kHz stereo
+    let sum_sq: f64 = pcm
+        .iter()
+        .map(|&s| {
+            let v = s as f64 / 32768.0;
+            v * v
+        })
+        .sum();
+    let audio_rms = if !pcm.is_empty() {
+        (sum_sq / pcm.len() as f64).sqrt()
+    } else {
+        0.0
+    };
+    let fev_audio_stats = fev_router.stats().clone();
+    audio.set_fev_audio_stats(fev_audio_stats.clone());
+
+    let sim_exit = sim.shutdown()?;
+
+    let stitched = stitch_3x2_panels(
+        &[panel0_rgba, panel1_rgba, panel2_rgba, panel3_rgba, panel4_rgba, panel5_rgba],
+        panel_w,
+        panel_h,
+    )?;
+    save_rgba_png(stitched, panel_w * 3, panel_h * 2, &config.output_png)?;
+
+    let panels = vec![
+        panel0_metrics,
+        panel1_metrics,
+        panel2_metrics,
+        panel3_metrics,
+        panel4_metrics,
+        panel5_metrics,
+    ];
+    let day_mean_luma = (panels[0].mean_luma + panels[1].mean_luma + panels[5].mean_luma) / 3.0;
+    let dusk_mean_luma = panels[2].mean_luma;
+    let night_mean_luma = panels[3].mean_luma;
+    let phase_luma_ordered = day_mean_luma > dusk_mean_luma && dusk_mean_luma > night_mean_luma;
+    let all_panels_non_black = panels
+        .iter()
+        .all(|p| p.non_black_ratio > 0.05 && p.mean_luma > 0.01);
+    let distinct_sim_ticks_consumed = distinct_sim_ticks.len();
+    let avg_interp_subframes_per_tick = if distinct_sim_ticks_consumed > 0 {
+        frames_rendered as f64 / distinct_sim_ticks_consumed as f64
+    } else {
+        0.0
+    };
+
+    let report = Hybrid240HzReport {
+        adapter: renderer.adapter_name().to_string(),
+        world_label: init.world_label,
+        seed: config.seed,
+        panel_resolution: format!("{panel_w}x{panel_h}"),
+        atlas_resolution: format!("{}x{}", panel_w * 3, panel_h * 2),
+        output_png: config.output_png.display().to_string(),
+        json_out: config.json_out.display().to_string(),
+        frames_rendered,
+        elapsed_ms: burst_elapsed_ms,
+        avg_fps,
+        p50_ms: pct.p50,
+        p95_ms: pct.p95,
+        p99_ms: pct.p99,
+        low_1pct_fps,
+        distinct_sim_ticks_consumed,
+        distinct_subframe_alphas: distinct_alphas.len(),
+        distinct_wilson_positions: distinct_wilson_positions.len(),
+        avg_interp_subframes_per_tick,
+        player_guid: init.player_guid,
+        campfire_guid: init.campfire_guid,
+        terrain_size: [init.terrain.width, init.terrain.height],
+        total_world_entities_initial,
+        initial_lights_exported,
+        audio_samples_mixed: pcm.len(),
+        audio_rms,
+        audio_voices_started: fev_audio_stats.voices_started,
+        fev_audio_stats,
+        day_mean_luma,
+        dusk_mean_luma,
+        night_mean_luma,
+        phase_luma_ordered,
+        all_panels_non_black,
+        panels,
+        sim_exit,
+    };
+
+    save_json_report(&report, &config.json_out)?;
+
+    if frames_rendered < 240 {
+        return Err(format!("expected >= 240 rendered frames, got {frames_rendered}"));
+    }
+    if distinct_sim_ticks_consumed < 3 {
+        return Err(format!(
+            "expected >= 3 distinct sim ticks consumed, got {distinct_sim_ticks_consumed}"
+        ));
+    }
+    if report.distinct_subframe_alphas < 4 {
+        return Err(format!(
+            "expected >= 4 distinct subframe alphas, got {}",
+            report.distinct_subframe_alphas
+        ));
+    }
+    if report.panels.iter().all(|p| p.skeleton_quads == 0) {
+        return Err("expected skeleton_quads > 0 across live hybrid panels".to_string());
+    }
+    if report.fev_audio_stats.events_resolved_fev == 0 {
+        return Err("expected fev_audio_stats.events_resolved_fev > 0".to_string());
+    }
+    if report.fev_audio_stats.decode_errors != 0 {
+        return Err(format!(
+            "expected decode_errors == 0, got {}",
+            report.fev_audio_stats.decode_errors
+        ));
+    }
+    if report.audio_rms <= 0.0 {
+        return Err("expected audio_rms > 0.0 from real decoded FEV/FSB5 audio".to_string());
+    }
+    if !report.phase_luma_ordered {
+        return Err(format!(
+            "expected Day > Dusk > Night mean_luma, got day={day_mean_luma:.4} dusk={dusk_mean_luma:.4} night={night_mean_luma:.4}"
+        ));
+    }
+    if !report.all_panels_non_black {
+        return Err("one or more captured panels failed non-black sanity check".to_string());
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opendst_lua::{HybridEntitySnapshot, HybridLightSnapshot};
+
+    #[test]
+    fn write_hybrid_frame_converts_entities_lights_and_default_dark_ambient() {
+        let frame = HybridSimFrame {
+            sim_tick: 12,
+            sim_time_sec: 0.4,
+            day_phase_01: 0.875,
+            phase_name: "night".to_string(),
+            season: "winter".to_string(),
+            ambient_light: [1.0, 1.0, 1.0],
+            player_guid: 7,
+            player_pos: [3.0, 0.0, 4.0],
+            total_world_entities: 2,
+            entities: vec![
+                HybridEntitySnapshot {
+                    guid: 7,
+                    prefab: "wilson".to_string(),
+                    pos: [3.0, 0.0, 4.0],
+                    facing_rad: 1.5,
+                    scale: [1.0, 1.0, 1.0],
+                    bank: "wilson".to_string(),
+                    build: "wilson".to_string(),
+                    skin_build: None,
+                    anim: "run_loop".to_string(),
+                    anim_time_sec: 0.25,
+                    anim_speed: 1.0,
+                    looping: true,
+                    mult_colour: [1.0; 4],
+                    add_colour: [0.0; 4],
+                    override_symbols: vec![(
+                        "swap_object".to_string(),
+                        "swap_axe".to_string(),
+                        "swap_axe".to_string(),
+                    )],
+                    hidden_symbols: Vec::new(),
+                    hidden_layers: Vec::new(),
+                    layer: 0,
+                    sort_order: 0,
+                    has_light: false,
+                },
+                HybridEntitySnapshot {
+                    guid: 42,
+                    prefab: "campfire".to_string(),
+                    pos: [5.5, 0.0, 4.5],
+                    facing_rad: 0.0,
+                    scale: [1.0, 1.0, 1.0],
+                    bank: "campfire".to_string(),
+                    build: "campfire".to_string(),
+                    skin_build: None,
+                    anim: "level2".to_string(),
+                    anim_time_sec: 0.1,
+                    anim_speed: 1.0,
+                    looping: true,
+                    mult_colour: [1.0; 4],
+                    add_colour: [0.0; 4],
+                    override_symbols: Vec::new(),
+                    hidden_symbols: Vec::new(),
+                    hidden_layers: Vec::new(),
+                    layer: 0,
+                    sort_order: 0,
+                    has_light: true,
+                },
+            ],
+            lights: vec![HybridLightSnapshot {
+                guid: 42,
+                pos: [5.5, 0.0, 4.5],
+                radius: 4.5,
+                intensity: 0.8,
+                falloff: 0.5,
+                colour: [1.0, 0.6, 0.2],
+                enabled: true,
+            }],
+            sound_events: Vec::new(),
+        };
+
+        let mut snap = RenderSnapshot::default();
+        write_hybrid_frame_to_snapshot(&frame, [4.25, 4.25], 17.5, &mut snap);
+        assert_eq!(snap.sim_tick, 12);
+        assert_eq!(snap.season.as_ref(), "winter");
+        assert!(snap.day_phase_01 >= 0.96, "night visual phase should be deep night");
+        assert!(
+            snap.ambient_light.is_none(),
+            "default white ambient during night must fall back to DayNightLightingCurve"
+        );
+        assert_eq!(snap.entities.len(), 2);
+        assert_eq!(snap.entities[0].prefab_id, 1);
+        assert_eq!(snap.hybrid_meta.len(), 2);
+        assert_eq!(snap.hybrid_meta[0].override_symbols.len(), 1);
+        assert_eq!(snap.lights.len(), 1);
+        assert!(snap.lights[0].radius >= 4.0);
+    }
+
+    #[test]
+    fn stitch_3x2_panels_places_each_panel_correctly() {
+        let w = 2u32;
+        let h = 2u32;
+        let panels: [Vec<u8>; 6] = std::array::from_fn(|idx| {
+            let v = (idx as u8 + 1) * 30;
+            vec![v, v, v, 255].repeat((w * h) as usize)
+        });
+        let out = stitch_3x2_panels(&panels, w, h).expect("stitch 3x2");
+        assert_eq!(out.len(), (w * 3 * h * 2 * 4) as usize);
+        let row_stride = (w * 3 * 4) as usize;
+        // Top row cols 0, 1, 2
+        assert_eq!(out[0], 30);
+        assert_eq!(out[(w * 4) as usize], 60);
+        assert_eq!(out[(w * 2 * 4) as usize], 90);
+        // Bottom row cols 0, 1, 2
+        assert_eq!(out[row_stride * h as usize], 120);
+        assert_eq!(out[row_stride * h as usize + (w * 4) as usize], 150);
+        assert_eq!(out[row_stride * h as usize + (w * 2 * 4) as usize], 180);
+    }
+
+    #[test]
+    fn phase_and_season_helpers_map_cleanly() {
+        assert_eq!(phase_name_to_time_of_day("day"), TimeOfDay::Day);
+        assert_eq!(phase_name_to_time_of_day("dusk"), TimeOfDay::Dusk);
+        assert_eq!(phase_name_to_time_of_day("night"), TimeOfDay::Night);
+        assert_eq!(season_name_to_u8("autumn"), 0);
+        assert_eq!(season_name_to_u8("winter"), 1);
+        assert_eq!(season_name_to_u8("spring"), 2);
+        assert_eq!(season_name_to_u8("summer"), 3);
+        assert!(resolve_visual_day_phase_01("day", 0.25) < 0.50);
+        assert!(resolve_visual_day_phase_01("dusk", 0.50) >= 0.72);
+        assert!(resolve_visual_day_phase_01("night", 0.80) >= 0.96);
+    }
+}

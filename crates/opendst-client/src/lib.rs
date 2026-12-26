@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod colour_cube;
 pub mod fev_audio;
 pub mod hud;
+pub mod hybrid_runner;
 pub mod hybrid_scene;
 pub mod input;
 pub mod interp;

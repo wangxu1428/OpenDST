@@ -1273,28 +1273,32 @@ impl SkeletonCache {
         protected: &[BuildAssetId],
     ) -> Option<BuildAssetId> {
         let norm = zip_name.to_ascii_lowercase();
+        let neg_key = format!("build:{norm}");
         if let Some(&id) = self.build_ids_by_zip.get(&norm) {
             if pinned {
                 self.pinned_build_ids.insert(id);
             }
             return Some(id);
         }
-        if self.missing_zips.contains(&norm) {
+        if self.missing_zips.contains(&neg_key) {
             return None;
         }
         let vfs = self.vfs.clone()?;
         let Ok(bytes) = vfs.read_anim_zip(zip_name) else {
-            self.record_missing_zip(norm);
+            self.record_missing_zip(neg_key);
             return None;
         };
         let Ok(loaded) = load_anim_zip(&bytes) else {
-            self.record_missing_zip(norm);
+            self.record_missing_zip(neg_key);
             return None;
         };
         if let Some(bank) = loaded.bank {
             self.insert_bank_bounded(norm.clone(), Arc::new(bank));
         }
-        let build = loaded.build?;
+        let Some(build) = loaded.build else {
+            self.record_missing_zip(neg_key);
+            return None;
+        };
         let mut atlas_texture_ids = Vec::with_capacity(loaded.textures.len());
         for (idx, tex) in loaded.textures.into_iter().enumerate() {
             let id = self.next_tex_id;
@@ -1363,19 +1367,20 @@ impl SkeletonCache {
 
     fn load_bank_zip(&mut self, zip_name: &str) -> Option<Arc<KleiAnimBank>> {
         let norm = zip_name.to_ascii_lowercase();
+        let neg_key = format!("bank:{norm}");
         if let Some(bank) = self.bank_cache.get(&norm) {
             return Some(Arc::clone(bank));
         }
-        if self.missing_zips.contains(&norm) {
+        if self.missing_zips.contains(&neg_key) {
             return None;
         }
         let vfs = self.vfs.clone()?;
         let Ok(bytes) = vfs.read_anim_zip(zip_name) else {
-            self.record_missing_zip(norm);
+            self.record_missing_zip(neg_key);
             return None;
         };
         let Ok(loaded) = load_anim_zip(&bytes) else {
-            self.record_missing_zip(norm);
+            self.record_missing_zip(neg_key);
             return None;
         };
         if let Some(build) = loaded.build {
@@ -1396,7 +1401,11 @@ impl SkeletonCache {
                 self.insert_build_internal(norm.clone(), build, atlas_texture_ids, false, &[]);
             }
         }
-        let bank = Arc::new(loaded.bank?);
+        let Some(raw_bank) = loaded.bank else {
+            self.record_missing_zip(neg_key);
+            return None;
+        };
+        let bank = Arc::new(raw_bank);
         self.insert_bank_bounded(norm, Arc::clone(&bank));
         Some(bank)
     }
@@ -3000,5 +3009,40 @@ mod tests {
         assert_eq!(mobs_ok, mobs.len(), "missing mobs: {failures:?}");
         assert_eq!(structs_ok, structures.len(), "missing structures: {failures:?}");
         assert_eq!(gear_ok, total_gear, "missing gear: {gear_miss:?}");
+    }
+
+    #[test]
+    fn negative_caches_namespace_build_and_bank_without_cross_poisoning() {
+        let Ok(install) = DstInstallation::discover() else {
+            eprintln!("Steam DST not installed; skipping negative-cache namespace test");
+            return;
+        };
+        let Ok(vfs) = VirtualFs::open(install) else {
+            eprintln!("Failed to open Steam VirtualFs; skipping negative-cache namespace test");
+            return;
+        };
+        let mut cache = SkeletonCache::new(Arc::new(vfs));
+
+        // Build-only zip (`wilson.zip`): bank lookup records `bank:wilson.zip` and must NOT block build lookup.
+        assert!(cache.load_bank_zip("wilson.zip").is_none());
+        assert!(cache.missing_zips.contains("bank:wilson.zip"));
+        assert!(cache.load_build_zip("wilson.zip").is_some(), "bank negative cache must not poison build lookup");
+
+        // Bank-only zip (`player_basic.zip`): build lookup records `build:player_basic.zip` and must NOT block bank lookup.
+        assert!(cache.load_build_zip("player_basic.zip").is_none());
+        assert!(cache.missing_zips.contains("build:player_basic.zip"));
+        assert!(cache.load_bank_zip("player_basic.zip").is_some(), "build negative cache must not poison bank lookup");
+
+        // Warmed repeated eval_live_anim("wilson", "wilson", "wilson", ...) must hit negative cache and stay sub-ms.
+        let eval = SkeletonEvaluator::new();
+        let sw = vec![(Arc::from("swap_object"), Arc::from("swap_axe"), Arc::from("swap_axe"))];
+        let _ = cache.eval_live_anim(&eval, "wilson", "wilson", "wilson", None, "run_loop", 0.1, true, FacingDir::Down, &sw, &[], &[], [1.0; 4]);
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            let res = cache.eval_live_anim(&eval, "wilson", "wilson", "wilson", None, "run_loop", 0.1, true, FacingDir::Down, &sw, &[], &[], [1.0; 4]);
+            assert!(res.is_some());
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(elapsed_ms < 25.0, "expected 20 cached wilson/wilson evals < 25ms, got {elapsed_ms:.2}ms");
     }
 }

@@ -1483,6 +1483,7 @@ dependencies = [
  "image",
  "log",
  "opendst-formats",
+ "opendst-lua",
  "opendst-net",
  "opendst-persistence",
  "opendst-sim",

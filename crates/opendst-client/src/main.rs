@@ -223,6 +223,21 @@ struct Args {
     /// Output 1280x720 night-lighting PNG screenshot path for `--verify-240hz`
     #[arg(long)]
     verify_240hz_out_png: Option<PathBuf>,
+    /// Run live M4.2 Phase B 30Hz LuaJIT OfficialSimHost -> 240Hz+ Vulkan + FEV audio verifier
+    #[arg(long)]
+    verify_hybrid_240hz: bool,
+    /// Run interactive live M4.2 hybrid mode (30Hz OfficialSimHost + 240Hz+ Vulkan + live audio)
+    #[arg(long)]
+    hybrid_live: bool,
+    /// Output PNG path for `--verify-hybrid-240hz`
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Output JSON report path for `--verify-hybrid-240hz`
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Optional Steam DST install root override for hybrid modes
+    #[arg(long)]
+    data_root: Option<PathBuf>,
 }
 
 fn cluster_label(cluster: &SaveClusterInfo) -> String {
@@ -563,6 +578,7 @@ fn run_verify_240hz(args: &Args) -> Result<(), String> {
             camera_zoom: 24.0,
             entities,
             lights,
+            ..Default::default()
         }
     };
 
@@ -1080,6 +1096,11 @@ struct InteractiveApp {
     mouse_ctrl: MouseInputController,
     audio: AudioEngine,
     last_v10_audio_emitted: u32,
+    hybrid_sim: Option<opendst_client::hybrid_runner::HybridSimHandle>,
+    hybrid_consumer: Option<opendst_client::interp::SnapshotConsumer>,
+    hybrid_fev_router: Option<opendst_client::fev_audio::FevAudioRouter>,
+    hybrid_last_tick_at: Instant,
+    hybrid_last_cam_send: Instant,
     lan_browser: Option<LanServerBrowser>,
     last_lan_poll: Instant,
     use_v20_ui: bool,
@@ -1640,7 +1661,46 @@ impl ApplicationHandler for InteractiveApp {
                     self.last_lan_poll = Instant::now();
                 }
 
-                if let Some(network) = &mut self.network {
+                if let Some(hybrid_sim) = &self.hybrid_sim {
+                    if let Some(ref mut router) = self.hybrid_fev_router {
+                        hybrid_sim.drain_sounds(router, &mut self.audio);
+                    }
+                    let pan_speed = self.camera.distance * 0.85 * dt;
+                    let fwd = (self.keys_held[0] as i32 - self.keys_held[1] as i32) as f32 * pan_speed;
+                    let right = (self.keys_held[3] as i32 - self.keys_held[2] as i32) as f32 * pan_speed;
+                    if fwd != 0.0 || right != 0.0 {
+                        self.camera.pan_screen(right, fwd);
+                    }
+                    self.audio.set_listener((self.camera.target_x, self.camera.target_z));
+                    if self.hybrid_last_cam_send.elapsed() >= Duration::from_millis(33) {
+                        let _ = hybrid_sim.move_camera_target([self.camera.target_x, self.camera.target_z]);
+                        self.hybrid_last_cam_send = Instant::now();
+                    }
+                    if let Some(ref mut consumer) = self.hybrid_consumer {
+                        if consumer.poll_latest() {
+                            self.hybrid_last_tick_at = Instant::now();
+                        }
+                        if consumer.has_snapshot() {
+                            let alpha = (self.hybrid_last_tick_at.elapsed().as_secs_f32() * WORLD_SIM_HZ as f32)
+                                .clamp(0.0, 1.0);
+                            let interp = consumer.sample(alpha, dt.max(1.0 / 2400.0));
+                            self.time_of_day = if interp.day_phase_01 >= 0.75 {
+                                TimeOfDay::Night
+                            } else if interp.day_phase_01 >= 0.50 {
+                                TimeOfDay::Dusk
+                            } else {
+                                TimeOfDay::Day
+                            };
+                            let ls = DayNightLightingCurve::evaluate(interp.day_phase_01, false);
+                            let packed = pack_dynamic_lights(
+                                &interp.lights,
+                                [self.camera.target_x, self.camera.target_z],
+                                interp.anim_phase_sec as f32,
+                            );
+                            self.scene.apply_hybrid_interpolated_frame(&interp, ls, packed);
+                        }
+                    }
+                } else if let Some(network) = &mut self.network {
                     if let Err(error) = network.pump() {
                         eprintln!("[OpenDST] UDP receive failed: {error}");
                     }
@@ -2276,6 +2336,32 @@ fn main() {
         return;
     }
 
+    if args.verify_hybrid_240hz {
+        let out_png = args
+            .output
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("v42_hybrid_240hz_6frame.png"));
+        let json_out = args
+            .json_out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("v42_hybrid_240hz_report.json"));
+        let data_root = args.data_root.clone().or_else(|| args.dst_dir.clone());
+        let cfg = opendst_client::hybrid_runner::VerifyHybridConfig::new(out_png, json_out, data_root);
+        match opendst_client::hybrid_runner::run_verify_hybrid_240hz(&cfg) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            }
+            Err(e) => {
+                eprintln!("[OpenDST] verify-hybrid-240hz failed: {e}");
+                std::process::exit(8);
+            }
+        }
+        return;
+    }
+
     if args.verify_240hz {
         if let Err(e) = run_verify_240hz(&args) {
             eprintln!("[OpenDST] verify-240hz failed: {e}");
@@ -2285,11 +2371,61 @@ fn main() {
     }
 
     let legacy_render = args.screenshot.is_some() || args.bench_frames.is_some();
-    let networked_window = !legacy_render && (args.host_play || args.connect.is_some());
+    let networked_window = !legacy_render && !args.hybrid_live && (args.host_play || args.connect.is_some());
     let mut host_server = None;
     let mut network = None;
     let mut v07_minimap = None;
-    let (scene, mode) = if networked_window {
+    let mut hybrid_sim = None;
+    let mut hybrid_consumer = None;
+    let mut hybrid_fev_router = None;
+    let mut hybrid_vfs: Option<Arc<VirtualFs>> = None;
+    let (scene, mode) = if args.hybrid_live {
+        let root_opt = args.data_root.as_ref().or(args.dst_dir.as_ref());
+        let install = match root_opt {
+            Some(root) => DstInstallation::from_root(root),
+            None => DstInstallation::discover(),
+        }
+        .unwrap_or_else(|e| {
+            eprintln!("[OpenDST] hybrid-live failed to locate Steam DST: {e}");
+            std::process::exit(2);
+        });
+        let vfs = Arc::new(VirtualFs::open(install).unwrap_or_else(|e| {
+            eprintln!("[OpenDST] hybrid-live failed to open VFS: {e}");
+            std::process::exit(2);
+        }));
+        let (producer, consumer) = RenderSnapshotChannel::split();
+        let sim = opendst_client::hybrid_runner::HybridSimHandle::spawn(
+            Arc::clone(&vfs),
+            opendst_client::hybrid_runner::DEFAULT_HYBRID_SEED,
+            producer,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("[OpenDST] hybrid-live OfficialSimHost boot failed: {e}");
+            std::process::exit(8);
+        });
+        let init = sim.init().clone();
+        let focus_xz = [
+            (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
+            (init.player_xz[1] + init.campfire_xz[1]) * 0.5,
+        ];
+        let mut h_scene = WorldScene::from_hybrid_terrain(
+            Arc::clone(&vfs),
+            init.terrain.width,
+            init.terrain.height,
+            init.terrain.tile_scale,
+            init.terrain.tiles,
+            focus_xz,
+            init.world_label,
+        );
+        h_scene.enable_skeleton_rendering();
+        let mut router = opendst_client::fev_audio::FevAudioRouter::new();
+        router.mount_vfs(&vfs);
+        hybrid_vfs = Some(vfs);
+        hybrid_sim = Some(sim);
+        hybrid_consumer = Some(consumer);
+        hybrid_fev_router = Some(router);
+        (h_scene, CameraMode::Base)
+    } else if networked_window {
         let address = if args.host_play {
             let (address, server) = spawn_host_server(1337).unwrap_or_else(|error| {
                 eprintln!("[OpenDST] host-play server failed: {error}");
@@ -2370,17 +2506,28 @@ fn main() {
 
     let event_loop = EventLoop::new().expect("create winit event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
-    let optional_vfs = args
-        .dst_dir
-        .as_ref()
-        .and_then(|p| DstInstallation::from_root(p).ok())
-        .or_else(|| if args.dst_dir.is_none() { DstInstallation::discover().ok() } else { None })
-        .and_then(|inst| VirtualFs::open(inst).ok());
+    let optional_vfs: Option<Arc<VirtualFs>> = if let Some(ref h_vfs) = hybrid_vfs {
+        Some(Arc::clone(h_vfs))
+    } else {
+        args.data_root
+            .as_ref()
+            .or(args.dst_dir.as_ref())
+            .and_then(|p| DstInstallation::from_root(p).ok())
+            .or_else(|| {
+                if args.data_root.is_none() && args.dst_dir.is_none() {
+                    DstInstallation::discover().ok()
+                } else {
+                    None
+                }
+            })
+            .and_then(|inst| VirtualFs::open(inst).ok())
+            .map(Arc::new)
+    };
     let icons = optional_vfs
-        .as_ref()
+        .as_deref()
         .map(IconAtlasCatalog::load)
         .unwrap_or_else(IconAtlasCatalog::procedural_fallback);
-    let colour_cubes = ColourCubeManager::new(optional_vfs.as_ref());
+    let colour_cubes = ColourCubeManager::new(optional_vfs.as_deref());
     let mut audio = AudioEngine::new(args.mute);
     if let Some(ref fs) = optional_vfs {
         audio.mount_vfs(fs);
@@ -2429,6 +2576,11 @@ fn main() {
         mouse_ctrl: MouseInputController::new(),
         audio,
         last_v10_audio_emitted: 0,
+        hybrid_sim,
+        hybrid_consumer,
+        hybrid_fev_router,
+        hybrid_last_tick_at: Instant::now(),
+        hybrid_last_cam_send: Instant::now() - Duration::from_millis(33),
         lan_browser: None,
         last_lan_poll: Instant::now() - Duration::from_secs(1),
         use_v20_ui,

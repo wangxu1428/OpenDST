@@ -443,6 +443,21 @@ fn install_anim_state(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    proto.set("ClearSymbolExchanges", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetSymbolExchange", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetMultiSymbolExchange", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    let e = Arc::clone(&bridge.entities);
+    proto.set(
+        "SetMultColor",
+        lua.create_function(move |_, (this, r, g, b, a): (Value, f32, f32, f32, f32)| {
+            let guid = extract_guid(&this)?;
+            let mut store = lock_entities(&e)?;
+            if let Some(anim) = ensure_anim_mut(&mut store, guid) {
+                anim.mult_colour = [r, g, b, a];
+            }
+            Ok(())
+        })?,
+    )?;
 
     let e = Arc::clone(&bridge.entities);
     proto.set(
@@ -1965,17 +1980,39 @@ fn install_map(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     let m = Arc::clone(&bridge.map);
     proto.set(
         "GetTileCenterPoint",
-        lua.create_function(move |_, (_this, tx, ty): (Value, u32, u32)| {
-            let (cx, cz) = lock_map(&m)?.tile_to_world_center(tx, ty);
-            Ok((cx as f64, 0.0_f64, cz as f64))
-        })?,
+        lua.create_function(
+            move |_, (_this, a, b, c): (Value, f32, f32, Option<f32>)| {
+                let g = lock_map(&m)?;
+                if let Some(z) = c {
+                    // Official 3-arg overload: `Map:GetTileCenterPoint(x, y, z)`.
+                    let (w, h) = g.get_size();
+                    let scale = g.tile_scale().max(1e-4);
+                    if let Some((tx, ty)) = world_to_tile_math(w, h, scale, a, z) {
+                        let (cx, cz) = g.tile_to_world_center(tx, ty);
+                        return Ok((cx as f64, 0.0_f64, cz as f64));
+                    }
+                    let cx = (a / scale).floor() * scale + scale * 0.5;
+                    let cz = (z / scale).floor() * scale + scale * 0.5;
+                    return Ok((cx as f64, 0.0_f64, cz as f64));
+                }
+                // 2-arg tile-index overload: `Map:GetTileCenterPoint(tx, ty)`.
+                if a < 0.0 || b < 0.0 || !a.is_finite() || !b.is_finite() {
+                    return Ok((0.0_f64, 0.0_f64, 0.0_f64));
+                }
+                let (cx, cz) = g.tile_to_world_center(a as u32, b as u32);
+                Ok((cx as f64, 0.0_f64, cz as f64))
+            },
+        )?,
     )?;
 
     let m = Arc::clone(&bridge.map);
     proto.set(
         "GetPointAtTile",
-        lua.create_function(move |_, (_this, tx, ty): (Value, u32, u32)| {
-            let (cx, cz) = lock_map(&m)?.tile_to_world_center(tx, ty);
+        lua.create_function(move |_, (_this, tx, ty): (Value, f32, f32)| {
+            if tx < 0.0 || ty < 0.0 || !tx.is_finite() || !ty.is_finite() {
+                return Ok((0.0_f64, 0.0_f64, 0.0_f64));
+            }
+            let (cx, cz) = lock_map(&m)?.tile_to_world_center(tx as u32, ty as u32);
             Ok((cx as f64, 0.0_f64, cz as f64))
         })?,
     )?;
@@ -2277,6 +2314,76 @@ fn install_map(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     proto.set("SetMinimapOceanEdgeNoiseParams", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
     proto.set("SetMinimapOceanTextureBlurParameters", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
     proto.set("SetMinimapOceanMaskBlurParameters", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOceanEnabled", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOceanTextureBlurParameters", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOceanNoiseParameters0", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOceanNoiseParameters1", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOceanNoiseParameters2", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetWaterfallFadeParameters", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetWaterfallNoiseParameters0", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetWaterfallNoiseParameters1", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("DoDynamicTileConversion", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    let m = Arc::clone(&bridge.map);
+    proto.set(
+        "IsNotValidGroundAtPoint",
+        lua.create_function(move |_, (_this, x, y, z): (Value, f32, f32, f32)| {
+            Ok(!lock_map(&m)?.is_visual_ground_at_point(x, y, z))
+        })?,
+    )?;
+    let m = Arc::clone(&bridge.map);
+    proto.set(
+        "CalcPercentOceanTilesAtPoint",
+        lua.create_function(
+            move |_, (_this, x, _y, z, radius): (Value, f32, f32, f32, f32)| {
+                let g = lock_map(&m)?;
+                let r = radius.max(0.0);
+                let scale = g.tile_scale().max(1e-4);
+                let steps = (r / scale).ceil().min(32.0) as i32;
+                let r2 = r * r;
+                let mut total = 0u32;
+                let mut ocean = 0u32;
+                for dz in -steps..=steps {
+                    for dx in -steps..=steps {
+                        let ox = dx as f32 * scale;
+                        let oz = dz as f32 * scale;
+                        if ox * ox + oz * oz <= r2 {
+                            total += 1;
+                            if is_ocean_tile(g.get_tile_at_point(x + ox, 0.0, z + oz)) {
+                                ocean += 1;
+                            }
+                        }
+                    }
+                }
+                if total == 0 {
+                    Ok(0.0_f64)
+                } else {
+                    Ok((ocean as f64) / (total as f64))
+                }
+            },
+        )?,
+    )?;
+    proto.set("DrawLine", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetInstantPhysicsRebuild", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("GetInstantPhysicsRebuild", lua.create_function(|_, _a: MultiValue| Ok(false))?)?;
+    // VirtualRoomSet APIs used by newer DST worlds (e.g. playervision/charlie arena/vault checks).
+    proto.set("DeclareVirtualRoomSet", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("DeleteVirtualRoomSet", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetVirtualRoomSetBoundingBox", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetVirtualRoomSetBoundingBoxMask", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetVirtualRoomSetIsInLobby", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetVirtualRoomSetOriginInTiles", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetVirtualRoomSetTeleportingInLobbyProhibited", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetVirtualRoomSetTeleportingOutProhibited", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("IsVirtualRoomSetInLobby", lua.create_function(|_, _a: MultiValue| Ok(false))?)?;
+    proto.set("IsVirtualRoomSetTeleportingInLobbyProhibited", lua.create_function(|_, _a: MultiValue| Ok(false))?)?;
+    proto.set("IsVirtualRoomSetTeleportingOutProhibited", lua.create_function(|_, _a: MultiValue| Ok(false))?)?;
+    proto.set("IsPointInVirtualRoomSet", lua.create_function(|_, _a: MultiValue| Ok(false))?)?;
+    proto.set("IsTileInVirtualRoomSet", lua.create_function(|_, _a: MultiValue| Ok(false))?)?;
+    proto.set("GetVirtualRoomSetBoundingBox", lua.create_function(|_, _a: MultiValue| Ok((0i64, 0i64, 0i64, 0i64)))?)?;
+    proto.set("GetVirtualRoomSetOriginInTiles", lua.create_function(|_, _a: MultiValue| Ok((0i64, 0i64)))?)?;
+    proto.set("GetVirtualRoomSetHashes", lua.create_function(|lua, _a: MultiValue| lua.create_table())?)?;
+    proto.set("GetVirtualRoomSetNameAtPoint", lua.create_function(|_, _a: MultiValue| Ok(Value::Nil))?)?;
+    proto.set("GetVirtualRoomSetHashAtPoint", lua.create_function(|_, _a: MultiValue| Ok(Value::Nil))?)?;
 
     // Native C++ render/setup methods called during gamelogic/world/components/map init.
     proto.set("AddTileCollisionSet", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
@@ -2285,6 +2392,10 @@ fn install_map(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     proto.set("SetClearColor", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
     proto.set("SetOceanTextureBlendAmount", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
     proto.set("SetOverlayLerp", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOverlayTexture", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOverlayColor0", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOverlayColor1", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
+    proto.set("SetOverlayColor2", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
     proto.set("AlwaysDrawWaves", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
     proto.set("DoOceanRender", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
     proto.set("SetUndergroundFadeHeight", lua.create_function(|_, _a: MultiValue| Ok(()))?)?;
@@ -2397,39 +2508,116 @@ fn install_map(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
     proto.set(
         "GetRandomPointsForSite",
         lua.create_function(
-            move |lua, (_this, x, z, radius, num): (Value, f32, f32, f32, Option<usize>)| {
+            move |lua, (_this, x, z, poly_v, num): (Value, f32, f32, Value, Option<usize>)| {
                 let x = check_finite(x, "Map:GetRandomPointsForSite.x")?;
                 let z = check_finite(z, "Map:GetRandomPointsForSite.z")?;
-                let radius = check_non_neg_finite(radius, "Map:GetRandomPointsForSite.radius")?;
                 let want = num.unwrap_or(1).min(4096);
-                let out = lua.create_table()?;
+                let out_x = lua.create_table()?;
+                let out_z = lua.create_table()?;
                 if want == 0 {
-                    return Ok(out);
+                    return Ok((out_x, out_z));
                 }
+                // Parse official DST `poly` (`{{x1, z1}, {x2, z2}, ...}`) or legacy radius.
+                let mut poly: Vec<(f32, f32)> = Vec::new();
+                let mut fallback_radius: f32 = 8.0;
+                match poly_v {
+                    Value::Table(tbl) => {
+                        let len = tbl.raw_len().min(10_000);
+                        for i in 1..=len {
+                            if let Ok(Value::Table(pt)) = tbl.raw_get::<Value>(i as i64) {
+                                let px = pt
+                                    .raw_get::<Option<f32>>(1)?
+                                    .or(pt.get::<Option<f32>>("x")?);
+                                let pz = pt
+                                    .raw_get::<Option<f32>>(2)?
+                                    .or(pt.get::<Option<f32>>("y")?)
+                                    .or(pt.get::<Option<f32>>("z")?);
+                                if let (Some(px), Some(pz)) = (px, pz) {
+                                    if px.is_finite() && pz.is_finite() {
+                                        poly.push((px, pz));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Value::Number(r) if r.is_finite() && r >= 0.0 => fallback_radius = r as f32,
+                    Value::Integer(r) if r >= 0 => fallback_radius = r as f32,
+                    _ => {}
+                }
+                let point_in_poly = |px: f32, pz: f32| -> bool {
+                    if poly.len() < 3 {
+                        return true;
+                    }
+                    let mut inside = false;
+                    let mut j = poly.len() - 1;
+                    for i in 0..poly.len() {
+                        let (xi, zi) = poly[i];
+                        let (xj, zj) = poly[j];
+                        let intersect = ((zi > pz) != (zj > pz))
+                            && (px < (xj - xi) * (pz - zi) / ((zj - zi) + 1e-12) + xi);
+                        if intersect {
+                            inside = !inside;
+                        }
+                        j = i;
+                    }
+                    inside
+                };
+                let (min_x, max_x, min_z, max_z) = if poly.len() >= 3 {
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut min_z = f32::INFINITY;
+                    let mut max_z = f32::NEG_INFINITY;
+                    for &(px, pz) in &poly {
+                        min_x = min_x.min(px);
+                        max_x = max_x.max(px);
+                        min_z = min_z.min(pz);
+                        max_z = max_z.max(pz);
+                    }
+                    (min_x, max_x, min_z, max_z)
+                } else {
+                    (
+                        x - fallback_radius,
+                        x + fallback_radius,
+                        z - fallback_radius,
+                        z + fallback_radius,
+                    )
+                };
+                let span_x = (max_x - min_x).max(1.0);
+                let span_z = (max_z - min_z).max(1.0);
                 let g = lock_map(&m)?;
                 let mut found = 0usize;
-                // Deterministic golden-angle spiral sampling on valid land tiles.
-                let golden_angle: f32 = 2.399_963_1;
-                let max_samples = want.saturating_mul(16).max(64).min(16_384);
-                for i in 0..max_samples {
-                    let frac = ((i as f32) + 0.5) / (max_samples as f32);
-                    let r = radius * frac.sqrt();
-                    let theta = (i as f32) * golden_angle;
-                    let px = x + r * theta.cos();
-                    let pz = z + r * theta.sin();
-                    if g.is_visual_ground_at_point(px, 0.0, pz) {
+                // Deterministic quasi-random sampling inside polygon bounding box.
+                let max_samples = want.saturating_mul(64).max(256).min(16_384);
+                let mut seed = (x.to_bits() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ (z.to_bits() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    ^ (want as u64);
+                let mut next_u01 = || -> f32 {
+                    seed ^= seed >> 12;
+                    seed ^= seed << 25;
+                    seed ^= seed >> 27;
+                    let v = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+                    ((v >> 40) as f32) / ((1u32 << 24) as f32)
+                };
+                for _ in 0..max_samples {
+                    let px = min_x + next_u01() * span_x;
+                    let pz = min_z + next_u01() * span_z;
+                    if point_in_poly(px, pz) && g.is_visual_ground_at_point(px, 0.0, pz) {
                         found += 1;
-                        let pt = lua.create_table()?;
-                        pt.raw_set("x", px as f64)?;
-                        pt.raw_set("y", 0.0_f64)?;
-                        pt.raw_set("z", pz as f64)?;
-                        out.raw_set(found as i64, pt)?;
+                        out_x.raw_set(found as i64, px as f64)?;
+                        out_z.raw_set(found as i64, pz as f64)?;
                         if found >= want {
                             break;
                         }
                     }
                 }
-                Ok(out)
+                if found < want && g.is_visual_ground_at_point(x, 0.0, z) {
+                    while found < want {
+                        found += 1;
+                        out_x.raw_set(found as i64, x as f64)?;
+                        out_z.raw_set(found as i64, z as f64)?;
+                    }
+                }
+                Ok((out_x, out_z))
             },
         )?,
     )?;
@@ -2913,8 +3101,9 @@ mod tests {
                 assert(tx == 2 and ty == 3)
                 local ents = Map:GetEntitiesOnTileAtPoint(cx, 0, cz, {{ "tree" }})
                 assert(#ents == 1 and ents[1] == Ents[{g}])
-                local pts = Map:GetRandomPointsForSite(cx, cz, 8, 3)
-                assert(#pts == 3)
+                local poly = {{{{cx - 8, cz - 8}}, {{cx + 8, cz - 8}}, {{cx + 8, cz + 8}}, {{cx - 8, cz + 8}}}}
+                local pxs, pzs = Map:GetRandomPointsForSite(cx, cz, poly, 3)
+                assert(#pxs == 3 and #pzs == 3)
 
                 -- Pathfinder checks.
                 local sx, _, sz = Map:GetTileCenterPoint(0, 0)

@@ -102,7 +102,15 @@ pub struct VirtualFs {
 impl VirtualFs {
     pub fn open(install: DstInstallation) -> Result<Self, VfsError> {
         let mut entries: HashMap<String, Vec<EntrySource>> = HashMap::new();
-        for bundle in ["scripts", "images", "anim_dynamic", "shaders", "fonts"] {
+        for bundle in [
+            "scripts",
+            "images",
+            "anim_dynamic",
+            "shaders",
+            "fonts",
+            "klump",
+            "bigportraits",
+        ] {
             let archive = install.data_dir.join(format!("databundles/{bundle}.zip"));
             if archive.is_file() {
                 index_archive(&archive, &mut entries)?;
@@ -190,14 +198,42 @@ impl VirtualFs {
         Err(VfsError::NotFound(rel_path.to_owned()))
     }
 
-    pub fn exists(&self, rel_path: &str) -> bool { self.read_file(rel_path).is_ok() }
+    pub fn exists(&self, rel_path: &str) -> bool {
+        let norm = normalize(rel_path);
+        if !is_safe_relative(&norm) {
+            return false;
+        }
+        for mod_root in self.mod_roots.iter().rev() {
+            let candidate = mod_root.join(&norm);
+            if candidate.is_file() && is_within_root(mod_root, &candidate) {
+                return true;
+            }
+            if find_case_insensitive(mod_root, &norm).is_some() {
+                return true;
+            }
+        }
+        let key = norm.to_ascii_lowercase();
+        if self.entries.contains_key(&key) {
+            return true;
+        }
+        let disk = self.install.data_dir.join(&norm);
+        if disk.is_file() && is_within_root(&self.install.data_dir, &disk) {
+            return true;
+        }
+        let suffix = format!("/{key}");
+        if self.entries.keys().any(|k| k.ends_with(&suffix)) {
+            return true;
+        }
+        find_case_insensitive(&self.install.data_dir, &norm).is_some()
+    }
 
     pub fn read_script(&self, script_rel: &str) -> Result<String, VfsError> {
         let mut path = normalize(script_rel);
         if !path.to_ascii_lowercase().starts_with("scripts/") { path = format!("scripts/{path}"); }
         if Path::new(&path).extension().is_none() { path.push_str(".lua"); }
         let bytes = self.read_file(&path)?;
-        String::from_utf8(bytes).map_err(|e| VfsError::Zip(e.to_string()))
+        String::from_utf8(bytes)
+            .or_else(|e| Ok(e.into_bytes().into_iter().map(char::from).collect()))
     }
 
     pub fn list_scripts(&self) -> Vec<String> {

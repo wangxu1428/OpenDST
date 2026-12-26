@@ -150,6 +150,21 @@ struct Cli {
     /// Roll back day1_save.odsv from verified backup slot 1..=3 and print JSON report.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     rollback_save: Option<u8>,
+    /// Run unmodified official DST Lua simulation for --hybrid-ticks and emit JSON telemetry.
+    #[arg(long, default_value_t = false)]
+    hybrid_lua_day: bool,
+    /// Optional Steam DST installation directory for --hybrid-lua-day.
+    #[arg(long)]
+    steam_dst_dir: Option<PathBuf>,
+    /// Number of 30 Hz simulation ticks to advance under --hybrid-lua-day (default 1 full DST day = 14400).
+    #[arg(long, default_value_t = 14_400)]
+    hybrid_ticks: u64,
+    /// Deterministic worldgen seed for --hybrid-lua-day.
+    #[arg(long)]
+    hybrid_seed: Option<u32>,
+    /// Optional path to write --hybrid-lua-day telemetry JSON output.
+    #[arg(long)]
+    hybrid_json_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -5179,9 +5194,120 @@ fn run_live_day1_server_transport(
     }
 }
 
+fn run_hybrid_lua_day(cli: &Cli) -> Result<(), String> {
+    use std::sync::Arc;
+
+    let install = match cli.steam_dst_dir.as_deref() {
+        Some(dir) => DstInstallation::from_root(dir),
+        None => DstInstallation::discover(),
+    }
+    .map_err(|e| format!("failed to locate Steam DST installation: {e}"))?;
+    let vfs = Arc::new(VirtualFs::open(install).map_err(|e| format!("failed to open VFS: {e}"))?);
+    let seed = cli.hybrid_seed.unwrap_or(cli.seed as u32);
+    let wg_cfg = opendst_lua::WorldGenConfig::forest(seed);
+    let srv_cfg = opendst_lua::DedicatedServerConfig {
+        shard_kind: ShardKind::Master,
+        shard_id: "1".to_string(),
+        session_id: format!("HYBRID_{seed}"),
+        world_save_lua: "hybrid_forest.lua".to_string(),
+        world_name: "OpenDST-Hybrid-Day".to_string(),
+        seed,
+    };
+
+    let mut host = opendst_lua::OfficialSimHost::boot_from_worldgen(Arc::clone(&vfs), &wg_cfg, &srv_cfg)
+        .map_err(|e| format!("official sim boot failed: {e}"))?;
+    let wilson_guid = host
+        .spawn_player("wilson", "KU_HYBRID_WILSON", "Wilson")
+        .map_err(|e| format!("spawn_player(wilson) failed: {e}"))?;
+
+    let crafted_axe: bool = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local guid = ...
+            local p = Ents[guid]
+            local twigs = SpawnPrefab("twigs")
+            local flint = SpawnPrefab("flint")
+            if twigs ~= nil then p.components.inventory:GiveItem(twigs) end
+            if flint ~= nil then p.components.inventory:GiveItem(flint) end
+            if p.components.builder:CanBuild("axe") then
+                p.components.builder:DoBuild("axe")
+            end
+            local eq = p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+            return p.components.inventory:Has("axe", 1) == true or (eq ~= nil and eq.prefab == "axe")
+            "#,
+        )
+        .call(wilson_guid as i64)
+        .map_err(|e| format!("axe craft step failed: {e}"))?;
+    host.set_crafted_axe(crafted_axe);
+
+    let pot_guid: u32 = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local guid = ...
+            local p = Ents[guid]
+            local x, _, z = p.Transform:GetWorldPosition()
+            local pot = SpawnPrefab("cookpot")
+            pot.Transform:SetPosition(x + 2, 0, z)
+            pot.components.container:GiveItem(SpawnPrefab("meat"))
+            pot.components.container:GiveItem(SpawnPrefab("berries"))
+            pot.components.container:GiveItem(SpawnPrefab("berries"))
+            pot.components.container:GiveItem(SpawnPrefab("berries"))
+            if pot.components.stewer:CanCook() then
+                pot.components.stewer:StartCooking(p)
+            end
+            return pot.GUID
+            "#,
+        )
+        .call::<i64>(wilson_guid as i64)
+        .map_err(|e| format!("cookpot start failed: {e}"))? as u32;
+
+    let mut telemetry = host
+        .step_ticks(cli.hybrid_ticks, Some(wilson_guid))
+        .map_err(|e| format!("step_ticks({}) failed: {e}", cli.hybrid_ticks))?;
+
+    let cooked_food: Option<String> = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local pot_guid = ...
+            local pot = Ents[pot_guid]
+            if pot ~= nil and pot.components ~= nil and pot.components.stewer ~= nil and pot.components.stewer:IsDone() then
+                return tostring(pot.components.stewer.product or "")
+            end
+            return nil
+            "#,
+        )
+        .call(pot_guid as i64)
+        .map_err(|e| format!("cookpot check failed: {e}"))?;
+    let cooked_food = cooked_food.filter(|s| !s.is_empty());
+    host.set_cooked_food_prefab(cooked_food.clone());
+    telemetry.cooked_food_prefab = cooked_food;
+
+    let json = serde_json::to_string_pretty(&telemetry)
+        .map_err(|e| format!("telemetry serialization failed: {e}"))?;
+    if let Some(out_path) = cli.hybrid_json_out.as_deref() {
+        std::fs::write(out_path, format!("{json}\n"))
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    }
+    println!("{json}");
+    Ok(())
+}
+
 fn main() {
     env_logger::init();
     let cli = Cli::parse();
+    if cli.hybrid_lua_day {
+        if let Err(error) = run_hybrid_lua_day(&cli) {
+            eprintln!("opendst-server hybrid-lua-day error: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(slot) = cli.rollback_save {
         if cli.serve.is_some() {
             eprintln!("opendst-server error: --rollback-save cannot be combined with --serve");
@@ -5412,6 +5538,11 @@ mod live_tests {
             server_name: "OpenDST Server".into(),
             auto_save_secs: 0.0,
             rollback_save: None,
+            hybrid_lua_day: false,
+            steam_dst_dir: None,
+            hybrid_ticks: 14_400,
+            hybrid_seed: None,
+            hybrid_json_out: None,
         }
     }
 

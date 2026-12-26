@@ -2281,7 +2281,7 @@ return {
     fs::write(spin_wg.join("modinfo.lua"), "name='SpinWg'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
     fs::write(
         spin_wg.join("modworldgenmain.lua"),
-        "AddLevelPreInitAny(function() pcall(function() while true do end end) end)\n",
+        "AddLevelPreInitAny(function() GLOBAL.pcall(function() while true do end end) end)\n",
     )
     .unwrap();
 
@@ -2348,13 +2348,14 @@ end)
             ("scripts/empty.lua", b""),
             ("scripts/main.lua", b""),
             ("scripts/base_keep.lua", b"return { kept = true }\n"),
+            ("scripts/base_boom.lua", b"error('base_boom')\n"),
         ],
     );
     let ws4 = root4.join("workshop");
     let m_base = ws4.join("950001");
     fs::create_dir_all(m_base.join("scripts")).unwrap();
     fs::write(m_base.join("modinfo.lua"), "name='BaseKeep'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=20\n").unwrap();
-    fs::write(m_base.join("modmain.lua"), "GLOBAL.require('base_keep')\nerror('modmain_boom')\n").unwrap();
+    fs::write(m_base.join("modmain.lua"), "GLOBAL.require('base_keep')\nGLOBAL.require('base_boom')\n").unwrap();
     let m_own = ws4.join("950002");
     fs::create_dir_all(m_own.join("scripts/prefabs")).unwrap();
     fs::write(m_own.join("modinfo.lua"), "name='PrivOwner'\nversion='1'\napi_version_dst=10\ndst_compatible=true\npriority=10\n").unwrap();
@@ -2396,7 +2397,8 @@ end)
     lua4.lua().load("ModManager.loadedprefabs = {}; ModManager:RegisterPrefabs()").exec().unwrap();
     let r9_ok: bool = lua4.lua().load(
         r#"
-        assert(package.loaded.base_keep ~= nil, "immediate modmain rollback must never evict BaseVfs module!")
+        assert(package.loaded.base_keep ~= nil, "immediate modmain rollback must never evict initialized BaseVfs module!")
+        assert(package.loaded.base_boom == nil, "failed BaseVfs load sentinel must be evicted on rollback!")
         assert(package.loaded.shared_priv_r9 == nil, "ModPrivate module must be evicted once owner & all consumers die (incl. failed modmain consumer)!")
         return true
         "#,

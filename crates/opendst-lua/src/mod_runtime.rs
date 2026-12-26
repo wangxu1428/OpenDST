@@ -563,6 +563,7 @@ enum ModuleSource {
 #[derive(Default)]
 struct ModuleProvenanceLedger {
     loaded_sources: HashMap<String, (Option<String>, ModuleSource)>,
+    initialized_base_vfs: HashSet<String>,
     consumers: HashMap<String, HashSet<String>>,
 }
 
@@ -570,6 +571,12 @@ impl ModuleProvenanceLedger {
     fn record_load(&mut self, module: &str, owner: Option<String>, source: ModuleSource) {
         self.loaded_sources
             .insert(module.to_string(), (owner, source));
+    }
+
+    fn mark_initialized(&mut self, module: &str) {
+        if let Some((_, ModuleSource::BaseVfs)) = self.loaded_sources.get(module) {
+            self.initialized_base_vfs.insert(module.to_string());
+        }
     }
 
     fn mark_consumer(&mut self, module: &str, consumer: &str) {
@@ -582,10 +589,15 @@ impl ModuleProvenanceLedger {
     fn should_evict(
         &self,
         module: &str,
+        cur_val: &Value,
         failing_owner: &str,
         actives: &HashMap<String, Arc<AtomicBool>>,
     ) -> bool {
-        if let Some((_, ModuleSource::BaseVfs)) = self.loaded_sources.get(module) {
+        // P2-02: always evict LuaJIT failed-load sentinel `lightuserdata` even for BaseVfs keys.
+        if matches!(cur_val, Value::LightUserData(_)) {
+            return true;
+        }
+        if self.initialized_base_vfs.contains(module) {
             return false;
         }
         if let Some(users) = self.consumers.get(module) {
@@ -1136,24 +1148,72 @@ impl WorkshopModRuntime {
             Some(Arc::clone(&wg_prov)),
         )?;
 
-        // P2-02: record worldgen `require(...)` consumers in `wg_prov`.
+        // P1: install sticky-cancellation-aware `pcall`/`xpcall` wrappers onto `_G` in the
+        // worldgen VM so `GLOBAL.pcall` and `require`-loaded functions also cannot swallow cancellation.
+        if let Value::Function(orig_pcall) = lua.globals().raw_get::<Value>("pcall")? {
+            let b1 = Arc::clone(&budget);
+            lua.globals().raw_set(
+                "pcall",
+                lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
+                    if b1.is_cancelled() {
+                        return Err(mlua::Error::RuntimeError(
+                            "mod instruction budget exceeded".to_string(),
+                        ));
+                    }
+                    let res = orig_pcall.call::<MultiValue>(args)?;
+                    if b1.is_cancelled() {
+                        return Err(mlua::Error::RuntimeError(
+                            "mod instruction budget exceeded".to_string(),
+                        ));
+                    }
+                    Ok(res)
+                })?,
+            )?;
+        }
+        if let Value::Function(orig_xpcall) = lua.globals().raw_get::<Value>("xpcall")? {
+            let b2 = Arc::clone(&budget);
+            lua.globals().raw_set(
+                "xpcall",
+                lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
+                    if b2.is_cancelled() {
+                        return Err(mlua::Error::RuntimeError(
+                            "mod instruction budget exceeded".to_string(),
+                        ));
+                    }
+                    let res = orig_xpcall.call::<MultiValue>(args)?;
+                    if b2.is_cancelled() {
+                        return Err(mlua::Error::RuntimeError(
+                            "mod instruction budget exceeded".to_string(),
+                        ));
+                    }
+                    Ok(res)
+                })?,
+            )?;
+        }
+
+        // P2-01 & P2-02: record worldgen `require(...)` consumer and initialized BaseVfs status
+        // ONLY AFTER `orig_require` returns `Ok(...)` (never on failed probes).
         if let Value::Function(orig_req) = lua.globals().raw_get::<Value>("require")? {
             let prov_req = Arc::clone(&wg_prov);
             let act_req = Arc::clone(&active_mod_slot);
             lua.globals().raw_set(
                 "require",
                 lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
-                    if let (Some(Value::String(s)), Some(mn)) = (
-                        args.front(),
-                        act_req.lock().ok().and_then(|g| g.clone()),
-                    ) {
-                        if let Ok(mname) = s.to_str() {
-                            if let Ok(mut pl) = prov_req.lock() {
+                    let mod_key = args.front().and_then(|v| match v {
+                        Value::String(s) => s.to_str().ok().map(|x| x.to_string()),
+                        _ => None,
+                    });
+                    let res = orig_req.call::<MultiValue>(args)?;
+                    if let Some(mname) = mod_key {
+                        let consumer = act_req.lock().ok().and_then(|g| g.clone());
+                        if let Ok(mut pl) = prov_req.lock() {
+                            pl.mark_initialized(&mname);
+                            if let Some(mn) = consumer {
                                 pl.mark_consumer(&mname, &mn);
                             }
                         }
                     }
-                    orig_req.call::<MultiValue>(args)
+                    Ok(res)
                 })?,
             )?;
         }
@@ -1190,47 +1250,6 @@ impl WorkshopModRuntime {
             env.raw_set("worldgen", true)?;
             env.raw_set("postinitfns", lua.create_table()?)?;
             env.raw_set("postinitdata", lua.create_table()?)?;
-            // P1: install sticky-cancellation-aware `pcall`/`xpcall` wrappers in worldgen mod env.
-            if let Value::Function(orig_pcall) = lua.globals().raw_get::<Value>("pcall")? {
-                let b1 = Arc::clone(&budget);
-                env.raw_set(
-                    "pcall",
-                    lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
-                        if b1.is_cancelled() {
-                            return Err(mlua::Error::RuntimeError(
-                                "mod instruction budget exceeded".to_string(),
-                            ));
-                        }
-                        let res = orig_pcall.call::<MultiValue>(args)?;
-                        if b1.is_cancelled() {
-                            return Err(mlua::Error::RuntimeError(
-                                "mod instruction budget exceeded".to_string(),
-                            ));
-                        }
-                        Ok(res)
-                    })?,
-                )?;
-            }
-            if let Value::Function(orig_xpcall) = lua.globals().raw_get::<Value>("xpcall")? {
-                let b2 = Arc::clone(&budget);
-                env.raw_set(
-                    "xpcall",
-                    lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
-                        if b2.is_cancelled() {
-                            return Err(mlua::Error::RuntimeError(
-                                "mod instruction budget exceeded".to_string(),
-                            ));
-                        }
-                        let res = orig_xpcall.call::<MultiValue>(args)?;
-                        if b2.is_cancelled() {
-                            return Err(mlua::Error::RuntimeError(
-                                "mod instruction budget exceeded".to_string(),
-                            ));
-                        }
-                        Ok(res)
-                    })?,
-                )?;
-            }
             let mt = lua.create_table()?;
             mt.raw_set("__index", lua.globals())?;
             env.set_metatable(Some(mt));
@@ -1562,24 +1581,29 @@ impl WorkshopModRuntime {
             Arc::clone(&active_mod_slot),
             Arc::clone(&provenance_ledger),
         )?;
-        // P2-02: track surviving mod consumers of `require(...)`d modules.
+        // P2-01 & P2-02: record `require(...)` consumer and initialized BaseVfs status ONLY
+        // AFTER `orig_require` returns `Ok(...)` (never on failed probes).
         if let Value::Function(orig_req) = lua.globals().raw_get::<Value>("require")? {
             let prov_req = Arc::clone(&provenance_ledger);
             let act_req = Arc::clone(&active_mod_slot);
             lua.globals().raw_set(
                 "require",
                 lua.create_function(move |_, args: MultiValue| -> mlua::Result<MultiValue> {
-                    if let (Some(Value::String(s)), Some(mn)) = (
-                        args.front(),
-                        act_req.lock().ok().and_then(|g| g.clone()),
-                    ) {
-                        if let Ok(mname) = s.to_str() {
-                            if let Ok(mut pl) = prov_req.lock() {
+                    let mod_key = args.front().and_then(|v| match v {
+                        Value::String(s) => s.to_str().ok().map(|x| x.to_string()),
+                        _ => None,
+                    });
+                    let res = orig_req.call::<MultiValue>(args)?;
+                    if let Some(mname) = mod_key {
+                        let consumer = act_req.lock().ok().and_then(|g| g.clone());
+                        if let Ok(mut pl) = prov_req.lock() {
+                            pl.mark_initialized(&mname);
+                            if let Some(mn) = consumer {
                                 pl.mark_consumer(&mname, &mn);
                             }
                         }
                     }
-                    orig_req.call::<MultiValue>(args)
+                    Ok(res)
                 })?,
             )?;
         }
@@ -2247,12 +2271,12 @@ fn invalidate_owned_package_loaded_keys(
         if let Ok(Value::Table(loaded)) = pkg.raw_get::<Value>("loaded") {
             let pl_guard = provenance.lock().ok();
             for (k, written) in owned {
-                if let Some(ref pl) = pl_guard {
-                    if !pl.should_evict(k, owner, actives) {
-                        continue;
-                    }
-                }
                 if let Ok(cur) = loaded.raw_get::<Value>(k.as_str()) {
+                    if let Some(ref pl) = pl_guard {
+                        if !pl.should_evict(k, &cur, owner, actives) {
+                            continue;
+                        }
+                    }
                     if cur == *written {
                         let _ = loaded.raw_set(k.as_str(), Value::Nil);
                     }

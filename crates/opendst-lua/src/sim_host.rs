@@ -528,8 +528,8 @@ impl OfficialSimHost {
                     timeinphase = state.timeinphase
                 elseif clock ~= nil then
                     if type(clock.GetTimeInPhase) == "function" then
-                        local ok, v = pcall(clock.GetTimeInPhase, clock)
-                        if ok and type(v) == "number" then timeinphase = v end
+                        local v = clock:GetTimeInPhase()
+                        if type(v) == "number" then timeinphase = v end
                     end
                     if timeinphase == nil and type(clock.timeinphase) == "number" then
                         timeinphase = clock.timeinphase
@@ -539,16 +539,16 @@ impl OfficialSimHost {
                 local day_segs, dusk_segs, night_segs = nil, nil, nil
                 if clock ~= nil then
                     if type(clock.GetDaySegs) == "function" then
-                        local ok, v = pcall(clock.GetDaySegs, clock)
-                        if ok and type(v) == "number" then day_segs = v end
+                        local v = clock:GetDaySegs()
+                        if type(v) == "number" then day_segs = v end
                     end
                     if type(clock.GetDuskSegs) == "function" then
-                        local ok, v = pcall(clock.GetDuskSegs, clock)
-                        if ok and type(v) == "number" then dusk_segs = v end
+                        local v = clock:GetDuskSegs()
+                        if type(v) == "number" then dusk_segs = v end
                     end
                     if type(clock.GetNightSegs) == "function" then
-                        local ok, v = pcall(clock.GetNightSegs, clock)
-                        if ok and type(v) == "number" then night_segs = v end
+                        local v = clock:GetNightSegs()
+                        if type(v) == "number" then night_segs = v end
                     end
                 end
                 if day_segs == nil and segs_tbl ~= nil and type(segs_tbl.day) == "number" then
@@ -1289,6 +1289,27 @@ mod tests {
         assert!((frame.day_phase_01 - 0.8125).abs() < 1e-5);
         assert_eq!(frame.lights.len(), 1);
         assert_eq!(frame.lights[0].guid, fire_guid);
+
+        // Verify throwing clock.GetTimeInPhase propagates cleanly instead of being swallowed.
+        host.runtime()
+            .lua()
+            .load(
+                r#"
+                TheWorld.state.timeinphase = nil
+                TheWorld.net.components.clock.GetTimeInPhase = function()
+                    error("clock_timeinphase_boom")
+                end
+                "#,
+            )
+            .exec()
+            .expect("inject throwing GetTimeInPhase");
+        let err = host
+            .export_hybrid_frame([12.0, -8.0], 30.0, fire_guid)
+            .expect_err("throwing GetTimeInPhase must propagate as Err");
+        assert!(
+            err.to_string().contains("clock_timeinphase_boom"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

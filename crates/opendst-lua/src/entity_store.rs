@@ -681,8 +681,24 @@ impl EntityStore {
         }
     }
 
-    /// Installs an authoritative animation clip metadata resolver `(duration_sec, num_frames)`.
+    /// Installs an authoritative animation clip metadata resolver `(duration_sec, num_frames)`
+    /// and immediately refreshes metadata on all existing live `AnimState` records (P1-2).
     pub fn set_anim_clip_meta_resolver(&mut self, resolver: AnimClipMetaResolver) {
+        for rec in self.records.iter_mut().flatten() {
+            if !rec.valid {
+                continue;
+            }
+            if let Some(anim) = rec.anim.as_mut() {
+                if !anim.current_anim.is_empty() {
+                    if let Some((dur, frames)) = resolver(&anim.bank, &anim.build, &anim.current_anim) {
+                        if dur.is_finite() && dur > 1e-4 && frames > 0 {
+                            anim.duration_sec = dur;
+                            anim.num_frames = frames as u32;
+                        }
+                    }
+                }
+            }
+        }
         self.anim_clip_meta = Some(resolver);
     }
 

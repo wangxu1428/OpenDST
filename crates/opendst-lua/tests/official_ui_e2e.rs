@@ -1040,4 +1040,89 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
     assert_eq!(cursor_idx, 5);
     assert!(cursor_xy.0.is_finite() && cursor_xy.1.is_finite() && cursor_xy.0 > 0.0, "GetCursorPoint must return local (x, y), got {cursor_xy:?}");
     assert_eq!(hit_idx, 5, "GetCursorAtLocalPoint(GetCursorPoint()) should round-trip char index");
+
+    // P2-2 regression: Escape cancels BOTH force_edit == false AND force_edit == true editors via CONTROL_CANCEL (30).
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::Key { key: opendst_lua::KEY_ESCAPE, down }).expect("esc non-forced");
+    }
+    let (nf_still_editing, nf_cap): (bool, bool) = (
+        lua.load("return _G._handoff_scr and (function() for _, c in pairs(_G._handoff_scr.children) do if c.editing then return true end end return false end)()").eval().unwrap(),
+        opendst_lua::query_ui_capture_state(lua).captures_keyboard,
+    );
+    assert!(!nf_still_editing && !nf_cap, "Escape must cancel non-forced TextEdit (editing={nf_still_editing}, cap={nf_cap})");
+
+    lua.load(
+        r#"
+        local Screen = require "widgets/screen"
+        local TextEdit = require "widgets/textedit"
+        local scr = Screen("R4Verify")
+        scr:SetHAnchor(ANCHOR_MIDDLE)
+        scr:SetVAnchor(ANCHOR_MIDDLE)
+        scr:SetScaleMode(SCALEMODE_NONE)
+        TheFrontEnd:PushScreen(scr)
+        local forced_ed = scr:AddChild(TextEdit(CHATFONT, 24, "abc"))
+        forced_ed:SetForceEdit(true)
+        forced_ed:SetEditing(true)
+        rawset(_G, "_r4_forced_ed", forced_ed)
+        rawset(_G, "_r4_scr", scr)
+        "#,
+    ).exec().expect("setup forced esc");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::Key { key: opendst_lua::KEY_ESCAPE, down }).expect("esc forced");
+    }
+    let forced_ed_active: bool = lua.load("return _G._r4_forced_ed.editing == true").eval().unwrap();
+    assert!(!forced_ed_active && !opendst_lua::query_ui_capture_state(lua).captures_keyboard, "Escape must cancel forced TextEdit");
+
+    // P1-1 regression: CONTROL_PRIMARY crafting-pin-style button observes TheFrontEnd.isprimary == true once!
+    lua.load(
+        r#"
+        local Widget = require "widgets/widget"
+        local Image = require "widgets/image"
+        local scr = rawget(_G, "_r4_scr")
+        local pin = scr:AddChild(Widget("CraftingPin"))
+        pin:SetPosition(0, 0, 0)
+        local bg = pin:AddChild(Image("images/ui.xml", "bg_plain.tex"))
+        bg:SetSize(120, 60)
+        rawset(_G, "_r4_pin_calls", 0)
+        rawset(_G, "_r4_pin_isprimary", false)
+        pin.OnControl = function(self, control, down)
+            if not down and control == (rawget(_G, "CONTROL_ACCEPT") or 29) then
+                rawset(_G, "_r4_pin_calls", rawget(_G, "_r4_pin_calls") + 1)
+                rawset(_G, "_r4_pin_isprimary", TheFrontEnd.isprimary == true)
+                return true
+            end
+            return false
+        end
+        local orig_fe_oc = TheFrontEnd.OnControl
+        TheFrontEnd.OnControl = function(self, control, down)
+            self.isprimary = (control == (rawget(_G, "CONTROL_PRIMARY") or 0))
+            local mapped = (control == (rawget(_G, "CONTROL_PRIMARY") or 0)) and (rawget(_G, "CONTROL_ACCEPT") or 29) or control
+            local hit = false
+            if pin.focus and pin:OnControl(mapped, down) then
+                hit = true
+            elseif (control == 31 or control == 32) and down then
+                hit = true
+            elseif type(orig_fe_oc) == "function" then
+                hit = orig_fe_oc(self, control, down)
+            end
+            self.isprimary = false
+            return hit
+        end
+        -- Re-wrap OnControl consumption spy for the test override (matching official frontend.lua order).
+        TheFrontEnd._opendst_oc_wrapped = false
+        rawset(_G, "_r4_pin", pin)
+        "#,
+    ).exec().expect("setup crafting pin");
+    opendst_lua::install_shared_client_ui_router(lua).expect("rewrap oc spy");
+    opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 400.0, y: 225.0 }).expect("hover pin");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseButton { button: 1000, down, x: 400.0, y: 225.0 }).expect("click pin");
+    }
+    let (pin_calls, pin_isprimary): (i64, bool) = lua.load("return rawget(_G, '_r4_pin_calls'), rawget(_G, '_r4_pin_isprimary')").eval().unwrap();
+    assert!(pin_calls == 1 && pin_isprimary, "crafting pin must fire exactly once via CONTROL_PRIMARY with TheFrontEnd.isprimary==true (calls={pin_calls}, isprimary={pin_isprimary})");
+
+    // P2-1 regression: scroll event with NO pointer hit (captures_pointer == false) still reports consumed == true!
+    opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 5.0, y: 5.0 }).expect("move off ui");
+    let scroll_out = opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::Scroll { delta_y: 1.0 }).expect("scroll miss");
+    assert!(!scroll_out.capture_before.captures_pointer && scroll_out.consumed, "consumed scroll with no pointer hit must set consumed=true ({scroll_out:?})");
 }

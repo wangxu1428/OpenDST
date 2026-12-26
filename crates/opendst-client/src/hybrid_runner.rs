@@ -474,25 +474,10 @@ fn sim_thread_main(
         }
     };
     let _ = world_label;
-    // P1-05: Share real Steam .zip anim clip metadata (duration + frame count) with
-    // BOTH EntityStore::AnimState and UiWidgetGraph::advance_ui_anims.
+    // Reuse shared Steam .zip anim clip metadata cache already installed BEFORE PlayerHud construction (P1-2).
     let anim_meta_cache = Arc::new(std::sync::Mutex::new(
         crate::skeleton::SkeletonCache::new(Arc::clone(&vfs)).with_tex_id_start(90_000),
     ));
-    {
-        let meta_for_lua = Arc::clone(&anim_meta_cache);
-        let resolver: Arc<dyn Fn(&str, &str, &str) -> Option<(f32, usize)> + Send + Sync> =
-            Arc::new(move |bank, build, anim| {
-                let mut cache = meta_for_lua.lock().ok()?;
-                let (frames, fps) = cache.clip_frame_info(bank, build, anim)?;
-                Some((frames as f32 / fps, frames))
-            });
-        if let Err(e) = opendst_lua::set_anim_clip_meta_resolver(host.runtime().lua(), resolver) {
-            let msg = format!("set_anim_clip_meta_resolver failed: {e}");
-            let _ = init_tx.send(Err(msg.clone()));
-            return Err(msg);
-        }
-    }
 
     let mut cam_xz = [
         (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
@@ -775,7 +760,7 @@ pub(crate) fn boot_official_hybrid_host(
     let world_label = srv_cfg.world_name.clone();
     eprintln!("[M42] sim: boot_from_worldgen(seed={seed})...");
     let t_wg = Instant::now();
-    let mut host = OfficialSimHost::boot_from_worldgen(vfs, &wg_cfg, &srv_cfg)
+    let mut host = OfficialSimHost::boot_from_worldgen(Arc::clone(&vfs), &wg_cfg, &srv_cfg)
         .map_err(|e| format!("OfficialSimHost::boot_from_worldgen failed: {e}"))?;
     eprintln!("[M42] sim: booted in {:.1}s", t_wg.elapsed().as_secs_f32());
 
@@ -831,6 +816,22 @@ pub(crate) fn boot_official_hybrid_host(
     let _ = host
         .step_n_ticks_fast(180)
         .map_err(|e| format!("warmup 180 ticks failed: {e}"))?;
+
+    // P1-2: Install authoritative Steam .zip AnimClipMetaResolver BEFORE PlayerHud construction
+    // so startup HUD animations (leaves_canopy/idle1, clouds_ol/idle, etc.) get real durations immediately.
+    {
+        let meta_cache = Arc::new(std::sync::Mutex::new(
+            crate::skeleton::SkeletonCache::new(Arc::clone(&vfs)).with_tex_id_start(90_000),
+        ));
+        let resolver: opendst_lua::entity_store::AnimClipMetaResolver =
+            Arc::new(move |bank, build, anim| {
+                let mut cache = meta_cache.lock().ok()?;
+                let (frames, fps) = cache.clip_frame_info(bank, build, anim)?;
+                Some((frames as f32 / fps, frames))
+            });
+        opendst_lua::set_anim_clip_meta_resolver(host.runtime().lua(), resolver)
+            .map_err(|e| format!("set_anim_clip_meta_resolver failed: {e}"))?;
+    }
 
     // P1-01: Install shared client frontend/input router AND activate official PlayerHud bound to Wilson.
     opendst_lua::activate_local_player_hud(host.runtime().lua(), player_guid)

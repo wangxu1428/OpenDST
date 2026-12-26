@@ -2045,16 +2045,23 @@ fn invoke_lua_input_callback(lua: &Lua, ev: &UiInputEvent, _hit: Option<u32>) ->
             }
         }
         UiInputEvent::Control { control, down } => {
+            let _ = globals.raw_set("_opendst_last_fe_ctrl_consumed", false);
             if let Some(ti) = the_input {
                 if let Ok(cb) = ti.get::<Function>("OnControl") {
                     let ret: Value = cb.call((ti.clone(), *control, *down, 0.0_f64))?;
-                    return Ok(matches!(ret, Value::Boolean(true)));
+                    let fe_flag = globals
+                        .raw_get::<bool>("_opendst_last_fe_ctrl_consumed")
+                        .unwrap_or(false);
+                    return Ok(matches!(ret, Value::Boolean(true)) || fe_flag);
                 }
             }
             if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnControl") {
                     let ret: Value = cb.call((fe.clone(), *control, *down))?;
-                    consumed = matches!(ret, Value::Boolean(true));
+                    let fe_flag = globals
+                        .raw_get::<bool>("_opendst_last_fe_ctrl_consumed")
+                        .unwrap_or(false);
+                    consumed = matches!(ret, Value::Boolean(true)) || fe_flag;
                 }
             }
         }
@@ -2068,19 +2075,45 @@ fn invoke_lua_input_callback(lua: &Lua, ev: &UiInputEvent, _hit: Option<u32>) ->
                     return Ok(matches!(ret, Value::Boolean(true)));
                 }
                 // Official DST scripts/constants.lua scroll controls (CONTROL_SCROLLBACK=31, CONTROL_SCROLLFWD=32).
+                // scripts/input.lua:163-170 does not return TheFrontEnd:OnControl's boolean, so read the
+                // wrapped frontend consumption flag captured during this single dispatch (P2-1).
                 let ctrl = if *delta_y > 0.0 { 31_i32 } else { 32_i32 };
                 if let Ok(cb) = ti.get::<Function>("OnControl") {
+                    let _ = globals.raw_set("_opendst_last_fe_ctrl_consumed", false);
                     let r1: Value = cb.call((ti.clone(), ctrl, true, delta_y.abs() as f64))?;
+                    let c1 = globals
+                        .raw_get::<bool>("_opendst_last_fe_ctrl_consumed")
+                        .unwrap_or(false);
+                    let _ = globals.raw_set("_opendst_last_fe_ctrl_consumed", false);
                     let r2: Value = cb.call((ti.clone(), ctrl, false, 0.0_f64))?;
-                    return Ok(matches!(r1, Value::Boolean(true)) || matches!(r2, Value::Boolean(true)));
+                    let c2 = globals
+                        .raw_get::<bool>("_opendst_last_fe_ctrl_consumed")
+                        .unwrap_or(false);
+                    return Ok(
+                        matches!(r1, Value::Boolean(true))
+                            || matches!(r2, Value::Boolean(true))
+                            || c1
+                            || c2,
+                    );
                 }
             }
             if let Some(fe) = fe {
                 let ctrl = if *delta_y > 0.0 { 31_i32 } else { 32_i32 };
                 if let Ok(cb) = fe.get::<Function>("OnControl") {
+                    let _ = globals.raw_set("_opendst_last_fe_ctrl_consumed", false);
                     let r1: Value = cb.call((fe.clone(), ctrl, true))?;
+                    let c1 = globals
+                        .raw_get::<bool>("_opendst_last_fe_ctrl_consumed")
+                        .unwrap_or(false);
+                    let _ = globals.raw_set("_opendst_last_fe_ctrl_consumed", false);
                     let r2: Value = cb.call((fe.clone(), ctrl, false))?;
-                    consumed = matches!(r1, Value::Boolean(true)) || matches!(r2, Value::Boolean(true));
+                    let c2 = globals
+                        .raw_get::<bool>("_opendst_last_fe_ctrl_consumed")
+                        .unwrap_or(false);
+                    consumed = matches!(r1, Value::Boolean(true))
+                        || matches!(r2, Value::Boolean(true))
+                        || c1
+                        || c2;
                 }
             }
         }
@@ -2434,10 +2467,22 @@ pub fn install_production_client_globals(lua: &Lua) -> mlua::Result<()> {
             return false
         end)
         ensure_method(fe, "OnControl", function(self, control, down)
+            local cp = rawget(_G, "CONTROL_PRIMARY") or 0
+            local ca = rawget(_G, "CONTROL_ACCEPT") or 29
+            self.isprimary = (control == cp)
+            local mapped = (control == cp) and ca or control
+            local handled = false
             if self.textProcessorWidget ~= nil and self.textProcessorWidget.OnControl then
-                return self.textProcessorWidget:OnControl(control, down)
+                handled = self.textProcessorWidget:OnControl(mapped, down) == true
             end
-            return false
+            if not handled and type(self.screenstack) == "table" and #self.screenstack > 0 then
+                local top = self.screenstack[#self.screenstack]
+                if type(top) == "table" and type(top.OnControl) == "function" then
+                    handled = top:OnControl(mapped, down) == true
+                end
+            end
+            self.isprimary = false
+            return handled
         end)
         if fe.tracking_mouse == nil then fe.tracking_mouse = true end
 
@@ -2612,9 +2657,21 @@ pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
                 local prev = rawget(_G, "_opendst_hover_widget")
                 if prev == false then prev = nil end
                 if target ~= prev then
-                    if prev ~= nil and prev.OnLoseFocus then prev:OnLoseFocus() end
+                    if prev ~= nil then
+                        if prev.ClearFocus then
+                            prev:ClearFocus()
+                        elseif prev.OnLoseFocus then
+                            prev:OnLoseFocus()
+                        end
+                    end
                     rawset(_G, "_opendst_hover_widget", target or false)
-                    if target ~= nil and target.OnGainFocus then target:OnGainFocus() end
+                    if target ~= nil then
+                        if target.SetFocus then
+                            target:SetFocus()
+                        elseif target.OnGainFocus then
+                            target:OnGainFocus()
+                        end
+                    end
                 end
             end
 
@@ -2626,27 +2683,38 @@ pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
                 elseif fe ~= nil and type(fe.OnMouseButton) == "function" then
                     if fe:OnMouseButton(button, down, x, y) then consumed = true end
                 end
-                -- Preserve exact mouse button identity (left=1000, right=1001, middle=1002):
-                -- NEVER convert right/middle clicks into CONTROL_ACCEPT!
-                local _, vh = TheSim:GetScreenSize()
-                local target = top_widget_at_dst_pt(x, vh - y)
-                if not consumed and target ~= nil then
-                    if button == 1000 then
-                        if target.SetFocus then target:SetFocus() end
-                        if target.OnControl then
-                            if target:OnControl(rawget(_G, "CONTROL_ACCEPT") or 29, down) then
+                -- P1-1: Dispatch left/right clicks strictly through official TheFrontEnd:OnControl
+                -- (CONTROL_PRIMARY=0 sets TheFrontEnd.isprimary and maps to CONTROL_ACCEPT inside frontend.lua:431-441;
+                -- CONTROL_SECONDARY=1). Middle (1002) dispatches raw OnMouseButton identity only.
+                if not consumed then
+                    local _, vh = TheSim:GetScreenSize()
+                    local target = top_widget_at_dst_pt(x, vh - y)
+                    if target ~= nil then
+                        if button == 1000 then
+                            if target.SetFocus and not target.focus then target:SetFocus() end
+                            if fe ~= nil and type(fe.OnControl) == "function" then
+                                if fe:OnControl(rawget(_G, "CONTROL_PRIMARY") or 0, down) then
+                                    consumed = true
+                                end
+                            elseif target.OnControl then
+                                if target:OnControl(rawget(_G, "CONTROL_ACCEPT") or 29, down) then
+                                    consumed = true
+                                end
+                            end
+                        elseif button == 1001 then
+                            if fe ~= nil and type(fe.OnControl) == "function" then
+                                if fe:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
+                                    consumed = true
+                                end
+                            elseif target.OnControl then
+                                if target:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
+                                    consumed = true
+                                end
+                            end
+                        elseif target.OnMouseButton then
+                            if target:OnMouseButton(button, down, x, y) then
                                 consumed = true
                             end
-                        end
-                    elseif button == 1001 then
-                        if target.OnControl then
-                            if target:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
-                                consumed = true
-                            end
-                        end
-                    elseif target.OnMouseButton then
-                        if target:OnMouseButton(button, down, x, y) then
-                            consumed = true
                         end
                     end
                 end
@@ -2711,6 +2779,20 @@ pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
                 ti:AddTextInputHandler(function(text)
                     if type(fe.OnTextInput) == "function" then fe:OnTextInput(text) end
                 end)
+            end
+        end
+
+        -- P2-1: Spy TheFrontEnd:OnControl return value outside the one-time TheInput chain guard
+        -- so re-running after FrontEnd replacement captures real scroll/control consumption.
+        if fe ~= nil and type(fe.OnControl) == "function" and not fe._opendst_oc_wrapped then
+            fe._opendst_oc_wrapped = true
+            local orig_fe_oc = fe.OnControl
+            fe.OnControl = function(self, control, down)
+                local ret = orig_fe_oc(self, control, down)
+                if ret then
+                    rawset(_G, "_opendst_last_fe_ctrl_consumed", true)
+                end
+                return ret
             end
         end
     "#;
@@ -3020,11 +3102,12 @@ pub fn dispatch_ui_input_with_outcome(
     let capture_before = query_ui_capture_state(lua);
     let te_focused_before = capture_before.captures_keyboard;
     let consumed = invoke_lua_input_callback(lua, &event, hit)?;
-    // Shared production Enter -> CONTROL_ACCEPT (29) translation used identically
-    // by BOTH --hybrid-live window input AND --verify-ui-e2e when a TextEdit is active.
+    // Shared production Enter -> CONTROL_ACCEPT (29) and Escape -> CONTROL_CANCEL (30)
+    // translation used identically by BOTH --hybrid-live window input AND --verify-ui-e2e
+    // when a TextEdit is active (P2-2).
     let mut ctrl_consumed = false;
     if let UiInputEvent::Key { key, down } = &event {
-        if *key == KEY_ENTER && te_focused_before {
+        if te_focused_before && *key == KEY_ENTER {
             let ctrl_accept: i32 = lua
                 .globals()
                 .get::<i32>("CONTROL_ACCEPT")
@@ -3037,6 +3120,24 @@ pub fn dispatch_ui_input_with_outcome(
                 },
                 hit,
             )?;
+        } else if te_focused_before && *key == KEY_ESCAPE {
+            let ctrl_cancel: i32 = lua
+                .globals()
+                .get::<i32>("CONTROL_CANCEL")
+                .unwrap_or(30);
+            ctrl_consumed = invoke_lua_input_callback(
+                lua,
+                &UiInputEvent::Control {
+                    control: ctrl_cancel,
+                    down: *down,
+                },
+                hit,
+            )?;
+            // Synchronize native focus strictly from resulting Lua editing state.
+            if !*down && !lua_has_editing_text_widget(lua) {
+                lock_graph(&handles.graph)?.focus_text_edit(None);
+                let _ = lua.globals().raw_set("_opendst_active_text_edit", Value::Nil);
+            }
         }
     }
     let capture_after = query_ui_capture_state(lua);
@@ -3422,9 +3523,15 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
                             }
                         }
                     } else if key == KEY_ESCAPE {
-                        te.editing = false;
-                        clear_focus = true;
-                        handled = true;
+                        // P2-2: Defer Escape to official CONTROL_CANCEL when the shared router handles it
+                        // so Lua TextEdit:SetEditing(false) runs cleanly before native focus clears.
+                        if lua_handles_enter {
+                            handled = true;
+                        } else {
+                            te.editing = false;
+                            clear_focus = true;
+                            handled = true;
+                        }
                     }
                 }
                 sync_text_edit_to_text_node(&mut guard, guid);

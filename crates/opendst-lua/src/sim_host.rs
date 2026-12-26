@@ -24,6 +24,10 @@ use crate::save_loader::PersistentStore;
 use crate::server_env::{
     install_server_env_with_bridge, ConnectedClient, DedicatedServerConfig, ServerRuntimeState,
 };
+use crate::snapshot::{
+    compute_day_phase_01, export_hybrid_frame_from_store, find_spawn_xz, HybridSimFrame,
+    HybridWorldTerrain, MAX_SNAPSHOT_ENTITIES,
+};
 use crate::worldgen_env::WorldGenConfig;
 use crate::{LuaError, LuaRuntime, ScriptProvider};
 
@@ -333,6 +337,31 @@ impl OfficialSimHost {
         player_guid: Option<u32>,
     ) -> Result<SimTickTelemetry, LuaError> {
         let start = Instant::now();
+        let (_, anim_events_dispatched, netvar_flushes) = self.step_n_ticks_inner(ticks)?;
+        let wall_time_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.snapshot_telemetry(
+            ticks,
+            wall_time_ms,
+            player_guid,
+            anim_events_dispatched,
+            netvar_flushes,
+        )
+    }
+
+    /// Lightweight single-tick stepper for the 30 Hz live simulation loop.
+    /// Skips full Lua telemetry inspection and returns the updated sim tick.
+    pub fn step_one_tick(&mut self) -> Result<u64, LuaError> {
+        self.step_n_ticks_fast(1)
+    }
+
+    /// Lightweight multi-tick stepper for the 30 Hz live simulation loop.
+    /// Skips full Lua telemetry inspection and returns the updated sim tick.
+    pub fn step_n_ticks_fast(&mut self, ticks: u64) -> Result<u64, LuaError> {
+        let (latest_tick, _, _) = self.step_n_ticks_inner(ticks)?;
+        Ok(latest_tick)
+    }
+
+    fn step_n_ticks_inner(&mut self, ticks: u64) -> Result<(u64, usize, usize), LuaError> {
         let dt_f64 = OFFICIAL_SIM_DT;
         let dt_f32 = OFFICIAL_SIM_DT as f32;
         let lua = self.runtime.lua();
@@ -363,6 +392,12 @@ impl OfficialSimHost {
             )
             .eval()?;
 
+        let mut latest_tick = self
+            .bridge
+            .state
+            .lock()
+            .map_err(|_| LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string()))?
+            .tick;
         let mut anim_events_dispatched = 0usize;
         let mut netvar_flushes = 0usize;
 
@@ -374,6 +409,7 @@ impl OfficialSimHost {
                 st.tick = st.tick.saturating_add(1);
                 st.static_tick = st.static_tick.saturating_add(1);
                 st.time_sec += dt_f64;
+                latest_tick = st.tick;
                 st.paused || st.debug_paused
             };
 
@@ -415,14 +451,208 @@ impl OfficialSimHost {
             }
         }
 
-        let wall_time_ms = start.elapsed().as_secs_f64() * 1000.0;
-        self.snapshot_telemetry(
-            ticks,
-            wall_time_ms,
+        Ok((latest_tick, anim_events_dispatched, netvar_flushes))
+    }
+
+    /// Exports terrain dimensions, tile scale, raw tile grid, and spawn XZ
+    /// without holding any Rust mutex across Lua calls.
+    pub fn export_world_terrain(&self) -> Result<HybridWorldTerrain, LuaError> {
+        let (width, height, tile_scale, tiles) = {
+            let map = self
+                .bridge
+                .map
+                .lock()
+                .map_err(|_| LuaError::Runtime("ServerMap mutex poisoned".to_string()))?;
+            let (w, h) = map.get_size();
+            let scale = if map.tile_scale().is_finite() && map.tile_scale() > 0.0 {
+                map.tile_scale()
+            } else {
+                4.0
+            };
+            (w, h, scale, map.tiles().to_vec())
+        };
+        let spawn_xz = {
+            let store = lock_entities(&self.bridge.entities)?;
+            find_spawn_xz(&store)
+        };
+        Ok(HybridWorldTerrain {
+            width,
+            height,
+            tile_scale,
+            tiles,
+            spawn_xz,
+        })
+    }
+
+    /// Exports a pure-data 30 Hz render, lighting, and drained-audio snapshot
+    /// from live Lua clock/season state and Rust [`EntityStore`].
+    ///
+    /// Strictly releases all Rust mutexes before invoking Lua.
+    pub fn export_hybrid_frame(
+        &mut self,
+        focus_xz: [f32; 2],
+        cull_radius: f32,
+        player_guid: u32,
+    ) -> Result<HybridSimFrame, LuaError> {
+        let (sim_tick, sim_time_sec, fallback_season) = {
+            let st = self
+                .bridge
+                .state
+                .lock()
+                .map_err(|_| LuaError::Runtime("ServerRuntimeState mutex poisoned".to_string()))?;
+            (st.tick, st.time_sec, st.season.clone())
+        };
+
+        let tbl: Table = self
+            .runtime
+            .lua()
+            .load(
+                r#"
+                local w = rawget(_G, "TheWorld")
+                local clock = (w ~= nil and w.net ~= nil and w.net.components ~= nil and w.net.components.clock)
+                    or (w ~= nil and w.components ~= nil and w.components.clock)
+                    or nil
+                local state = (w ~= nil and w.state) or nil
+                local phase = ""
+                if clock ~= nil and clock.phase ~= nil and tostring(clock.phase) ~= "" then
+                    phase = tostring(clock.phase)
+                elseif state ~= nil and state.phase ~= nil then
+                    phase = tostring(state.phase)
+                end
+                local season = ""
+                if state ~= nil and state.season ~= nil then
+                    season = tostring(state.season)
+                end
+                local timeinphase = nil
+                if state ~= nil and type(state.timeinphase) == "number" then
+                    timeinphase = state.timeinphase
+                elseif clock ~= nil then
+                    if type(clock.GetTimeInPhase) == "function" then
+                        local ok, v = pcall(clock.GetTimeInPhase, clock)
+                        if ok and type(v) == "number" then timeinphase = v end
+                    end
+                    if timeinphase == nil and type(clock.timeinphase) == "number" then
+                        timeinphase = clock.timeinphase
+                    end
+                end
+                local segs_tbl = (state ~= nil and type(state.segs) == "table") and state.segs or nil
+                local day_segs, dusk_segs, night_segs = nil, nil, nil
+                if clock ~= nil then
+                    if type(clock.GetDaySegs) == "function" then
+                        local ok, v = pcall(clock.GetDaySegs, clock)
+                        if ok and type(v) == "number" then day_segs = v end
+                    end
+                    if type(clock.GetDuskSegs) == "function" then
+                        local ok, v = pcall(clock.GetDuskSegs, clock)
+                        if ok and type(v) == "number" then dusk_segs = v end
+                    end
+                    if type(clock.GetNightSegs) == "function" then
+                        local ok, v = pcall(clock.GetNightSegs, clock)
+                        if ok and type(v) == "number" then night_segs = v end
+                    end
+                end
+                if day_segs == nil and segs_tbl ~= nil and type(segs_tbl.day) == "number" then
+                    day_segs = segs_tbl.day
+                end
+                if dusk_segs == nil and segs_tbl ~= nil and type(segs_tbl.dusk) == "number" then
+                    dusk_segs = segs_tbl.dusk
+                end
+                if night_segs == nil and segs_tbl ~= nil and type(segs_tbl.night) == "number" then
+                    night_segs = segs_tbl.night
+                end
+                return {
+                    phase = phase,
+                    season = season,
+                    timeinphase = timeinphase or 0.0,
+                    day_segs = day_segs or 8,
+                    dusk_segs = dusk_segs or 6,
+                    night_segs = night_segs or 2,
+                }
+                "#,
+            )
+            .eval()?;
+
+        let phase_name: String = tbl.get("phase")?;
+        let lua_season: String = tbl.get("season")?;
+        let season = if lua_season.is_empty() {
+            fallback_season
+        } else {
+            lua_season
+        };
+        let time_in_phase: f64 = tbl.get("timeinphase")?;
+        let day_segs: f64 = tbl.get("day_segs")?;
+        let dusk_segs: f64 = tbl.get("dusk_segs")?;
+        let night_segs: f64 = tbl.get("night_segs")?;
+        let day_phase_01 =
+            compute_day_phase_01(&phase_name, time_in_phase, day_segs, dusk_segs, night_segs);
+
+        self.record_phase_string(phase_name.clone());
+
+        let mut store = lock_entities(&self.bridge.entities)?;
+        Ok(export_hybrid_frame_from_store(
+            &mut store,
+            sim_tick,
+            sim_time_sec,
+            day_phase_01,
+            phase_name,
+            season,
+            focus_xz,
+            cull_radius,
             player_guid,
-            anim_events_dispatched,
-            netvar_flushes,
-        )
+            MAX_SNAPSHOT_ENTITIES,
+        ))
+    }
+
+    /// Spawns a lit official `campfire` at `(x, 0, z)` with 100% fuel and
+    /// returns its entity GUID.
+    pub fn spawn_campfire_near(&mut self, x: f32, z: f32) -> Result<u32, LuaError> {
+        if !x.is_finite() || !z.is_finite() {
+            return Err(LuaError::Runtime(format!(
+                "spawn_campfire_near requires finite coordinates, got ({x}, {z})"
+            )));
+        }
+        let guid_val: Value = self
+            .runtime
+            .lua()
+            .load(
+                r#"
+                local x, z = ...
+                assert(TheWorld ~= nil, "TheWorld missing in spawn_campfire_near")
+                local fire = SpawnPrefab("campfire")
+                assert(fire ~= nil, "SpawnPrefab('campfire') returned nil")
+                if fire.Transform ~= nil then
+                    fire.Transform:SetPosition(x, 0, z)
+                end
+                if fire.components ~= nil and fire.components.fueled ~= nil and fire.components.fueled.SetPercent ~= nil then
+                    fire.components.fueled:SetPercent(1.0)
+                end
+                return fire.GUID
+                "#,
+            )
+            .call((x as f64, z as f64))?;
+        extract_guid(&guid_val)
+            .map_err(|e| LuaError::Runtime(format!("invalid spawned campfire GUID: {e}")))
+    }
+
+    /// Dispatches official `TheWorld:PushEvent("ms_setphase", phase)` for
+    /// `"day"`, `"dusk"`, or `"night"`.
+    pub fn push_world_phase(&mut self, phase: &str) -> Result<(), LuaError> {
+        if !matches!(phase, "day" | "dusk" | "night") {
+            return Err(LuaError::Runtime(format!(
+                "invalid world phase '{phase}'; expected 'day', 'dusk', or 'night'"
+            )));
+        }
+        self.runtime
+            .lua()
+            .load(
+                r#"
+                local phase = ...
+                assert(TheWorld ~= nil, "TheWorld missing in push_world_phase")
+                TheWorld:PushEvent("ms_setphase", phase)
+                "#,
+            )
+            .call::<()>(phase)?;
+        self.record_current_phase()
     }
 
     /// Invokes official DST `SaveGame(false)` and extracts the serialized world
@@ -569,6 +799,12 @@ impl OfficialSimHost {
         })
     }
 
+    fn record_phase_string(&mut self, phase: String) {
+        if !phase.is_empty() && !self.phases_observed.iter().any(|p| p == &phase) {
+            self.phases_observed.push(phase);
+        }
+    }
+
     fn record_current_phase(&mut self) -> Result<(), LuaError> {
         let phase: String = self
             .runtime
@@ -583,9 +819,7 @@ impl OfficialSimHost {
                 "#,
             )
             .eval()?;
-        if !phase.is_empty() && !self.phases_observed.iter().any(|p| p == &phase) {
-            self.phases_observed.push(phase);
-        }
+        self.record_phase_string(phase);
         Ok(())
     }
 }
@@ -908,6 +1142,153 @@ mod tests {
         assert!(tel.live_entities_rust >= 505);
         let saved = host.save_world_to_string().expect("save");
         assert!(saved.contains("cycles = 1"));
+    }
+
+    #[test]
+    fn official_sim_host_exports_terrain_frame_campfire_and_phase() {
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "scripts/main.lua".to_string(),
+            r#"
+            Ents = {}
+            function Start()
+                TheWorld = {
+                    ismastersim = true,
+                    state = { cycles = 0, phase = "day", timeinphase = 0.5, season = "winter" },
+                    net = {
+                        components = {
+                            clock = {
+                                phase = "day",
+                                GetDaySegs = function() return 8 end,
+                                GetDuskSegs = function() return 4 end,
+                                GetNightSegs = function() return 4 end,
+                                GetTimeInPhase = function() return 0.5 end,
+                            },
+                        },
+                    },
+                    PushEvent = function(_, ev, data)
+                        if ev == "ms_setphase" then
+                            TheWorld.state.phase = data
+                            TheWorld.net.components.clock.phase = data
+                            TheWorld.state.timeinphase = 0.25
+                        end
+                    end,
+                }
+                local portal_e = TheSim:CreateEntity()
+                local portal_tx = portal_e:AddTransform()
+                portal_tx:SetPosition(12, 0, -8)
+                local portal_g = portal_e:GetGUID()
+                Ents[portal_g] = { GUID = portal_g, entity = portal_e, prefab = "multiplayer_portal", IsValid = function() return true end }
+            end
+            function SpawnPrefab(prefab)
+                local e = TheSim:CreateEntity()
+                local tx = e:AddTransform()
+                local lt = e:AddLight()
+                lt:SetRadius(4.0)
+                lt:SetIntensity(0.8)
+                lt:SetFalloff(0.5)
+                lt:Enable(true)
+                local g = e:GetGUID()
+                local fuel = 0.0
+                local inst = {
+                    GUID = g,
+                    entity = e,
+                    prefab = prefab,
+                    Transform = tx,
+                    Light = lt,
+                    components = {
+                        fueled = {
+                            SetPercent = function(_, p) fuel = p end,
+                            GetPercent = function() return fuel end,
+                        },
+                    },
+                    IsValid = function() return true end,
+                }
+                inst._fuel = function() return fuel end
+                Ents[g] = inst
+                return inst
+            end
+            "#
+            .to_string(),
+        );
+        let provider: Arc<dyn ScriptProvider> = Arc::new(MapProvider(scripts));
+        let runtime = LuaRuntime::new(provider).expect("create runtime");
+        let cfg = DedicatedServerConfig {
+            shard_kind: ShardKind::Master,
+            shard_id: "1".to_string(),
+            session_id: "M42_SNAP".to_string(),
+            world_save_lua: "snap.lua".to_string(),
+            world_name: "Snap".to_string(),
+            seed: 9,
+        };
+        let bridge = SimWorldBridge::new(
+            Arc::new(Mutex::new(EntityStore::new())),
+            Arc::new(Mutex::new(ServerMap::from_raw(8, 8, vec![6; 64]))),
+            Arc::new(Mutex::new(Pathfinder::new())),
+            Arc::new(Mutex::new(NetVarStore::new())),
+            Arc::new(Mutex::new(ServerRuntimeState::from_config(&cfg))),
+            PersistentStore::new(),
+        );
+        install_entity_bridge(runtime.lua(), &bridge).expect("install entity bridge");
+        install_anim_sound_net(runtime.lua(), &bridge).expect("install anim/sound/net");
+        install_server_env_with_bridge(runtime.lua(), &cfg, &bridge).expect("install server env");
+        runtime.exec_script("scripts/main.lua").expect("exec main");
+        runtime
+            .lua()
+            .globals()
+            .get::<Function>("Start")
+            .expect("Start")
+            .call::<()>(())
+            .expect("call Start");
+
+        let mut host = OfficialSimHost {
+            runtime,
+            bridge,
+            server_cfg: cfg,
+            phases_observed: Vec::new(),
+            crafted_axe: false,
+            cooked_food_prefab: None,
+        };
+
+        // Mark spawned entity prefab_name in Rust EntityStore for portal lookup test.
+        {
+            let mut store = lock_entities(&host.bridge.entities).expect("lock store");
+            if let Some(rec) = store.get_mut(1) {
+                rec.prefab_name = "multiplayer_portal".to_string();
+            }
+        }
+        let terrain = host.export_world_terrain().expect("export terrain");
+        assert_eq!(terrain.width, 8);
+        assert_eq!(terrain.height, 8);
+        assert_eq!(terrain.tiles.len(), 64);
+        assert_eq!(terrain.spawn_xz, [12.0, -8.0]);
+
+        assert_eq!(host.step_one_tick().expect("step 1"), 1);
+        assert_eq!(host.step_n_ticks_fast(4).expect("step 4"), 5);
+
+        let fire_guid = host.spawn_campfire_near(14.0, -6.0).expect("spawn campfire");
+        let fuel: f64 = host
+            .runtime()
+            .lua()
+            .load("local g = ...; return Ents[g]._fuel()")
+            .call(fire_guid as i64)
+            .expect("read fuel");
+        assert!((fuel - 1.0).abs() < 1e-6);
+
+        host.push_world_phase("night").expect("push night");
+        assert!(host.push_world_phase("eclipse").is_err());
+        assert!(host.spawn_campfire_near(f32::NAN, 0.0).is_err());
+
+        let frame = host
+            .export_hybrid_frame([12.0, -8.0], 30.0, fire_guid)
+            .expect("export hybrid frame");
+        assert_eq!(frame.sim_tick, 5);
+        assert_eq!(frame.phase_name, "night");
+        assert_eq!(frame.season, "winter");
+        // day=8, dusk=4, night=4 (total=16); night start=12, 0.25 into night => 13/16 = 0.8125
+        assert!((frame.day_phase_01 - 0.8125).abs() < 1e-5);
+        assert_eq!(frame.lights.len(), 1);
+        assert_eq!(frame.lights[0].guid, fire_guid);
     }
 
     #[test]

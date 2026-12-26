@@ -11,6 +11,7 @@ pub mod netvar_bindings;
 pub mod save_loader;
 pub mod server_env;
 pub mod sim_host;
+pub mod snapshot;
 pub mod worldgen_env;
 pub mod worldsim;
 
@@ -30,6 +31,10 @@ pub use server_env::{
     MapHandle, PathfinderHandle, ServerRuntimeState,
 };
 pub use sim_host::{OfficialSimHost, SimTickTelemetry, OFFICIAL_SIM_DT};
+pub use snapshot::{
+    compute_day_phase_01, export_hybrid_frame_from_store, HybridEntitySnapshot, HybridLightSnapshot,
+    HybridSimFrame, HybridSoundEvent, HybridWorldTerrain, MAX_SNAPSHOT_ENTITIES,
+};
 pub use worldgen_env::{WorldGenConfig, WorldGenOutput, WorldGenPreset};
 pub use worldsim::{install_worldsim, WorldSimHandle};
 

@@ -1747,6 +1747,23 @@ pub struct ExtTickDelta {
     pub slip_penalty: f32,
 }
 
+impl Default for ExtTickDelta {
+    fn default() -> Self {
+        Self {
+            health_delta: 0.0,
+            hunger_delta: 0.0,
+            sanity_delta: 0.0,
+            move_speed_mult: 1.0,
+            damage_mult: 1.0,
+            incoming_damage_mult: 1.0,
+            craft_time_sec: 1.0,
+            can_walk_water: false,
+            night_vision: false,
+            slip_penalty: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtendedCharacterState {
     pub id: FullRosterId,
@@ -1803,12 +1820,30 @@ impl ExtendedCharacterState {
     }
 
     pub fn step_tick(&mut self, ctx: &ExtTickContext) -> ExtTickDelta {
-        let dt = ctx.dt_sec.max(0.0);
+        if !ctx.dt_sec.is_finite() || ctx.dt_sec <= 0.0 {
+            return ExtTickDelta::default();
+        }
+        let dt = ctx.dt_sec;
+        let monster_sanity_drain = if ctx.monster_sanity_drain_per_sec.is_finite() {
+            ctx.monster_sanity_drain_per_sec
+        } else {
+            0.0
+        };
+        let wetness_delta = if ctx.wetness_delta.is_finite() {
+            ctx.wetness_delta
+        } else {
+            0.0
+        };
+        let ambient_cold_drain = if ctx.ambient_cold_drain.is_finite() {
+            ctx.ambient_cold_drain
+        } else {
+            0.0
+        };
         let base_hunger = -(tuning_ext::BASE_HUNGER_RATE as f32) * dt;
         let mut out = ExtTickDelta {
             health_delta: 0.0,
             hunger_delta: base_hunger,
-            sanity_delta: ctx.monster_sanity_drain_per_sec * dt,
+            sanity_delta: monster_sanity_drain * dt,
             move_speed_mult: 1.0,
             damage_mult: oracle_spec(self.id).damage_mult as f32,
             incoming_damage_mult: 1.0,
@@ -1843,8 +1878,8 @@ impl ExtendedCharacterState {
                     self.wes.speed_buff_remaining_sec = (self.wes.speed_buff_remaining_sec - dt).max(0.0);
                     out.move_speed_mult = 1.25;
                 }
-                if ctx.ambient_cold_drain > 0.0 {
-                    out.health_delta -= ctx.ambient_cold_drain * 0.25 * dt;
+                if ambient_cold_drain > 0.0 {
+                    out.health_delta -= ambient_cold_drain * 0.25 * dt;
                 }
             }
             FullRosterId::Maxwell => {
@@ -1905,7 +1940,7 @@ impl ExtendedCharacterState {
             }
             FullRosterId::Wortox => {
                 out.sanity_delta =
-                    ctx.monster_sanity_drain_per_sec * dt * (tuning_ext::WORTOX_SANITY_AURA_MULT as f32);
+                    monster_sanity_drain * dt * (tuning_ext::WORTOX_SANITY_AURA_MULT as f32);
                 if self.wortox.free_hop_timer_sec > 0.0 {
                     self.wortox.free_hop_timer_sec = (self.wortox.free_hop_timer_sec - dt).max(0.0);
                     if self.wortox.free_hop_timer_sec <= 0.0 {
@@ -1932,9 +1967,10 @@ impl ExtendedCharacterState {
                     }
                 }
                 if self.wormwood.compost_heal_remaining_sec > 0.0 {
+                    let heal_dt = dt.min(self.wormwood.compost_heal_remaining_sec);
                     self.wormwood.compost_heal_remaining_sec =
-                        (self.wormwood.compost_heal_remaining_sec - dt).max(0.0);
-                    self.wormwood.compost_heal_tick_accum += dt;
+                        (self.wormwood.compost_heal_remaining_sec - heal_dt).max(0.0);
+                    self.wormwood.compost_heal_tick_accum += heal_dt;
                     let tick = tuning_ext::WORMWOOD_COMPOST_HEALOVERTIME_TICK as f32;
                     while self.wormwood.compost_heal_tick_accum >= tick {
                         self.wormwood.compost_heal_tick_accum -= tick;
@@ -1947,7 +1983,7 @@ impl ExtendedCharacterState {
             FullRosterId::Wurt => {
                 self.wurt.merm_king_alive = ctx.merm_king_alive;
                 self.wurt.on_marsh_turf = ctx.on_marsh_turf;
-                self.wurt.wetness = (self.wurt.wetness + ctx.wetness_delta * dt).clamp(0.0, 100.0);
+                self.wurt.wetness = (self.wurt.wetness + wetness_delta * dt).clamp(0.0, 100.0);
                 let (mh, mhu, ms) = self.wurt.effective_caps();
                 self.max_health = mh;
                 self.max_hunger = mhu;
@@ -1956,7 +1992,7 @@ impl ExtendedCharacterState {
                 out.slip_penalty = self.wurt.slip_penalty();
             }
             FullRosterId::Walter => {
-                out.sanity_delta = self.walter.fearless_sanity_drain(ctx.monster_sanity_drain_per_sec);
+                out.sanity_delta = self.walter.fearless_sanity_drain(monster_sanity_drain);
                 if self.health < self.max_health {
                     let missing_ratio = (self.max_health - self.health) / self.max_health.max(1.0);
                     out.sanity_delta -= missing_ratio * (tuning_ext::WALTER_SANITY_HEALTH_DRAIN as f32) * dt;
@@ -2516,5 +2552,50 @@ mod tests {
         for pair in a.windows(2) {
             assert_ne!(pair[0], pair[1]);
         }
+    }
+
+    #[test]
+    fn step_tick_rejects_non_finite_inputs_and_clamps_compost_heal() {
+        let mut s = ExtendedCharacterState::new(FullRosterId::Wormwood);
+        let d_before = s.state_digest();
+        let _ = s.step_tick(&ExtTickContext {
+            dt_sec: f32::NAN,
+            ..Default::default()
+        });
+        assert_eq!(s.state_digest(), d_before);
+        let _ = s.step_tick(&ExtTickContext {
+            dt_sec: f32::INFINITY,
+            ..Default::default()
+        });
+        assert_eq!(s.state_digest(), d_before);
+
+        let mut wurt = ExtendedCharacterState::new(FullRosterId::Wurt);
+        let d = wurt.step_tick(&ExtTickContext {
+            dt_sec: 1.0,
+            monster_sanity_drain_per_sec: f32::INFINITY,
+            wetness_delta: f32::NAN,
+            ambient_cold_drain: f32::INFINITY,
+            ..Default::default()
+        });
+        assert!(d.sanity_delta.is_finite() && wurt.sanity.is_finite() && wurt.wurt.wetness.is_finite());
+
+        // Wormwood compost heal: remaining = 1.0s, step dt = 100.0s must only accumulate 1.0s!
+        let mut wm = ExtendedCharacterState::new(FullRosterId::Wormwood);
+        wm.health = 50.0;
+        wm.wormwood.compost_heal_remaining_sec = 1.0;
+        wm.wormwood.compost_heal_tick_accum = 0.0;
+        let tick = tuning_ext::WORMWOOD_COMPOST_HEALOVERTIME_TICK as f32;
+        let delta = wm.step_tick(&ExtTickContext {
+            dt_sec: 100.0,
+            ..Default::default()
+        });
+        assert_eq!(wm.wormwood.compost_heal_remaining_sec, 0.0);
+        assert!(wm.wormwood.compost_heal_tick_accum < tick);
+        let max_expected_ticks = (1.0 / tick).floor();
+        assert!(
+            delta.health_delta <= max_expected_ticks * (tuning_ext::WORMWOOD_COMPOST_HEALOVERTIME_HEALTH as f32) + 1e-4,
+            "compost heal leaked beyond remaining duration: {}",
+            delta.health_delta
+        );
     }
 }

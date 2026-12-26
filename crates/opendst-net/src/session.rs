@@ -710,7 +710,7 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
         NetCommandKind::EcosystemAction { action, .. } => *action <= 7,
         NetCommandKind::FarmingRuinsAction {
             action, x_q, z_q, ..
-        } => *action <= 8 && x_q.abs() <= 1024 && z_q.abs() <= 1024,
+        } => *action <= 8 && (-1024..=1024).contains(x_q) && (-1024..=1024).contains(z_q),
         NetCommandKind::OceanBoatAction { action, .. } => *action <= 7,
         NetCommandKind::LunarEndgameAction { action, .. } => *action <= 7,
     }

@@ -182,6 +182,8 @@ pub struct WgpuRenderer {
     ui_atlas_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
     ui_font_textures: HashMap<(String, u32), (wgpu::Texture, wgpu::BindGroup)>,
     ui_anim_textures: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
+    pending_evict_atlas_ids: std::collections::BTreeSet<u32>,
+    pending_evict_anim_ids: std::collections::BTreeSet<u32>,
     ui_solid_white_bg: wgpu::BindGroup,
     fallback_sprite_bg: wgpu::BindGroup,
 
@@ -824,6 +826,8 @@ impl WgpuRenderer {
             ui_atlas_textures: HashMap::new(),
             ui_font_textures: HashMap::new(),
             ui_anim_textures: HashMap::new(),
+            pending_evict_atlas_ids: std::collections::BTreeSet::new(),
+            pending_evict_anim_ids: std::collections::BTreeSet::new(),
             ui_solid_white_bg,
             fallback_sprite_bg,
             terrain_vb: None,
@@ -852,6 +856,18 @@ impl WgpuRenderer {
 
     pub fn vram_peak_mb(&self) -> f64 {
         self.vram_peak_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    pub fn tracked_gpu_bytes(&self) -> u64 {
+        self.vram_allocated_bytes
+    }
+
+    pub fn pending_ui_atlas_retirements(&self) -> usize {
+        self.pending_evict_atlas_ids.len()
+    }
+
+    pub fn pending_ui_anim_retirements(&self) -> usize {
+        self.pending_evict_anim_ids.len()
     }
 
     fn account_allocation(&mut self, bytes: u64) {
@@ -1086,20 +1102,63 @@ impl WgpuRenderer {
             uploaded += 1;
         }
         uploaded += self.upload_ui_font_if_needed(font);
-        let _ = evicted_atlas_ids;
+        self.pending_evict_atlas_ids
+            .extend(evicted_atlas_ids.iter().copied());
         uploaded
     }
 
-    /// Retires evicted UI atlas GPU textures strictly **after** `queue.submit(...)` (P1-06).
-    pub fn retire_ui_atlas_textures(&mut self, evicted_ids: &[u32], retained_ids: &std::collections::HashSet<u32>) {
-        for id in evicted_ids {
-            if retained_ids.contains(id) {
+    /// Retires evicted UI atlas GPU textures strictly **after** `queue.submit(...)` (P1-04).
+    /// Any ID still present in `retained_ids` remains persistently queued in
+    /// `pending_evict_atlas_ids` and is retired on a subsequent frame once no longer retained.
+    pub fn retire_ui_atlas_textures(
+        &mut self,
+        evicted_ids: &[u32],
+        retained_ids: &std::collections::HashSet<u32>,
+    ) -> Vec<u32> {
+        self.pending_evict_atlas_ids
+            .extend(evicted_ids.iter().copied());
+        let to_check: Vec<u32> = self.pending_evict_atlas_ids.iter().copied().collect();
+        let mut still_pending = Vec::new();
+        for id in to_check {
+            if retained_ids.contains(&id) {
+                still_pending.push(id);
                 continue;
             }
-            if let Some((tex, _)) = self.ui_atlas_textures.remove(id) {
+            self.pending_evict_atlas_ids.remove(&id);
+            if let Some((tex, _)) = self.ui_atlas_textures.remove(&id) {
                 self.account_release(tex.width() as u64 * tex.height() as u64 * 4);
             }
         }
+        still_pending
+    }
+
+    /// Retires every persistently queued atlas ID that is neither retained by the
+    /// just-submitted batch nor resident in the CPU cache (P1-04).
+    pub fn retire_pending_ui_atlas_textures(
+        &mut self,
+        evicted_ids: &[u32],
+        retained_ids: &std::collections::HashSet<u32>,
+        cpu_resident_ids: &std::collections::HashSet<u32>,
+    ) -> Vec<u32> {
+        self.pending_evict_atlas_ids
+            .extend(evicted_ids.iter().copied());
+        let to_check: Vec<u32> = self.pending_evict_atlas_ids.iter().copied().collect();
+        let mut still_pending = Vec::new();
+        for id in to_check {
+            if cpu_resident_ids.contains(&id) {
+                self.pending_evict_atlas_ids.remove(&id);
+                continue;
+            }
+            if retained_ids.contains(&id) {
+                still_pending.push(id);
+                continue;
+            }
+            self.pending_evict_atlas_ids.remove(&id);
+            if let Some((tex, _)) = self.ui_atlas_textures.remove(&id) {
+                self.account_release(tex.width() as u64 * tex.height() as u64 * 4);
+            }
+        }
+        still_pending
     }
 
     pub fn ui_atlas_gpu_count(&self) -> usize {
@@ -1197,6 +1256,27 @@ impl WgpuRenderer {
     pub fn remove_ui_anim_textures(&mut self, ids: &[u32]) {
         for id in ids {
             if let Some((tex, _)) = self.ui_anim_textures.remove(id) {
+                self.account_release(tex.width() as u64 * tex.height() as u64 * 4);
+            }
+        }
+    }
+
+    /// Persistently queues evicted UIAnim GPU texture IDs and retires any not active
+    /// in the just-submitted frame (P1-04).
+    pub fn retire_ui_anim_textures(
+        &mut self,
+        evicted_ids: &[u32],
+        active_ids: &std::collections::HashSet<u32>,
+    ) {
+        self.pending_evict_anim_ids
+            .extend(evicted_ids.iter().copied());
+        let to_check: Vec<u32> = self.pending_evict_anim_ids.iter().copied().collect();
+        for id in to_check {
+            if active_ids.contains(&id) {
+                continue;
+            }
+            self.pending_evict_anim_ids.remove(&id);
+            if let Some((tex, _)) = self.ui_anim_textures.remove(&id) {
                 self.account_release(tex.width() as u64 * tex.height() as u64 * 4);
             }
         }

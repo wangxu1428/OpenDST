@@ -794,6 +794,51 @@ pub fn set_client_frontend_mode(lua: &Lua, is_dedicated: bool) -> mlua::Result<(
                     Ok((vw as f64, vh as f64))
                 })?,
             )?;
+            let g_pos = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetPosition",
+                lua.create_function(move |_, _self: Value| {
+                    let graph = g_pos.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                    })?;
+                    let [mx, my] = graph.mouse_pos;
+                    let [_vw, vh] = graph.viewport;
+                    // DST screen coordinates use bottom-left origin (matching GetEntitiesAtScreenPoint).
+                    Ok((mx as f64, (vh - my) as f64))
+                })?,
+            )?;
+            if let Ok(the_input) = globals.get::<Table>("TheInput") {
+                the_input.set("mouse_enabled", !is_dedicated)?;
+                let g_ip = Arc::clone(&handles.graph);
+                the_input.set(
+                    "GetScreenPosition",
+                    lua.create_function(move |lua, _self: Value| {
+                        let (mx, dst_y) = {
+                            let graph = g_ip.lock().map_err(|_| {
+                                mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                            })?;
+                            let [mx, my] = graph.mouse_pos;
+                            let [_vw, vh] = graph.viewport;
+                            (mx as f64, (vh - my) as f64)
+                        };
+                        match lua.globals().get::<Value>("Vector3") {
+                            Ok(Value::Function(vec3)) => {
+                                return vec3.call::<Value>((mx, dst_y, 0.0_f64));
+                            }
+                            Ok(Value::Table(vec3_cls)) => {
+                                // DST's Vector3 is a Class table with a __call metamethod.
+                                return mlua::ObjectLike::call::<Value>(&vec3_cls, (mx, dst_y, 0.0_f64));
+                            }
+                            _ => {}
+                        }
+                        let t = lua.create_table()?;
+                        t.set("x", mx)?;
+                        t.set("y", dst_y)?;
+                        t.set("z", 0.0_f64)?;
+                        Ok(Value::Table(t))
+                    })?,
+                )?;
+            }
         }
     }
     Ok(())
@@ -2900,12 +2945,12 @@ fn install_the_input_proxy(lua: &Lua) -> mlua::Result<()> {
     let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
     let ret_false = lua.create_function(|_, _args: MultiValue| Ok(false))?;
     let ret_zero = lua.create_function(|_, _args: MultiValue| Ok(0i64))?;
-    let ret_empty_str = lua.create_function(|_, _args: MultiValue| Ok(""))?;
+    let ret_no_control = lua.create_function(|_, _args: MultiValue| Ok((0i64, 0i64)))?;
 
     ip.set("GetInputDeviceCount", ret_zero.clone())?;
     ip.set("GetInputDeviceType", ret_zero.clone())?;
     ip.set("GetLastActiveControllerIndex", ret_zero)?;
-    ip.set("GetLocalizedControl", ret_empty_str)?;
+    ip.set("GetLocalizedControl", ret_no_control)?;
 
     ip.set("IsInputDeviceEnabled", ret_false.clone())?;
     ip.set("IsInputDeviceConnected", ret_false.clone())?;

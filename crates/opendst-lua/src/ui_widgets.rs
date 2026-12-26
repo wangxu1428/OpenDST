@@ -507,6 +507,10 @@ pub struct UiAnimNode {
     /// before clip duration is resolved on the renderer side.
     #[serde(default)]
     pub percent: Option<f32>,
+    /// True when mirrored from `EntityStore::anim`, meaning `EntityStore::advance_anims`
+    /// is the single authoritative playback owner for this node.
+    #[serde(default)]
+    pub entity_backed_anim: bool,
 }
 
 fn default_one_f32() -> f32 {
@@ -537,6 +541,7 @@ impl Default for UiAnimNode {
             scale: DEFAULT_UNIT_SCALE,
             done: false,
             percent: None,
+            entity_backed_anim: false,
         }
     }
 }
@@ -867,6 +872,7 @@ impl UiWidgetGraph {
         target.delta_time_mult = finite_or(delta_time_mult, 1.0);
         target.done = done;
         target.override_symbols = override_symbols;
+        target.entity_backed_anim = true;
     }
 
     /// Allocates and inserts a new root node with an auto-incremented GUID.
@@ -1425,7 +1431,8 @@ impl UiWidgetGraph {
         }
         for node in self.nodes.values_mut() {
             if let Some(ref mut anim) = node.ui_anim {
-                if anim.percent.is_some() || anim.done {
+                // Single playback owner per widget: entity-backed nodes are ticked by EntityStore::advance_anims.
+                if anim.entity_backed_anim || anim.percent.is_some() || anim.done {
                     continue;
                 }
                 let scaled_dt = dt_sec * anim.delta_time_mult.max(0.0);
@@ -1975,103 +1982,110 @@ fn sync_text_edit_to_text_node(graph: &mut UiWidgetGraph, guid: u32) {
 ///
 /// Only falls back to `TheFrontEnd:*` directly when the matching `TheInput:*` method
 /// is absent, preventing double-dispatch because `TheInput` forwards to `TheFrontEnd`.
-fn invoke_lua_input_callback(lua: &Lua, ev: &UiInputEvent, _hit: Option<u32>) -> mlua::Result<()> {
+fn invoke_lua_input_callback(lua: &Lua, ev: &UiInputEvent, _hit: Option<u32>) -> mlua::Result<bool> {
     let globals = lua.globals();
     let the_input = globals.get::<Table>("TheInput").ok();
     let fe = globals.get::<Table>("TheFrontEnd").ok();
+    let mut consumed = false;
     match ev {
         UiInputEvent::MouseMove { x, y } => {
             if let Some(ti) = the_input {
                 if let Ok(cb) = ti.get::<Function>("OnMouseMove") {
-                    cb.call::<()>((ti.clone(), *x as f64, *y as f64))?;
-                    return Ok(());
+                    let ret: Value = cb.call((ti.clone(), *x as f64, *y as f64))?;
+                    return Ok(matches!(ret, Value::Boolean(true)));
                 }
             }
             if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnMouseMove") {
-                    cb.call::<()>((fe.clone(), *x as f64, *y as f64))?;
+                    let ret: Value = cb.call((fe.clone(), *x as f64, *y as f64))?;
+                    consumed = matches!(ret, Value::Boolean(true));
                 }
             }
         }
         UiInputEvent::MouseButton { button, down, x, y } => {
             if let Some(ti) = the_input {
                 if let Ok(cb) = ti.get::<Function>("OnMouseButton") {
-                    cb.call::<()>((ti.clone(), *button, *down, *x as f64, *y as f64))?;
-                    return Ok(());
+                    let ret: Value = cb.call((ti.clone(), *button, *down, *x as f64, *y as f64))?;
+                    return Ok(matches!(ret, Value::Boolean(true)));
                 }
             }
             if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnMouseButton") {
-                    cb.call::<()>((fe.clone(), *button, *down, *x as f64, *y as f64))?;
+                    let ret: Value = cb.call((fe.clone(), *button, *down, *x as f64, *y as f64))?;
+                    consumed = matches!(ret, Value::Boolean(true));
                 }
             }
         }
         UiInputEvent::Key { key, down } => {
             if let Some(ti) = the_input {
                 if let Ok(cb) = ti.get::<Function>("OnRawKey") {
-                    cb.call::<()>((ti.clone(), *key, *down))?;
-                    return Ok(());
+                    let ret: Value = cb.call((ti.clone(), *key, *down))?;
+                    return Ok(matches!(ret, Value::Boolean(true)));
                 }
             }
             if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnRawKey") {
-                    cb.call::<()>((fe.clone(), *key, *down))?;
+                    let ret: Value = cb.call((fe.clone(), *key, *down))?;
+                    consumed = matches!(ret, Value::Boolean(true));
                 }
             }
         }
         UiInputEvent::TextInput(text) => {
             if let Some(ti) = the_input {
                 if let Ok(cb) = ti.get::<Function>("OnText") {
-                    cb.call::<()>((ti.clone(), text.as_str()))?;
-                    return Ok(());
+                    let ret: Value = cb.call((ti.clone(), text.as_str()))?;
+                    return Ok(matches!(ret, Value::Boolean(true)));
                 }
             }
             if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnTextInput") {
-                    cb.call::<()>((fe.clone(), text.as_str()))?;
+                    let ret: Value = cb.call((fe.clone(), text.as_str()))?;
+                    consumed = matches!(ret, Value::Boolean(true));
                 }
             }
         }
         UiInputEvent::Control { control, down } => {
             if let Some(ti) = the_input {
                 if let Ok(cb) = ti.get::<Function>("OnControl") {
-                    cb.call::<()>((ti.clone(), *control, *down, 0.0_f64))?;
-                    return Ok(());
+                    let ret: Value = cb.call((ti.clone(), *control, *down, 0.0_f64))?;
+                    return Ok(matches!(ret, Value::Boolean(true)));
                 }
             }
             if let Some(fe) = fe {
                 if let Ok(cb) = fe.get::<Function>("OnControl") {
-                    cb.call::<()>((fe.clone(), *control, *down))?;
+                    let ret: Value = cb.call((fe.clone(), *control, *down))?;
+                    consumed = matches!(ret, Value::Boolean(true));
                 }
             }
         }
         UiInputEvent::Scroll { delta_y } => {
             if !delta_y.is_finite() || delta_y.abs() <= f32::EPSILON {
-                return Ok(());
+                return Ok(false);
             }
             if let Some(ti) = the_input {
                 if let Ok(cb) = ti.get::<Function>("OnScroll") {
-                    cb.call::<()>((ti.clone(), *delta_y as f64))?;
-                    return Ok(());
+                    let ret: Value = cb.call((ti.clone(), *delta_y as f64))?;
+                    return Ok(matches!(ret, Value::Boolean(true)));
                 }
                 // Official DST scripts/constants.lua scroll controls (CONTROL_SCROLLBACK=31, CONTROL_SCROLLFWD=32).
                 let ctrl = if *delta_y > 0.0 { 31_i32 } else { 32_i32 };
                 if let Ok(cb) = ti.get::<Function>("OnControl") {
-                    cb.call::<()>((ti.clone(), ctrl, true, delta_y.abs() as f64))?;
-                    cb.call::<()>((ti.clone(), ctrl, false, 0.0_f64))?;
-                    return Ok(());
+                    let r1: Value = cb.call((ti.clone(), ctrl, true, delta_y.abs() as f64))?;
+                    let r2: Value = cb.call((ti.clone(), ctrl, false, 0.0_f64))?;
+                    return Ok(matches!(r1, Value::Boolean(true)) || matches!(r2, Value::Boolean(true)));
                 }
             }
             if let Some(fe) = fe {
                 let ctrl = if *delta_y > 0.0 { 31_i32 } else { 32_i32 };
                 if let Ok(cb) = fe.get::<Function>("OnControl") {
-                    cb.call::<()>((fe.clone(), ctrl, true))?;
-                    cb.call::<()>((fe.clone(), ctrl, false))?;
+                    let r1: Value = cb.call((fe.clone(), ctrl, true))?;
+                    let r2: Value = cb.call((fe.clone(), ctrl, false))?;
+                    consumed = matches!(r1, Value::Boolean(true)) || matches!(r2, Value::Boolean(true));
                 }
             }
         }
     }
-    Ok(())
+    Ok(consumed)
 }
 
 /// Per-Lua-state handles connecting `entity_bridge`, `ui_widgets`, and host rendering/input.
@@ -2082,6 +2096,142 @@ pub struct UiBridgeHandles {
     pub entities: Arc<Mutex<EntityStore>>,
 }
 
+/// Estimates per-character advance width (matching `entity_bridge` text layout metrics).
+fn text_char_advance(ch: char, size_pt: f32) -> f32 {
+    let sz = size_pt.max(8.0);
+    if ch.is_ascii() { sz * 0.55 } else { sz }
+}
+
+fn wrap_text_lines(text: &str, size_pt: f32, region_size: Option<[f32; 2]>, word_wrap: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let max_w = if word_wrap {
+        region_size.map(|r| r[0]).filter(|w| w.is_finite() && *w > 0.0)
+    } else {
+        None
+    };
+    for para in text.replace("\r\n", "\n").split('\n') {
+        if let Some(mw) = max_w {
+            let mut cur = String::new();
+            let mut cur_w = 0.0_f32;
+            for ch in para.chars() {
+                let adv = text_char_advance(ch, size_pt);
+                if !cur.is_empty() && cur_w + adv > mw {
+                    lines.push(std::mem::take(&mut cur));
+                    cur_w = 0.0;
+                }
+                cur.push(ch);
+                cur_w += adv;
+            }
+            lines.push(cur);
+        } else {
+            lines.push(para.to_string());
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn line_metrics_y_up(
+    lines: &[String],
+    size_pt: f32,
+    h_align: i32,
+    v_align: i32,
+) -> (f32, f32, Vec<f32>) {
+    let sz = size_pt.max(8.0);
+    let line_h = sz * 1.15;
+    let total_h = lines.len() as f32 * line_h;
+    // DST local Y-up: top line center sits at top_y and subsequent lines step downward (-line_h).
+    let top_y = match VAnchor::from_i32(v_align) {
+        VAnchor::Top => -line_h * 0.5,
+        VAnchor::Bottom => total_h - line_h * 0.5,
+        VAnchor::Middle => (total_h - line_h) * 0.5,
+    };
+    let mut x_starts = Vec::with_capacity(lines.len());
+    for line in lines {
+        let lw: f32 = line.chars().map(|ch| text_char_advance(ch, sz)).sum();
+        let x0 = match HAnchor::from_i32(h_align) {
+            HAnchor::Left => 0.0,
+            HAnchor::Right => -lw,
+            HAnchor::Middle => -lw * 0.5,
+        };
+        x_starts.push(x0);
+    }
+    (line_h, top_y, x_starts)
+}
+
+/// Computes local `(x, y)` cursor coordinates in DST Y-up space for `cursor_byte`
+/// inside `text`, matching official `widgets/textedit.lua:339-364`.
+pub fn compute_text_cursor_local_xy(
+    text: &str,
+    cursor_byte: usize,
+    size_pt: f32,
+    region_size: Option<[f32; 2]>,
+    h_align: i32,
+    v_align: i32,
+    word_wrap: bool,
+) -> (f32, f32) {
+    let sz = size_pt.max(8.0);
+    let clamped = text[..cursor_byte.min(text.len())].chars().count();
+    let lines = wrap_text_lines(text, sz, region_size, word_wrap);
+    let (line_h, top_y, x_starts) = line_metrics_y_up(&lines, sz, h_align, v_align);
+    let mut remaining = clamped;
+    for (idx, line) in lines.iter().enumerate() {
+        let lc = line.chars().count();
+        if remaining <= lc || idx + 1 == lines.len() {
+            let take = remaining.min(lc);
+            let x_off: f32 = line.chars().take(take).map(|ch| text_char_advance(ch, sz)).sum();
+            return (x_starts[idx] + x_off, top_y - idx as f32 * line_h);
+        }
+        remaining = remaining.saturating_sub(lc + 1);
+    }
+    (0.0, 0.0)
+}
+
+/// Maps local `(lx, ly)` coordinates in DST Y-up space to the nearest UTF-8 character
+/// index in `text`, matching official `widgets/textedit.lua:340-363`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_text_cursor_at_local_point(
+    text: &str,
+    size_pt: f32,
+    region_size: Option<[f32; 2]>,
+    h_align: i32,
+    v_align: i32,
+    word_wrap: bool,
+    lx: f32,
+    ly: f32,
+) -> usize {
+    let sz = size_pt.max(8.0);
+    let lines = wrap_text_lines(text, sz, region_size, word_wrap);
+    let (line_h, top_y, x_starts) = line_metrics_y_up(&lines, sz, h_align, v_align);
+    let line_idx = if lines.len() <= 1 || !ly.is_finite() {
+        0usize
+    } else {
+        ((top_y - ly) / line_h).round().clamp(0.0, (lines.len() - 1) as f32) as usize
+    };
+    let mut char_base = 0usize;
+    for line in &lines[..line_idx] {
+        char_base += line.chars().count() + 1;
+    }
+    let line = &lines[line_idx];
+    let mut cursor_x = x_starts[line_idx];
+    let target_x = if lx.is_finite() { lx } else { cursor_x };
+    if target_x <= cursor_x {
+        return char_base.min(text.chars().count());
+    }
+    let mut col = 0usize;
+    for ch in line.chars() {
+        let adv = text_char_advance(ch, sz);
+        if target_x < cursor_x + adv * 0.5 {
+            break;
+        }
+        cursor_x += adv;
+        col += 1;
+    }
+    (char_base + col).min(text.chars().count())
+}
+
 /// Authoritative capture state published by the client UI runtime (P1-02).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiCaptureState {
@@ -2090,51 +2240,349 @@ pub struct UiCaptureState {
     pub captures_scroll: bool,
 }
 
-/// Computes authoritative UI capture flags from the live retained `UiWidgetGraph`.
+/// Result of dispatching a single ordered UI input event (P1-03).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiDispatchOutcome {
+    pub hit: Option<u32>,
+    pub consumed: bool,
+    pub capture_before: UiCaptureState,
+    pub capture_after: UiCaptureState,
+}
+
+fn lua_has_editing_text_widget(lua: &Lua) -> bool {
+    lua.load(
+        r#"
+        local fe = rawget(_G, "TheFrontEnd")
+        if fe ~= nil then
+            if fe.forceProcessText and fe.textProcessorWidget ~= nil then
+                return true
+            end
+            local tp = fe.textProcessorWidget
+            if type(tp) == "table" and tp.editing == true then
+                return true
+            end
+            local fw = fe.focus_widget
+            if type(fw) == "table" and fw.editing == true and fw.inst ~= nil and fw.inst.TextEditWidget ~= nil then
+                return true
+            end
+            local function has_editing_in_subtree(root, depth)
+                if type(root) ~= "table" or depth > 16 then return false end
+                if root.editing == true and root.inst ~= nil and root.inst.TextEditWidget ~= nil then
+                    return true
+                end
+                if type(root.focus_widget) == "table" and has_editing_in_subtree(root.focus_widget, depth + 1) then
+                    return true
+                end
+                if type(root.children) == "table" then
+                    for _, child in pairs(root.children) do
+                        if type(child) == "table" and child.focus == true and has_editing_in_subtree(child, depth + 1) then
+                            return true
+                        end
+                    end
+                end
+                return false
+            end
+            if type(fe.GetActiveScreen) == "function" then
+                local ok, scr = pcall(fe.GetActiveScreen, fe)
+                if ok and type(scr) == "table" and has_editing_in_subtree(scr, 0) then
+                    return true
+                end
+            end
+            if type(fe.screenstack) == "table" and #fe.screenstack > 0 then
+                local top = fe.screenstack[#fe.screenstack]
+                if type(top) == "table" and has_editing_in_subtree(top, 0) then
+                    return true
+                end
+            end
+        end
+        local active = rawget(_G, "_opendst_active_text_edit")
+        if type(active) == "table" and active.editing == true then
+            return true
+        end
+        return false
+        "#,
+    )
+    .eval::<bool>()
+    .unwrap_or(false)
+}
+
+/// Computes authoritative UI capture flags from the live retained `UiWidgetGraph`
+/// AND active Lua editing widgets (covering BOTH `force_edit == false` and `force_edit == true`).
 pub fn query_ui_capture_state(lua: &Lua) -> UiCaptureState {
     let Some(handles) = get_ui_bridge_handles(lua) else {
         return UiCaptureState::default();
     };
-    let Ok(g) = handles.graph.try_lock() else {
-        return UiCaptureState::default();
+    let (graph_te, pointer_over_ui) = match handles.graph.try_lock() {
+        Ok(g) => {
+            let [vp_w, vp_h] = g.viewport;
+            let [mx, my] = g.mouse_pos;
+            (
+                g.focused_text_edit.is_some(),
+                g.hit_test(vp_w, vp_h, mx, my).is_some(),
+            )
+        }
+        Err(_) => (false, false),
     };
-    let has_text_edit = g.focused_text_edit.is_some();
-    let [vp_w, vp_h] = g.viewport;
-    let [mx, my] = g.mouse_pos;
-    let pointer_over_ui = g.hit_test(vp_w, vp_h, mx, my).is_some();
+    let lua_te = lua_has_editing_text_widget(lua);
     UiCaptureState {
-        captures_keyboard: has_text_edit,
+        captures_keyboard: graph_te || lua_te,
         captures_pointer: pointer_over_ui,
         captures_scroll: pointer_over_ui,
     }
 }
 
+/// Installs the shared production client globals required by unmodified official
+/// DST `scripts/widgets/*` and `scripts/screens/*` (moved out of verifiers/tests).
+pub fn install_production_client_globals(lua: &Lua) -> mlua::Result<()> {
+    lua.load(
+        r#"
+        local function ensure_global(name, val)
+            if rawget(_G, name) == nil then
+                rawset(_G, name, val)
+            end
+        end
+        local function ensure_method(tbl, name, fn)
+            if tbl[name] == nil then
+                tbl[name] = fn
+            end
+        end
+
+        -- Ensure client entity lifecycle helpers expected by official widgets/screens.
+        local original_create = rawget(_G, "CreateEntity")
+        if type(original_create) == "function" and not rawget(_G, "_opendst_client_entity_wrapped") then
+            rawset(_G, "_opendst_client_entity_wrapped", true)
+            rawset(_G, "CreateEntity", function(name)
+                local inst = original_create(name)
+                inst.DoStaticTaskInTime = inst.DoStaticTaskInTime or function(_self, _t, _fn) return { Cancel = function() end } end
+                inst.DoStaticPeriodicTask = inst.DoStaticPeriodicTask or function(_self, _t, _fn) return { Cancel = function() end } end
+                inst.StartUpdatingComponent = inst.StartUpdatingComponent or function() end
+                inst.StopUpdatingComponent = inst.StopUpdatingComponent or function() end
+                inst.StartWallUpdatingComponent = inst.StartWallUpdatingComponent or function() end
+                inst.StopWallUpdatingComponent = inst.StopWallUpdatingComponent or function() end
+                inst.UpdateWhilePaused = inst.UpdateWhilePaused or function() end
+                inst.RemoveAllEventCallbacks = inst.RemoveAllEventCallbacks or function() end
+                inst.StopAllTimers = inst.StopAllTimers or function() end
+                inst.StopUpdating = inst.StopUpdating or function() end
+                inst.CancelAllPendingTasks = inst.CancelAllPendingTasks or function() end
+                return inst
+            end)
+        end
+
+        local ti = rawget(_G, "TheInput") or {}
+        rawset(_G, "TheInput", ti)
+        ensure_method(ti, "IsControlPressed", function() return false end)
+        ensure_method(ti, "ResolveVirtualControls", function(_self, c) return c end)
+        ensure_method(ti, "IsKeyDown", function() return false end)
+        ensure_method(ti, "IsCTRLDown", function() return false end)
+        ensure_method(ti, "IsPasteKey", function() return false end)
+        ensure_method(ti, "ControllerAttached", function() return false end)
+        ensure_method(ti, "GetLocalizedControl", function() return "" end)
+        ensure_method(ti, "GetHUDEntityUnderMouse", function() return nil end)
+        ensure_method(ti, "AddTextInputHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddKeyHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddControlHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddMouseButtonHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddMoveHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "EnableDebugToggle", function() end)
+        ensure_method(ti, "EnableMouse", function(self, enable) self.mouse_enabled = enable ~= false end)
+        ensure_method(ti, "GetActiveControlScheme", function() return 1 end)
+        ensure_method(ti, "GetControllerID", function() return 0 end)
+        ensure_method(ti, "PlatformIsLinux", function() return false end)
+        ensure_method(ti, "PlatformUsesVirtualKeyboard", function() return false end)
+        ensure_method(ti, "GetAnalogControlValue", function() return 0 end)
+        ensure_method(ti, "GetLocalizedVirtualDirectionalControl", function() return "" end)
+        ensure_method(ti, "CacheController", function() end)
+        ensure_method(ti, "ClearCachedController", function() end)
+
+        local fe = rawget(_G, "TheFrontEnd") or {}
+        rawset(_G, "TheFrontEnd", fe)
+        ensure_method(fe, "PlaySound", function() end)
+        ensure_method(fe, "DoHoverSound", function() end)
+        ensure_method(fe, "GetSound", function()
+            return { PlaySound = function() end, KillSound = function() end }
+        end)
+        ensure_method(fe, "StartUpdatingWidget", function() end)
+        ensure_method(fe, "StopUpdatingWidget", function() end)
+        ensure_method(fe, "LockFocus", function() end)
+        ensure_method(fe, "ClearFocus", function() end)
+        ensure_method(fe, "IsControlsDisabled", function() return false end)
+        ensure_method(fe, "GetFadeLevel", function() return 0 end)
+        ensure_method(fe, "GetProportionalHUDScale", function() return 1 end)
+        ensure_method(fe, "GetHUDScale", function() return 1 end)
+        ensure_method(fe, "GetCraftingMenuScale", function() return 1 end)
+        ensure_method(fe, "GetOpenScreenOfType", function() return nil end)
+        ensure_method(fe, "GetTwitchOptions", function() return nil end)
+        ensure_method(fe, "InsertScreenUnderTop", function(self, screen) self:PushScreen(screen) end)
+        ensure_method(fe, "StopTrackingMouse", function(self) self.tracking_mouse = false end)
+        ensure_method(fe, "UpdateRepeatDelays", function() end)
+        ensure_method(fe, "FadeBack", function() end)
+        ensure_method(fe, "GetIsOfflineMode", function() return false end)
+        ensure_method(fe, "HideTopFade", function() end)
+        ensure_method(fe, "PushShowHelpTextForEverything", function() end)
+        ensure_method(fe, "PopShowHelpTextForEverything", function() end)
+        ensure_method(fe, "ShowScreen", function(self, screen) self:PushScreen(screen) end)
+        ensure_method(fe, "OnRawKey", function(self, key, down)
+            if self.forceProcessText and self.textProcessorWidget ~= nil and self.textProcessorWidget.OnRawKey then
+                return self.textProcessorWidget:OnRawKey(key, down)
+            end
+            return false
+        end)
+        ensure_method(fe, "OnTextInput", function(self, text)
+            if self.forceProcessText and self.textProcessorWidget ~= nil and self.textProcessorWidget.OnTextInput then
+                return self.textProcessorWidget:OnTextInput(text)
+            end
+            return false
+        end)
+        ensure_method(fe, "OnControl", function(self, control, down)
+            if self.textProcessorWidget ~= nil and self.textProcessorWidget.OnControl then
+                return self.textProcessorWidget:OnControl(control, down)
+            end
+            return false
+        end)
+        if fe.tracking_mouse == nil then fe.tracking_mouse = true end
+
+        local sim = rawget(_G, "TheSim")
+        if sim ~= nil then
+            ensure_method(sim, "SetUIRoot", function() end)
+            ensure_method(sim, "GetScreenSize", function() return fe:GetScreenSize() end)
+        end
+
+        ensure_global("ClickMouseoverSoundReduction", function() return 1 end)
+        local ip = rawget(_G, "TheInputProxy") or {}
+        ensure_method(ip, "FlushInput", function() end)
+        ensure_method(ip, "GetOSCursorPos", function() return TheSim:GetPosition() end)
+        ensure_method(ip, "EnableInput", function() end)
+        rawset(_G, "TheInputProxy", ip)
+        ensure_global("LanguageTranslator", { defaultlang = "en" })
+        ensure_global("CONSOLE_ENABLED", false)
+        ensure_global("DEBUG_MENU_ENABLED", false)
+        ensure_global("SHOWLOG_ENABLED", false)
+        ensure_global("DEBUGRENDER_ENABLED", false)
+        ensure_global("CHEATS_ENABLED", false)
+        ensure_global("NORMAL_TEXT_COLOUR", { 1, 1, 1, 1 })
+        ensure_global("HIGHLIGHT_COLOUR", { 1, 0.9, 0.4, 1 })
+        ensure_global("UICOLOURS", {
+            GOLD = { 0.85, 0.72, 0.45, 1 },
+            GOLD_SELECTED = { 1, 0.9, 0.5, 1 },
+            GOLD_CLICKABLE = { 0.9, 0.8, 0.5, 1 },
+            GOLD_FOCUS = { 1, 0.95, 0.7, 1 },
+            WHITE = { 1, 1, 1, 1 },
+            BLACK = { 0, 0, 0, 1 },
+            GREY = { 0.5, 0.5, 0.5, 1 },
+        })
+        ensure_global("Profile", {
+            GetUseThreadedRenderer = function() return false end,
+            GetMovementPredictionEnabled = function() return false end,
+            GetIntegratedBackpack = function() return false end,
+            GetHUDSize = function() return 5 end,
+            GetCraftingHintAllRecipesEnabled = function() return false end,
+            GetRenderQuality = function() return 1 end,
+            GetControlIsMouseWheelInverted = function() return false end,
+            GetCommandWheelAllowsGameplay = function() return false end,
+            GetControlScheme = function() return 1 end,
+            GetHidePauseUnderlay = function() return false end,
+            GetValue = function() return nil end,
+        })
+        local cam = rawget(_G, "TheCamera")
+        if cam ~= nil then
+            ensure_method(cam, "GetDownVec", function() return Vector3(0, 0, -1) end)
+            ensure_method(cam, "GetHeadingTarget", function() return 45 end)
+            ensure_method(cam, "PopScreenHOffset", function() end)
+        end
+
+        -- Sandbox-safe MetaClass iteration (uses standard getmetatable so Rust UserData
+        -- stays shielded under debug.getmetatable while newproxy(true) MetaClass works).
+        rawset(_G, "metaipairs", function(t, ...)
+            local m = getmetatable(t)
+            local i = (type(m) == "table" and m.__ipairs) or ipairs
+            return i(t, ...)
+        end)
+        rawset(_G, "metapairs", function(t, ...)
+            local m = getmetatable(t)
+            local p = (type(m) == "table" and m.__pairs) or pairs
+            return p(t, ...)
+        end)
+        rawset(_G, "metanext", function(t, k, ...)
+            local m = getmetatable(t)
+            local n = (type(m) == "table" and m.__next) or next
+            return n(t, k, ...)
+        end)
+
+        if rawget(_G, "FONTS") == nil then
+            pcall(require, "fonts")
+        end
+        local fm = rawget(_G, "FontManager")
+        local fonts_tbl = rawget(_G, "FONTS")
+        if fm ~= nil and type(fonts_tbl) == "table" then
+            for _, f in ipairs(fonts_tbl) do
+                if f.alias and f.filename then
+                    fm:LoadFont(f.alias, f.filename)
+                end
+            end
+        end
+
+        if string.utf8len == nil or string.utf8sub == nil then
+            local function utf8_chars(s)
+                local chars = {}
+                local i = 1
+                local n = #s
+                while i <= n do
+                    local c = string.byte(s, i)
+                    local len = 1
+                    if c >= 240 then len = 4
+                    elseif c >= 224 then len = 3
+                    elseif c >= 192 then len = 2 end
+                    table.insert(chars, string.sub(s, i, i + len - 1))
+                    i = i + len
+                end
+                return chars
+            end
+            string.utf8len = function(self) return #utf8_chars(self) end
+            string.utf8sub = function(self, i, j)
+                local ch = utf8_chars(self)
+                local n = #ch
+                i = i or 1
+                if i < 0 then i = n + i + 1 end
+                j = j or n
+                if j < 0 then j = n + j + 1 end
+                if i < 1 then i = 1 end
+                if j > n then j = n end
+                if i > j then return "" end
+                return table.concat(ch, "", i, j)
+            end
+            string.utf8upper = string.utf8upper or function(self) return string.upper(self) end
+            string.utf8lower = string.utf8lower or function(self) return string.lower(self) end
+        end
+        "#,
+    )
+    .exec()?;
+    Ok(())
+}
+
 /// Installs the single shared production client frontend & input router used
-/// identically by `--hybrid-live` and `--verify-ui-e2e` (P1-01).
+/// identically by `--hybrid-live`, `--verify-ui-e2e`, and integration tests (P1-01/P1-02).
+///
+/// Strictly **preserves** official `scripts/input.lua` handlers (`onkey`, `ontextinput`,
+/// `onmousebutton`, `oncontrol`) and official `TheFrontEnd` screen dispatch.
 pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
     let Some(handles) = get_ui_bridge_handles(lua) else {
         return Ok(());
     };
     crate::server_env::set_client_frontend_mode(lua, false)?;
+    install_production_client_globals(lua)?;
     ensure_the_input_hit_test(lua, &handles.graph)?;
     let globals = lua.globals();
-    let ti: Table = match globals.get::<Table>("TheInput") {
-        Ok(t) => t,
-        Err(_) => {
-            let t = lua.create_table()?;
-            globals.set("TheInput", t.clone())?;
-            t
-        }
-    };
-    // Route mouse/key/text/control through TheSim:GetEntitiesAtScreenPoint and real widget methods
-    // (zero hardcoded GUIDs, zero monkey-patching in verifier!).
+    // Chain onto official scripts/input.lua methods rather than replacing them.
     let router_chunk = r#"
         local ti = rawget(_G, "TheInput")
+        local fe = rawget(_G, "TheFrontEnd")
+        if ti == nil then return end
+
         local function top_widget_at_dst_pt(dx, dy)
             local hits = TheSim:GetEntitiesAtScreenPoint(dx, dy)
             if hits and hits[1] and hits[1].widget then
                 local w = hits[1].widget
-                if w.parent and w.parent.OnControl then
+                if w.parent and (w.parent.OnControl or w.parent.OnMouseButton) then
                     return w.parent
                 end
                 return w
@@ -2144,87 +2592,251 @@ pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
         if rawget(_G, "_opendst_hover_widget") == nil then
             rawset(_G, "_opendst_hover_widget", false)
         end
-        ti.OnMouseMove = function(self, x, y)
-            local _, vh = TheSim:GetScreenSize()
-            local target = top_widget_at_dst_pt(x, vh - y)
-            local prev = rawget(_G, "_opendst_hover_widget")
-            if prev == false then prev = nil end
-            if target ~= prev then
-                if prev ~= nil and prev.OnLoseFocus then prev:OnLoseFocus() end
-                rawset(_G, "_opendst_hover_widget", target or false)
-                if target ~= nil and target.OnGainFocus then target:OnGainFocus() end
+
+        if not rawget(_G, "_opendst_input_chained") then
+            rawset(_G, "_opendst_input_chained", true)
+            local orig_mm = ti.OnMouseMove
+            local orig_mb = ti.OnMouseButton
+            local orig_rk = ti.OnRawKey
+            local orig_tx = ti.OnText
+            local orig_ct = ti.OnControl
+
+            ti.OnMouseMove = function(self, x, y)
+                if type(orig_mm) == "function" then
+                    orig_mm(self, x, y)
+                elseif fe ~= nil and type(fe.OnMouseMove) == "function" then
+                    fe:OnMouseMove(x, y)
+                end
+                local _, vh = TheSim:GetScreenSize()
+                local target = top_widget_at_dst_pt(x, vh - y)
+                local prev = rawget(_G, "_opendst_hover_widget")
+                if prev == false then prev = nil end
+                if target ~= prev then
+                    if prev ~= nil and prev.OnLoseFocus then prev:OnLoseFocus() end
+                    rawset(_G, "_opendst_hover_widget", target or false)
+                    if target ~= nil and target.OnGainFocus then target:OnGainFocus() end
+                end
             end
-        end
-        ti.OnMouseButton = function(self, button, down, x, y)
-            local _, vh = TheSim:GetScreenSize()
-            local target = top_widget_at_dst_pt(x, vh - y)
-            if target ~= nil and target.OnControl then
-                if target.SetFocus then target:SetFocus() end
-                target:OnControl(rawget(_G, "CONTROL_ACCEPT") or 29, down)
+
+            ti.OnMouseButton = function(self, button, down, x, y)
+                local consumed = false
+                if type(orig_mb) == "function" then
+                    local ok, ret = pcall(orig_mb, self, button, down, x, y)
+                    if ok and ret then consumed = true end
+                elseif fe ~= nil and type(fe.OnMouseButton) == "function" then
+                    if fe:OnMouseButton(button, down, x, y) then consumed = true end
+                end
+                -- Preserve exact mouse button identity (left=1000, right=1001, middle=1002):
+                -- NEVER convert right/middle clicks into CONTROL_ACCEPT!
+                local _, vh = TheSim:GetScreenSize()
+                local target = top_widget_at_dst_pt(x, vh - y)
+                if not consumed and target ~= nil then
+                    if button == 1000 then
+                        if target.SetFocus then target:SetFocus() end
+                        if target.OnControl then
+                            if target:OnControl(rawget(_G, "CONTROL_ACCEPT") or 29, down) then
+                                consumed = true
+                            end
+                        end
+                    elseif button == 1001 then
+                        if target.OnControl then
+                            if target:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
+                                consumed = true
+                            end
+                        end
+                    elseif target.OnMouseButton then
+                        if target:OnMouseButton(button, down, x, y) then
+                            consumed = true
+                        end
+                    end
+                end
+                return consumed
             end
-        end
-        ti.OnText = function(self, text)
-            local fe = rawget(_G, "TheFrontEnd")
-            local target = rawget(_G, "_opendst_active_text_edit")
-            if target == nil and fe ~= nil and fe.focus_widget ~= nil then
-                target = fe.focus_widget
+
+            -- Preserve official EventProcessor handler chains (frontend.lua:221-222).
+            if type(orig_rk) ~= "function" then
+                ti.OnRawKey = function(_self, key, down)
+                    if fe ~= nil and type(fe.OnRawKey) == "function" then
+                        return fe:OnRawKey(key, down)
+                    end
+                    return false
+                end
+            else
+                ti.OnRawKey = function(self, key, down)
+                    return orig_rk(self, key, down)
+                end
             end
-            if target ~= nil and target.OnTextInput then
-                target:OnTextInput(text)
+
+            if type(orig_tx) ~= "function" then
+                ti.OnText = function(_self, text)
+                    if fe ~= nil and type(fe.OnTextInput) == "function" then
+                        return fe:OnTextInput(text)
+                    end
+                    return false
+                end
+            else
+                ti.OnText = function(self, text)
+                    return orig_tx(self, text)
+                end
             end
-        end
-        ti.OnRawKey = function(self, key, down)
-            local target = rawget(_G, "_opendst_active_text_edit")
-            if target ~= nil and target.OnRawKey then
-                target:OnRawKey(key, down)
+
+            if type(orig_ct) ~= "function" then
+                ti.OnControl = function(_self, control, down, _analog)
+                    if fe ~= nil and type(fe.OnControl) == "function" then
+                        return fe:OnControl(control, down)
+                    end
+                    return false
+                end
+            else
+                ti.OnControl = function(self, control, down, analog)
+                    return orig_ct(self, control, down, analog)
+                end
             end
-        end
-        ti.OnControl = function(self, control, down, analog)
-            local target = rawget(_G, "_opendst_active_text_edit")
-            if target ~= nil and target.editing and target.OnControl then
-                target:OnControl(control, down)
+
+            -- Register TheFrontEnd listeners onto official EventProcessor ONLY when empty
+            -- (covers dedicated-mode boots where FrontEnd() didn't register on TheInput yet,
+            -- without double-registering when FrontEnd() already did).
+            local function has_handlers(proc, ev)
+                return proc ~= nil
+                    and type(proc.events) == "table"
+                    and type(proc.events[ev]) == "table"
+                    and next(proc.events[ev]) ~= nil
+            end
+            if fe ~= nil and not has_handlers(ti.onkey, "onkey") and type(ti.AddKeyHandler) == "function" then
+                ti:AddKeyHandler(function(key, down)
+                    if type(fe.OnRawKey) == "function" then fe:OnRawKey(key, down) end
+                end)
+            end
+            if fe ~= nil and not has_handlers(ti.ontextinput, "text") and type(ti.AddTextInputHandler) == "function" then
+                ti:AddTextInputHandler(function(text)
+                    if type(fe.OnTextInput) == "function" then fe:OnTextInput(text) end
+                end)
             end
         end
     "#;
     lua.load(router_chunk).exec()?;
+
     // Re-bind TheFrontEnd:SetForceProcessTextInput after scripts/main.lua replaces
     // TheFrontEnd with Klei's Lua FrontEnd() instance (main.lua:327), chaining onto
-    // any existing Lua method so self.textProcessorWidget & self.forceProcessText stay intact.
+    // any existing Lua method and reading EFFECTIVE textProcessorWidget AFTER orig returns (P2-03).
     if let Ok(fe) = globals.get::<Table>("TheFrontEnd") {
-        let orig_sfpti: Option<Function> = fe.get::<Value>("SetForceProcessTextInput").ok().and_then(|v| match v {
-            Value::Function(f) => Some(f),
-            _ => None,
-        });
-        let g_fe = Arc::clone(&handles.graph);
-        fe.set(
-            "SetForceProcessTextInput",
-            lua.create_function(
-                move |lua, (fe_self, take_focus, widget): (Value, bool, Value)| {
-                    if let Some(ref orig) = orig_sfpti {
-                        orig.call::<()>((fe_self, take_focus, widget.clone()))?;
-                    }
-                    let (guid, active_val) = if take_focus {
-                        let g_opt = if let Value::Table(ref wt) = widget {
-                            if let Ok(Value::Table(inst)) = wt.get::<Value>("inst") {
-                                extract_ui_guid(&Value::Table(inst)).ok()
+        let already_wrapped = fe.get::<bool>("_opendst_sfpti_wrapped").unwrap_or(false);
+        if !already_wrapped {
+            let orig_sfpti: Option<Function> = fe
+                .get::<Value>("SetForceProcessTextInput")
+                .ok()
+                .and_then(|v| match v {
+                    Value::Function(f) => Some(f),
+                    _ => None,
+                });
+            let g_fe = Arc::clone(&handles.graph);
+            fe.set("_opendst_sfpti_wrapped", true)?;
+            fe.set(
+                "SetForceProcessTextInput",
+                lua.create_function(
+                    move |lua, (fe_self, take_focus, widget): (Value, bool, Value)| {
+                        if let Some(ref orig) = orig_sfpti {
+                            orig.call::<()>((fe_self.clone(), take_focus, widget.clone()))?;
+                        } else if let Value::Table(ref ft) = fe_self {
+                            // Minimal fallback when Klei FrontEnd() wasn't instantiated yet.
+                            let cur = ft.get::<Value>("textProcessorWidget").unwrap_or(Value::Nil);
+                            if take_focus {
+                                ft.set("textProcessorWidget", widget.clone())?;
+                                ft.set("forceProcessText", true)?;
                             } else {
-                                extract_ui_guid(&Value::Table(wt.clone())).ok()
+                                let same = matches!(widget, Value::Nil)
+                                    || match (&widget, &cur) {
+                                        (Value::Table(a), Value::Table(b)) => a == b,
+                                        _ => false,
+                                    };
+                                if same {
+                                    ft.set("textProcessorWidget", Value::Nil)?;
+                                    ft.set("forceProcessText", false)?;
+                                }
                             }
-                        } else {
-                            None
+                        }
+                        // Sync native focus strictly from EFFECTIVE textProcessorWidget after orig returns.
+                        let (eff_guid, eff_widget) = match fe_self {
+                            Value::Table(ref ft) => {
+                                let forced = ft.get::<bool>("forceProcessText").unwrap_or(false);
+                                let tp = ft.get::<Value>("textProcessorWidget").unwrap_or(Value::Nil);
+                                if forced && !matches!(tp, Value::Nil) {
+                                    let g_opt = if let Value::Table(ref wt) = tp {
+                                        if let Ok(Value::Table(inst)) = wt.get::<Value>("inst") {
+                                            extract_ui_guid(&Value::Table(inst)).ok()
+                                        } else {
+                                            extract_ui_guid(&Value::Table(wt.clone())).ok()
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    (g_opt, tp)
+                                } else {
+                                    (None, Value::Nil)
+                                }
+                            }
+                            _ => (None, Value::Nil),
                         };
-                        (g_opt, widget)
-                    } else {
-                        (None, Value::Nil)
-                    };
-                    lock_graph(&g_fe)?.focus_text_edit(guid);
-                    let _ = lua.globals().raw_set("_opendst_active_text_edit", active_val);
-                    Ok(())
-                },
-            )?,
-        )?;
+                        lock_graph(&g_fe)?.focus_text_edit(eff_guid);
+                        let _ = lua
+                            .globals()
+                            .raw_set("_opendst_active_text_edit", eff_widget);
+                        Ok(())
+                    },
+                )?,
+            )?;
+        }
     }
-    let _ = ti;
+    Ok(())
+}
+
+/// Binds `ThePlayer = Ents[player_guid]` and activates the official `PlayerHud` screen
+/// bound to the spawned local character (matching `scripts/prefabs/player_common.lua:740-751`).
+pub fn activate_local_player_hud(lua: &Lua, player_guid: u32) -> mlua::Result<()> {
+    install_shared_client_ui_router(lua)?;
+    lua.load(
+        r#"
+        local guid = ...
+        local player = Ents[guid]
+        assert(player ~= nil, "activate_local_player_hud: missing Ents[" .. tostring(guid) .. "]")
+        rawset(_G, "ThePlayer", player)
+        if player.HUD ~= nil then
+            return true
+        end
+        local PlayerHud = require("screens/playerhud")
+        local hud = PlayerHud()
+        TheFrontEnd:PushScreen(hud)
+        if TheFrontEnd:GetFocusWidget() == nil and hud.SetFocus then
+            hud:SetFocus()
+        end
+        hud:SetMainCharacter(player)
+        local fe = rawget(_G, "TheFrontEnd")
+        if fe ~= nil then
+            -- Ensure initial fade-in completes in live hybrid client mode so IsControlsDisabled() is false.
+            if type(fe.alpha) == "number" and fe.alpha > 0 then
+                fe.alpha = 0
+            end
+            if fe.fadedir ~= nil and fe.fadedir == rawget(_G, "FADE_OUT") then
+                fe.fadedir = nil
+            end
+        end
+        return player.HUD ~= nil
+        "#,
+    )
+    .call::<bool>(player_guid as i64)?;
+    Ok(())
+}
+
+/// Installs an authoritative animation clip metadata resolver `(duration_sec, num_frames)`
+/// on the per-Lua-state `EntityStore` backing `AnimState`.
+pub fn set_anim_clip_meta_resolver(
+    lua: &Lua,
+    resolver: crate::entity_store::AnimClipMetaResolver,
+) -> mlua::Result<()> {
+    if let Some(handles) = get_ui_bridge_handles(lua) {
+        let mut store = crate::entity_store::lock_entities(&handles.entities)?;
+        store.set_anim_clip_meta_resolver(resolver);
+    }
     Ok(())
 }
 
@@ -2383,8 +2995,18 @@ pub fn dispatch_ui_input_with_viewport(
     vp_h: f32,
     event: UiInputEvent,
 ) -> mlua::Result<Option<u32>> {
+    Ok(dispatch_ui_input_with_outcome(lua, vp_w, vp_h, event)?.hit)
+}
+
+/// Dispatches `event` returning hit target, Lua consumption flag, and before/after capture state (P1-03).
+pub fn dispatch_ui_input_with_outcome(
+    lua: &Lua,
+    vp_w: f32,
+    vp_h: f32,
+    event: UiInputEvent,
+) -> mlua::Result<UiDispatchOutcome> {
     let Some(handles) = get_ui_bridge_handles(lua) else {
-        return Ok(None);
+        return Ok(UiDispatchOutcome::default());
     };
     let defer_to_lua = event_deferred_to_lua(lua, &event);
     ensure_the_input_hit_test(lua, &handles.graph)?;
@@ -2395,29 +3017,19 @@ pub fn dispatch_ui_input_with_viewport(
         }
         apply_event_to_graph(&mut g, &event, vp_w, vp_h, !defer_to_lua)
     };
-    let te_focused_before = {
-        let graph_focused = lock_graph(&handles.graph)?.focused_text_edit.is_some();
-        let lua_editing = lua
-            .globals()
-            .raw_get::<Value>("_opendst_active_text_edit")
-            .ok()
-            .and_then(|v| match v {
-                Value::Table(t) => t.get::<bool>("editing").ok(),
-                _ => None,
-            })
-            .unwrap_or(false);
-        graph_focused || lua_editing
-    };
-    invoke_lua_input_callback(lua, &event, hit)?;
-    // P1-01: Shared production Enter -> CONTROL_ACCEPT (1) translation used identically
+    let capture_before = query_ui_capture_state(lua);
+    let te_focused_before = capture_before.captures_keyboard;
+    let consumed = invoke_lua_input_callback(lua, &event, hit)?;
+    // Shared production Enter -> CONTROL_ACCEPT (29) translation used identically
     // by BOTH --hybrid-live window input AND --verify-ui-e2e when a TextEdit is active.
+    let mut ctrl_consumed = false;
     if let UiInputEvent::Key { key, down } = &event {
         if *key == KEY_ENTER && te_focused_before {
             let ctrl_accept: i32 = lua
                 .globals()
                 .get::<i32>("CONTROL_ACCEPT")
                 .unwrap_or(29);
-            invoke_lua_input_callback(
+            ctrl_consumed = invoke_lua_input_callback(
                 lua,
                 &UiInputEvent::Control {
                     control: ctrl_accept,
@@ -2427,7 +3039,13 @@ pub fn dispatch_ui_input_with_viewport(
             )?;
         }
     }
-    Ok(hit)
+    let capture_after = query_ui_capture_state(lua);
+    Ok(UiDispatchOutcome {
+        hit,
+        consumed: consumed || ctrl_consumed,
+        capture_before,
+        capture_after,
+    })
 }
 
 fn ensure_the_input_hit_test(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua::Result<()> {
@@ -2862,7 +3480,7 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
     {
         let g = Arc::clone(graph);
         proto.set(
-            "GetCursorPoint",
+            "GetCursorPos",
             lua.create_function(move |_, self_val: Value| {
                 let guid = extract_ui_guid(&self_val)?;
                 let guard = lock_graph(&g)?;
@@ -2878,10 +3496,87 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
             })?,
         )?;
     }
-    proto.set(
-        "GetCursorAtLocalPoint",
-        lua.create_function(|_, _args: MultiValue| Ok(0_i64))?,
-    )?;
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetEditCursorPos",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.text_edit.as_ref())
+                    .map(|te| {
+                        te.text[..te.cursor_pos.min(te.text.len())]
+                            .chars()
+                            .count() as i64
+                    })
+                    .unwrap_or(0))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetCursorPoint",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                let Some(n) = guard.get(guid) else {
+                    return Ok((0.0_f64, 0.0_f64));
+                };
+                let (text, cursor_byte) = if let Some(te) = n.text_edit.as_ref() {
+                    (te.display_text(), te.cursor_pos)
+                } else if let Some(t) = n.text.as_ref() {
+                    (t.text.clone(), t.text.len())
+                } else {
+                    return Ok((0.0_f64, 0.0_f64));
+                };
+                let t = n.text.as_ref();
+                let (cx, cy) = compute_text_cursor_local_xy(
+                    &text,
+                    cursor_byte,
+                    t.map(|t| t.size_pt).unwrap_or(24.0),
+                    t.and_then(|t| t.region_size),
+                    t.map(|t| t.h_align).unwrap_or(0),
+                    t.map(|t| t.v_align).unwrap_or(0),
+                    t.is_some_and(|t| t.enable_word_wrap),
+                );
+                Ok((cx as f64, cy as f64))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetCursorAtLocalPoint",
+            lua.create_function(move |_, (self_val, lx, ly): (Value, Option<f64>, Option<f64>)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                let Some(n) = guard.get(guid) else {
+                    return Ok(0_i64);
+                };
+                let text = n
+                    .text_edit
+                    .as_ref()
+                    .map(|te| te.display_text())
+                    .or_else(|| n.text.as_ref().map(|t| t.text.clone()))
+                    .unwrap_or_default();
+                let t = n.text.as_ref();
+                let idx = compute_text_cursor_at_local_point(
+                    &text,
+                    t.map(|t| t.size_pt).unwrap_or(24.0),
+                    t.and_then(|t| t.region_size),
+                    t.map(|t| t.h_align).unwrap_or(0),
+                    t.map(|t| t.v_align).unwrap_or(0),
+                    t.is_some_and(|t| t.enable_word_wrap),
+                    lx.unwrap_or(0.0) as f32,
+                    ly.unwrap_or(0.0) as f32,
+                );
+                Ok(idx as i64)
+            })?,
+        )?;
+    }
     {
         let g = Arc::clone(graph);
         proto.set(
@@ -2925,6 +3620,25 @@ fn install_text_edit_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlu
         let g = Arc::clone(graph);
         proto.set(
             "GetCursorPos",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.text_edit.as_ref())
+                    .map(|te| {
+                        te.text[..te.cursor_pos.min(te.text.len())]
+                            .chars()
+                            .count() as i64
+                    })
+                    .unwrap_or(0))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetEditCursorPos",
             lua.create_function(move |_, self_val: Value| {
                 let guid = extract_ui_guid(&self_val)?;
                 let guard = lock_graph(&g)?;
@@ -3013,10 +3727,9 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
                 };
                 let mut guard = lock_graph(&g)?;
                 let Some(__node) = guard.get_mut(guid) else { return Ok(()); };
-                __node
-                    .ui_anim
-                    .get_or_insert_with(UiAnimNode::default)
-                    .time_sec = t.max(0.0);
+                let anim = __node.ui_anim.get_or_insert_with(UiAnimNode::default);
+                anim.time_sec = t.max(0.0);
+                anim.percent = None;
                 Ok(())
             })?,
         )?;
@@ -3344,6 +4057,114 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
             })?,
         )?;
     }
+    // Official widgets/screens (PlayerHud, Leafcanopy, Controls, Badges) UIAnim shader/meta methods.
+    for noop_method in [
+        "SetDefaultEffectHandle",
+        "SetBloomEffectHandle",
+        "SetUILightParams",
+        "UseColourCube",
+        "SetWorldSpaceAmbientLightPos",
+        "SetForceSinglePass",
+        "SetRayTestOnBB",
+        "SetSkin",
+        "SetSymbolMultColour",
+        "AnimateWhilePaused",
+        "MakeFacingDirty",
+        "Hide",
+        "Show",
+    ] {
+        proto.set(noop_method, lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "SetBankAndPlayAnimation",
+            lua.create_function(
+                move |_, (self_val, bank, anim, looping): (Value, String, String, Option<bool>)| {
+                    let guid = extract_ui_guid(&self_val)?;
+                    let mut guard = lock_graph(&g)?;
+                    let Some(rec) = guard.get_mut(guid) else {
+                        return Ok(());
+                    };
+                    let node = rec.ui_anim.get_or_insert_with(UiAnimNode::default);
+                    node.bank = bank;
+                    node.anim = anim;
+                    node.looping = looping.unwrap_or(false);
+                    node.time_sec = 0.0;
+                    node.percent = None;
+                    node.done = false;
+                    node.queue.clear();
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "ClearAllOverrideSymbols",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                if let Some(a) = guard.get_mut(guid).and_then(|n| n.ui_anim.as_mut()) {
+                    a.override_symbols.clear();
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    for ov_method in ["OverrideItemSkinSymbol", "OverrideSkinSymbol"] {
+        let g = Arc::clone(graph);
+        proto.set(
+            ov_method,
+            lua.create_function(
+                move |_, (self_val, sym, build, ov_sym): (Value, String, String, String)| {
+                    let guid = extract_ui_guid(&self_val)?;
+                    let mut guard = lock_graph(&g)?;
+                    if let Some(node) = guard.get_mut(guid) {
+                        node.ui_anim
+                            .get_or_insert_with(UiAnimNode::default)
+                            .override_symbol(sym, build, ov_sym);
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetCurrentAnimationTime",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.ui_anim.as_ref())
+                    .map(|a| a.time_sec as f64)
+                    .unwrap_or(0.0))
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "GetCurrentAnimationFrame",
+            lua.create_function(move |_, self_val: Value| {
+                let guid = extract_ui_guid(&self_val)?;
+                let guard = lock_graph(&g)?;
+                Ok(guard
+                    .get(guid)
+                    .and_then(|n| n.ui_anim.as_ref())
+                    .map(|a| (a.time_sec * 30.0).round() as i64)
+                    .unwrap_or(0))
+            })?,
+        )?;
+    }
+    proto.set(
+        "GetCurrentAnimationLength",
+        lua.create_function(|_, _self_val: Value| Ok(0.0_f64))?,
+    )?;
 
     Ok(())
 }
@@ -3433,14 +4254,26 @@ fn install_frontend_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua
         let g = Arc::clone(graph);
         fe.set(
             "PushScreen",
-            lua.create_function(move |_, (_self, screen): (Value, Value)| {
-                let name = match screen {
+            lua.create_function(move |lua, (fe_self, screen): (Value, Value)| {
+                let name = match &screen {
                     Value::String(s) => s.to_str()?.to_owned(),
                     Value::Table(t) => t
                         .get::<Option<String>>("name")?
                         .unwrap_or_else(|| "unnamed_screen".to_owned()),
                     _ => "unnamed_screen".to_owned(),
                 };
+                if let Value::Table(ft) = fe_self {
+                    let stack = match ft.get::<Value>("screenstack")? {
+                        Value::Table(t) => t,
+                        _ => {
+                            let t = lua.create_table()?;
+                            ft.set("screenstack", t.clone())?;
+                            t
+                        }
+                    };
+                    let next = stack.raw_len() + 1;
+                    stack.raw_set(next, screen)?;
+                }
                 lock_graph(&g)?.push_screen(name);
                 Ok(())
             })?,
@@ -3450,7 +4283,17 @@ fn install_frontend_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua
         let g = Arc::clone(graph);
         fe.set(
             "PopScreen",
-            lua.create_function(move |_, _self: Value| Ok(lock_graph(&g)?.pop_screen()))?,
+            lua.create_function(move |_, fe_self: Value| {
+                if let Value::Table(ft) = fe_self {
+                    if let Ok(Value::Table(stack)) = ft.get::<Value>("screenstack") {
+                        let len = stack.raw_len();
+                        if len > 0 {
+                            let _ = stack.raw_set(len, Value::Nil);
+                        }
+                    }
+                }
+                Ok(lock_graph(&g)?.pop_screen())
+            })?,
         )?;
     }
     {
@@ -3516,23 +4359,66 @@ fn install_frontend_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua
         let g = Arc::clone(graph);
         fe.set(
             "SetForceProcessTextInput",
-            lua.create_function(move |lua, (_self, take_focus, widget): (Value, bool, Value)| {
-                let (guid, active_val) = if take_focus {
-                    let g_opt = if let Value::Table(ref wt) = widget {
-                        if let Ok(Value::Table(inst)) = wt.get::<Value>("inst") {
-                            extract_ui_guid(&Value::Table(inst)).ok()
-                        } else {
-                            extract_ui_guid(&Value::Table(wt.clone())).ok()
+            lua.create_function(move |lua, (fe_self, take_focus, widget): (Value, bool, Value)| {
+                // Mirror official FrontEnd:SetForceProcessTextInput (frontend.lua:1182-1197):
+                // never clear focus owned by editor B when old editor A calls release.
+                if let Value::Table(ref ft) = fe_self {
+                    let cur = ft.get::<Value>("textProcessorWidget").unwrap_or(Value::Nil);
+                    if take_focus {
+                        if let Value::Table(ref prev) = cur {
+                            let same = match &widget {
+                                Value::Table(w) => prev == w,
+                                _ => false,
+                            };
+                            if !same {
+                                if let Ok(Value::Function(stop_fn)) =
+                                    prev.get::<Value>("OnStopForceProcessTextInput")
+                                {
+                                    let _ = stop_fn.call::<()>(prev.clone());
+                                }
+                            }
                         }
+                        ft.set("textProcessorWidget", widget)?;
+                        ft.set("forceProcessText", true)?;
                     } else {
-                        None
+                        let same = matches!(widget, Value::Nil)
+                            || match (&widget, &cur) {
+                                (Value::Table(a), Value::Table(b)) => a == b,
+                                _ => false,
+                            };
+                        if same {
+                            if let Value::Table(ref prev) = cur {
+                                if let Ok(Value::Function(stop_fn)) =
+                                    prev.get::<Value>("OnStopForceProcessTextInput")
+                                {
+                                    let _ = stop_fn.call::<()>(prev.clone());
+                                }
+                            }
+                            ft.set("textProcessorWidget", Value::Nil)?;
+                            ft.set("forceProcessText", false)?;
+                        }
+                    }
+                    let forced = ft.get::<bool>("forceProcessText").unwrap_or(false);
+                    let tp = ft.get::<Value>("textProcessorWidget").unwrap_or(Value::Nil);
+                    let (eff_guid, eff_widget) = if forced && !matches!(tp, Value::Nil) {
+                        let g_opt = if let Value::Table(ref wt) = tp {
+                            if let Ok(Value::Table(inst)) = wt.get::<Value>("inst") {
+                                extract_ui_guid(&Value::Table(inst)).ok()
+                            } else {
+                                extract_ui_guid(&Value::Table(wt.clone())).ok()
+                            }
+                        } else {
+                            None
+                        };
+                        (g_opt, tp)
+                    } else {
+                        (None, Value::Nil)
                     };
-                    (g_opt, widget)
-                } else {
-                    (None, Value::Nil)
-                };
-                lock_graph(&g)?.focus_text_edit(guid);
-                let _ = lua.globals().raw_set("_opendst_active_text_edit", active_val);
+                    lock_graph(&g)?.focus_text_edit(eff_guid);
+                    let _ = lua
+                        .globals()
+                        .raw_set("_opendst_active_text_edit", eff_widget);
+                }
                 Ok(())
             })?,
         )?;

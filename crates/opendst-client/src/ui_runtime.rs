@@ -14,9 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use opendst_lua::{
-    dispatch_ui_input_with_viewport, export_ui_draw_list, install_shared_client_ui_router,
-    OfficialSimHost, UiDrawCmd, UiDrawList, UiInputEvent, HAnchor, VAnchor, KEY_BACKSPACE,
-    KEY_ENTER,
+    dispatch_ui_input_with_viewport, export_ui_draw_list, set_anim_clip_meta_resolver,
+    UiDrawCmd, UiDrawList, UiInputEvent, HAnchor, VAnchor, KEY_BACKSPACE, KEY_ENTER,
 };
 use opendst_vfs::{DstInstallation, VirtualFs};
 use serde::{Deserialize, Serialize};
@@ -123,6 +122,22 @@ impl HybridUiBridge {
 
     pub fn font_glyph_count(&self) -> usize {
         self.glyphs_loaded
+    }
+
+    pub fn atlas_resident_ids(&self) -> HashSet<u32> {
+        self.atlas_cache.resident_ids()
+    }
+
+    /// Returns a shared `AnimClipMetaResolver` reading real Steam `.zip` `anim.bin` clip durations.
+    pub fn make_anim_clip_meta_resolver(&self) -> opendst_lua::entity_store::AnimClipMetaResolver {
+        let cache = Arc::new(std::sync::Mutex::new(
+            SkeletonCache::new(Arc::clone(&self.vfs)).with_tex_id_start(91_000),
+        ));
+        Arc::new(move |bank, build, anim| {
+            let mut c = cache.lock().ok()?;
+            let (frames, fps) = c.clip_frame_info(bank, build, anim)?;
+            Some((frames as f32 / fps, frames))
+        })
     }
 
     fn resolve_font_for_cmd(&self, alias: &str, font_path: Option<&str>) -> &UiBitmapFont {
@@ -480,14 +495,19 @@ impl HybridUiBridge {
                         .iter()
                         .map(|(a, b, c)| (Arc::from(a.as_str()), Arc::from(b.as_str()), Arc::from(c.as_str())))
                         .collect();
-                    let eval_time = if let Some(pct) = *percent {
-                        if let Some(dur) = self.skeleton_cache.clip_duration_sec(bank, build, anim) {
-                            pct.clamp(0.0, 1.0) * dur
+                    let (eval_time, eval_looping) = if let Some(pct) = *percent {
+                        if let Some((num_frames, fps)) =
+                            self.skeleton_cache.clip_frame_info(bank, build, anim)
+                        {
+                            // Clamp percentage strictly to final frame index (num_frames - 1),
+                            // NEVER wrapping back to frame 0 even if looping was previously set (P2-06).
+                            let last = num_frames.saturating_sub(1) as f32;
+                            ((pct.clamp(0.0, 1.0) * last) / fps, false)
                         } else {
-                            *time_sec
+                            (*time_sec, false)
                         }
                     } else {
-                        *time_sec
+                        (*time_sec, *looping)
                     };
                     let face_dir = FacingDir::from_net_facing((*facing).clamp(0, 255) as u8);
                     let Some((eval, _, res_kind)) = self.skeleton_cache.eval_live_anim_detailed(
@@ -498,7 +518,7 @@ impl HybridUiBridge {
                         None,
                         anim,
                         eval_time,
-                        *looping,
+                        eval_looping,
                         face_dir,
                         &ov_arcs,
                         &[],
@@ -510,6 +530,7 @@ impl HybridUiBridge {
                     };
                     // P2-04: Only Exact or FacingVariant allowed in strict verification.
                     if res_kind == ClipResolutionKind::SemanticFallback {
+                        eprintln!("[M43] anim_clip_fallback bank='{bank}' build='{build}' anim='{anim}'");
                         anim_clip_fallbacks += 1;
                     }
                     let bounds = eval.bounds;
@@ -674,6 +695,7 @@ pub fn load_dst_bmfont(vfs: &VirtualFs, zip_path: &str, font_key: &str) -> Resul
 
     let mut fnt_text = None;
     let mut tex_entries: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut unique_tex_paths: HashSet<String> = HashSet::new();
     let mut total_decompressed = 0u64;
     for i in 0..archive.len() {
         let entry = archive
@@ -704,6 +726,7 @@ pub fn load_dst_bmfont(vfs: &VirtualFs, zip_path: &str, font_key: &str) -> Resul
                 String::from_utf8(buf).map_err(|e| format!("'{name}' invalid UTF-8: {e}"))?,
             );
         } else if name.ends_with(".tex") {
+            unique_tex_paths.insert(name.clone());
             let base = name.rsplit('/').next().unwrap_or(&name).to_string();
             tex_entries.insert(name, buf.clone());
             tex_entries.entry(base).or_insert(buf);
@@ -711,15 +734,18 @@ pub fn load_dst_bmfont(vfs: &VirtualFs, zip_path: &str, font_key: &str) -> Resul
     }
 
     let fnt = fnt_text.ok_or_else(|| format!("'{zip_path}' missing .fnt descriptor"))?;
-    if tex_entries.is_empty() {
+    if unique_tex_paths.is_empty() {
         return Err(format!("'{zip_path}' missing .tex page"));
     }
     let mut font = UiBitmapFont::parse_bmfont_fnt(&fnt, font_key)
         .map_err(|e| format!("parse BMFont '{zip_path}' failed: {e}"))?;
-    // P1-09: Match every BMFont descriptor page id -> file to its actual archive .tex entry.
+    // P2-08: Iterate actual BMFont descriptor page IDs (not hardcoded 0..16),
+    // allow filename fallback ONLY when strictly 1 descriptor page AND 1 physical texture,
+    // and validate every glyph's referenced page ID exists.
+    let page_ids = font.page_ids();
+    let allow_single_fallback = page_ids.len() == 1 && unique_tex_paths.len() == 1;
     let mut matched_pages = 0usize;
-    let mut page_idx = 0u32;
-    while page_idx < 16 {
+    for page_idx in page_ids {
         if let Some(file_ref) = font.page_file(page_idx).map(|s| s.replace('\\', "/").to_ascii_lowercase()) {
             let base_ref = file_ref.rsplit('/').next().unwrap_or(&file_ref).to_string();
             let stem_ref = base_ref.strip_suffix(".png").or_else(|| base_ref.strip_suffix(".tex")).unwrap_or(&base_ref);
@@ -728,7 +754,7 @@ pub fn load_dst_bmfont(vfs: &VirtualFs, zip_path: &str, font_key: &str) -> Resul
                 .get(&file_ref)
                 .or_else(|| tex_entries.get(&base_ref))
                 .or_else(|| tex_entries.get(&ktex_key))
-                .or_else(|| (page_idx == 0 && tex_entries.len() <= 2).then(|| tex_entries.values().next()).flatten());
+                .or_else(|| allow_single_fallback.then(|| tex_entries.values().next()).flatten());
             let Some(tex) = found else {
                 return Err(format!("font '{zip_path}' missing KTEX page for descriptor '{file_ref}' (page {page_idx})"));
             };
@@ -736,13 +762,20 @@ pub fn load_dst_bmfont(vfs: &VirtualFs, zip_path: &str, font_key: &str) -> Resul
                 .map_err(|e| format!("decode BMFont KTEX '{zip_path}' page {page_idx} failed: {e}"))?;
             matched_pages += 1;
         }
-        page_idx += 1;
     }
     if matched_pages == 0 {
+        if unique_tex_paths.len() != 1 {
+            return Err(format!(
+                "font '{zip_path}' has no page descriptors and {} .tex textures (ambiguous)",
+                unique_tex_paths.len()
+            ));
+        }
         let tex = tex_entries.values().next().ok_or_else(|| format!("'{zip_path}' missing .tex page"))?;
         font.load_page_ktex(0, tex)
             .map_err(|e| format!("decode BMFont KTEX '{zip_path}' failed: {e}"))?;
     }
+    font.validate_glyph_pages()
+        .map_err(|e| format!("font '{zip_path}' glyph page validation failed: {e}"))?;
     Ok(font)
 }
 
@@ -805,7 +838,12 @@ pub struct UiE2eReport {
     pub scissor_batches: usize,
     pub scissor_inside_diff_ratio: f32,
     pub scissor_outside_max_channel_diff: u8,
+    pub scissor_interior_edge_min_diff_ratio: f32,
+    pub player_hud_verified: bool,
+    pub player_hud_draw_cmds: usize,
     pub authorative_player_hp: [f32; 2],
+    pub health_states_verified: [f32; 2],
+    pub health_meter_pixel_diff_ratio: f32,
     pub non_black_pixel_ratio: [f32; 4],
     pub live_hybrid_sim_ticks: u64,
     pub static_ui_composite_fps: f32,
@@ -855,187 +893,6 @@ fn stitch_2x2_panels(panels: &[Vec<u8>; 4], panel_w: u32, panel_h: u32) -> Resul
     Ok(out)
 }
 
-fn bootstrap_official_ui_lua(host: &OfficialSimHost) -> Result<(), String> {
-    let lua = host.runtime().lua();
-    // P1-01: Install the EXACT SAME shared client frontend & input router used by --hybrid-live.
-    install_shared_client_ui_router(lua)
-        .map_err(|e| format!("install_shared_client_ui_router failed: {e}"))?;
-
-    lua.load(
-        r#"
-        local function ensure_global(name, val)
-            if rawget(_G, name) == nil then
-                rawset(_G, name, val)
-            end
-        end
-        local function ensure_method(tbl, name, fn)
-            if tbl[name] == nil then
-                tbl[name] = fn
-            end
-        end
-
-        local original_create = rawget(_G, "CreateEntity")
-        rawset(_G, "CreateEntity", function(name)
-            local inst = original_create(name)
-            local orig_add = inst.AddComponent
-            inst.AddComponent = function(self, cname)
-                if cname == "uianim" then
-                    self.components.uianim = {
-                        MoveTo = function() end,
-                        ScaleTo = function() end,
-                        TintTo = function() end,
-                        CancelMoveTo = function() end,
-                        CancelScaleTo = function() end,
-                        CancelTintTo = function() end,
-                        UpdateWhilePaused = function() end,
-                        OnUpdate = function() end,
-                    }
-                    return self.components.uianim
-                end
-                return orig_add(self, cname)
-            end
-            inst.DoStaticTaskInTime = inst.DoStaticTaskInTime or function(self, _t, _fn) return { Cancel = function() end } end
-            inst.DoStaticPeriodicTask = inst.DoStaticPeriodicTask or function(self, _t, _fn) return { Cancel = function() end } end
-            inst.StartUpdatingComponent = inst.StartUpdatingComponent or function() end
-            inst.StopUpdatingComponent = inst.StopUpdatingComponent or function() end
-            inst.StartWallUpdatingComponent = inst.StartWallUpdatingComponent or function() end
-            inst.StopWallUpdatingComponent = inst.StopWallUpdatingComponent or function() end
-            inst.UpdateWhilePaused = inst.UpdateWhilePaused or function() end
-            inst.RemoveAllEventCallbacks = inst.RemoveAllEventCallbacks or function() end
-            inst.StopAllTimers = inst.StopAllTimers or function() end
-            inst.StopUpdating = inst.StopUpdating or function() end
-            inst.CancelAllPendingTasks = inst.CancelAllPendingTasks or function() end
-            return inst
-        end)
-
-        local ti = rawget(_G, "TheInput") or {}
-        rawset(_G, "TheInput", ti)
-        ensure_method(ti, "IsControlPressed", function() return false end)
-        ensure_method(ti, "ResolveVirtualControls", function(self, c) return c end)
-        ensure_method(ti, "IsKeyDown", function() return false end)
-        ensure_method(ti, "IsPasteKey", function() return false end)
-        ensure_method(ti, "ControllerAttached", function() return false end)
-        ensure_method(ti, "GetLocalizedControl", function() return "" end)
-        ensure_method(ti, "GetHUDEntityUnderMouse", function() return nil end)
-        ensure_method(ti, "GetScreenPosition", function() return Vector3(400, 225, 0) end)
-        ensure_method(ti, "AddTextInputHandler", function() return { Remove = function() end } end)
-        ensure_method(ti, "AddKeyHandler", function() return { Remove = function() end } end)
-        ensure_method(ti, "AddControlHandler", function() return { Remove = function() end } end)
-        ensure_method(ti, "AddMouseButtonHandler", function() return { Remove = function() end } end)
-        ensure_method(ti, "AddMoveHandler", function() return { Remove = function() end } end)
-        ensure_method(ti, "EnableDebugToggle", function() end)
-        ensure_method(ti, "PlatformIsLinux", function() return false end)
-
-        local fe = rawget(_G, "TheFrontEnd") or {}
-        rawset(_G, "TheFrontEnd", fe)
-        ensure_method(fe, "PlaySound", function() end)
-        ensure_method(fe, "DoHoverSound", function() end)
-        ensure_method(fe, "GetSound", function()
-            return { PlaySound = function() end, KillSound = function() end }
-        end)
-        ensure_method(fe, "StartUpdatingWidget", function() end)
-        ensure_method(fe, "StopUpdatingWidget", function() end)
-        ensure_method(fe, "LockFocus", function() end)
-        ensure_method(fe, "ClearFocus", function() end)
-        ensure_method(fe, "IsControlsDisabled", function() return false end)
-        ensure_method(fe, "GetFadeLevel", function() return 0 end)
-        ensure_method(fe, "GetProportionalHUDScale", function() return 1 end)
-        ensure_method(fe, "GetHUDScale", function() return 1 end)
-        ensure_method(fe, "GetCraftingMenuScale", function() return 1 end)
-        ensure_method(fe, "ShowScreen", function(self, screen) self:PushScreen(screen) end)
-        if fe.tracking_mouse == nil then fe.tracking_mouse = true end
-
-        local sim = rawget(_G, "TheSim")
-        if sim ~= nil then
-            ensure_method(sim, "SetUIRoot", function() end)
-            ensure_method(sim, "GetScreenSize", function() return fe:GetScreenSize() end)
-        end
-
-        ensure_global("ClickMouseoverSoundReduction", function() return 1 end)
-        local ip = rawget(_G, "TheInputProxy") or {}
-        ensure_method(ip, "FlushInput", function() end)
-        rawset(_G, "TheInputProxy", ip)
-        ensure_global("LanguageTranslator", { defaultlang = "en" })
-        ensure_global("NORMAL_TEXT_COLOUR", { 1, 1, 1, 1 })
-        ensure_global("HIGHLIGHT_COLOUR", { 1, 0.9, 0.4, 1 })
-        ensure_global("UICOLOURS", {
-            GOLD = { 0.85, 0.72, 0.45, 1 },
-            GOLD_SELECTED = { 1, 0.9, 0.5, 1 },
-            GOLD_CLICKABLE = { 0.9, 0.8, 0.5, 1 },
-            GOLD_FOCUS = { 1, 0.95, 0.7, 1 },
-            WHITE = { 1, 1, 1, 1 },
-            BLACK = { 0, 0, 0, 1 },
-            GREY = { 0.5, 0.5, 0.5, 1 },
-        })
-        ensure_global("Profile", {
-            GetUseThreadedRenderer = function() return false end,
-            GetMovementPredictionEnabled = function() return false end,
-            GetIntegratedBackpack = function() return false end,
-            GetHUDSize = function() return 5 end,
-        })
-
-        if rawget(_G, "FONTS") == nil then
-            pcall(require, "fonts")
-        end
-        local fm = rawget(_G, "FontManager")
-        local fonts_tbl = rawget(_G, "FONTS")
-        if fm ~= nil and type(fonts_tbl) == "table" then
-            for _, f in ipairs(fonts_tbl) do
-                if f.alias and f.filename then
-                    fm:LoadFont(f.alias, f.filename)
-                end
-            end
-        end
-
-        if string.utf8len == nil or string.utf8sub == nil then
-            local function utf8_chars(s)
-                local chars = {}
-                local i = 1
-                local n = #s
-                while i <= n do
-                    local c = string.byte(s, i)
-                    local len = 1
-                    if c >= 240 then len = 4
-                    elseif c >= 224 then len = 3
-                    elseif c >= 192 then len = 2 end
-                    table.insert(chars, string.sub(s, i, i + len - 1))
-                    i = i + len
-                end
-                return chars
-            end
-            string.utf8len = function(self) return #utf8_chars(self) end
-            string.utf8sub = function(self, i, j)
-                local ch = utf8_chars(self)
-                local n = #ch
-                i = i or 1
-                if i < 0 then i = n + i + 1 end
-                j = j or n
-                if j < 0 then j = n + j + 1 end
-                if i < 1 then i = 1 end
-                if j > n then j = n end
-                if i > j then return "" end
-                return table.concat(ch, "", i, j)
-            end
-            string.utf8upper = string.utf8upper or function(self) return string.upper(self) end
-            string.utf8lower = string.utf8lower or function(self) return string.lower(self) end
-        end
-
-        package.loaded["widgets/wordpredictionwidget"] = Class(function(self)
-            self.OnTextInput = function() return false end
-            self.OnRawKey = function() return false end
-            self.Show = function() end
-            self.Hide = function() end
-            self.Dismiss = function() end
-            self.IsMouseOver = function() return false end
-            self.SetWordPredictionWidget = function() end
-        end)
-        "#,
-    )
-    .exec()
-    .map_err(|e| format!("bootstrap official UI globals failed: {e}"))?;
-    Ok(())
-}
-
 fn compile_and_render_panel(
     id: &str,
     renderer: &mut WgpuRenderer,
@@ -1058,16 +915,15 @@ fn compile_and_render_panel(
     let unresolved = renderer.count_unresolved_ui_bindings(&frame.batch);
     let (rgba, _dc, _tris, gpu_errors) =
         renderer.render_headless_rgba_with_ui_batch(world_backdrop, clear_color, &frame.batch)?;
-    // P1-06 / P1-07: Retire evicted atlas & animation textures strictly AFTER queue.submit().
+    // P1-04: Persist evicted atlas & animation IDs in WgpuRenderer and retire strictly AFTER queue.submit().
     let active_atlases: HashSet<u32> = frame.batch.retained_atlases.keys().copied().collect();
-    renderer.retire_ui_atlas_textures(&frame.evicted_atlas_ids, &active_atlases);
-    let safe_evict: Vec<u32> = frame
-        .anim_evicted_ids
-        .iter()
-        .copied()
-        .filter(|tid| !frame.active_anim_tex_ids.contains(tid))
-        .collect();
-    renderer.remove_ui_anim_textures(&safe_evict);
+    let cpu_resident = ui_bridge.atlas_resident_ids();
+    renderer.retire_pending_ui_atlas_textures(
+        &frame.evicted_atlas_ids,
+        &active_atlases,
+        &cpu_resident,
+    );
+    renderer.retire_ui_anim_textures(&frame.anim_evicted_ids, &frame.active_anim_tex_ids);
 
     let ratio = non_black_ratio(&rgba);
     let rep = UiPanelReport {
@@ -1158,7 +1014,41 @@ pub fn run_verify_ui_e2e(
     );
 
     let (mut host, mut init, _label) = boot_official_hybrid_host(Arc::clone(&vfs), DEFAULT_HYBRID_SEED)?;
-    bootstrap_official_ui_lua(&host)?;
+
+    // P1-01: Verify the PRODUCTION hybrid bootstrap constructed real local-player ThePlayer +
+    // official PlayerHud bound to Wilson and exports non-empty HUD commands BEFORE any verifier screen!
+    let player_hud_verified: bool = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local p = rawget(_G, "ThePlayer")
+            return p ~= nil
+                and p.GUID == ...
+                and p.HUD ~= nil
+                and p.HUD.owner == p
+                and p.HUD.controls ~= nil
+                and TheFrontEnd:GetActiveScreen() == p.HUD
+            "#,
+        )
+        .call(init.player_guid as i64)
+        .map_err(|e| format!("verify production PlayerHud failed: {e}"))?;
+    if !player_hud_verified {
+        return Err("production hybrid bootstrap did not activate official PlayerHud bound to Wilson".to_string());
+    }
+    let prod_hud_dl = export_ui_draw_list(host.runtime().lua(), PANEL_W as f32, PANEL_H as f32)
+        .map_err(|e| format!("export production PlayerHud draw list failed: {e}"))?;
+    let player_hud_draw_cmds = prod_hud_dl.commands.len();
+    if player_hud_draw_cmds == 0 {
+        return Err("production PlayerHud exported 0 UI draw commands".to_string());
+    }
+    // Hide the live production PlayerHud entity subtree (incl. overlayroot/vig, since official
+    // PlayerHud:Hide() only hides self.root) while running the isolated 2x2 verification panels.
+    host.runtime()
+        .lua()
+        .load("if ThePlayer ~= nil and ThePlayer.HUD ~= nil and ThePlayer.HUD.inst ~= nil and ThePlayer.HUD.inst.entity ~= nil then ThePlayer.HUD.inst.entity:Hide() end")
+        .exec()
+        .map_err(|e| format!("hide PlayerHud for isolated panels failed: {e}"))?;
 
     {
         let lua = host.runtime().lua();
@@ -1297,6 +1187,11 @@ pub fn run_verify_ui_e2e(
     let mut renderer = WgpuRenderer::new_headless(PANEL_W, PANEL_H)?;
     let adapter_name = renderer.adapter_name();
     let mut ui_bridge = HybridUiBridge::new(Arc::clone(&vfs));
+    set_anim_clip_meta_resolver(
+        host.runtime().lua(),
+        ui_bridge.make_anim_clip_meta_resolver(),
+    )
+    .map_err(|e| format!("set_anim_clip_meta_resolver failed: {e}"))?;
     // P1-09: Require official Steam BMFont (never silently fall back to built-in 5x7 ASCII).
     if ui_bridge.font_source() == "builtin_5x7" {
         return Err("strict verification requires an official Steam BMFont (got builtin_5x7)".to_string());
@@ -1574,8 +1469,11 @@ pub fn run_verify_ui_e2e(
         return Err(format!("Panel 4 world baseline had {base_errs} wgpu validation error(s)"));
     }
 
-    // P2-10: Query authoritative live Wilson player health from OfficialSimHost.
-    let (hp_cur, hp_max): (f32, f32) = host
+    // P2-07: Query authoritative live Wilson player health (state 1: full 150/150),
+    // render with genuine percentage-dependent Steam meter clip status_meter/anim (161 frames,
+    // SetPercent("anim", 1 - pct) per official widgets/badge.lua:134), then damage Wilson
+    // via components.health:DoDelta(-75) (state 2: 75/150) and verify BOTH label & pixels change!
+    let (hp_full, hp_max): (f32, f32) = host
         .runtime()
         .lua()
         .load(
@@ -1586,8 +1484,8 @@ pub fn run_verify_ui_e2e(
             "#,
         )
         .call(init.player_guid as i64)
-        .map_err(|e| format!("query authoritative Wilson HP failed: {e}"))?;
-    let hp_pct = (hp_cur / hp_max.max(1.0)).clamp(0.0, 1.0);
+        .map_err(|e| format!("query authoritative Wilson HP (full) failed: {e}"))?;
+    let hp_full_pct = (hp_full / hp_max.max(1.0)).clamp(0.0, 1.0);
 
     host.runtime()
         .lua()
@@ -1625,28 +1523,34 @@ pub fn run_verify_ui_e2e(
 
             local badge_bg = hud:AddChild(Image("images/hud.xml", "inv_slot.tex"))
             badge_bg:SetPosition(325, 130, 0)
-            badge_bg:SetSize(92, 92)
+            badge_bg:SetSize(96, 96)
             badge_bg:SetTint(0.95, 0.90, 0.80, 0.95)
 
             local badge = hud:AddChild(UIAnim())
             badge:SetPosition(325, 130, 0)
-            badge:GetAnimState():SetBank("status_health")
-            badge:GetAnimState():SetBuild("status_health")
-            badge:GetAnimState():PlayAnimation("effigy_idle", true)
-            badge:GetAnimState():SetPercent("effigy_idle", hp_pct)
+            badge:GetAnimState():SetBank("status_meter")
+            badge:GetAnimState():SetBuild("status_meter")
+            badge:GetAnimState():SetMultColour(0.86, 0.22, 0.20, 1.0)
+            badge:GetAnimState():SetPercent("anim", 1 - hp_pct)
+
+            local badge_frame = hud:AddChild(UIAnim())
+            badge_frame:SetPosition(325, 130, 0)
+            badge_frame:GetAnimState():SetBank("status_meter")
+            badge_frame:GetAnimState():SetBuild("status_meter")
+            badge_frame:GetAnimState():PlayAnimation("frame", true)
 
             local badge_txt = hud:AddChild(Text(BODYTEXTFONT, 16, string.format("HP %.0f/%.0f", hp_cur, hp_max)))
-            badge_txt:SetPosition(325, 70, 0)
+            badge_txt:SetPosition(325, 66, 0)
             badge_txt:SetColour(1, 0.92, 0.72, 1)
 
             rawset(_G, "_m43_hud", hud)
+            rawset(_G, "_m43_meter_badge", badge)
+            rawset(_G, "_m43_meter_txt", badge_txt)
             "#,
         )
-        .call::<()>((hp_cur, hp_max, hp_pct))
+        .call::<()>((hp_full, hp_max, hp_full_pct))
         .map_err(|e| format!("prepare Panel 4 HUD failed: {e}"))?;
 
-    let dl4 = export_ui_draw_list(host.runtime().lua(), PANEL_W as f32, PANEL_H as f32)
-        .map_err(|e| format!("export Panel 4 draw list failed: {e}"))?;
     let p4_banner = vec![
         UiBatchItem::SolidQuad {
             rect_px: [20.0, 16.0, 560.0, 38.0],
@@ -1666,6 +1570,48 @@ pub fn run_verify_ui_e2e(
             z_order: 501,
         },
     ];
+    let dl4_full = export_ui_draw_list(host.runtime().lua(), PANEL_W as f32, PANEL_H as f32)
+        .map_err(|e| format!("export Panel 4 full-HP draw list failed: {e}"))?;
+    let (p4_full_rgba, p4_full_rep, up4_full, gl4_full) = compile_and_render_panel(
+        "panel4_full_hp_baseline",
+        &mut renderer,
+        &mut ui_bridge,
+        &dl4_full,
+        Some((&pkt, &world_hud)),
+        [0.05, 0.07, 0.10, 1.0],
+        &p4_banner,
+    )?;
+    assert_panel_clean(&p4_full_rep)?;
+    total_uploaded += up4_full;
+    total_glyphs += gl4_full;
+
+    // Apply authoritative damage via Wilson's official components.health:DoDelta(-75).
+    let (hp_damaged, hp_dmg_label): (f32, String) = host
+        .runtime()
+        .lua()
+        .load(
+            r#"
+            local p, hp_max = ...
+            local ent = Ents[p]
+            ent.components.health:DoDelta(-75)
+            local cur = ent.components.health.currenthealth or 0
+            local pct = math.max(0, math.min(1, cur / math.max(1, hp_max)))
+            _G._m43_meter_badge:GetAnimState():SetPercent("anim", 1 - pct)
+            local lbl = string.format("HP %.0f/%.0f", cur, hp_max)
+            _G._m43_meter_txt:SetString(lbl)
+            return cur, lbl
+            "#,
+        )
+        .call((init.player_guid as i64, hp_max))
+        .map_err(|e| format!("apply authoritative Wilson damage failed: {e}"))?;
+    if (hp_damaged - hp_full).abs() < 1.0 {
+        return Err(format!(
+            "authoritative Wilson HP did not change after DoDelta(-75): full={hp_full}, damaged={hp_damaged}"
+        ));
+    }
+    let hp_cur = hp_damaged;
+    let dl4 = export_ui_draw_list(host.runtime().lua(), PANEL_W as f32, PANEL_H as f32)
+        .map_err(|e| format!("export Panel 4 draw list failed: {e}"))?;
     let (p4_rgba, p4_rep, up4, gl4) = compile_and_render_panel(
         "panel4_world_plus_scissored_hud",
         &mut renderer,
@@ -1682,13 +1628,36 @@ pub fn run_verify_ui_e2e(
     total_uploaded += up4;
     total_glyphs += gl4;
 
+    // Verify rendered meter badge pixels measurably changed between full (150/150) and damaged (75/150).
+    // Badge center = (400 + 325, 225 - 130) = (725, 95), check [685..765, 55..135].
+    let mut meter_diff = 0usize;
+    let mut meter_total = 0usize;
+    for y in 55..135usize {
+        for x in 685..765usize {
+            let off = (y * PANEL_W as usize + x) * 4;
+            meter_total += 1;
+            if p4_rgba[off].abs_diff(p4_full_rgba[off]) > 4
+                || p4_rgba[off + 1].abs_diff(p4_full_rgba[off + 1]) > 4
+                || p4_rgba[off + 2].abs_diff(p4_full_rgba[off + 2]) > 4
+            {
+                meter_diff += 1;
+            }
+        }
+    }
+    let health_meter_pixel_diff_ratio = meter_diff as f32 / meter_total.max(1) as f32;
+    if health_meter_pixel_diff_ratio < 0.02 || !hp_dmg_label.contains("75/") {
+        return Err(format!(
+            "Panel 4 health meter did not measurably reflect HP change ({hp_full}->{hp_damaged}, label='{hp_dmg_label}', meter_diff_ratio={health_meter_pixel_diff_ratio:.4})"
+        ));
+    }
+
     // Independent pixel proof of GPU set_scissor_rect:
     // dock center = (400 - 195, 225 + 138) = (205, 363), scissor = [35..375, 311..415],
     // oversized dock_bg = [-25..435, 283..443].
     let mut inside_diff = 0usize;
     let mut inside_total = 0usize;
-    for y in 320..406usize {
-        for x in 45..365usize {
+    for y in 311..415usize {
+        for x in 35..375usize {
             let off = (y * PANEL_W as usize + x) * 4;
             inside_total += 1;
             if p4_rgba[off] != world_only_rgba[off]
@@ -1700,32 +1669,91 @@ pub fn run_verify_ui_e2e(
         }
     }
     let scissor_inside_diff_ratio = inside_diff as f32 / inside_total.max(1) as f32;
+    // P2-10: Check ALL FOUR interior boundary rows/columns (x=35, x=374, y=311, y=414).
+    let edge_diff_ratio = |x0: usize, x1: usize, y0: usize, y1: usize| -> f32 {
+        let mut diff = 0usize;
+        let mut total = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = (y * PANEL_W as usize + x) * 4;
+                total += 1;
+                if p4_rgba[off] != world_only_rgba[off]
+                    || p4_rgba[off + 1] != world_only_rgba[off + 1]
+                    || p4_rgba[off + 2] != world_only_rgba[off + 2]
+                {
+                    diff += 1;
+                }
+            }
+        }
+        diff as f32 / total.max(1) as f32
+    };
+    let in_left = edge_diff_ratio(35, 36, 311, 415);
+    let in_right = edge_diff_ratio(374, 375, 311, 415);
+    let in_top = edge_diff_ratio(35, 375, 311, 312);
+    let in_bottom = edge_diff_ratio(35, 375, 414, 415);
+    let scissor_interior_edge_min_diff_ratio = in_left.min(in_right).min(in_top).min(in_bottom);
+    if scissor_interior_edge_min_diff_ratio < 0.80 {
+        return Err(format!(
+            "Panel 4 interior scissor edge not filled: left={in_left:.3} right={in_right:.3} top={in_top:.3} bottom={in_bottom:.3}"
+        ));
+    }
+
     let mut scissor_outside_max_channel_diff = 0u8;
-    // P2-05: Sample ALL FOUR exterior strips strictly outside scissor [35..375, 311..415]
-    // while inside the oversized dock_bg [0..435, 283..443].
-    let check_strip = |x0: usize, x1: usize, y0: usize, y1: usize, acc: &mut u8| {
+    let mut first_leak: Option<(&str, usize, usize, [u8; 3], [u8; 3])> = None;
+    let mut max_leak: Option<(&str, usize, usize, [u8; 3], [u8; 3])> = None;
+    // P2-10: Sample ALL FOUR exterior strips INCLUDING the immediately adjacent 1px rows/cols
+    // (x=34, x=375, y=310, y=415) strictly outside scissor [35..375, 311..415] while inside dock_bg.
+    let mut check_strip = |side: &'static str, x0: usize, x1: usize, y0: usize, y1: usize| {
         for y in y0..y1 {
             for x in x0..x1 {
                 let off = (y * PANEL_W as usize + x) * 4;
                 for ch in 0..3 {
                     let d = p4_rgba[off + ch].abs_diff(world_only_rgba[off + ch]);
-                    *acc = (*acc).max(d);
+                    if d > scissor_outside_max_channel_diff {
+                        scissor_outside_max_channel_diff = d;
+                        max_leak = Some((
+                            side,
+                            x,
+                            y,
+                            [p4_rgba[off], p4_rgba[off + 1], p4_rgba[off + 2]],
+                            [world_only_rgba[off], world_only_rgba[off + 1], world_only_rgba[off + 2]],
+                        ));
+                    }
+                    if d > 0 && first_leak.is_none() {
+                        first_leak = Some((
+                            side,
+                            x,
+                            y,
+                            [p4_rgba[off], p4_rgba[off + 1], p4_rgba[off + 2]],
+                            [world_only_rgba[off], world_only_rgba[off + 1], world_only_rgba[off + 2]],
+                        ));
+                    }
                 }
             }
         }
     };
-    check_strip(382, 430, 320, 406, &mut scissor_outside_max_channel_diff); // Right
-    check_strip(2, 28, 320, 406, &mut scissor_outside_max_channel_diff);    // Left
-    check_strip(45, 365, 288, 305, &mut scissor_outside_max_channel_diff);  // Top
-    check_strip(45, 365, 421, 440, &mut scissor_outside_max_channel_diff);  // Bottom
+    check_strip("right", 375, 430, 311, 415); // Right (incl. x=375)
+    check_strip("left", 2, 35, 311, 415);     // Left (incl. x=34)
+    check_strip("top", 35, 375, 288, 311);    // Top (incl. y=310)
+    check_strip("bottom", 35, 375, 415, 440); // Bottom (incl. y=415)
     if scissor_inside_diff_ratio < 0.80 {
         return Err(format!(
             "Panel 4 scissor proof failed inside dock: diff_ratio={scissor_inside_diff_ratio:.3}"
         ));
     }
-    if scissor_outside_max_channel_diff > 1 {
+    if scissor_outside_max_channel_diff > 0 {
+        let sc_list: Vec<_> = dl4
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                UiDrawCmd::ImageQuad { guid, position, size, scissor, .. } => {
+                    Some((*guid, *position, *size, *scissor))
+                }
+                _ => None,
+            })
+            .collect();
         return Err(format!(
-            "Panel 4 scissor leak outside dock (4-edge check): max_channel_diff={scissor_outside_max_channel_diff}"
+            "Panel 4 scissor leak outside dock (1px adjacent 4-edge check): max_channel_diff={scissor_outside_max_channel_diff} max_leak={max_leak:?} first_leak={first_leak:?} quads={sc_list:?}"
         ));
     }
 
@@ -1798,7 +1826,12 @@ pub fn run_verify_ui_e2e(
         scissor_batches: total_scissors,
         scissor_inside_diff_ratio,
         scissor_outside_max_channel_diff,
+        scissor_interior_edge_min_diff_ratio,
+        player_hud_verified,
+        player_hud_draw_cmds,
         authorative_player_hp: [hp_cur, hp_max],
+        health_states_verified: [hp_full, hp_damaged],
+        health_meter_pixel_diff_ratio,
         non_black_pixel_ratio: [
             panels[0].non_black_pixel_ratio,
             panels[1].non_black_pixel_ratio,
@@ -1884,5 +1917,77 @@ mod tests {
         assert_eq!(g.hit_test(800.0, 450.0, hit_x, hit_y), Some(7));
         // Mirrored wrong-sign point must MISS.
         assert_eq!(g.hit_test(800.0, 450.0, 200.0 + 40.0 * c, 150.0 + 40.0 * s), None);
+    }
+
+    #[test]
+    fn over_budget_multi_frame_gpu_atlas_residency_stays_bounded() {
+        // P1-04 regression: evicted atlas IDs still retained by frame N MUST stay in
+        // pending_evict_atlas_ids and be deleted on frame N+1 once no longer retained!
+        let mut renderer = match WgpuRenderer::new_headless(64, 64) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let mut cache = UiAtlasCache::with_limits(2, 4 * 1024 * 1024, 16);
+        let font = UiBitmapFont::builtin();
+        let make_elems = |name: &str| {
+            let mut m = HashMap::new();
+            m.insert(
+                name.to_string(),
+                UiAtlasUv { u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 },
+            );
+            m
+        };
+        let ids: Vec<u32> = (0..5)
+            .map(|i| {
+                cache
+                    .insert_decoded(
+                        &format!("images/a{i}.xml"),
+                        &format!("images/a{i}.tex"),
+                        16,
+                        16,
+                        vec![255u8; 16 * 16 * 4],
+                        make_elems(&format!("e{i}.tex")),
+                    )
+                    .expect("insert")
+            })
+            .collect();
+        let mut retained = HashSet::new();
+        retained.insert(ids[0]);
+        let mut batch0 = UiCompiledBatch::default();
+        batch0.retained_atlases.insert(
+            ids[0],
+            Arc::new(crate::ui_batcher::UiAtlasTexture {
+                id: ids[0],
+                key: "a0".to_string(),
+                texture_path: "a0".to_string(),
+                width: 16,
+                height: 16,
+                rgba: vec![255u8; 16 * 16 * 4],
+                elements: HashMap::new(),
+            }),
+        );
+        let base_bytes = renderer.tracked_gpu_bytes();
+        let evicted = cache.drain_evicted_ids();
+        assert_eq!(evicted.len(), 3, "expected ids 0,1,2 evicted from max_atlases=2 cache");
+        renderer.upload_ui_batch_resources(&batch0, &evicted, &font);
+        let _ = renderer.render_headless_rgba_with_ui_batch(None, [0.0; 4], &batch0).expect("render f0");
+        // ids[0] is STILL retained in batch0; ids[1], ids[2] are not.
+        let still = renderer.retire_pending_ui_atlas_textures(&[], &retained, &cache.resident_ids());
+        assert_eq!(still, vec![ids[0]], "evicted id retained by submitted frame must remain queued");
+        assert_eq!(renderer.ui_atlas_gpu_count(), 1);
+
+        // Next frame drops ids[0] from retained set -> MUST now retire from GPU and reclaim bytes.
+        let empty_retained = HashSet::new();
+        let empty_batch = UiCompiledBatch::default();
+        let _ = renderer.render_headless_rgba_with_ui_batch(None, [0.0; 4], &empty_batch).expect("render f1");
+        let still2 = renderer.retire_pending_ui_atlas_textures(&[], &empty_retained, &cache.resident_ids());
+        assert!(still2.is_empty(), "queued evicted id must retire on next frame");
+        assert_eq!(renderer.ui_atlas_gpu_count(), 0);
+        assert_eq!(renderer.pending_ui_atlas_retirements(), 0);
+        assert!(
+            renderer.tracked_gpu_bytes() <= base_bytes + 512 * 1024,
+            "GPU bytes must stay bounded after deferred eviction (base={base_bytes}, now={})",
+            renderer.tracked_gpu_bytes()
+        );
     }
 }

@@ -470,7 +470,9 @@ fn official_steam_scripts_ui_widgets_e2e() {
         require "vector3"
         require "mathutil"
         require "util"
+        require "tuning"
         require "strings"
+        pcall(require, "recipes")
         require "fonts"
 
         -- Register all official DST FONTS into FontManager.
@@ -787,43 +789,10 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
     let rt = make_test_runtime(vfs);
     let lua = rt.lua();
 
-    // Minimal official globals matching bootstrap_official_ui_lua.
+    // Use shared production client router & globals (zero test-local TheInput/TheFrontEnd monkey-patches!).
+    opendst_lua::install_shared_client_ui_router(lua).expect("install shared router");
     lua.load(
         r#"
-        rawset(_G, "TheInputProxy", { FlushInput = function() end })
-        rawset(_G, "ClickMouseoverSoundReduction", function() return 1 end)
-        rawset(_G, "LanguageTranslator", { defaultlang = "en" })
-        rawset(_G, "Profile", { GetUseThreadedRenderer = function() return false end, GetMovementPredictionEnabled = function() return false end, GetIntegratedBackpack = function() return false end, GetHUDSize = function() return 5 end })
-        TheFrontEnd.PlaySound = function() end
-        TheFrontEnd.DoHoverSound = function() end
-        TheFrontEnd.GetSound = function() return { PlaySound = function() end, KillSound = function() end } end
-        TheFrontEnd.StartUpdatingWidget = function() end
-        TheFrontEnd.StopUpdatingWidget = function() end
-        TheFrontEnd.LockFocus = function() end
-        TheFrontEnd.ClearFocus = function() end
-        TheFrontEnd.IsControlsDisabled = function() return false end
-        TheFrontEnd.GetFadeLevel = function() return 0 end
-        TheFrontEnd.GetProportionalHUDScale = function() return 1 end
-        TheFrontEnd.GetHUDScale = function() return 1 end
-        TheFrontEnd.GetCraftingMenuScale = function() return 1 end
-        TheFrontEnd.tracking_mouse = true
-        TheInput.IsControlPressed = function() return false end
-        TheInput.ResolveVirtualControls = function(self, c) return c end
-        TheInput.IsKeyDown = function() return false end
-        TheInput.IsPasteKey = function() return false end
-        TheInput.ControllerAttached = function() return false end
-        TheInput.GetLocalizedControl = function() return "" end
-        TheInput.GetHUDEntityUnderMouse = function() return nil end
-        TheInput.GetScreenPosition = function() return Vector3(400, 225, 0) end
-        TheInput.AddTextInputHandler = function() return { Remove = function() end } end
-        TheInput.AddKeyHandler = function() return { Remove = function() end } end
-        TheInput.AddControlHandler = function() return { Remove = function() end } end
-        TheInput.AddMouseButtonHandler = function() return { Remove = function() end } end
-        TheInput.AddMoveHandler = function() return { Remove = function() end } end
-        TheInput.EnableDebugToggle = function() end
-        TheInput.PlatformIsLinux = function() return false end
-        TheSim.SetUIRoot = function() end
-        TheSim.GetScreenSize = function() return TheFrontEnd:GetScreenSize() end
         function ValidateLineNumber() end
         function IsDebug() return false end
         function dprint() end
@@ -833,7 +802,9 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
         require "vector3"
         require "mathutil"
         require "util"
+        require "tuning"
         require "strings"
+        pcall(require, "recipes")
         require "fonts"
         package.loaded["widgets/wordpredictionwidget"] = Class(function(self)
             self.OnTextInput = function() return false end
@@ -883,6 +854,7 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
         local Text = require "widgets/text"
         local UIAnim = require "widgets/uianim"
         local screen = Screen("Test")
+        TheFrontEnd:PushScreen(screen)
         local te = screen:AddChild(TextEdit(CHATFONT, 24, ""))
         te:SetForceEdit(true)
         rawset(_G, "_commits", 0)
@@ -892,7 +864,6 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
             rawset(_G, "_committed", s)
         end
         te:SetEditing(true)
-        rawset(_G, "_opendst_active_text_edit", te)
         rawset(_G, "_te", te)
 
         -- Stale handle test across ALL 5 widget components (P1-05).
@@ -933,7 +904,7 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
         .expect("read");
     println!("DIAG after_enter: commits={commits} committed={committed:?} live={live:?}");
 
-    // Stale handle resurrection check across ALL 5 components.
+    // Stale handle resurrection check across ALL 5 Add* entry points AND setters (P2-04).
     lua.load(
         r#"
         local s = rawget(_G, "_stale_e")
@@ -944,11 +915,16 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
         s.TextWidget:SetString("resurrected?")
         s.TextEditWidget:SetEditing(true)
         s.UIAnim:PlayAnimation("effigy_idle", true)
+        s.entity:AddUITransform()
+        s.entity:AddImageWidget()
+        s.entity:AddTextWidget()
+        s.entity:AddTextEditWidget()
+        s.entity:AddUIAnim()
         rawset(_G, "_stale_guid", g)
         "#,
     )
     .exec()
-    .expect("call stale setters");
+    .expect("call stale setters and Add* methods");
     let stale_guid: u32 = lua.load("return rawget(_G, '_stale_guid')").eval().unwrap();
     assert!(handles.graph.lock().unwrap().get(stale_guid).is_none(), "stale handle must NOT resurrect any of the 5 components");
     assert_eq!(commits, 1);
@@ -992,7 +968,7 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
     for down in [true, false] {
         opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::MouseButton { button: 1000, down, x: 295.0, y: 215.0 }).expect("clk");
     }
-    lua.load("_G._m_btn:Hide(); _G._m_te2:Show(); _G._m_te2:SetEditing(true); rawset(_G, '_opendst_active_text_edit', _G._m_te2)").exec().expect("prep p3");
+    lua.load("_G._m_btn:Hide(); _G._m_te2:Show(); _G._m_te2:SetEditing(true)").exec().expect("prep p3");
     let f2 = handles.graph.lock().unwrap().focused_text_edit;
     let d2: (bool, bool, bool, i64, String) = lua
         .load("return _G._m_te2.editing == true, _G._m_te2.enable_accept_control == true, _G._m_te2:IsEnabled() == true, rawget(_G, 'CONTROL_ACCEPT') or -1, tostring(_G._m_te2.inst.TextEditWidget)")
@@ -1011,5 +987,57 @@ fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
         .load("return rawget(_G, '_m_commits'), rawget(_G, '_m_text'), _G._m_te2:GetString(), rawget(_G, '_m_clicks')")
         .eval()
         .expect("mr");
-    assert!(mc == 1 && mt == "你好DS!", "MIRROR FAILED: f2={f2:?} f2_pre_enter={f2_pre_enter:?} d2={d2:?} mc={mc} mt={mt:?} mb={mb:?} mcl={mcl}");
+    assert!(mc == 1 && mt == "你好DS!" && mcl == 1, "MIRROR FAILED: f2={f2:?} f2_pre_enter={f2_pre_enter:?} d2={d2:?} mc={mc} mt={mt:?} mb={mb:?} mcl={mcl}");
+
+    // P2-03 regression: editor A gain -> editor B gain -> A release -> B RETAINS focus!
+    let (b_guid, after_a_rel): (u32, Option<u32>) = {
+        lua.load(
+            r#"
+            local Screen = require "widgets/screen"
+            local TextEdit = require "widgets/textedit"
+            local scr = Screen("FocusHandoff")
+            TheFrontEnd:PushScreen(scr)
+            local edA = scr:AddChild(TextEdit(CHATFONT, 24, ""))
+            local edB = scr:AddChild(TextEdit(CHATFONT, 24, ""))
+            edA:SetForceEdit(true)
+            edB:SetForceEdit(true)
+            TheFrontEnd:SetForceProcessTextInput(true, edA)
+            TheFrontEnd:SetForceProcessTextInput(true, edB)
+            TheFrontEnd:SetForceProcessTextInput(false, edA)
+            rawset(_G, "_handoff_scr", scr)
+            return edB.inst.GUID
+            "#,
+        )
+        .eval::<u32>()
+        .map(|g| (g, handles.graph.lock().unwrap().focused_text_edit))
+        .expect("focus handoff")
+    };
+    assert_eq!(after_a_rel, Some(b_guid), "releasing A must NOT clear focus owned by B");
+    assert!(opendst_lua::query_ui_capture_state(lua).captures_keyboard);
+
+    // P1-02 regression: non-forced TextEdit (force_edit == false) still reports captures_keyboard == true.
+    let (non_forced_cap, cursor_xy, cursor_idx, hit_idx): (bool, (f64, f64), i64, i64) = lua
+        .load(
+            r#"
+            TheFrontEnd:SetForceProcessTextInput(false, nil)
+            local TextEdit = require "widgets/textedit"
+            local scr = rawget(_G, "_handoff_scr")
+            local nf = scr:AddChild(TextEdit(CHATFONT, 24, "hello\nworld"))
+            nf:SetForceEdit(false)
+            nf:SetEditing(true)
+            nf.inst.TextEditWidget:SetEditCursorPos(5)
+            local cx, cy = nf.inst.TextWidget:GetCursorPoint()
+            local cpos = nf.inst.TextEditWidget:GetCursorPos()
+            local hit = nf.inst.TextWidget:GetCursorAtLocalPoint(cx, cy)
+            return nf.editing == true, {cx, cy}, cpos, hit
+            "#,
+        )
+        .eval::<(bool, Vec<f64>, i64, i64)>()
+        .map(|(ed, v, cp, hi)| (ed, (v[0], v[1]), cp, hi))
+        .expect("non-forced TextEdit + cursor metrics");
+    assert!(non_forced_cap);
+    assert!(opendst_lua::query_ui_capture_state(lua).captures_keyboard, "non-forced editing TextEdit MUST capture keyboard");
+    assert_eq!(cursor_idx, 5);
+    assert!(cursor_xy.0.is_finite() && cursor_xy.1.is_finite() && cursor_xy.0 > 0.0, "GetCursorPoint must return local (x, y), got {cursor_xy:?}");
+    assert_eq!(hit_idx, 5, "GetCursorAtLocalPoint(GetCursorPoint()) should round-trip char index");
 }

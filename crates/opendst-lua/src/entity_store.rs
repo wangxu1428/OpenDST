@@ -638,7 +638,12 @@ pub struct EntityStore {
     pub sound_events: Vec<SoundEventRecord>,
     pub settings: HashMap<(String, String), String>,
     pub max_physics_radius: f32,
+    pub anim_clip_meta: Option<AnimClipMetaResolver>,
 }
+
+/// Optional resolver returning authoritative `(duration_sec, num_frames)` for `(bank, build, anim)`.
+pub type AnimClipMetaResolver =
+    Arc<dyn Fn(&str, &str, &str) -> Option<(f32, usize)> + Send + Sync>;
 
 impl Default for EntityStore {
     fn default() -> Self {
@@ -672,6 +677,23 @@ impl EntityStore {
             sound_events: Vec::new(),
             settings: HashMap::new(),
             max_physics_radius: 4.0,
+            anim_clip_meta: None,
+        }
+    }
+
+    /// Installs an authoritative animation clip metadata resolver `(duration_sec, num_frames)`.
+    pub fn set_anim_clip_meta_resolver(&mut self, resolver: AnimClipMetaResolver) {
+        self.anim_clip_meta = Some(resolver);
+    }
+
+    /// Resolves authoritative `(duration_sec, num_frames)` for `(bank, build, anim)` if available.
+    pub fn resolve_clip_meta(&self, bank: &str, build: &str, anim: &str) -> Option<(f32, usize)> {
+        let resolver = self.anim_clip_meta.as_ref()?;
+        let (dur, frames) = resolver(bank, build, anim)?;
+        if dur.is_finite() && dur > 1e-4 && frames > 0 {
+            Some((dur, frames))
+        } else {
+            None
         }
     }
 
@@ -751,6 +773,9 @@ impl EntityStore {
             return false;
         };
         if let Some(rec) = self.records[slot].as_mut() {
+            if !rec.valid {
+                return false;
+            }
             rec.components.insert(kind);
             if kind == NativeComponentKind::Transform {
                 if rec.transform.is_none() {
@@ -1347,10 +1372,18 @@ impl EntityStore {
             if anim.time_sec >= dur {
                 if let Some((next_name, next_loop)) = anim.queue.pop_front() {
                     events.push((guid, "animover"));
+                    let meta = self.anim_clip_meta.as_ref().and_then(|r| {
+                        let (d, f) = r(&anim.bank, &anim.build, &next_name)?;
+                        (d.is_finite() && d > 1e-4 && f > 0).then_some((d, f))
+                    });
                     anim.current_anim = next_name;
                     anim.looping = next_loop;
                     anim.time_sec = 0.0;
                     anim.percent = None;
+                    if let Some((d, f)) = meta {
+                        anim.duration_sec = d;
+                        anim.num_frames = f as u32;
+                    }
                     anim.done = false;
                 } else if anim.looping {
                     anim.time_sec %= dur;

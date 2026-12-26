@@ -1110,8 +1110,8 @@ struct InteractiveApp {
     hybrid_fev_router: Option<opendst_client::fev_audio::FevAudioRouter>,
     hybrid_ui: Option<opendst_client::ui_runtime::HybridUiBridge>,
     hybrid_last_draw_list: Option<opendst_lua::UiDrawList>,
-    hybrid_pending_evict_atlases: Vec<u32>,
-    hybrid_pending_evict_anims: Vec<u32>,
+    hybrid_pending_evict_atlases: std::collections::BTreeSet<u32>,
+    hybrid_pending_evict_anims: std::collections::BTreeSet<u32>,
     hybrid_ime_enabled: bool,
     hybrid_last_tick_at: Instant,
     hybrid_last_cam_send: Instant,
@@ -1571,19 +1571,14 @@ impl ApplicationHandler for InteractiveApp {
                 self.dispatch_ui_actions(actions, event_loop);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let btn = match button {
-                    MouseButton::Left => PointerButton::Left,
-                    MouseButton::Right => PointerButton::Right,
-                    MouseButton::Middle if self.hybrid_sim.is_some() => PointerButton::Left,
-                    _ => return,
-                };
-                let (mx, my) = self.ui.pointer_position.unwrap_or((0.0, 0.0));
                 if let Some(ref sim) = self.hybrid_sim {
                     let (vw, vh) = self
                         .renderer
                         .as_ref()
                         .map(|r| r.size())
                         .unwrap_or((self.width, self.height));
+                    let (mx, my) = self.ui.pointer_position.unwrap_or((0.0, 0.0));
+                    // P2-02: Preserve exact mouse button identity (left=1000, right=1001, middle=1002).
                     let dst_btn = match button {
                         MouseButton::Left => 1000,
                         MouseButton::Right => 1001,
@@ -1605,6 +1600,12 @@ impl ApplicationHandler for InteractiveApp {
                     // Single authoritative input owner in --hybrid-live.
                     return;
                 }
+                let btn = match button {
+                    MouseButton::Left => PointerButton::Left,
+                    MouseButton::Right => PointerButton::Right,
+                    _ => return,
+                };
+                let (mx, my) = self.ui.pointer_position.unwrap_or((0.0, 0.0));
                 let actions = if state == ElementState::Pressed {
                     self.ui.handle_pointer_down(btn, mx, my, &self.last_ui_layout)
                 } else {
@@ -1623,17 +1624,19 @@ impl ApplicationHandler for InteractiveApp {
                         .as_ref()
                         .map(|r| r.size())
                         .unwrap_or((self.width, self.height));
-                    if let Err(e) = sim.send_ui_input(
+                    // P1-03: Camera zoom ONLY fires if the sim thread's ordered UI dispatch
+                    // does NOT consume or capture the scroll event.
+                    if let Err(e) = sim.send_ui_input_with_action(
                         vw as f32,
                         vh as f32,
                         opendst_lua::UiInputEvent::Scroll { delta_y: y },
+                        Some(opendst_client::hybrid_runner::HybridGameplayAction::ScrollZoom {
+                            delta_y: y,
+                        }),
                     ) {
                         eprintln!("[OpenDST] hybrid-live Scroll send error: {e}");
                     }
-                    // P1-02: Consume scroll when official UI captures it (never zoom camera simultaneously).
-                    if sim.ui_capture_state().captures_scroll {
-                        return;
-                    }
+                    return;
                 }
                 if self.ui.screen == ClientScreen::InGame && self.ui.world_map.open {
                     self.ui.handle_scroll(y);
@@ -1651,7 +1654,6 @@ impl ApplicationHandler for InteractiveApp {
                         .as_ref()
                         .map(|r| r.size())
                         .unwrap_or((self.width, self.height));
-                    let text_edit_active = sim.is_ui_text_edit_active();
                     if let PhysicalKey::Code(code) = event.physical_key {
                         let mapped_key = match code {
                             KeyCode::Backspace => Some(opendst_lua::KEY_BACKSPACE),
@@ -1710,11 +1712,38 @@ impl ApplicationHandler for InteractiveApp {
                             KeyCode::Digit9 => Some(b'9' as i32),
                             _ => None,
                         };
+                        // P1-03: Attach candidate gameplay action to the SAME ordered sim-thread UI event
+                        // so movement/rotation/time shortcuts NEVER race or leak while UI captures keyboard.
+                        let fallback = match code {
+                            KeyCode::KeyW | KeyCode::ArrowUp => {
+                                Some(opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot: 0, down: pressed })
+                            }
+                            KeyCode::KeyS | KeyCode::ArrowDown => {
+                                Some(opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot: 1, down: pressed })
+                            }
+                            KeyCode::KeyA | KeyCode::ArrowLeft => {
+                                Some(opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot: 2, down: pressed })
+                            }
+                            KeyCode::KeyD | KeyCode::ArrowRight => {
+                                Some(opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot: 3, down: pressed })
+                            }
+                            KeyCode::KeyQ if pressed => {
+                                Some(opendst_client::hybrid_runner::HybridGameplayAction::RotateCamera { deg: -45.0 })
+                            }
+                            KeyCode::KeyE if pressed => {
+                                Some(opendst_client::hybrid_runner::HybridGameplayAction::RotateCamera { deg: 45.0 })
+                            }
+                            KeyCode::KeyT if pressed => {
+                                Some(opendst_client::hybrid_runner::HybridGameplayAction::CycleTimeOfDay)
+                            }
+                            _ => None,
+                        };
                         if let Some(key) = mapped_key {
-                            if let Err(e) = sim.send_ui_input(
+                            if let Err(e) = sim.send_ui_input_with_action(
                                 vw as f32,
                                 vh as f32,
                                 opendst_lua::UiInputEvent::Key { key, down: pressed },
+                                fallback,
                             ) {
                                 eprintln!("[OpenDST] hybrid-live Key send error: {e}");
                             }
@@ -1731,21 +1760,6 @@ impl ApplicationHandler for InteractiveApp {
                                     }
                                 }
                             }
-                        }
-                        // P1-02: Suppress gameplay/camera/Quit shortcuts & clear held movement keys when UI captures keyboard.
-                        if text_edit_active || sim.ui_capture_state().captures_keyboard {
-                            self.keys_held = [false; 4];
-                            return;
-                        }
-                        match code {
-                            KeyCode::KeyW | KeyCode::ArrowUp => self.keys_held[0] = pressed,
-                            KeyCode::KeyS | KeyCode::ArrowDown => self.keys_held[1] = pressed,
-                            KeyCode::KeyA | KeyCode::ArrowLeft => self.keys_held[2] = pressed,
-                            KeyCode::KeyD | KeyCode::ArrowRight => self.keys_held[3] = pressed,
-                            KeyCode::KeyQ if pressed => self.camera.rotate_step(-45.0),
-                            KeyCode::KeyE if pressed => self.camera.rotate_step(45.0),
-                            KeyCode::KeyT if pressed => self.time_of_day = self.time_of_day.next(),
-                            _ => {}
                         }
                     }
                     // Never fall through to legacy MainMenu/network handlers in --hybrid-live.
@@ -1881,6 +1895,36 @@ impl ApplicationHandler for InteractiveApp {
                 if let Some(hybrid_sim) = &self.hybrid_sim {
                     if let Some(ref mut router) = self.hybrid_fev_router {
                         hybrid_sim.drain_sounds(router, &mut self.audio);
+                    }
+                    // P1-03: Apply ONLY unconsumed gameplay actions approved by the sim thread's
+                    // ordered UI dispatcher, and clear held keys BEFORE camera integration.
+                    for act in hybrid_sim.drain_gameplay_actions() {
+                        match act {
+                            opendst_client::hybrid_runner::HybridGameplayAction::ClearMoveKeys => {
+                                self.keys_held = [false; 4];
+                            }
+                            opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot, down } => {
+                                if slot < 4 {
+                                    self.keys_held[slot] = down;
+                                }
+                            }
+                            opendst_client::hybrid_runner::HybridGameplayAction::RotateCamera { deg } => {
+                                self.camera.rotate_step(deg);
+                            }
+                            opendst_client::hybrid_runner::HybridGameplayAction::CycleTimeOfDay => {
+                                self.time_of_day = self.time_of_day.next();
+                            }
+                            opendst_client::hybrid_runner::HybridGameplayAction::ScrollZoom { delta_y } => {
+                                if delta_y > 0.0 {
+                                    self.camera.zoom_by(0.86);
+                                } else if delta_y < 0.0 {
+                                    self.camera.zoom_by(1.16);
+                                }
+                            }
+                        }
+                    }
+                    if hybrid_sim.ui_capture_state().captures_keyboard {
+                        self.keys_held = [false; 4];
                     }
                     let pan_speed = self.camera.distance * 0.85 * dt;
                     let fwd = (self.keys_held[0] as i32 - self.keys_held[1] as i32) as f32 * pan_speed;
@@ -2109,7 +2153,7 @@ impl ApplicationHandler for InteractiveApp {
                         world_label: self.scene.world_label.clone(),
                         gameplay,
                     };
-                    let (hybrid_batch, active_atlases, active_anims) =
+                    let (hybrid_batch, active_atlases, active_anims, cpu_resident_atlases) =
                         if let (Some(ref sim), Some(ref mut ui_bridge)) =
                             (&self.hybrid_sim, &mut self.hybrid_ui)
                         {
@@ -2135,6 +2179,7 @@ impl ApplicationHandler for InteractiveApp {
                                 }
                                 opendst_client::hybrid_runner::UiSnapshotPoll::Contended => {}
                             }
+                            let cpu_res = ui_bridge.atlas_resident_ids();
                             if let Some(dl) = self.hybrid_last_draw_list.as_ref() {
                                 let frame = ui_bridge.compile_draw_list(dl, w, h, &[]);
                                 let _ = r.upload_ui_batch_resources(
@@ -2147,37 +2192,50 @@ impl ApplicationHandler for InteractiveApp {
                                 }
                                 let _ = r.upload_ui_anim_textures(&frame.anim_uploads);
                                 self.hybrid_pending_evict_atlases
-                                    .extend_from_slice(&frame.evicted_atlas_ids);
+                                    .extend(frame.evicted_atlas_ids.iter().copied());
                                 self.hybrid_pending_evict_anims
-                                    .extend_from_slice(&frame.anim_evicted_ids);
+                                    .extend(frame.anim_evicted_ids.iter().copied());
                                 let atlas_ids: std::collections::HashSet<u32> =
                                     frame.batch.retained_atlases.keys().copied().collect();
                                 (
                                     Some(frame.batch),
                                     atlas_ids,
                                     frame.active_anim_tex_ids,
+                                    ui_bridge.atlas_resident_ids(),
                                 )
                             } else {
-                                (None, std::collections::HashSet::new(), std::collections::HashSet::new())
+                                (
+                                    None,
+                                    std::collections::HashSet::new(),
+                                    std::collections::HashSet::new(),
+                                    cpu_res,
+                                )
                             }
                         } else {
-                            (None, std::collections::HashSet::new(), std::collections::HashSet::new())
+                            (
+                                None,
+                                std::collections::HashSet::new(),
+                                std::collections::HashSet::new(),
+                                std::collections::HashSet::new(),
+                            )
                         };
                     let render_res = if self.hybrid_sim.is_some() {
                         let res = r.render_to_surface_with_ui_batch(&pkt, &hud, hybrid_batch.as_ref());
-                        // P1-06 / P1-07: Retire deferred GPU textures strictly AFTER queue.submit().
-                        if !self.hybrid_pending_evict_atlases.is_empty() {
-                            let evict = std::mem::take(&mut self.hybrid_pending_evict_atlases);
-                            r.retire_ui_atlas_textures(&evict, &active_atlases);
-                        }
-                        if !self.hybrid_pending_evict_anims.is_empty() {
-                            let safe_evict: Vec<u32> = self
-                                .hybrid_pending_evict_anims
-                                .drain(..)
-                                .filter(|id| !active_anims.contains(id))
-                                .collect();
-                            r.remove_ui_anim_textures(&safe_evict);
-                        }
+                        // P1-04: Persist deferred GPU atlas/anim retirements strictly AFTER queue.submit(),
+                        // NEVER discarding evicted IDs that were still retained by the just-submitted batch.
+                        let evict_atlases: Vec<u32> =
+                            self.hybrid_pending_evict_atlases.iter().copied().collect();
+                        let still_atlases = r.retire_pending_ui_atlas_textures(
+                            &evict_atlases,
+                            &active_atlases,
+                            &cpu_resident_atlases,
+                        );
+                        self.hybrid_pending_evict_atlases = still_atlases.into_iter().collect();
+                        let evict_anims: Vec<u32> =
+                            self.hybrid_pending_evict_anims.iter().copied().collect();
+                        r.retire_ui_anim_textures(&evict_anims, &active_anims);
+                        self.hybrid_pending_evict_anims
+                            .retain(|id| active_anims.contains(id));
                         res
                     } else {
                         let ui_opt = if self.use_v20_ui {
@@ -2908,8 +2966,8 @@ fn main() {
         hybrid_fev_router,
         hybrid_ui,
         hybrid_last_draw_list: None,
-        hybrid_pending_evict_atlases: Vec::new(),
-        hybrid_pending_evict_anims: Vec::new(),
+        hybrid_pending_evict_atlases: std::collections::BTreeSet::new(),
+        hybrid_pending_evict_anims: std::collections::BTreeSet::new(),
         hybrid_ime_enabled: false,
         hybrid_last_tick_at: Instant::now(),
         hybrid_last_cam_send: Instant::now() - Duration::from_millis(33),

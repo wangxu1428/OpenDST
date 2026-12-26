@@ -598,6 +598,11 @@ impl UiAtlasCache {
         std::mem::take(&mut self.evicted_ids)
     }
 
+    /// Returns the IDs of all currently CPU-resident atlases.
+    pub fn resident_ids(&self) -> HashSet<u32> {
+        self.id_to_key.keys().copied().collect()
+    }
+
     /// Iterates over all currently resident atlases.
     pub fn iter_textures(&self) -> impl Iterator<Item = &UiAtlasTexture> {
         self.entries.values().map(Arc::as_ref)
@@ -1157,6 +1162,26 @@ impl UiBitmapFont {
 
     pub fn page_file(&self, page: u32) -> Option<&str> {
         self.page_files.get(&page).map(String::as_str)
+    }
+
+    /// Returns all descriptor page IDs sorted ascending (not restricted to `0..16`).
+    pub fn page_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.page_files.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Validates that every glyph references a loaded page texture ID.
+    pub fn validate_glyph_pages(&self) -> Result<(), UiFontError> {
+        for g in self.glyphs.values() {
+            if !self.pages.contains_key(&g.page) {
+                return Err(UiFontError::InvalidFormat(format!(
+                    "glyph {} references missing BMFont page {}",
+                    g.id, g.page
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn page_texture(&self, page: u32) -> Option<&UiFontPageTexture> {
@@ -2317,13 +2342,15 @@ impl UiSoftwareRasterizer {
                 let tint = tri[0].color;
                 let chnl_mask = tri[0].chnl_mask;
                 let mask_sum = chnl_mask[0] + chnl_mask[1] + chnl_mask[2] + chnl_mask[3];
-                // Normalize winding to CCW (positive area) for top-left edge ownership rule
-                // so a quad's shared diagonal is rasterized strictly ONCE (P2-09).
+                // Normalize winding to positive signed area in screen Y-down coordinates
+                // for edge_fn(a, b, p) = (p.x-a.x)*(b.y-a.y) - (p.y-a.y)*(b.x-a.x).
+                // Left edges go downward (dy > 0) and horizontal top edges go leftward (dy == 0, dx < 0),
+                // ensuring a quad's shared diagonal is rasterized strictly ONCE (P2-09).
                 let (ea, eb, ec) = if area > 0.0 { (p0, p1, p2) } else { (p0, p2, p1) };
                 let is_top_left = |u: [f32; 2], v: [f32; 2]| -> bool {
                     let dy = v[1] - u[1];
                     let dx = v[0] - u[0];
-                    (dy < 0.0) || (dy == 0.0 && dx < 0.0)
+                    (dy > 0.0) || (dy == 0.0 && dx < 0.0)
                 };
                 let tl0 = is_top_left(eb, ec);
                 let tl1 = is_top_left(ec, ea);
@@ -2392,11 +2419,15 @@ fn edge_fn(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
 }
 
 fn ndc_to_px_x(ndc_x: f32, vp_w: u32) -> f32 {
-    (ndc_x + 1.0) * 0.5 * vp_w as f32
+    // Snap to 1/256 subpixel grid (matching Vulkan rasterizer precision) so f32 NDC
+    // round-trips on non-PoT viewports (e.g. vp_w=3, 800, 1920) preserve exact edge ownership.
+    let raw = ((ndc_x as f64) + 1.0) * 0.5 * (vp_w as f64);
+    ((raw * 256.0).round() / 256.0) as f32
 }
 
 fn ndc_to_px_y(ndc_y: f32, vp_h: u32) -> f32 {
-    (1.0 - ndc_y) * 0.5 * vp_h as f32
+    let raw = (1.0 - (ndc_y as f64)) * 0.5 * (vp_h as f64);
+    ((raw * 256.0).round() / 256.0) as f32
 }
 
 fn sample_nearest(w: u32, h: u32, rgba: &[u8], u: f32, v: f32) -> [f32; 4] {
@@ -3202,6 +3233,55 @@ kerning first=65 second=86 amount=-2
             for px in 0..2usize {
                 let a = rgba[(py * 4 + px) * 4 + 3];
                 assert_eq!(a, 128, "expected exact green chnl coverage 128 at ({px},{py}), got {a}");
+            }
+        }
+
+        // Half-pixel exterior ownership regression (P2-09):
+        // Quad (0.5, 0.5)..(2.5, 2.5) in a 3x3 buffer MUST produce rows:
+        // [128, 128, 0] / [128, 128, 0] / [0, 0, 0] for BOTH CW and CCW winding.
+        let expected_rows = [
+            [128u8, 128, 0],
+            [128, 128, 0],
+            [0, 0, 0],
+        ];
+        for (label, corners) in [
+            ("cw_screen", [[0.5, 0.5], [2.5, 0.5], [2.5, 2.5], [0.5, 2.5]]),
+            ("ccw_screen", [[0.5, 0.5], [0.5, 2.5], [2.5, 2.5], [2.5, 0.5]]),
+        ] {
+            let mut hp_batch = UiCompiledBatch::default();
+            hp_batch.push_polygon_quad(
+                UiTextureKey::BitmapFont {
+                    font_key: font.font_key.clone(),
+                    page: 0,
+                },
+                UiScissorPx::full_viewport(3, 3),
+                corners,
+                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                [1.0, 1.0, 1.0, 1.0],
+                3,
+                3,
+            );
+            for v in &mut hp_batch.vertices {
+                v.chnl_mask = chnl_mask_for(2);
+            }
+            let mut hp_rgba = vec![0u8; 3 * 3 * 4];
+            let hp_written = UiSoftwareRasterizer::rasterize_into_checked(
+                &hp_batch,
+                3,
+                3,
+                &mut hp_rgba,
+                &cache,
+                &font,
+                None,
+                None,
+            )
+            .expect("half-pixel checked raster");
+            assert_eq!(hp_written, 4, "{label}: expected 4 pixels owned strictly once");
+            for (y, row) in expected_rows.iter().enumerate() {
+                for (x, &exp) in row.iter().enumerate() {
+                    let got = hp_rgba[(y * 3 + x) * 4 + 3];
+                    assert_eq!(got, exp, "{label}: mismatch at ({x},{y}): got {got}, expected {exp}");
+                }
             }
         }
 

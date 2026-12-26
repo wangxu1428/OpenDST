@@ -161,8 +161,9 @@ fn attach_std_component(
 ) -> mlua::Result<Table> {
     {
         let mut store = lock_entities(entities)?;
-        store.mark_component(guid, kind);
-        init(&mut store, guid);
+        if store.mark_component(guid, kind) {
+            init(&mut store, guid);
+        }
     }
     let comp = make_component_instance(lua, class_name, guid)?;
     attach_to_lua_inst(lua, guid, class_name, &comp)?;
@@ -633,28 +634,27 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         r.ui_transform.get_or_insert_with(UiTransformData::default);
                     }
                 })?;
-                if is_live {
-                    with_ui_graph_mut(lua, |g| {
-                        let node = g.ensure_node(guid);
-                        node.transform.visible = visible;
-                        if node.name.is_empty() && !name.is_empty() {
-                            node.name = name;
+                with_live_ui_graph_mut(lua, &e, guid, |g| {
+                    let node = g.ensure_node(guid);
+                    node.transform.visible = visible;
+                    if node.name.is_empty() && !name.is_empty() {
+                        node.name = name;
+                    }
+                    if let Some(p) = parent {
+                        if g.contains(p) {
+                            g.reparent(guid, Some(p));
                         }
-                        if let Some(p) = parent {
-                            if g.contains(p) {
-                                g.reparent(guid, Some(p));
-                            }
+                    }
+                    // Reconcile any deferred children that were registered before this parent.
+                    for child_id in children {
+                        if g.contains(child_id)
+                            && g.get(child_id).and_then(|n| n.transform.parent).is_none()
+                        {
+                            g.reparent(child_id, Some(guid));
                         }
-                        // Reconcile any deferred children that were registered before this parent.
-                        for child_id in children {
-                            if g.contains(child_id)
-                                && g.get(child_id).and_then(|n| n.transform.parent).is_none()
-                            {
-                                g.reparent(child_id, Some(guid));
-                            }
-                        }
-                    })?;
-                }
+                    }
+                })?;
+                let _ = is_live;
                 Ok(comp)
             })?,
         )?;
@@ -859,7 +859,7 @@ fn install_entity(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                         r.text_widget.get_or_insert_with(TextWidgetData::default);
                     }
                 })?;
-                with_ui_graph_mut(lua, |g| {
+                with_live_ui_graph_mut(lua, &e, guid, |g| {
                     g.ensure_node(guid).text.get_or_insert_with(TextWidgetNode::default);
                 })?;
                 Ok(comp)
@@ -3701,18 +3701,38 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
         let e = Arc::clone(&bridge.entities);
         proto.set(
             "GetCursorAtLocalPoint",
-            lua.create_function(move |_, (self_val, lx, _ly): (Value, Option<f64>, Option<f64>)| {
+            lua.create_function(move |lua, (self_val, lx, ly): (Value, Option<f64>, Option<f64>)| {
                 let guid = extract_guid(&self_val)?;
                 let x = lx.unwrap_or(0.0) as f32;
-                let (text, size_pt) = lock_entities(&e)?
+                let y = ly.unwrap_or(0.0) as f32;
+                if let Some(Some(idx)) = with_ui_graph_ref(lua, |g| {
+                    let n = g.get(guid)?;
+                    let text = n
+                        .text_edit
+                        .as_ref()
+                        .map(|te| te.display_text())
+                        .or_else(|| n.text.as_ref().map(|t| t.text.clone()))
+                        .unwrap_or_default();
+                    let t = n.text.as_ref();
+                    let size_pt = t.map(|t| t.size_pt).unwrap_or(24.0);
+                    let region = t.and_then(|t| t.region_size);
+                    let h_align = t.map(|t| t.h_align).unwrap_or(0);
+                    let v_align = t.map(|t| t.v_align).unwrap_or(0);
+                    let wrap = t.is_some_and(|t| t.enable_word_wrap);
+                    Some(crate::ui_widgets::compute_text_cursor_at_local_point(
+                        &text, size_pt, region, h_align, v_align, wrap, x, y,
+                    ) as i64)
+                })? {
+                    return Ok(idx);
+                }
+                let (text, size_pt, region, h_align, v_align, wrap) = lock_entities(&e)?
                     .get(guid)
                     .and_then(|r| r.text_widget.as_ref())
-                    .map(|tw| (tw.text.clone(), tw.size.max(8.0)))
+                    .map(|tw| (tw.text.clone(), tw.size.max(8.0), None, tw.h_align, tw.v_align, false))
                     .unwrap_or_default();
-                let avg_adv = estimate_text_width(&text, size_pt) / text.chars().count().max(1) as f32;
-                let half_w = estimate_text_width(&text, size_pt) * 0.5;
-                let idx = ((x + half_w) / avg_adv.max(1.0)).round().clamp(0.0, text.chars().count() as f32);
-                Ok(idx as i64)
+                Ok(crate::ui_widgets::compute_text_cursor_at_local_point(
+                    &text, size_pt, region, h_align, v_align, wrap, x, y,
+                ) as i64)
             })?,
         )?;
     }
@@ -3722,19 +3742,49 @@ fn install_text_widget(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             "GetCursorPoint",
             lua.create_function(move |lua, self_val: Value| {
                 let guid = extract_guid(&self_val)?;
-                if let Some(Some(byte_pos)) = with_ui_graph_ref(lua, |g| {
-                    g.get(guid)
-                        .and_then(|n| n.text_edit.as_ref())
-                        .map(|te| te.text[..te.cursor_pos.min(te.text.len())].chars().count() as i64)
+                // Official DST widgets/textedit.lua:339-364 expects local (x, y) coordinates.
+                if let Some(Some((cx, cy))) = with_ui_graph_ref(lua, |g| {
+                    let n = g.get(guid)?;
+                    let (text, cursor_byte) = if let Some(te) = n.text_edit.as_ref() {
+                        (te.display_text(), te.cursor_pos)
+                    } else if let Some(t) = n.text.as_ref() {
+                        (t.text.clone(), t.text.len())
+                    } else {
+                        return Some((0.0_f32, 0.0_f32));
+                    };
+                    let t = n.text.as_ref();
+                    let size_pt = t.map(|t| t.size_pt).unwrap_or(24.0);
+                    let region = t.and_then(|t| t.region_size);
+                    let h_align = t.map(|t| t.h_align).unwrap_or(0);
+                    let v_align = t.map(|t| t.v_align).unwrap_or(0);
+                    let wrap = t.is_some_and(|t| t.enable_word_wrap);
+                    Some(crate::ui_widgets::compute_text_cursor_local_xy(
+                        &text,
+                        cursor_byte,
+                        size_pt,
+                        region,
+                        h_align,
+                        v_align,
+                        wrap,
+                    ))
                 })? {
-                    return Ok(byte_pos);
+                    return Ok((cx as f64, cy as f64));
                 }
-                let chars = lock_entities(&e)?
+                let (text, size_pt, region, h_align, v_align, wrap) = lock_entities(&e)?
                     .get(guid)
                     .and_then(|r| r.text_widget.as_ref())
-                    .map(|tw| tw.text.chars().count() as i64)
-                    .unwrap_or(0);
-                Ok(chars)
+                    .map(|tw| (tw.text.clone(), tw.size.max(8.0), None, tw.h_align, tw.v_align, false))
+                    .unwrap_or_default();
+                let (cx, cy) = crate::ui_widgets::compute_text_cursor_local_xy(
+                    &text,
+                    text.len(),
+                    size_pt,
+                    region,
+                    h_align,
+                    v_align,
+                    wrap,
+                );
+                Ok((cx as f64, cy as f64))
             })?,
         )?;
     }

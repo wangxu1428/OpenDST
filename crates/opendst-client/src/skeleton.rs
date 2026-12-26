@@ -1187,9 +1187,9 @@ impl SkeletonCache {
         self.builds.iter().flatten().any(|b| b.atlas_texture_ids.contains(&tex_id))
     }
 
-    /// Resolves the authoritative clip duration (in seconds) for a live bank/build/anim,
+    /// Resolves authoritative `(num_frames, fps)` metadata for a live bank/build/anim,
     /// matching `eval_live_anim`'s bank resolution rules.
-    pub fn clip_duration_sec(&mut self, bank: &str, build: &str, anim: &str) -> Option<f32> {
+    pub fn clip_frame_info(&mut self, bank: &str, build: &str, anim: &str) -> Option<(usize, f32)> {
         let mut bank_candidates = Vec::new();
         for raw in [bank, build] {
             let stem = Self::normalize_asset_stem(raw);
@@ -1209,12 +1209,19 @@ impl SkeletonCache {
                         30.0
                     };
                     if !clip.frames.is_empty() {
-                        return Some(clip.frames.len() as f32 / fps);
+                        return Some((clip.frames.len(), fps));
                     }
                 }
             }
         }
         None
+    }
+
+    /// Resolves the authoritative clip duration (in seconds) for a live bank/build/anim,
+    /// matching `eval_live_anim`'s bank resolution rules.
+    pub fn clip_duration_sec(&mut self, bank: &str, build: &str, anim: &str) -> Option<f32> {
+        let (frames, fps) = self.clip_frame_info(bank, build, anim)?;
+        Some(frames as f32 / fps)
     }
 
     fn record_missing_zip(&mut self, norm: String) {

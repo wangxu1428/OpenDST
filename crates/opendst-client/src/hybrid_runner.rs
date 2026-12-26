@@ -49,6 +49,18 @@ fn unpack_cam_xz(packed: u64) -> [f32; 2] {
     ]
 }
 
+/// Unconsumed gameplay/camera action emitted by the ordered sim-thread UI dispatcher (P1-03).
+/// Ensures camera zoom, rotation, movement keys, and time-of-day toggles NEVER leak during
+/// UI hover, scroll capture, or text input focus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HybridGameplayAction {
+    ScrollZoom { delta_y: f32 },
+    MoveKey { slot: usize, down: bool },
+    RotateCamera { deg: f32 },
+    CycleTimeOfDay,
+    ClearMoveKeys,
+}
+
 /// Control commands sent from the render thread to the 30Hz [`OfficialSimHost`] thread.
 #[derive(Debug, Clone)]
 pub enum HybridSimCommand {
@@ -57,6 +69,16 @@ pub enum HybridSimCommand {
     MovePlayerBy([f32; 2]),
     SetPlayerAnim { anim: String, looping: bool },
     TriggerActionSound { event_path: String, volume: f32 },
+    UiInput {
+        vp_w: f32,
+        vp_h: f32,
+        event: opendst_lua::UiInputEvent,
+        fallback: Option<HybridGameplayAction>,
+    },
+    SetUiViewport {
+        vp_w: f32,
+        vp_h: f32,
+    },
     Shutdown,
 }
 
@@ -82,11 +104,72 @@ pub struct HybridSimExitSummary {
     pub final_phase: String,
 }
 
+/// Ordered result of polling the sim thread's latest UI draw-list snapshot (P1-04).
+/// Distinguishes a valid empty draw list (`Updated` with 0 commands, clearing stale UI)
+/// from transient lock contention (`Contended`, keeping the previous frame's snapshot).
+#[derive(Debug, Clone)]
+pub enum UiSnapshotPoll {
+    Updated(opendst_lua::UiDrawList),
+    Contended,
+}
+
+/// Ordered input queue coalescing only consecutive `MouseMove` entries at the tail
+/// so `Move -> Click` order is strictly preserved and discrete events never drop (P1-03).
+#[derive(Debug, Default)]
+pub struct OrderedUiCommandQueue {
+    items: std::collections::VecDeque<HybridSimCommand>,
+}
+
+impl OrderedUiCommandQueue {
+    pub fn push(&mut self, cmd: HybridSimCommand) {
+        if let HybridSimCommand::UiInput {
+            vp_w,
+            vp_h,
+            event: opendst_lua::UiInputEvent::MouseMove { x, y },
+            fallback: None,
+        } = &cmd
+        {
+            if let Some(HybridSimCommand::UiInput {
+                vp_w: last_w,
+                vp_h: last_h,
+                event: opendst_lua::UiInputEvent::MouseMove { x: lx, y: ly },
+                fallback: None,
+            }) = self.items.back_mut()
+            {
+                *last_w = *vp_w;
+                *last_h = *vp_h;
+                *lx = *x;
+                *ly = *y;
+                return;
+            }
+        }
+        self.items.push_back(cmd);
+    }
+
+    pub fn pop_front(&mut self) -> Option<HybridSimCommand> {
+        self.items.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 /// Handle owning the background 30Hz LuaJIT [`OfficialSimHost`] thread.
 pub struct HybridSimHandle {
     stop: Arc<AtomicBool>,
     cam_dirty: Arc<AtomicBool>,
     cam_packed: Arc<AtomicU64>,
+    ui_draw_list: Arc<std::sync::Mutex<opendst_lua::UiDrawList>>,
+    ui_capture_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_vp_w_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_vp_h_bits: Arc<std::sync::atomic::AtomicU32>,
+    ordered_cmd_queue: Arc<std::sync::Mutex<OrderedUiCommandQueue>>,
+    gameplay_actions: Arc<std::sync::Mutex<std::collections::VecDeque<HybridGameplayAction>>>,
     cmd_tx: mpsc::SyncSender<HybridSimCommand>,
     sound_rx: mpsc::Receiver<HybridSoundEvent>,
     join: Option<JoinHandle<Result<HybridSimExitSummary, String>>>,
@@ -110,6 +193,25 @@ impl HybridSimHandle {
         let cam_dirty_thread = Arc::clone(&cam_dirty);
         let cam_packed = Arc::new(AtomicU64::new(0));
         let cam_packed_thread = Arc::clone(&cam_packed);
+        let ui_capture_bits = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ui_capture_thread = Arc::clone(&ui_capture_bits);
+        let ui_vp_w_bits = Arc::new(std::sync::atomic::AtomicU32::new(
+            opendst_lua::DST_UI_WIDTH.to_bits(),
+        ));
+        let ui_vp_h_bits = Arc::new(std::sync::atomic::AtomicU32::new(
+            opendst_lua::DST_UI_HEIGHT.to_bits(),
+        ));
+        let ui_vp_w_thread = Arc::clone(&ui_vp_w_bits);
+        let ui_vp_h_thread = Arc::clone(&ui_vp_h_bits);
+        let ui_draw_list = Arc::new(std::sync::Mutex::new(opendst_lua::UiDrawList {
+            viewport: [opendst_lua::DST_UI_WIDTH, opendst_lua::DST_UI_HEIGHT],
+            commands: Vec::new(),
+        }));
+        let ui_draw_list_thread = Arc::clone(&ui_draw_list);
+        let ordered_cmd_queue = Arc::new(std::sync::Mutex::new(OrderedUiCommandQueue::default()));
+        let ordered_cmd_thread = Arc::clone(&ordered_cmd_queue);
+        let gameplay_actions = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let gameplay_actions_thread = Arc::clone(&gameplay_actions);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<HybridSimCommand>(COMMAND_CHANNEL_CAPACITY);
         let (sound_tx, sound_rx) = mpsc::sync_channel::<HybridSoundEvent>(SOUND_CHANNEL_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<HybridSimInit, String>>(1);
@@ -124,6 +226,12 @@ impl HybridSimHandle {
                     stop_thread,
                     cam_dirty_thread,
                     cam_packed_thread,
+                    ui_capture_thread,
+                    ui_vp_w_thread,
+                    ui_vp_h_thread,
+                    ui_draw_list_thread,
+                    ordered_cmd_thread,
+                    gameplay_actions_thread,
                     cmd_rx,
                     sound_tx,
                     init_tx,
@@ -152,6 +260,12 @@ impl HybridSimHandle {
             stop,
             cam_dirty,
             cam_packed,
+            ui_draw_list,
+            ui_capture_bits,
+            ui_vp_w_bits,
+            ui_vp_h_bits,
+            ordered_cmd_queue,
+            gameplay_actions,
             cmd_tx,
             sound_rx,
             join: Some(join),
@@ -212,6 +326,85 @@ impl HybridSimHandle {
         })
     }
 
+    pub fn send_ui_input(
+        &self,
+        vp_w: f32,
+        vp_h: f32,
+        event: opendst_lua::UiInputEvent,
+    ) -> Result<(), String> {
+        self.send_ui_input_with_action(vp_w, vp_h, event, None)
+    }
+
+    /// Enqueues an ordered UI event with an optional gameplay fallback action that
+    /// is emitted ONLY if the sim thread's ordered UI dispatch does not capture it (P1-03).
+    pub fn send_ui_input_with_action(
+        &self,
+        vp_w: f32,
+        vp_h: f32,
+        event: opendst_lua::UiInputEvent,
+        fallback: Option<HybridGameplayAction>,
+    ) -> Result<(), String> {
+        if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+            self.ui_vp_w_bits.store(vp_w.to_bits(), Ordering::Release);
+            self.ui_vp_h_bits.store(vp_h.to_bits(), Ordering::Release);
+        }
+        // Strictly ordered queue: consecutive MouseMove events coalesce at tail,
+        // NEVER reordering past or dropping discrete button/key/text/scroll events (P1-03).
+        let mut q = self
+            .ordered_cmd_queue
+            .lock()
+            .map_err(|_| "ordered UI command queue mutex poisoned".to_string())?;
+        q.push(HybridSimCommand::UiInput {
+            vp_w,
+            vp_h,
+            event,
+            fallback,
+        });
+        Ok(())
+    }
+
+    /// Drains unconsumed gameplay/camera actions approved by the sim thread's ordered UI dispatcher.
+    pub fn drain_gameplay_actions(&self) -> Vec<HybridGameplayAction> {
+        match self.gameplay_actions.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn set_ui_viewport(&self, vp_w: f32, vp_h: f32) -> Result<(), String> {
+        if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+            self.ui_vp_w_bits.store(vp_w.to_bits(), Ordering::Release);
+            self.ui_vp_h_bits.store(vp_h.to_bits(), Ordering::Release);
+        }
+        let mut q = self
+            .ordered_cmd_queue
+            .lock()
+            .map_err(|_| "ordered UI command queue mutex poisoned".to_string())?;
+        q.push(HybridSimCommand::SetUiViewport { vp_w, vp_h });
+        Ok(())
+    }
+
+    pub fn ui_capture_state(&self) -> opendst_lua::UiCaptureState {
+        let bits = self.ui_capture_bits.load(Ordering::Acquire);
+        opendst_lua::UiCaptureState {
+            captures_keyboard: (bits & 1) != 0,
+            captures_pointer: (bits & 2) != 0,
+            captures_scroll: (bits & 4) != 0,
+        }
+    }
+
+    pub fn is_ui_text_edit_active(&self) -> bool {
+        self.ui_capture_state().captures_keyboard
+    }
+
+    /// Non-blocking poll distinguishing a valid empty draw list from lock contention (P1-04).
+    pub fn poll_ui_draw_list(&self) -> UiSnapshotPoll {
+        match self.ui_draw_list.try_lock() {
+            Ok(guard) => UiSnapshotPoll::Updated(guard.clone()),
+            Err(_) => UiSnapshotPoll::Contended,
+        }
+    }
+
     /// Non-blocking drain of forwarded [`HybridSoundEvent`]s through [`FevAudioRouter`]
     /// into [`AudioEngine`].
     pub fn drain_sounds(&self, router: &mut FevAudioRouter, audio: &mut AudioEngine) -> usize {
@@ -261,12 +454,18 @@ fn sim_thread_main(
     stop: Arc<AtomicBool>,
     cam_dirty: Arc<AtomicBool>,
     cam_packed: Arc<AtomicU64>,
+    ui_capture_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_vp_w_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_vp_h_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_draw_list: Arc<std::sync::Mutex<opendst_lua::UiDrawList>>,
+    ordered_cmd_queue: Arc<std::sync::Mutex<OrderedUiCommandQueue>>,
+    gameplay_actions: Arc<std::sync::Mutex<std::collections::VecDeque<HybridGameplayAction>>>,
     cmd_rx: mpsc::Receiver<HybridSimCommand>,
     sound_tx: mpsc::SyncSender<HybridSoundEvent>,
     init_tx: mpsc::SyncSender<Result<HybridSimInit, String>>,
     producer: &mut SnapshotProducer,
 ) -> Result<HybridSimExitSummary, String> {
-    let init_res = boot_official_hybrid_host(vfs, seed);
+    let init_res = boot_official_hybrid_host(Arc::clone(&vfs), seed);
     let (mut host, mut init, world_label) = match init_res {
         Ok(tuple) => tuple,
         Err(err) => {
@@ -275,6 +474,10 @@ fn sim_thread_main(
         }
     };
     let _ = world_label;
+    // Reuse shared Steam .zip anim clip metadata cache already installed BEFORE PlayerHud construction (P1-2).
+    let anim_meta_cache = Arc::new(std::sync::Mutex::new(
+        crate::skeleton::SkeletonCache::new(Arc::clone(&vfs)).with_tex_id_start(90_000),
+    ));
 
     let mut cam_xz = [
         (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
@@ -293,6 +496,13 @@ fn sim_thread_main(
         write_hybrid_frame_to_snapshot(&init.initial_frame, cam_xz, 18.0, slot);
     });
     let player_guid = init.player_guid;
+    let mut ui_vp = [
+        f32::from_bits(ui_vp_w_bits.load(Ordering::Acquire)),
+        f32::from_bits(ui_vp_h_bits.load(Ordering::Acquire)),
+    ];
+    if !ui_vp[0].is_finite() || ui_vp[0] <= 0.0 || !ui_vp[1].is_finite() || ui_vp[1] <= 0.0 {
+        ui_vp = [opendst_lua::DST_UI_WIDTH, opendst_lua::DST_UI_HEIGHT];
+    }
     let mut ticks_executed = init.initial_frame.sim_tick;
     let mut final_phase = init.initial_frame.phase_name.clone();
 
@@ -329,6 +539,29 @@ fn sim_thread_main(
                 HybridSimCommand::TriggerActionSound { event_path, volume } => {
                     trigger_lua_sound(&host, player_guid, &event_path, volume)?;
                 }
+                HybridSimCommand::UiInput {
+                    vp_w,
+                    vp_h,
+                    event,
+                    fallback,
+                } => {
+                    if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+                        ui_vp = [vp_w, vp_h];
+                    }
+                    dispatch_ordered_ui_event(
+                        &host,
+                        ui_vp,
+                        event,
+                        fallback,
+                        &ui_capture_bits,
+                        &gameplay_actions,
+                    );
+                }
+                HybridSimCommand::SetUiViewport { vp_w, vp_h } => {
+                    if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+                        ui_vp = [vp_w, vp_h];
+                    }
+                }
                 HybridSimCommand::Shutdown => {
                     quit = true;
                     break;
@@ -342,6 +575,56 @@ fn sim_thread_main(
             let xz = unpack_cam_xz(cam_packed.load(Ordering::Acquire));
             if xz[0].is_finite() && xz[1].is_finite() {
                 cam_xz = xz;
+            }
+        }
+        // Drain ordered UI input queue in exact arrival order (P1-03).
+        let pending_ui_cmds: Vec<HybridSimCommand> = {
+            if let Ok(mut q) = ordered_cmd_queue.lock() {
+                let mut out = Vec::with_capacity(q.len());
+                while let Some(c) = q.pop_front() {
+                    out.push(c);
+                }
+                out
+            } else {
+                Vec::new()
+            }
+        };
+        for ucmd in pending_ui_cmds {
+            match ucmd {
+                HybridSimCommand::UiInput {
+                    vp_w,
+                    vp_h,
+                    event,
+                    fallback,
+                } => {
+                    if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+                        ui_vp = [vp_w, vp_h];
+                    }
+                    dispatch_ordered_ui_event(
+                        &host,
+                        ui_vp,
+                        event,
+                        fallback,
+                        &ui_capture_bits,
+                        &gameplay_actions,
+                    );
+                }
+                HybridSimCommand::SetUiViewport { vp_w, vp_h } => {
+                    if vp_w.is_finite() && vp_h.is_finite() && vp_w > 0.0 && vp_h > 0.0 {
+                        ui_vp = [vp_w, vp_h];
+                    }
+                }
+                _ => {}
+            }
+        }
+        // P1-05: Advance retained standalone UIAnim timelines using real Steam .zip clip metadata.
+        if let Some(handles) = opendst_lua::get_ui_bridge_handles(host.runtime().lua()) {
+            if let Ok(mut g) = handles.graph.lock() {
+                let meta_ref = &anim_meta_cache;
+                g.advance_ui_anims(SIM_STEP_DURATION.as_secs_f32(), &|bank, build, anim| {
+                    let mut cache = meta_ref.lock().ok()?;
+                    cache.clip_duration_sec(bank, build, anim)
+                });
             }
         }
 
@@ -373,6 +656,22 @@ fn sim_thread_main(
             write_hybrid_frame_to_snapshot(&frame, cam_xz, 18.0, slot);
         });
 
+        let cap = opendst_lua::query_ui_capture_state(host.runtime().lua());
+        let cap_bits = u32::from(cap.captures_keyboard)
+            | (u32::from(cap.captures_pointer) << 1)
+            | (u32::from(cap.captures_scroll) << 2);
+        ui_capture_bits.store(cap_bits, Ordering::Release);
+        match opendst_lua::export_ui_draw_list(host.runtime().lua(), ui_vp[0], ui_vp[1]) {
+            Ok(dl) => {
+                if let Ok(mut guard) = ui_draw_list.try_lock() {
+                    *guard = dl;
+                }
+            }
+            Err(e) => {
+                eprintln!("[M43] sim: export_ui_draw_list error: {e}");
+            }
+        }
+
         let now = Instant::now();
         if next_deadline > now {
             thread::sleep(next_deadline - now);
@@ -392,7 +691,60 @@ fn sim_thread_main(
     })
 }
 
-fn boot_official_hybrid_host(
+fn gate_ordered_ui_outcome(
+    is_scroll: bool,
+    outcome: opendst_lua::UiDispatchOutcome,
+    fallback: Option<HybridGameplayAction>,
+    ui_capture_bits: &std::sync::atomic::AtomicU32,
+    gameplay_actions: &std::sync::Mutex<std::collections::VecDeque<HybridGameplayAction>>,
+) {
+    let cap = outcome.capture_after;
+    let cap_bits = u32::from(cap.captures_keyboard)
+        | (u32::from(cap.captures_pointer) << 1)
+        | (u32::from(cap.captures_scroll) << 2);
+    ui_capture_bits.store(cap_bits, Ordering::Release);
+    let kb_captured =
+        outcome.capture_before.captures_keyboard || outcome.capture_after.captures_keyboard;
+    let scroll_captured = outcome.consumed
+        || outcome.capture_before.captures_scroll
+        || outcome.capture_after.captures_scroll;
+    if let Ok(mut q) = gameplay_actions.lock() {
+        if kb_captured {
+            q.push_back(HybridGameplayAction::ClearMoveKeys);
+        }
+        if let Some(act) = fallback {
+            let blocked = if is_scroll {
+                scroll_captured
+            } else {
+                kb_captured || outcome.consumed
+            };
+            if !blocked {
+                q.push_back(act);
+            }
+        }
+    }
+}
+
+fn dispatch_ordered_ui_event(
+    host: &OfficialSimHost,
+    ui_vp: [f32; 2],
+    event: opendst_lua::UiInputEvent,
+    fallback: Option<HybridGameplayAction>,
+    ui_capture_bits: &std::sync::atomic::AtomicU32,
+    gameplay_actions: &std::sync::Mutex<std::collections::VecDeque<HybridGameplayAction>>,
+) {
+    let is_scroll = matches!(event, opendst_lua::UiInputEvent::Scroll { .. });
+    match opendst_lua::dispatch_ui_input_with_outcome(host.runtime().lua(), ui_vp[0], ui_vp[1], event) {
+        Ok(outcome) => {
+            gate_ordered_ui_outcome(is_scroll, outcome, fallback, ui_capture_bits, gameplay_actions);
+        }
+        Err(e) => {
+            eprintln!("[M43] sim: dispatch_ui_input_with_outcome error: {e}");
+        }
+    }
+}
+
+pub(crate) fn boot_official_hybrid_host(
     vfs: Arc<VirtualFs>,
     seed: u32,
 ) -> Result<(OfficialSimHost, HybridSimInit, String), String> {
@@ -408,7 +760,7 @@ fn boot_official_hybrid_host(
     let world_label = srv_cfg.world_name.clone();
     eprintln!("[M42] sim: boot_from_worldgen(seed={seed})...");
     let t_wg = Instant::now();
-    let mut host = OfficialSimHost::boot_from_worldgen(vfs, &wg_cfg, &srv_cfg)
+    let mut host = OfficialSimHost::boot_from_worldgen(Arc::clone(&vfs), &wg_cfg, &srv_cfg)
         .map_err(|e| format!("OfficialSimHost::boot_from_worldgen failed: {e}"))?;
     eprintln!("[M42] sim: booted in {:.1}s", t_wg.elapsed().as_secs_f32());
 
@@ -464,6 +816,26 @@ fn boot_official_hybrid_host(
     let _ = host
         .step_n_ticks_fast(180)
         .map_err(|e| format!("warmup 180 ticks failed: {e}"))?;
+
+    // P1-2: Install authoritative Steam .zip AnimClipMetaResolver BEFORE PlayerHud construction
+    // so startup HUD animations (leaves_canopy/idle1, clouds_ol/idle, etc.) get real durations immediately.
+    {
+        let meta_cache = Arc::new(std::sync::Mutex::new(
+            crate::skeleton::SkeletonCache::new(Arc::clone(&vfs)).with_tex_id_start(90_000),
+        ));
+        let resolver: opendst_lua::entity_store::AnimClipMetaResolver =
+            Arc::new(move |bank, build, anim| {
+                let mut cache = meta_cache.lock().ok()?;
+                let (frames, fps) = cache.clip_frame_info(bank, build, anim)?;
+                Some((frames as f32 / fps, frames))
+            });
+        opendst_lua::set_anim_clip_meta_resolver(host.runtime().lua(), resolver)
+            .map_err(|e| format!("set_anim_clip_meta_resolver failed: {e}"))?;
+    }
+
+    // P1-01: Install shared client frontend/input router AND activate official PlayerHud bound to Wilson.
+    opendst_lua::activate_local_player_hud(host.runtime().lua(), player_guid)
+        .map_err(|e| format!("activate_local_player_hud failed: {e}"))?;
 
     // Query authoritative final positions after warmup.
     let (px, pz, fx, fz): (f64, f64, f64, f64) = host
@@ -900,7 +1272,7 @@ pub fn stitch_3x2_panels(panels: &[Vec<u8>; 6], panel_w: u32, panel_h: u32) -> R
     Ok(out)
 }
 
-fn save_rgba_png(rgba: Vec<u8>, w: u32, h: u32, path: &Path) -> Result<(), String> {
+pub(crate) fn save_rgba_png(rgba: Vec<u8>, w: u32, h: u32, path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -1653,5 +2025,123 @@ mod tests {
         assert!(resolve_visual_day_phase_01("day", 0.25) < 0.50);
         assert!(resolve_visual_day_phase_01("dusk", 0.50) >= 0.72);
         assert!(resolve_visual_day_phase_01("night", 0.80) >= 0.96);
+    }
+
+    #[test]
+    fn ordered_ui_command_queue_coalesces_consecutive_moves_without_reordering() {
+        let mut q = OrderedUiCommandQueue::default();
+        q.push(HybridSimCommand::UiInput {
+            vp_w: 800.0,
+            vp_h: 450.0,
+            event: opendst_lua::UiInputEvent::MouseMove { x: 1.0, y: 2.0 },
+            fallback: None,
+        });
+        q.push(HybridSimCommand::UiInput {
+            vp_w: 800.0,
+            vp_h: 450.0,
+            event: opendst_lua::UiInputEvent::MouseMove { x: 10.0, y: 20.0 },
+            fallback: None,
+        });
+        q.push(HybridSimCommand::UiInput {
+            vp_w: 800.0,
+            vp_h: 450.0,
+            event: opendst_lua::UiInputEvent::MouseButton {
+                button: 1000,
+                down: true,
+                x: 10.0,
+                y: 20.0,
+            },
+            fallback: None,
+        });
+        q.push(HybridSimCommand::UiInput {
+            vp_w: 800.0,
+            vp_h: 450.0,
+            event: opendst_lua::UiInputEvent::MouseMove { x: 30.0, y: 40.0 },
+            fallback: None,
+        });
+        assert_eq!(q.len(), 3, "only consecutive tail MouseMoves should coalesce");
+        assert!(matches!(
+            q.pop_front(),
+            Some(HybridSimCommand::UiInput {
+                event: opendst_lua::UiInputEvent::MouseMove { x, y },
+                ..
+            }) if x == 10.0 && y == 20.0
+        ));
+        assert!(matches!(
+            q.pop_front(),
+            Some(HybridSimCommand::UiInput {
+                event: opendst_lua::UiInputEvent::MouseButton { down: true, .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            q.pop_front(),
+            Some(HybridSimCommand::UiInput {
+                event: opendst_lua::UiInputEvent::MouseMove { x, y },
+                ..
+            }) if x == 30.0 && y == 40.0
+        ));
+    }
+
+    #[test]
+    fn ordered_dispatch_blocks_scroll_and_keys_when_ui_captures() {
+        let cap_bits = std::sync::atomic::AtomicU32::new(0);
+        let actions = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+        // Scroll while hovering UI -> MUST be blocked (no ScrollZoom emitted).
+        let scroll_cap = opendst_lua::UiCaptureState {
+            captures_keyboard: false,
+            captures_pointer: true,
+            captures_scroll: true,
+        };
+        gate_ordered_ui_outcome(
+            true,
+            opendst_lua::UiDispatchOutcome {
+                hit: Some(1),
+                consumed: false,
+                capture_before: scroll_cap,
+                capture_after: scroll_cap,
+            },
+            Some(HybridGameplayAction::ScrollZoom { delta_y: 1.0 }),
+            &cap_bits,
+            &actions,
+        );
+        assert!(actions.lock().unwrap().is_empty(), "scroll over UI must not leak camera zoom");
+
+        // Uncaptured scroll outside UI -> ScrollZoom passes through cleanly.
+        gate_ordered_ui_outcome(
+            true,
+            opendst_lua::UiDispatchOutcome::default(),
+            Some(HybridGameplayAction::ScrollZoom { delta_y: -1.0 }),
+            &cap_bits,
+            &actions,
+        );
+        assert_eq!(
+            actions.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            vec![HybridGameplayAction::ScrollZoom { delta_y: -1.0 }]
+        );
+
+        // Text edit capture -> key emits ClearMoveKeys and blocks RotateCamera.
+        let kb_cap = opendst_lua::UiCaptureState {
+            captures_keyboard: true,
+            captures_pointer: false,
+            captures_scroll: false,
+        };
+        gate_ordered_ui_outcome(
+            false,
+            opendst_lua::UiDispatchOutcome {
+                hit: None,
+                consumed: false,
+                capture_before: kb_cap,
+                capture_after: kb_cap,
+            },
+            Some(HybridGameplayAction::RotateCamera { deg: -45.0 }),
+            &cap_bits,
+            &actions,
+        );
+        assert_eq!(
+            actions.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            vec![HybridGameplayAction::ClearMoveKeys]
+        );
     }
 }

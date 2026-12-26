@@ -727,6 +727,123 @@ impl UserData for PathfinderHandle {
 /// Backward-compatible M2 entrypoint: creates a fresh [`EntityStore`] and [`SimWorldBridge`]
 /// and delegates to [`install_server_env_with_bridge`].
 #[allow(clippy::too_many_arguments)]
+/// Switches an initialized `Lua` state into client-capable frontend mode (`is_dedicated = false`)
+/// or dedicated mode (`is_dedicated = true`), wiring `TheSim:GetEntitiesAtScreenPoint(x, y)` to the
+/// live `UiWidgetGraph` hit-tester so unmodified official `scripts/input.lua` processes pointer
+/// and HUD entity events identically to a real DST client.
+pub fn set_client_frontend_mode(lua: &Lua, is_dedicated: bool) -> mlua::Result<()> {
+    let globals = lua.globals();
+    if let Ok(the_net) = globals.get::<Table>("TheNet") {
+        let dedicated = is_dedicated;
+        let client = !is_dedicated;
+        the_net.set(
+            "IsDedicated",
+            lua.create_function(move |_, _args: MultiValue| Ok(dedicated))?,
+        )?;
+        the_net.set(
+            "GetServerIsDedicated",
+            lua.create_function(move |_, _args: MultiValue| Ok(dedicated))?,
+        )?;
+        the_net.set(
+            "GetIsClient",
+            lua.create_function(move |_, _args: MultiValue| Ok(client))?,
+        )?;
+    }
+    if let Ok(the_sim) = globals.get::<Table>("TheSim") {
+        if let Some(handles) = crate::ui_widgets::get_ui_bridge_handles(lua) {
+            let g = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetEntitiesAtScreenPoint",
+                lua.create_function(move |lua, (_self, x, y): (Value, f64, f64)| {
+                    let tbl = lua.create_table()?;
+                    if !(x.is_finite() && y.is_finite()) {
+                        return Ok(tbl);
+                    }
+                    let (vp_h, hit) = {
+                        let graph = g.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                        })?;
+                        let [vp_w, vp_h] = graph.viewport;
+                        // DST screen points are bottom-origin Y; UiWidgetGraph hit-test is top-origin Y.
+                        let hit = graph.hit_test(vp_w, vp_h, x as f32, vp_h - y as f32);
+                        (vp_h, hit)
+                    };
+                    let _ = vp_h;
+                    if let Some(guid) = hit {
+                        if let Ok(ents) = lua.globals().get::<Table>("Ents") {
+                            if let Ok(inst) = ents.get::<Value>(guid as i64) {
+                                if !matches!(inst, Value::Nil) {
+                                    tbl.raw_set(1, inst)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(tbl)
+                })?,
+            )?;
+            let g_sz = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetScreenSize",
+                lua.create_function(move |_, _self: Value| {
+                    let [vw, vh] = g_sz
+                        .lock()
+                        .map_err(|_| {
+                            mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                        })?
+                        .viewport;
+                    Ok((vw as f64, vh as f64))
+                })?,
+            )?;
+            let g_pos = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetPosition",
+                lua.create_function(move |_, _self: Value| {
+                    let graph = g_pos.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                    })?;
+                    let [mx, my] = graph.mouse_pos;
+                    let [_vw, vh] = graph.viewport;
+                    // DST screen coordinates use bottom-left origin (matching GetEntitiesAtScreenPoint).
+                    Ok((mx as f64, (vh - my) as f64))
+                })?,
+            )?;
+            if let Ok(the_input) = globals.get::<Table>("TheInput") {
+                the_input.set("mouse_enabled", !is_dedicated)?;
+                let g_ip = Arc::clone(&handles.graph);
+                the_input.set(
+                    "GetScreenPosition",
+                    lua.create_function(move |lua, _self: Value| {
+                        let (mx, dst_y) = {
+                            let graph = g_ip.lock().map_err(|_| {
+                                mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                            })?;
+                            let [mx, my] = graph.mouse_pos;
+                            let [_vw, vh] = graph.viewport;
+                            (mx as f64, (vh - my) as f64)
+                        };
+                        match lua.globals().get::<Value>("Vector3") {
+                            Ok(Value::Function(vec3)) => {
+                                return vec3.call::<Value>((mx, dst_y, 0.0_f64));
+                            }
+                            Ok(Value::Table(vec3_cls)) => {
+                                // DST's Vector3 is a Class table with a __call metamethod.
+                                return mlua::ObjectLike::call::<Value>(&vec3_cls, (mx, dst_y, 0.0_f64));
+                            }
+                            _ => {}
+                        }
+                        let t = lua.create_table()?;
+                        t.set("x", mx)?;
+                        t.set("y", dst_y)?;
+                        t.set("z", 0.0_f64)?;
+                        Ok(Value::Table(t))
+                    })?,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn install_server_env(
     lua: &Lua,
     config: &DedicatedServerConfig,
@@ -2828,12 +2945,12 @@ fn install_the_input_proxy(lua: &Lua) -> mlua::Result<()> {
     let noop = lua.create_function(|_, _args: MultiValue| Ok(()))?;
     let ret_false = lua.create_function(|_, _args: MultiValue| Ok(false))?;
     let ret_zero = lua.create_function(|_, _args: MultiValue| Ok(0i64))?;
-    let ret_empty_str = lua.create_function(|_, _args: MultiValue| Ok(""))?;
+    let ret_no_control = lua.create_function(|_, _args: MultiValue| Ok((0i64, 0i64)))?;
 
     ip.set("GetInputDeviceCount", ret_zero.clone())?;
     ip.set("GetInputDeviceType", ret_zero.clone())?;
     ip.set("GetLastActiveControllerIndex", ret_zero)?;
-    ip.set("GetLocalizedControl", ret_empty_str)?;
+    ip.set("GetLocalizedControl", ret_no_control)?;
 
     ip.set("IsInputDeviceEnabled", ret_false.clone())?;
     ip.set("IsInputDeviceConnected", ret_false.clone())?;

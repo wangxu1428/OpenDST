@@ -28,8 +28,8 @@ pub use entity_store::{
 pub use netvar_bindings::{flush_dirty_netvars, install_netvar_constructors, NetVarHandle};
 pub use save_loader::{PersistentStore, StagedWorldSave};
 pub use server_env::{
-    install_server_env, install_server_env_with_bridge, ConnectedClient, DedicatedServerConfig,
-    MapHandle, PathfinderHandle, ServerRuntimeState,
+    install_server_env, install_server_env_with_bridge, set_client_frontend_mode, ConnectedClient,
+    DedicatedServerConfig, MapHandle, PathfinderHandle, ServerRuntimeState,
 };
 pub use sim_host::{OfficialSimHost, SimTickTelemetry, OFFICIAL_SIM_DT};
 pub use snapshot::{
@@ -37,10 +37,13 @@ pub use snapshot::{
     HybridSimFrame, HybridSoundEvent, HybridWorldTerrain, MAX_SNAPSHOT_ENTITIES,
 };
 pub use ui_widgets::{
-    dispatch_ui_input, dispatch_ui_input_with_viewport, ensure_ui_bridge_handles,
-    export_ui_draw_list, get_ui_bridge_handles, hit_test_ui, FontRegistry, HAnchor,
-    ImageWidgetNode, ScaleMode, ScissorRect, TextEditWidgetNode, TextWidgetNode, UiAnimNode,
-    UiBridgeHandles, UiDrawCmd, UiDrawList, UiInputEvent, UiInputQueue, UiNodeRecord,
+    activate_local_player_hud, compute_text_cursor_at_local_point, compute_text_cursor_local_xy,
+    dispatch_ui_input, dispatch_ui_input_with_outcome, dispatch_ui_input_with_viewport,
+    ensure_ui_bridge_handles, export_ui_draw_list, get_ui_bridge_handles, hit_test_ui,
+    install_production_client_globals, install_shared_client_ui_router, query_ui_capture_state,
+    set_anim_clip_meta_resolver, FontRegistry, HAnchor, ImageWidgetNode, ScaleMode, ScissorRect,
+    TextEditWidgetNode, TextWidgetNode, UiAnimNode, UiBridgeHandles, UiCaptureState,
+    UiDispatchOutcome, UiDrawCmd, UiDrawList, UiInputEvent, UiInputQueue, UiNodeRecord,
     UiTransformNode, UiWidgetGraph, VAnchor, DST_UI_HEIGHT, DST_UI_WIDTH, KEY_BACKSPACE,
     KEY_ENTER, KEY_ESCAPE,
 };

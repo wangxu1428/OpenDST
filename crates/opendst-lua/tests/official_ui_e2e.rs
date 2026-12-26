@@ -470,7 +470,9 @@ fn official_steam_scripts_ui_widgets_e2e() {
         require "vector3"
         require "mathutil"
         require "util"
+        require "tuning"
         require "strings"
+        pcall(require, "recipes")
         require "fonts"
 
         -- Register all official DST FONTS into FontManager.
@@ -775,4 +777,380 @@ fn official_steam_scripts_ui_widgets_e2e() {
     lua.load("_G._screen:Kill()").exec().expect("kill official screen");
     let handles = get_ui_bridge_handles(lua).expect("handles");
     assert_eq!(handles.graph.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn shared_router_enter_commits_official_text_edit_and_blocks_stale_handles() {
+    let install = match DstInstallation::discover() {
+        Ok(i) => i,
+        Err(_) => return,
+    };
+    let vfs = Arc::new(VirtualFs::open(install).expect("open vfs"));
+    let rt = make_test_runtime(vfs);
+    let lua = rt.lua();
+
+    // Use shared production client router & globals (zero test-local TheInput/TheFrontEnd monkey-patches!).
+    opendst_lua::install_shared_client_ui_router(lua).expect("install shared router");
+    lua.load(
+        r#"
+        function ValidateLineNumber() end
+        function IsDebug() return false end
+        function dprint() end
+        function CheckVersion() return true end
+        require "class"
+        require "constants"
+        require "vector3"
+        require "mathutil"
+        require "util"
+        require "tuning"
+        require "strings"
+        pcall(require, "recipes")
+        require "fonts"
+        package.loaded["widgets/wordpredictionwidget"] = Class(function(self)
+            self.OnTextInput = function() return false end
+            self.OnRawKey = function() return false end
+            self.Show = function() end
+            self.Hide = function() end
+            self.Dismiss = function() end
+            self.IsMouseOver = function() return false end
+            self.SetWordPredictionWidget = function() end
+        end)
+        local orig_create = CreateEntity
+        CreateEntity = function(name)
+            local inst = orig_create(name)
+            local oa = inst.AddComponent
+            inst.AddComponent = function(self, c)
+                if c == "uianim" then
+                    self.components.uianim = { MoveTo = function() end, ScaleTo = function() end, TintTo = function() end, CancelMoveTo = function() end, CancelScaleTo = function() end, CancelTintTo = function() end, UpdateWhilePaused = function() end, OnUpdate = function() end }
+                    return self.components.uianim
+                end
+                return oa(self, c)
+            end
+            inst.DoStaticTaskInTime = function() return { Cancel = function() end } end
+            inst.DoStaticPeriodicTask = function() return { Cancel = function() end } end
+            inst.StartUpdatingComponent = function() end
+            inst.StopUpdatingComponent = function() end
+            inst.StartWallUpdatingComponent = function() end
+            inst.StopWallUpdatingComponent = function() end
+            inst.UpdateWhilePaused = function() end
+            inst.RemoveAllEventCallbacks = function() end
+            inst.StopAllTimers = function() end
+            inst.StopUpdating = function() end
+            inst.CancelAllPendingTasks = function() end
+            return inst
+        end
+        "#,
+    )
+    .exec()
+    .expect("bootstrap globals");
+
+    opendst_lua::install_shared_client_ui_router(lua).expect("install shared router");
+
+    lua.load(
+        r#"
+        local Screen = require "widgets/screen"
+        local TextEdit = require "widgets/textedit"
+        local Image = require "widgets/image"
+        local Text = require "widgets/text"
+        local UIAnim = require "widgets/uianim"
+        local screen = Screen("Test")
+        TheFrontEnd:PushScreen(screen)
+        local te = screen:AddChild(TextEdit(CHATFONT, 24, ""))
+        te:SetForceEdit(true)
+        rawset(_G, "_commits", 0)
+        rawset(_G, "_committed", "")
+        te.OnTextEntered = function(s)
+            rawset(_G, "_commits", rawget(_G, "_commits") + 1)
+            rawset(_G, "_committed", s)
+        end
+        te:SetEditing(true)
+        rawset(_G, "_te", te)
+
+        -- Stale handle test across ALL 5 widget components (P1-05).
+        local stale_e = CreateEntity("stale")
+        stale_e.entity:AddUITransform()
+        stale_e.entity:AddImageWidget()
+        stale_e.entity:AddTextWidget()
+        stale_e.entity:AddTextEditWidget()
+        stale_e.entity:AddUIAnim()
+        rawset(_G, "_stale_e", stale_e)
+        "#,
+    )
+    .exec()
+    .expect("setup TextEdit");
+
+    let handles = get_ui_bridge_handles(lua).expect("handles");
+    let focused_after_set_editing = handles.graph.lock().unwrap().focused_text_edit;
+    println!("DIAG focused_after_set_editing={focused_after_set_editing:?}");
+
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::TextInput("你好DST".to_string())).expect("text");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::Key { key: KEY_BACKSPACE, down }).expect("bs");
+    }
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::TextInput("!".to_string())).expect("excl");
+    let f_before_enter = handles.graph.lock().unwrap().focused_text_edit;
+    let (ed_before, acc_before, ca_val): (bool, bool, i64) = lua
+        .load("return _G._te.editing == true, _G._te.enable_accept_control == true, CONTROL_ACCEPT or -1")
+        .eval()
+        .expect("diag");
+    println!("DIAG before_enter: focused={f_before_enter:?} editing={ed_before} enable_accept={acc_before} CONTROL_ACCEPT={ca_val}");
+
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::Key { key: KEY_ENTER, down }).expect("enter");
+    }
+    let (commits, committed, live): (i64, String, String) = lua
+        .load("return rawget(_G, '_commits'), rawget(_G, '_committed'), _G._te:GetString()")
+        .eval()
+        .expect("read");
+    println!("DIAG after_enter: commits={commits} committed={committed:?} live={live:?}");
+
+    // Stale handle resurrection check across ALL 5 Add* entry points AND setters (P2-04).
+    lua.load(
+        r#"
+        local s = rawget(_G, "_stale_e")
+        local g = s.GUID
+        s:Remove()
+        s.UITransform:SetPosition(10, 20, 0)
+        s.ImageWidget:SetTexture("images/ui.xml", "bg_plain.tex")
+        s.TextWidget:SetString("resurrected?")
+        s.TextEditWidget:SetEditing(true)
+        s.UIAnim:PlayAnimation("effigy_idle", true)
+        s.entity:AddUITransform()
+        s.entity:AddImageWidget()
+        s.entity:AddTextWidget()
+        s.entity:AddTextEditWidget()
+        s.entity:AddUIAnim()
+        rawset(_G, "_stale_guid", g)
+        "#,
+    )
+    .exec()
+    .expect("call stale setters and Add* methods");
+    let stale_guid: u32 = lua.load("return rawget(_G, '_stale_guid')").eval().unwrap();
+    assert!(handles.graph.lock().unwrap().get(stale_guid).is_none(), "stale handle must NOT resurrect any of the 5 components");
+    assert_eq!(commits, 1);
+    assert_eq!(committed, "你好DS!");
+
+    // Exact Panel 1->2->3 mirror: play_btn click + hidden/shown TextEdit + SetRegionSize!
+    lua.load(
+        r#"
+        local Screen = require "widgets/screen"
+        local ImageButton = require "widgets/imagebutton"
+        local TextEdit = require "widgets/textedit"
+        local s2 = Screen("Mirror")
+        s2:SetHAnchor(ANCHOR_MIDDLE)
+        s2:SetVAnchor(ANCHOR_MIDDLE)
+        s2:SetScaleMode(SCALEMODE_NONE)
+        TheFrontEnd:PushScreen(s2)
+        local btn = s2:AddChild(ImageButton("images/ui.xml", "button_large.tex", "button_large_over.tex", "button_large_disabled.tex"))
+        btn:SetPosition(-105, 10, 0)
+        btn.image:SetSize(250, 82)
+        local te2 = s2:AddChild(TextEdit(CHATFONT, 30, ""))
+        te2:SetPosition(0, -10, 0)
+        te2:SetRegionSize(480, 56)
+        te2:SetColour(0.98, 0.95, 0.80, 1)
+        te2:SetForceEdit(true)
+        te2:Hide()
+        rawset(_G, "_m_clicks", 0)
+        rawset(_G, "_m_commits", 0)
+        rawset(_G, "_m_text", "")
+        btn:SetOnClick(function() rawset(_G, "_m_clicks", rawget(_G, "_m_clicks") + 1) end)
+        te2.OnTextEntered = function(str)
+            rawset(_G, "_m_commits", rawget(_G, "_m_commits") + 1)
+            rawset(_G, "_m_text", str)
+        end
+        rawset(_G, "_m_btn", btn)
+        rawset(_G, "_m_te2", te2)
+        "#,
+    )
+    .exec()
+    .expect("mirror setup");
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 295.0, y: 215.0 }).expect("mv");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::MouseButton { button: 1000, down, x: 295.0, y: 215.0 }).expect("clk");
+    }
+    lua.load("_G._m_btn:Hide(); _G._m_te2:Show(); _G._m_te2:SetEditing(true)").exec().expect("prep p3");
+    let f2 = handles.graph.lock().unwrap().focused_text_edit;
+    let d2: (bool, bool, bool, i64, String) = lua
+        .load("return _G._m_te2.editing == true, _G._m_te2.enable_accept_control == true, _G._m_te2:IsEnabled() == true, rawget(_G, 'CONTROL_ACCEPT') or -1, tostring(_G._m_te2.inst.TextEditWidget)")
+        .eval()
+        .expect("d2");
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::TextInput("你好DST".to_string())).expect("t");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::Key { key: KEY_BACKSPACE, down }).expect("bs");
+    }
+    opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::TextInput("!".to_string())).expect("ex");
+    let f2_pre_enter = handles.graph.lock().unwrap().focused_text_edit;
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_viewport(lua, 800.0, 450.0, UiInputEvent::Key { key: KEY_ENTER, down }).expect("en");
+    }
+    let (mc, mt, mb, mcl): (i64, String, String, i64) = lua
+        .load("return rawget(_G, '_m_commits'), rawget(_G, '_m_text'), _G._m_te2:GetString(), rawget(_G, '_m_clicks')")
+        .eval()
+        .expect("mr");
+    assert!(mc == 1 && mt == "你好DS!" && mcl == 1, "MIRROR FAILED: f2={f2:?} f2_pre_enter={f2_pre_enter:?} d2={d2:?} mc={mc} mt={mt:?} mb={mb:?} mcl={mcl}");
+
+    // P2-03 regression: editor A gain -> editor B gain -> A release -> B RETAINS focus!
+    let (b_guid, after_a_rel): (u32, Option<u32>) = {
+        lua.load(
+            r#"
+            local Screen = require "widgets/screen"
+            local TextEdit = require "widgets/textedit"
+            local scr = Screen("FocusHandoff")
+            TheFrontEnd:PushScreen(scr)
+            local edA = scr:AddChild(TextEdit(CHATFONT, 24, ""))
+            local edB = scr:AddChild(TextEdit(CHATFONT, 24, ""))
+            edA:SetForceEdit(true)
+            edB:SetForceEdit(true)
+            TheFrontEnd:SetForceProcessTextInput(true, edA)
+            TheFrontEnd:SetForceProcessTextInput(true, edB)
+            TheFrontEnd:SetForceProcessTextInput(false, edA)
+            rawset(_G, "_handoff_scr", scr)
+            return edB.inst.GUID
+            "#,
+        )
+        .eval::<u32>()
+        .map(|g| (g, handles.graph.lock().unwrap().focused_text_edit))
+        .expect("focus handoff")
+    };
+    assert_eq!(after_a_rel, Some(b_guid), "releasing A must NOT clear focus owned by B");
+    assert!(opendst_lua::query_ui_capture_state(lua).captures_keyboard);
+
+    // P1-02 regression: non-forced TextEdit (force_edit == false) still reports captures_keyboard == true.
+    let (non_forced_cap, cursor_xy, cursor_idx, hit_idx): (bool, (f64, f64), i64, i64) = lua
+        .load(
+            r#"
+            TheFrontEnd:SetForceProcessTextInput(false, nil)
+            local TextEdit = require "widgets/textedit"
+            local scr = rawget(_G, "_handoff_scr")
+            local nf = scr:AddChild(TextEdit(CHATFONT, 24, "hello\nworld"))
+            nf:SetForceEdit(false)
+            nf:SetEditing(true)
+            nf.inst.TextEditWidget:SetEditCursorPos(5)
+            local cx, cy = nf.inst.TextWidget:GetCursorPoint()
+            local cpos = nf.inst.TextEditWidget:GetCursorPos()
+            local hit = nf.inst.TextWidget:GetCursorAtLocalPoint(cx, cy)
+            return nf.editing == true, {cx, cy}, cpos, hit
+            "#,
+        )
+        .eval::<(bool, Vec<f64>, i64, i64)>()
+        .map(|(ed, v, cp, hi)| (ed, (v[0], v[1]), cp, hi))
+        .expect("non-forced TextEdit + cursor metrics");
+    assert!(non_forced_cap);
+    assert!(opendst_lua::query_ui_capture_state(lua).captures_keyboard, "non-forced editing TextEdit MUST capture keyboard");
+    assert_eq!(cursor_idx, 5);
+    assert!(cursor_xy.0.is_finite() && cursor_xy.1.is_finite() && cursor_xy.0 > 0.0, "GetCursorPoint must return local (x, y), got {cursor_xy:?}");
+    assert_eq!(hit_idx, 5, "GetCursorAtLocalPoint(GetCursorPoint()) should round-trip char index");
+
+    // P2-2 regression: Escape cancels BOTH force_edit == false AND force_edit == true editors via CONTROL_CANCEL (30).
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::Key { key: opendst_lua::KEY_ESCAPE, down }).expect("esc non-forced");
+    }
+    let (nf_still_editing, nf_cap): (bool, bool) = (
+        lua.load("return _G._handoff_scr and (function() for _, c in pairs(_G._handoff_scr.children) do if c.editing then return true end end return false end)()").eval().unwrap(),
+        opendst_lua::query_ui_capture_state(lua).captures_keyboard,
+    );
+    assert!(!nf_still_editing && !nf_cap, "Escape must cancel non-forced TextEdit (editing={nf_still_editing}, cap={nf_cap})");
+
+    lua.load(
+        r#"
+        local Screen = require "widgets/screen"
+        local TextEdit = require "widgets/textedit"
+        local scr = Screen("R4Verify")
+        scr:SetHAnchor(ANCHOR_MIDDLE)
+        scr:SetVAnchor(ANCHOR_MIDDLE)
+        scr:SetScaleMode(SCALEMODE_NONE)
+        TheFrontEnd:PushScreen(scr)
+        local forced_ed = scr:AddChild(TextEdit(CHATFONT, 24, "abc"))
+        forced_ed:SetForceEdit(true)
+        forced_ed:SetEditing(true)
+        rawset(_G, "_r4_forced_ed", forced_ed)
+        rawset(_G, "_r4_scr", scr)
+        "#,
+    ).exec().expect("setup forced esc");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::Key { key: opendst_lua::KEY_ESCAPE, down }).expect("esc forced");
+    }
+    let forced_ed_active: bool = lua.load("return _G._r4_forced_ed.editing == true").eval().unwrap();
+    assert!(!forced_ed_active && !opendst_lua::query_ui_capture_state(lua).captures_keyboard, "Escape must cancel forced TextEdit");
+
+    // P1-1 regression: CONTROL_PRIMARY crafting-pin-style button observes TheFrontEnd.isprimary == true once!
+    lua.load(
+        r#"
+        local Widget = require "widgets/widget"
+        local Image = require "widgets/image"
+        local scr = rawget(_G, "_r4_scr")
+        local pin = scr:AddChild(Widget("CraftingPin"))
+        pin:SetPosition(0, 0, 0)
+        local bg = pin:AddChild(Image("images/ui.xml", "bg_plain.tex"))
+        bg:SetSize(120, 60)
+        rawset(_G, "_r4_pin_calls", 0)
+        rawset(_G, "_r4_pin_isprimary", false)
+        pin.OnControl = function(self, control, down)
+            if not down and control == (rawget(_G, "CONTROL_ACCEPT") or 29) then
+                rawset(_G, "_r4_pin_calls", rawget(_G, "_r4_pin_calls") + 1)
+                rawset(_G, "_r4_pin_isprimary", TheFrontEnd.isprimary == true)
+                return true
+            end
+            return false
+        end
+        local orig_fe_oc = TheFrontEnd.OnControl
+        TheFrontEnd.OnControl = function(self, control, down)
+            self.isprimary = (control == (rawget(_G, "CONTROL_PRIMARY") or 0))
+            local mapped = (control == (rawget(_G, "CONTROL_PRIMARY") or 0)) and (rawget(_G, "CONTROL_ACCEPT") or 29) or control
+            local hit = false
+            if pin.focus and pin:OnControl(mapped, down) then
+                hit = true
+            elseif (control == 31 or control == 32) and down then
+                hit = true
+            elseif type(orig_fe_oc) == "function" then
+                hit = orig_fe_oc(self, control, down)
+            end
+            self.isprimary = false
+            return hit
+        end
+        -- Re-wrap OnControl consumption spy for the test override (matching official frontend.lua order).
+        TheFrontEnd._opendst_oc_wrapped = false
+        rawset(_G, "_r4_pin", pin)
+        "#,
+    ).exec().expect("setup crafting pin");
+    opendst_lua::install_shared_client_ui_router(lua).expect("rewrap oc spy");
+    opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 400.0, y: 225.0 }).expect("hover pin");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseButton { button: 1000, down, x: 400.0, y: 225.0 }).expect("click pin");
+    }
+    let (pin_calls, pin_isprimary): (i64, bool) = lua.load("return rawget(_G, '_r4_pin_calls'), rawget(_G, '_r4_pin_isprimary')").eval().unwrap();
+    assert!(pin_calls == 1 && pin_isprimary, "crafting pin must fire exactly once via CONTROL_PRIMARY with TheFrontEnd.isprimary==true (calls={pin_calls}, isprimary={pin_isprimary})");
+
+    // P2-1 regression: scroll event with NO pointer hit (captures_pointer == false) still reports consumed == true!
+    opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 5.0, y: 5.0 }).expect("move off ui");
+    let scroll_out = opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::Scroll { delta_y: 1.0 }).expect("scroll miss");
+    assert!(!scroll_out.capture_before.captures_pointer && scroll_out.consumed, "consumed scroll with no pointer hit must set consumed=true ({scroll_out:?})");
+
+    // R5 P2 regression: left-clicking empty space (target == nil) dispatches CONTROL_PRIMARY through
+    // TheFrontEnd:OnControl so an unfocused forced TextEdit is dismissed in BOTH Lua and native state (frontend.lua:427-429).
+    lua.load(
+        r#"
+        local ed = rawget(_G, "_r4_forced_ed")
+        ed:SetPosition(0, 0, 0)
+        ed:SetRegionSize(160, 40)
+        ed:SetForceEdit(true)
+        ed:SetEditing(true)
+        if ed.focus then ed:ClearFocus() end
+        "#,
+    )
+    .exec()
+    .expect("arm forced editor for outside click");
+    assert!(opendst_lua::query_ui_capture_state(lua).captures_keyboard, "forced editor must capture keyboard before outside click");
+    opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseMove { x: 5.0, y: 5.0 }).expect("move to empty space");
+    for down in [true, false] {
+        opendst_lua::dispatch_ui_input_with_outcome(lua, 800.0, 450.0, UiInputEvent::MouseButton { button: 1000, down, x: 5.0, y: 5.0 }).expect("outside click");
+    }
+    let (outside_still_editing, outside_cap): (bool, bool) = (
+        lua.load("return _G._r4_forced_ed.editing == true").eval().unwrap(),
+        opendst_lua::query_ui_capture_state(lua).captures_keyboard,
+    );
+    assert!(
+        !outside_still_editing && !outside_cap,
+        "clicking empty space must dismiss unfocused forced TextEdit in Lua and native state (editing={outside_still_editing}, cap={outside_cap})"
+    );
 }

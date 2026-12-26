@@ -194,15 +194,27 @@ fn read_tag_list(val: Option<Value>) -> mlua::Result<Vec<String>> {
     }
 }
 
+fn apply_clip_meta(store: &EntityStore, bank: &str, build: &str, name: &str) -> Option<(f32, usize)> {
+    store.resolve_clip_meta(bank, build, name)
+}
+
 fn start_anim_clip(store: &mut EntityStore, guid: u32, name: String, looping: bool) {
+    let meta = store
+        .get(guid)
+        .and_then(|r| r.anim.as_ref())
+        .and_then(|a| apply_clip_meta(store, &a.bank, &a.build, &name));
     if let Some(anim) = ensure_anim_mut(store, guid) {
         anim.current_anim = name;
         anim.looping = looping;
         anim.queue.clear();
         anim.time_sec = 0.0;
+        anim.percent = None;
         anim.done = false;
         anim.paused = false;
-        if !anim.duration_sec.is_finite() || anim.duration_sec <= 1e-4 {
+        if let Some((dur, nf)) = meta {
+            anim.duration_sec = dur;
+            anim.num_frames = nf as u32;
+        } else if !anim.duration_sec.is_finite() || anim.duration_sec <= 1e-4 {
             anim.duration_sec = DEFAULT_ANIM_DURATION_SEC;
         }
         store.set_anim_active(guid, true);
@@ -553,12 +565,21 @@ fn install_anim_state(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             let guid = extract_guid(&this)?;
             let time = check_non_neg_finite(t, "AnimState:SetTime")?;
             let mut store = lock_entities(&e)?;
+            let meta = store
+                .get(guid)
+                .and_then(|r| r.anim.as_ref())
+                .and_then(|a| apply_clip_meta(&store, &a.bank, &a.build, &a.current_anim));
             if let Some(a) = ensure_anim_mut(&mut store, guid) {
+                if let Some((d, nf)) = meta {
+                    a.duration_sec = d;
+                    a.num_frames = nf as u32;
+                }
                 let dur = if a.duration_sec.is_finite() && a.duration_sec > 1e-4 {
                     a.duration_sec
                 } else {
                     DEFAULT_ANIM_DURATION_SEC
                 };
+                a.percent = None;
                 if a.looping {
                     a.time_sec = time % dur;
                     a.done = false;
@@ -583,7 +604,15 @@ fn install_anim_state(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             let guid = extract_guid(&this)?;
             let f = check_non_neg_finite(frame, "AnimState:SetFrame")?;
             let mut store = lock_entities(&e)?;
+            let meta = store
+                .get(guid)
+                .and_then(|r| r.anim.as_ref())
+                .and_then(|a| apply_clip_meta(&store, &a.bank, &a.build, &a.current_anim));
             if let Some(a) = ensure_anim_mut(&mut store, guid) {
+                if let Some((d, nf)) = meta {
+                    a.duration_sec = d;
+                    a.num_frames = nf as u32;
+                }
                 let dur = if a.duration_sec.is_finite() && a.duration_sec > 1e-4 {
                     a.duration_sec
                 } else {
@@ -591,6 +620,7 @@ fn install_anim_state(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
                 };
                 let nf = a.num_frames.max(1) as f32;
                 let t = (f / nf) * dur;
+                a.percent = None;
                 if a.looping {
                     a.time_sec = t % dur;
                     a.done = false;
@@ -627,19 +657,34 @@ fn install_anim_state(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             let guid = extract_guid(&this)?;
             let pct = check_finite(raw_pct, "AnimState:SetPercent")?.clamp(0.0, 1.0);
             let mut store = lock_entities(&e)?;
+            let meta = store.get(guid).and_then(|r| r.anim.as_ref()).and_then(|a| {
+                let target_anim = anim_name.as_deref().unwrap_or(&a.current_anim);
+                apply_clip_meta(&store, &a.bank, &a.build, target_anim)
+            });
             if let Some(a) = ensure_anim_mut(&mut store, guid) {
                 if let Some(name) = anim_name {
                     a.current_anim = name;
+                }
+                if let Some((d, nf)) = meta {
+                    a.duration_sec = d;
+                    a.num_frames = nf as u32;
                 }
                 let dur = if a.duration_sec.is_finite() && a.duration_sec > 1e-4 {
                     a.duration_sec
                 } else {
                     DEFAULT_ANIM_DURATION_SEC
                 };
-                a.time_sec = pct * dur;
-                a.done = !a.looping && pct >= 1.0;
-                let active = !a.done;
-                store.set_anim_active(guid, active);
+                let nf = a.num_frames.max(1) as f32;
+                // Clamp percentage strictly to final frame index (num_frames - 1), never wrapping to 0.
+                a.time_sec = if nf > 1.0 {
+                    pct * ((nf - 1.0) / nf) * dur
+                } else {
+                    0.0
+                };
+                a.percent = Some(pct);
+                a.looping = false;
+                a.done = pct >= 1.0;
+                store.set_anim_active(guid, false);
             }
             Ok(())
         })?,
@@ -1492,6 +1537,24 @@ fn install_anim_state(lua: &Lua, bridge: &SimWorldBridge) -> mlua::Result<()> {
             let _ = check_finite_opt(y, 0.0, "AnimState:SetHatOffset.y")?;
             Ok(())
         })?,
+    )?;
+
+    // Client UI AnimState shader/lighting/bounds methods used by official widgets/screens
+    // (PlayerHud, Leafcanopy, Controls, StatusDisplays, Badges).
+    for noop_method in [
+        "SetDefaultEffectHandle",
+        "SetUILightParams",
+        "UseColourCube",
+        "SetWorldSpaceAmbientLightPos",
+    ] {
+        proto.set(
+            noop_method,
+            lua.create_function(|_, _args: MultiValue| Ok(()))?,
+        )?;
+    }
+    proto.set(
+        "GetVisualBB",
+        lua.create_function(|_, _this: Value| Ok((-32.0_f64, -32.0_f64, 32.0_f64, 32.0_f64)))?,
     )?;
 
     Ok(())

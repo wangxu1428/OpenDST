@@ -158,6 +158,7 @@ pub struct AnimStateData {
     pub looping: bool,
     pub queue: VecDeque<(String, bool)>,
     pub time_sec: f32,
+    pub percent: Option<f32>,
     pub duration_sec: f32,
     pub num_frames: u32,
     pub delta_time_mult: f32,
@@ -205,6 +206,7 @@ impl Default for AnimStateData {
             looping: false,
             queue: VecDeque::new(),
             time_sec: 0.0,
+            percent: None,
             duration_sec: DEFAULT_ANIM_DURATION_SEC,
             num_frames: 20,
             delta_time_mult: 1.0,
@@ -636,7 +638,12 @@ pub struct EntityStore {
     pub sound_events: Vec<SoundEventRecord>,
     pub settings: HashMap<(String, String), String>,
     pub max_physics_radius: f32,
+    pub anim_clip_meta: Option<AnimClipMetaResolver>,
 }
+
+/// Optional resolver returning authoritative `(duration_sec, num_frames)` for `(bank, build, anim)`.
+pub type AnimClipMetaResolver =
+    Arc<dyn Fn(&str, &str, &str) -> Option<(f32, usize)> + Send + Sync>;
 
 impl Default for EntityStore {
     fn default() -> Self {
@@ -670,6 +677,39 @@ impl EntityStore {
             sound_events: Vec::new(),
             settings: HashMap::new(),
             max_physics_radius: 4.0,
+            anim_clip_meta: None,
+        }
+    }
+
+    /// Installs an authoritative animation clip metadata resolver `(duration_sec, num_frames)`
+    /// and immediately refreshes metadata on all existing live `AnimState` records (P1-2).
+    pub fn set_anim_clip_meta_resolver(&mut self, resolver: AnimClipMetaResolver) {
+        for rec in self.records.iter_mut().flatten() {
+            if !rec.valid {
+                continue;
+            }
+            if let Some(anim) = rec.anim.as_mut() {
+                if !anim.current_anim.is_empty() {
+                    if let Some((dur, frames)) = resolver(&anim.bank, &anim.build, &anim.current_anim) {
+                        if dur.is_finite() && dur > 1e-4 && frames > 0 {
+                            anim.duration_sec = dur;
+                            anim.num_frames = frames as u32;
+                        }
+                    }
+                }
+            }
+        }
+        self.anim_clip_meta = Some(resolver);
+    }
+
+    /// Resolves authoritative `(duration_sec, num_frames)` for `(bank, build, anim)` if available.
+    pub fn resolve_clip_meta(&self, bank: &str, build: &str, anim: &str) -> Option<(f32, usize)> {
+        let resolver = self.anim_clip_meta.as_ref()?;
+        let (dur, frames) = resolver(bank, build, anim)?;
+        if dur.is_finite() && dur > 1e-4 && frames > 0 {
+            Some((dur, frames))
+        } else {
+            None
         }
     }
 
@@ -749,6 +789,9 @@ impl EntityStore {
             return false;
         };
         if let Some(rec) = self.records[slot].as_mut() {
+            if !rec.valid {
+                return false;
+            }
             rec.components.insert(kind);
             if kind == NativeComponentKind::Transform {
                 if rec.transform.is_none() {
@@ -1325,7 +1368,7 @@ impl EntityStore {
                 self.active_anims.remove(&guid);
                 continue;
             };
-            if anim.paused || anim.done || (sim_paused && !anim.animate_while_paused) {
+            if anim.paused || anim.done || anim.percent.is_some() || (sim_paused && !anim.animate_while_paused) {
                 if anim.done {
                     self.active_anims.remove(&guid);
                 }
@@ -1345,9 +1388,18 @@ impl EntityStore {
             if anim.time_sec >= dur {
                 if let Some((next_name, next_loop)) = anim.queue.pop_front() {
                     events.push((guid, "animover"));
+                    let meta = self.anim_clip_meta.as_ref().and_then(|r| {
+                        let (d, f) = r(&anim.bank, &anim.build, &next_name)?;
+                        (d.is_finite() && d > 1e-4 && f > 0).then_some((d, f))
+                    });
                     anim.current_anim = next_name;
                     anim.looping = next_loop;
                     anim.time_sec = 0.0;
+                    anim.percent = None;
+                    if let Some((d, f)) = meta {
+                        anim.duration_sec = d;
+                        anim.num_frames = f as u32;
+                    }
                     anim.done = false;
                 } else if anim.looping {
                     anim.time_sec %= dur;

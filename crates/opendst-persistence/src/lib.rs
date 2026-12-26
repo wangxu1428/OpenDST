@@ -27,8 +27,10 @@ pub const LEGACY_PERSISTENCE_SCHEMA_VERSION: u32 = 1;
 pub const SNAPSHOT_HEADER_SIZE: usize = 24;
 /// Magic bytes for the Day-1 survival save format.
 pub const SURVIVAL_MAGIC: [u8; 4] = *b"ODSV";
-/// Current Day-1/v0.6/v0.7/v0.8/v0.9/v1.0 survival save schema (`ODSV` v8).
-pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 8;
+/// Current Stage 9–11 (`v2.1`–`v2.3` / `full_dst`) survival save schema (`ODSV` v9).
+pub const SURVIVAL_PERSISTENCE_SCHEMA_VERSION: u32 = 9;
+/// Previous Stage 6 (v1.0) survival save schema (`ODSV` v8).
+pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V8: u32 = 8;
 /// Previous Stage 5 (v0.9) survival save schema (`ODSV` v7).
 pub const LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V7: u32 = 7;
 /// Previous Stage 4 (v0.8) survival save schema (`ODSV` v6).
@@ -571,6 +573,7 @@ fn decode_day1_save_verified(bytes: &[u8]) -> Result<(Day1World, [u8; 16]), Pers
     }
     let schema_version = u32::from_le_bytes(bytes[4..8].try_into().expect("fixed header range"));
     if schema_version != SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V8
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V7
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V6
         && schema_version != LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V5
@@ -2494,6 +2497,78 @@ mod tests {
             Err(PersistenceError::InvalidWorldState(_))
         ));
 
+        // Verify ODSV v8 backward-compatible loading with identical digest.
+        let payload = serde_json::to_vec(&world).unwrap();
+        let digest = world.survival_digest();
+        let mut v8_bytes = Vec::with_capacity(SURVIVAL_HEADER_SIZE + payload.len());
+        v8_bytes.extend_from_slice(&SURVIVAL_MAGIC);
+        v8_bytes.extend_from_slice(&LEGACY_SURVIVAL_PERSISTENCE_SCHEMA_V8.to_le_bytes());
+        v8_bytes.extend_from_slice(&world.tick.to_le_bytes());
+        v8_bytes.extend_from_slice(&digest);
+        v8_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        v8_bytes.extend_from_slice(&crc32_of(&payload).to_le_bytes());
+        v8_bytes.extend_from_slice(&payload);
+        let (v8_restored, v8_digest) = decode_day1_save_verified(&v8_bytes).unwrap();
+        assert_eq!(v8_restored, world);
+        assert_eq!(v8_digest, digest);
+
         remove_day1_test_files(&path);
+    }
+
+    #[test]
+    fn phase2_schema_v9_roundtrip_and_invariant_validation() {
+        use opendst_sim::survival::SurvivalCommand;
+
+        let cases = [
+            ("phase2-v21", Day1World::new_v21_roster_bosses(2101)),
+            ("phase2-v22", Day1World::new_v22_eco_ruins(2202)),
+            ("phase2-v23", Day1World::new_v23_ocean_lunar(2303)),
+            ("phase2-full", Day1World::new_full_dst(2404)),
+        ];
+        for (tag, mut world) in cases {
+            let path = day1_test_path(tag);
+            remove_day1_test_files(&path);
+            world.step_tick(
+                1.0 / 30.0,
+                1.0,
+                &[
+                    SurvivalCommand::SelectFullCharacter {
+                        player_slot: 0,
+                        character_id: 17, // Wanda
+                    },
+                    SurvivalCommand::CookFullPot {
+                        player_slot: 0,
+                        ing0: 0,
+                        ing1: 1,
+                        ing2: 2,
+                        ing3: 3,
+                        portable: true,
+                    },
+                ],
+            );
+            let expected = world.survival_digest();
+            let written = write_day1_save_atomic(&path, &world).unwrap();
+            assert_eq!(written, expected);
+            let raw = fs::read(&path).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+            );
+            let restored = load_day1_save_verified(&path).unwrap();
+            assert_eq!(restored, world);
+            assert_eq!(restored.survival_digest(), expected);
+            let hud = restored.phase2_hud_fields(0).expect("phase2 hud fields");
+            assert_eq!(hud.full_character_id, 17);
+            assert_eq!(hud.cooked_dishes_count, 1);
+
+            let mut broken = world.clone();
+            broken.phase2 = None;
+            let (bad_bytes, _) = encode_day1_save(&broken).unwrap();
+            assert!(matches!(
+                decode_day1_save_verified(&bad_bytes),
+                Err(PersistenceError::InvalidWorldState(_))
+            ));
+            remove_day1_test_files(&path);
+        }
     }
 }

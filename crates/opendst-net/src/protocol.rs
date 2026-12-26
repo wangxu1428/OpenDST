@@ -58,6 +58,7 @@ pub enum PacketKind {
     ShardTransferAck = 18,
     CaveStatusSnapshot = 19,
     V10ParitySnapshot = 20,
+    Phase2WorldSnapshot = 21,
 }
 
 impl PacketKind {
@@ -82,6 +83,7 @@ impl PacketKind {
             18 => Ok(Self::ShardTransferAck),
             19 => Ok(Self::CaveStatusSnapshot),
             20 => Ok(Self::V10ParitySnapshot),
+            21 => Ok(Self::Phase2WorldSnapshot),
             other => Err(NetError::UnknownPacketKind(other)),
         }
     }
@@ -974,6 +976,139 @@ impl CaveStatusSnapshot {
 }
 
 pub const V10_PARITY_SNAPSHOT_SIZE: usize = 60;
+pub const PHASE2_WORLD_SNAPSHOT_SIZE: usize = 53;
+
+/// Stage 9–11 (`v2.1`–`v2.3` / `full_dst`) compact Phase 2 state snapshot
+/// (`PacketKind::Phase2WorldSnapshot = 21`). Keeps `PacketKind::3` unassigned and rejected.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Phase2WorldSnapshot {
+    pub server_tick: u64,
+    pub full_character_id: u8,
+    pub active_boss_kind: u8,
+    pub active_boss_hp: f32,
+    pub active_boss_max_hp: f32,
+    pub active_boss_phase: u8,
+    pub bosses_defeated_mask: u16,
+    pub beefalo_mounted: bool,
+    pub beefalo_domestication_permille: u16,
+    pub cooked_dishes_count: u32,
+    pub giant_crops_harvested: u16,
+    pub nightmare_phase: u8,
+    pub ancient_altar_repaired: bool,
+    pub on_boat: bool,
+    pub boat_hull_hp: f32,
+    pub boat_leaks: u8,
+    pub moon_phase: u8,
+    pub enlightenment_pct: u8,
+    pub fuelweaver_hp: f32,
+    pub champion_phase: u8,
+    pub champion_hp: f32,
+    pub deployed_structures_count: u32,
+}
+
+impl Phase2WorldSnapshot {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PHASE2_WORLD_SNAPSHOT_SIZE);
+        out.extend_from_slice(&self.server_tick.to_le_bytes());
+        out.push(self.full_character_id);
+        out.push(self.active_boss_kind);
+        out.extend_from_slice(&self.active_boss_hp.to_le_bytes());
+        out.extend_from_slice(&self.active_boss_max_hp.to_le_bytes());
+        out.push(self.active_boss_phase);
+        out.extend_from_slice(&self.bosses_defeated_mask.to_le_bytes());
+        out.push(u8::from(self.beefalo_mounted));
+        out.extend_from_slice(&self.beefalo_domestication_permille.to_le_bytes());
+        out.extend_from_slice(&self.cooked_dishes_count.to_le_bytes());
+        out.extend_from_slice(&self.giant_crops_harvested.to_le_bytes());
+        out.push(self.nightmare_phase);
+        out.push(u8::from(self.ancient_altar_repaired));
+        out.push(u8::from(self.on_boat));
+        out.extend_from_slice(&self.boat_hull_hp.to_le_bytes());
+        out.push(self.boat_leaks);
+        out.push(self.moon_phase);
+        out.push(self.enlightenment_pct);
+        out.extend_from_slice(&self.fuelweaver_hp.to_le_bytes());
+        out.push(self.champion_phase);
+        out.extend_from_slice(&self.champion_hp.to_le_bytes());
+        out.extend_from_slice(&self.deployed_structures_count.to_le_bytes());
+        debug_assert_eq!(out.len(), PHASE2_WORLD_SNAPSHOT_SIZE);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, NetError> {
+        if data.len() != PHASE2_WORLD_SNAPSHOT_SIZE {
+            return Err(NetError::BadPayload(
+                "invalid Phase2WorldSnapshot length".into(),
+            ));
+        }
+        let full_character_id = data[8];
+        let active_boss_kind = data[9];
+        let active_boss_phase = data[18];
+        let bosses_defeated_mask = u16::from_le_bytes([data[19], data[20]]);
+        let beefalo_domestication_permille = u16::from_le_bytes([data[22], data[23]]);
+        let nightmare_phase = data[30];
+        let moon_phase = data[38];
+        let enlightenment_pct = data[39];
+        let champion_phase = data[44];
+        let bool_flags = [data[21], data[31], data[32]];
+        if full_character_id > 17
+            || (active_boss_kind > 5 && active_boss_kind != u8::MAX)
+            || active_boss_phase > 15
+            || bosses_defeated_mask > 0x01FF
+            || beefalo_domestication_permille > 1000
+            || nightmare_phase > 3
+            || moon_phase > 3
+            || enlightenment_pct > 100
+            || champion_phase > 4
+            || bool_flags.into_iter().any(|b| b > 1)
+        {
+            return Err(NetError::BadPayload(
+                "invalid Phase2WorldSnapshot enum or flag field".into(),
+            ));
+        }
+        let active_boss_hp = f32::from_le_bytes(data[10..14].try_into().unwrap());
+        let active_boss_max_hp = f32::from_le_bytes(data[14..18].try_into().unwrap());
+        let boat_hull_hp = f32::from_le_bytes(data[33..37].try_into().unwrap());
+        let fuelweaver_hp = f32::from_le_bytes(data[40..44].try_into().unwrap());
+        let champion_hp = f32::from_le_bytes(data[45..49].try_into().unwrap());
+        if ![active_boss_hp, active_boss_max_hp]
+            .into_iter()
+            .all(|v| v.is_finite() && (0.0..=1_000_000.0).contains(&v))
+            || !(boat_hull_hp.is_finite() && (0.0..=10_000.0).contains(&boat_hull_hp))
+            || ![fuelweaver_hp, champion_hp]
+                .into_iter()
+                .all(|v| v.is_finite() && (0.0..=100_000.0).contains(&v))
+        {
+            return Err(NetError::BadPayload(
+                "out-of-range Phase2WorldSnapshot float field".into(),
+            ));
+        }
+        Ok(Self {
+            server_tick: u64::from_le_bytes(data[0..8].try_into().unwrap()),
+            full_character_id,
+            active_boss_kind,
+            active_boss_hp,
+            active_boss_max_hp,
+            active_boss_phase,
+            bosses_defeated_mask,
+            beefalo_mounted: data[21] == 1,
+            beefalo_domestication_permille,
+            cooked_dishes_count: u32::from_le_bytes(data[24..28].try_into().unwrap()),
+            giant_crops_harvested: u16::from_le_bytes([data[28], data[29]]),
+            nightmare_phase,
+            ancient_altar_repaired: data[31] == 1,
+            on_boat: data[32] == 1,
+            boat_hull_hp,
+            boat_leaks: data[37],
+            moon_phase,
+            enlightenment_pct,
+            fuelweaver_hp,
+            champion_phase,
+            champion_hp,
+            deployed_structures_count: u32::from_le_bytes(data[49..53].try_into().unwrap()),
+        })
+    }
+}
 
 /// Stage 6 (`v1.0`) compact multi-character, tech prototyper, minimap & audio hook parity snapshot
 /// (`PacketKind::V10ParitySnapshot = 20`). Leaves `PlayerHudSnapshot` (153B), `RaidStatusSnapshot`

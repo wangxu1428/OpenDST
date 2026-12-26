@@ -101,6 +101,42 @@ pub enum NetCommandKind {
     SelectCharacter { character_id: u8 },
     /// Stage 6 (`v1.0`): invoke character perk / station interaction (`0=primary`, `1=tent_sleep`, `2=panflute`, `3=v10_probe`).
     UseCharacterPerk { action: u8, param: u8 },
+    /// Stage 8/9: deploy craftable structure at exact world `(x, z)` coordinates.
+    DeployStructureAt { recipe_id: u8, x: f32, z: f32 },
+    /// Stage 9 (`v2.1`): select full 18-character roster (`0..=17`).
+    SelectFullCharacter { character_id: u8 },
+    /// Stage 9 (`v2.1`): invoke extended character / extended boss action (`0..=8`).
+    UseExtendedPerk { action: u8, param: u8 },
+    /// Stage 10 (`v2.2`): evaluate 81-recipe crockpot with ingredient table indices.
+    CookFullPot {
+        ing0: u8,
+        ing1: u8,
+        ing2: u8,
+        ing3: u8,
+        portable: bool,
+    },
+    /// Stage 10 (`v2.2`): interact with ecosystem actors (beefalo, pig king, beebox, pond).
+    EcosystemAction {
+        action: u8,
+        target_id: u32,
+        param: u8,
+    },
+    /// Stage 10 (`v2.2`): interact with 14-crop giant farming or Ruins Ancient Altar.
+    FarmingRuinsAction {
+        action: u8,
+        x_q: i16,
+        z_q: i16,
+        param: u8,
+    },
+    /// Stage 11 (`v2.3`): boat platform & Malbatross interaction.
+    OceanBoatAction {
+        action: u8,
+        dir_x_q: i16,
+        dir_z_q: i16,
+        param: u8,
+    },
+    /// Stage 11 (`v2.3`): lunar island, enlightenment, planar bosses, and moon phase probe.
+    LunarEndgameAction { action: u8, param: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +249,74 @@ impl ClientCommandPacket {
                 out.push(action);
                 out.push(param);
             }
+            NetCommandKind::DeployStructureAt { recipe_id, x, z } => {
+                out.push(20);
+                out.push(recipe_id);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&z.to_le_bytes());
+            }
+            NetCommandKind::SelectFullCharacter { character_id } => {
+                out.push(21);
+                out.push(character_id);
+            }
+            NetCommandKind::UseExtendedPerk { action, param } => {
+                out.push(22);
+                out.push(action);
+                out.push(param);
+            }
+            NetCommandKind::CookFullPot {
+                ing0,
+                ing1,
+                ing2,
+                ing3,
+                portable,
+            } => {
+                out.push(23);
+                out.push(ing0);
+                out.push(ing1);
+                out.push(ing2);
+                out.push(ing3);
+                out.push(u8::from(portable));
+            }
+            NetCommandKind::EcosystemAction {
+                action,
+                target_id,
+                param,
+            } => {
+                out.push(24);
+                out.push(action);
+                out.extend_from_slice(&target_id.to_le_bytes());
+                out.push(param);
+            }
+            NetCommandKind::FarmingRuinsAction {
+                action,
+                x_q,
+                z_q,
+                param,
+            } => {
+                out.push(25);
+                out.push(action);
+                out.extend_from_slice(&x_q.to_le_bytes());
+                out.extend_from_slice(&z_q.to_le_bytes());
+                out.push(param);
+            }
+            NetCommandKind::OceanBoatAction {
+                action,
+                dir_x_q,
+                dir_z_q,
+                param,
+            } => {
+                out.push(26);
+                out.push(action);
+                out.extend_from_slice(&dir_x_q.to_le_bytes());
+                out.extend_from_slice(&dir_z_q.to_le_bytes());
+                out.push(param);
+            }
+            NetCommandKind::LunarEndgameAction { action, param } => {
+                out.push(27);
+                out.push(action);
+                out.push(param);
+            }
         }
         out
     }
@@ -297,7 +401,54 @@ impl ClientCommandPacket {
                 action: data[9],
                 param: data[10],
             },
-            0..=19 => {
+            20 if data.len() == 18 => NetCommandKind::DeployStructureAt {
+                recipe_id: data[9],
+                x: f32::from_le_bytes([data[10], data[11], data[12], data[13]]),
+                z: f32::from_le_bytes([data[14], data[15], data[16], data[17]]),
+            },
+            21 if data.len() == 10 => NetCommandKind::SelectFullCharacter {
+                character_id: data[9],
+            },
+            22 if data.len() == 11 => NetCommandKind::UseExtendedPerk {
+                action: data[9],
+                param: data[10],
+            },
+            23 if data.len() == 14 => {
+                if data[13] > 1 {
+                    return Err(NetError::BadPayload(
+                        "invalid CookFullPot portable flag".into(),
+                    ));
+                }
+                NetCommandKind::CookFullPot {
+                    ing0: data[9],
+                    ing1: data[10],
+                    ing2: data[11],
+                    ing3: data[12],
+                    portable: data[13] == 1,
+                }
+            }
+            24 if data.len() == 15 => NetCommandKind::EcosystemAction {
+                action: data[9],
+                target_id: u32::from_le_bytes([data[10], data[11], data[12], data[13]]),
+                param: data[14],
+            },
+            25 if data.len() == 15 => NetCommandKind::FarmingRuinsAction {
+                action: data[9],
+                x_q: i16::from_le_bytes([data[10], data[11]]),
+                z_q: i16::from_le_bytes([data[12], data[13]]),
+                param: data[14],
+            },
+            26 if data.len() == 15 => NetCommandKind::OceanBoatAction {
+                action: data[9],
+                dir_x_q: i16::from_le_bytes([data[10], data[11]]),
+                dir_z_q: i16::from_le_bytes([data[12], data[13]]),
+                param: data[14],
+            },
+            27 if data.len() == 11 => NetCommandKind::LunarEndgameAction {
+                action: data[9],
+                param: data[10],
+            },
+            0..=27 => {
                 return Err(NetError::BadPayload(
                     "invalid ClientCommandPacket length".into(),
                 ))
@@ -540,6 +691,28 @@ fn is_valid_kind(kind: &NetCommandKind) -> bool {
         }
         NetCommandKind::SelectCharacter { character_id } => *character_id <= 5,
         NetCommandKind::UseCharacterPerk { action, .. } => *action <= 3,
+        NetCommandKind::DeployStructureAt { recipe_id, x, z } => {
+            (1..=36).contains(recipe_id)
+                && x.is_finite()
+                && z.is_finite()
+                && x.abs() <= 512.0
+                && z.abs() <= 512.0
+        }
+        NetCommandKind::SelectFullCharacter { character_id } => *character_id <= 17,
+        NetCommandKind::UseExtendedPerk { action, .. } => *action <= 8,
+        NetCommandKind::CookFullPot {
+            ing0,
+            ing1,
+            ing2,
+            ing3,
+            ..
+        } => [*ing0, *ing1, *ing2, *ing3].into_iter().all(|i| i < 128),
+        NetCommandKind::EcosystemAction { action, .. } => *action <= 7,
+        NetCommandKind::FarmingRuinsAction {
+            action, x_q, z_q, ..
+        } => *action <= 8 && x_q.abs() <= 1024 && z_q.abs() <= 1024,
+        NetCommandKind::OceanBoatAction { action, .. } => *action <= 7,
+        NetCommandKind::LunarEndgameAction { action, .. } => *action <= 7,
     }
 }
 

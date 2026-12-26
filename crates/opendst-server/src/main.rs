@@ -15,10 +15,10 @@ use opendst_net::{
     decode_packet, encode_packet, AoiConfig, AoiDeltaFrame, AoiSelfState, BoundedOutboundQueue,
     CaveStatusSnapshot, ClientAoiTracker, ClientCommandPacket, ClientHello, ClientReconnect,
     ClientSessionState, ClientShardJoin, ClientTransport, DeliveryMode, EntityNetSnapshot,
-    InputValidator, LinkImpairmentConfig, NetCommandKind, PacketKind, PeerId, PlayerHudSnapshot,
-    QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerReconnectAck, ServerTransport,
-    ServerWelcome, SessionToken, ShardRedirect, ShardTransferAck, SimulatedNetworkHub,
-    TransportEvent, UdpClientTransport, UdpServerTransport, V10ParitySnapshot,
+    InputValidator, LinkImpairmentConfig, NetCommandKind, PacketKind, PeerId, Phase2WorldSnapshot,
+    PlayerHudSnapshot, QuantizedEntityNetState, RaidStatusSnapshot, SaveAck, ServerReconnectAck,
+    ServerTransport, ServerWelcome, SessionToken, ShardRedirect, ShardTransferAck,
+    SimulatedNetworkHub, TransportEvent, UdpClientTransport, UdpServerTransport, V10ParitySnapshot,
 };
 use opendst_persistence::{
     capture_snapshot, combined_snapshot_digest, encode_snapshot, load_day1_save_verified,
@@ -2450,6 +2450,34 @@ fn day1_cave_status_snapshot(
     })
 }
 
+fn day1_phase2_world_snapshot(world: &Day1World, player_slot: u32) -> Option<Phase2WorldSnapshot> {
+    let f = world.phase2_hud_fields(player_slot)?;
+    Some(Phase2WorldSnapshot {
+        server_tick: world.tick,
+        full_character_id: f.full_character_id,
+        active_boss_kind: f.active_boss_kind,
+        active_boss_hp: f.active_boss_hp,
+        active_boss_max_hp: f.active_boss_max_hp,
+        active_boss_phase: f.active_boss_phase,
+        bosses_defeated_mask: f.bosses_defeated_mask,
+        beefalo_mounted: f.beefalo_mounted,
+        beefalo_domestication_permille: f.beefalo_domestication_permille,
+        cooked_dishes_count: f.cooked_dishes_count,
+        giant_crops_harvested: f.giant_crops_harvested,
+        nightmare_phase: f.nightmare_phase,
+        ancient_altar_repaired: f.ancient_altar_repaired,
+        on_boat: f.on_boat,
+        boat_hull_hp: f.boat_hull_hp,
+        boat_leaks: f.boat_leaks,
+        moon_phase: f.moon_phase,
+        enlightenment_pct: f.enlightenment_pct,
+        fuelweaver_hp: f.fuelweaver_hp,
+        champion_phase: f.champion_phase,
+        champion_hp: f.champion_hp,
+        deployed_structures_count: f.deployed_structures_count,
+    })
+}
+
 fn day1_v10_parity_snapshot(world: &Day1World, player_slot: u32) -> Option<V10ParitySnapshot> {
     let f = world.v10_hud_fields(player_slot)?;
     Some(V10ParitySnapshot {
@@ -2545,6 +2573,16 @@ fn send_day1_snapshots(
             tick as u16,
             tick,
             &v10.encode(),
+        )
+        .map_err(|error| error.to_string())?;
+        queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
+    }
+    if let Some(p2) = day1_phase2_world_snapshot(world, peer.player_slot) {
+        let packet = encode_packet(
+            PacketKind::Phase2WorldSnapshot,
+            tick as u16,
+            tick,
+            &p2.encode(),
         )
         .map_err(|error| error.to_string())?;
         queue_live_packet(server, peer_id, peer, packet, DeliveryMode::Unreliable, tick)?;
@@ -2751,6 +2789,76 @@ fn map_day1_command(
             }
             Some(SurvivalCommand::UseCharacterPerk { player_slot, action, param })
         }
+        NetCommandKind::DeployStructureAt { recipe_id, x, z } => {
+            if !x.is_finite() || !z.is_finite() || craft_recipe_from_code(recipe_id).is_none() {
+                return None;
+            }
+            Some(SurvivalCommand::DeployStructureAt { player_slot, recipe_id, x, z })
+        }
+        NetCommandKind::SelectFullCharacter { character_id } => {
+            let is_phase2 = matches!(
+                scenario,
+                SurvivalScenario::V21RosterBosses
+                    | SurvivalScenario::V22EcoRuins
+                    | SurvivalScenario::V23OceanLunar
+                    | SurvivalScenario::FullDst
+            );
+            if !is_phase2 || character_id > 17 {
+                return None;
+            }
+            if target_tick > 1 && !allow_scenario_commands {
+                log::warn!(
+                    "rejecting mid-session SelectFullCharacter({character_id}) from player_slot={player_slot}: scenario={scenario:?}, tick={target_tick}, allow_scenario_commands={allow_scenario_commands}"
+                );
+                return None;
+            }
+            Some(SurvivalCommand::SelectFullCharacter { player_slot, character_id })
+        }
+        NetCommandKind::UseExtendedPerk { action, param } => {
+            if action > 8 {
+                return None;
+            }
+            Some(SurvivalCommand::UseExtendedPerk { player_slot, action, param })
+        }
+        NetCommandKind::CookFullPot { ing0, ing1, ing2, ing3, portable } => {
+            Some(SurvivalCommand::CookFullPot { player_slot, ing0, ing1, ing2, ing3, portable })
+        }
+        NetCommandKind::EcosystemAction { action, target_id, param } => {
+            if action > 7 {
+                return None;
+            }
+            Some(SurvivalCommand::EcosystemAction { player_slot, action, target_id, param })
+        }
+        NetCommandKind::FarmingRuinsAction { action, x_q, z_q, param } => {
+            if action > 8 {
+                return None;
+            }
+            if action == 8 && !allow_scenario_commands {
+                log::warn!(
+                    "rejecting nightmare probe FarmingRuinsAction(action=8) from player_slot={player_slot}: allow_scenario_commands=false"
+                );
+                return None;
+            }
+            Some(SurvivalCommand::FarmingRuinsAction { player_slot, action, x_q, z_q, param })
+        }
+        NetCommandKind::OceanBoatAction { action, dir_x_q, dir_z_q, param } => {
+            if action > 7 {
+                return None;
+            }
+            Some(SurvivalCommand::OceanBoatAction { player_slot, action, dir_x_q, dir_z_q, param })
+        }
+        NetCommandKind::LunarEndgameAction { action, param } => {
+            if action > 7 {
+                return None;
+            }
+            if action == 7 && !allow_scenario_commands {
+                log::warn!(
+                    "rejecting moon phase probe LunarEndgameAction(action=7) from player_slot={player_slot}: allow_scenario_commands=false"
+                );
+                return None;
+            }
+            Some(SurvivalCommand::LunarEndgameAction { player_slot, action, param })
+        }
         NetCommandKind::HarvestResource { .. }
         | NetCommandKind::ChatPing { .. }
         | NetCommandKind::RequestSave => None,
@@ -2789,9 +2897,13 @@ fn run_live_day1_server_with_stop(
         && scenario != "v09_caves_master"
         && scenario != "v09_caves_under"
         && scenario != "v10_parity"
+        && scenario != "v21_roster_bosses"
+        && scenario != "v22_eco_ruins"
+        && scenario != "v23_ocean_lunar"
+        && scenario != "full_dst"
     {
         return Err(format!(
-            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, v08_raid_coop, v09_caves_master, v09_caves_under, or v10_parity"
+            "unsupported live scenario {scenario:?}; expected day1_survival, v06_survival, v07_world, v08_raid_coop, v09_caves_master, v09_caves_under, v10_parity, v21_roster_bosses, v22_eco_ruins, v23_ocean_lunar, or full_dst"
         ));
     }
     if cli.resume_day1 && cli.save_dir.is_none() {
@@ -2814,6 +2926,14 @@ fn run_live_day1_server_with_stop(
                 .map_err(|e| format!("failed to persist boot WAL recovery save: {e}"))?;
         }
         loaded
+    } else if scenario == "full_dst" {
+        Day1World::new_full_dst(cli.seed)
+    } else if scenario == "v23_ocean_lunar" {
+        Day1World::new_v23_ocean_lunar(cli.seed)
+    } else if scenario == "v22_eco_ruins" {
+        Day1World::new_v22_eco_ruins(cli.seed)
+    } else if scenario == "v21_roster_bosses" {
+        Day1World::new_v21_roster_bosses(cli.seed)
     } else if scenario == "v10_parity" {
         Day1World::new_v10_parity(cli.seed)
     } else if scenario == "v09_caves_master" {
@@ -4238,7 +4358,8 @@ fn run_live_day1_server_transport(
                             | PacketKind::ClientShardJoin
                             | PacketKind::ShardTransferAck
                             | PacketKind::CaveStatusSnapshot
-                            | PacketKind::V10ParitySnapshot => {}
+                            | PacketKind::V10ParitySnapshot
+                            | PacketKind::Phase2WorldSnapshot => {}
                         }
                     }
                     if let Some(err) = peer_send_err {
@@ -6875,10 +6996,13 @@ mod live_tests {
         stop1.store(true, std::sync::atomic::Ordering::Relaxed);
         t1.join().unwrap().unwrap();
 
-        // Verify Schema v8 header on disk.
+        // Verify current ODSV Schema v9 header on disk (v8 remains loadable for backward compatibility).
         let save_bytes = fs::read(day1_save_path(&base)).unwrap();
         assert_eq!(&save_bytes[..4], b"ODSV");
-        assert_eq!(u32::from_le_bytes(save_bytes[4..8].try_into().unwrap()), 8);
+        assert_eq!(
+            u32::from_le_bytes(save_bytes[4..8].try_into().unwrap()),
+            opendst_persistence::SURVIVAL_PERSISTENCE_SCHEMA_VERSION
+        );
 
         // Cold restart Server #2 with --resume-day1 and verify bit-exact world_digest + V10ParitySnapshot parity!
         let mut cli2 = test_cli(base.clone());
@@ -7000,5 +7124,125 @@ mod live_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn phase2_command_gating_and_full_dst_live_udp_roundtrip() {
+        // Verify probe and mid-session character switch gating.
+        let sel = NetCommandKind::SelectFullCharacter { character_id: 17 };
+        assert_eq!(
+            map_day1_command(sel.clone(), 0, 1, 1, SurvivalScenario::Day1Survival, true),
+            None
+        );
+        assert_eq!(
+            map_day1_command(sel.clone(), 0, 1, 1, SurvivalScenario::FullDst, false),
+            Some(SurvivalCommand::SelectFullCharacter { player_slot: 0, character_id: 17 })
+        );
+        assert_eq!(
+            map_day1_command(sel.clone(), 0, 2, 2, SurvivalScenario::FullDst, false),
+            None
+        );
+        assert_eq!(
+            map_day1_command(sel, 0, 2, 2, SurvivalScenario::FullDst, true),
+            Some(SurvivalCommand::SelectFullCharacter { player_slot: 0, character_id: 17 })
+        );
+        assert_eq!(
+            map_day1_command(
+                NetCommandKind::FarmingRuinsAction { action: 8, x_q: 0, z_q: 0, param: 2 },
+                0, 1, 1, SurvivalScenario::FullDst, false
+            ),
+            None
+        );
+        assert_eq!(
+            map_day1_command(
+                NetCommandKind::LunarEndgameAction { action: 7, param: 10 },
+                0, 1, 1, SurvivalScenario::FullDst, false
+            ),
+            None
+        );
+        assert_eq!(
+            map_day1_command(
+                NetCommandKind::LunarEndgameAction { action: 7, param: 10 },
+                0, 1, 1, SurvivalScenario::FullDst, true
+            ),
+            Some(SurvivalCommand::LunarEndgameAction { player_slot: 0, action: 7, param: 10 })
+        );
+
+        let save_dir = std::env::temp_dir().join(format!(
+            "opendst-phase2-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&save_dir);
+        let mut cli = test_cli(save_dir.clone());
+        cli.serve = Some("127.0.0.1:0".into());
+        cli.scenario = Some("full_dst".into());
+        cli.allow_scenario_commands = true;
+        cli.max_ticks = None;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let handle = thread::spawn(move || run_live_day1_server_with_stop(&cli, Some(ready_tx), Some(stop_bg)));
+        let addr = ready_rx.recv_timeout(Duration::from_secs(5)).expect("server ready");
+
+        let mut client = UdpClientTransport::connect(addr).unwrap();
+        let hello = encode_packet(
+            PacketKind::ClientHello,
+            1,
+            0,
+            &ClientHello { name: "P2".into() }.encode(),
+        ).unwrap();
+        client.send(DeliveryMode::ReliableOrdered, &hello).unwrap();
+
+        let wait_snap = |cli: &mut UdpClientTransport, pred: &dyn Fn(&Phase2WorldSnapshot) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                for ev in cli.poll_events().unwrap() {
+                    if let TransportEvent::Message { payload, .. } = ev {
+                        if let Ok((hdr, body)) = decode_packet(&payload) {
+                            if hdr.kind == PacketKind::Phase2WorldSnapshot {
+                                if let Ok(s) = Phase2WorldSnapshot::decode(body) {
+                                    if pred(&s) {
+                                        return s;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for Phase2WorldSnapshot");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let init = wait_snap(&mut client, &|_| true);
+        assert_eq!(init.active_boss_kind, 0); // Dragonfly spawned in FullDst
+        assert!(init.fuelweaver_hp > 0.0);
+        assert!(init.champion_hp > 0.0);
+
+        let mut seq = 2u32;
+        for kind in [
+            NetCommandKind::SelectFullCharacter { character_id: 17 },
+            NetCommandKind::CookFullPot { ing0: 0, ing1: 1, ing2: 2, ing3: 3, portable: true },
+            NetCommandKind::LunarEndgameAction { action: 7, param: 10 }, // Full moon day
+        ] {
+            let pkt = encode_packet(
+                PacketKind::ClientCommand,
+                seq as u16,
+                1,
+                &ClientCommandPacket { client_seq: seq, client_tick: 1, kind }.encode(),
+            ).unwrap();
+            client.send(DeliveryMode::ReliableOrdered, &pkt).unwrap();
+            seq += 1;
+        }
+        let updated = wait_snap(&mut client, &|s| {
+            s.full_character_id == 17 && s.cooked_dishes_count >= 1 && s.moon_phase == 2
+        });
+        assert_eq!(updated.full_character_id, 17);
+        assert_eq!(updated.moon_phase, 2);
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let res = handle.join().unwrap();
+        assert!(res.is_ok(), "server exited with error: {res:?}");
+        let _ = std::fs::remove_dir_all(&save_dir);
     }
 }

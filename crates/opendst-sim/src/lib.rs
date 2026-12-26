@@ -7,6 +7,7 @@ pub mod ai;
 pub mod bosses;
 pub mod caves;
 pub mod characters;
+pub mod characters_ext;
 pub mod climate;
 pub mod scheduler;
 pub mod shard;

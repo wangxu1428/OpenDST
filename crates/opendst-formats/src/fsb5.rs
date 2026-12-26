@@ -24,6 +24,8 @@ const CHUNK_FREQUENCY: u8 = 2;
 const CHUNK_LOOP: u8 = 3;
 const CHUNK_VORBIS_DATA: u8 = 11;
 const CHUNK_PEAK_VOLUME: u8 = 13;
+const MAX_FSB5_SAMPLE_NAME_BYTES: usize = 1024;
+const MAX_FSB5_TOTAL_NAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// FMOD FSB5 audio sample encoding format (`mode` field in container header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -744,6 +746,7 @@ fn parse_name_table(
     }
 
     let mut names = Vec::with_capacity(num_samples);
+    let mut total_name_bytes = 0usize;
     for i in 0..num_samples {
         let rel = read_u32_le(table, i * 4)? as usize;
         if rel >= table.len() {
@@ -752,11 +755,27 @@ fn parse_name_table(
                 table.len()
             )));
         }
-        let end = table[rel..]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|p| rel + p)
-            .unwrap_or(table.len());
+        let scan_limit = table
+            .len()
+            .min(rel.saturating_add(MAX_FSB5_SAMPLE_NAME_BYTES + 1));
+        let end = match table[rel..scan_limit].iter().position(|&b| b == 0) {
+            Some(p) => rel + p,
+            None if scan_limit - rel > MAX_FSB5_SAMPLE_NAME_BYTES => {
+                return Err(FormatError::Invalid(format!(
+                    "FSB5 sample name length exceeds cap {MAX_FSB5_SAMPLE_NAME_BYTES}"
+                )));
+            }
+            None => scan_limit,
+        };
+        let name_len = end - rel;
+        total_name_bytes = total_name_bytes
+            .checked_add(name_len)
+            .ok_or_else(|| FormatError::Invalid("FSB5 total name bytes overflow".into()))?;
+        if total_name_bytes > MAX_FSB5_TOTAL_NAME_BYTES {
+            return Err(FormatError::Invalid(format!(
+                "FSB5 cumulative sample name bytes exceed cap {MAX_FSB5_TOTAL_NAME_BYTES}"
+            )));
+        }
         let name = String::from_utf8_lossy(&table[rel..end]).into_owned();
         names.push(Some(name));
     }
@@ -1183,5 +1202,35 @@ mod tests {
         assert_eq!(decoded_combos.len(), all_combos.len());
         assert!(nonzero_rms_count > 0);
         assert!(max_rms > 0.01);
+    }
+
+    #[test]
+    fn name_table_rejects_oversized_and_quadratic_duplicate_names() {
+        // 1) Duplicate offsets pointing to a single name > MAX_FSB5_SAMPLE_NAME_BYTES.
+        let num_a = 8usize;
+        let str_off_a = (num_a * 4) as u32;
+        let mut table_a = Vec::with_capacity(num_a * 4 + MAX_FSB5_SAMPLE_NAME_BYTES + 16);
+        for _ in 0..num_a {
+            table_a.extend_from_slice(&str_off_a.to_le_bytes());
+        }
+        table_a.extend(std::iter::repeat_n(b'a', MAX_FSB5_SAMPLE_NAME_BYTES + 8));
+        table_a.push(0);
+        let err_a = parse_name_table(&table_a, 0, table_a.len(), num_a)
+            .expect_err("oversized sample name must be rejected");
+        assert!(matches!(err_a, FormatError::Invalid(_)));
+
+        // 2) Many duplicate offsets pointing to a valid 1000-byte name -> > 8 MiB cumulative cap.
+        let name_len = 1000usize;
+        let num_b = (MAX_FSB5_TOTAL_NAME_BYTES / name_len) + 100;
+        let str_off_b = (num_b * 4) as u32;
+        let mut table_b = Vec::with_capacity(num_b * 4 + name_len + 1);
+        for _ in 0..num_b {
+            table_b.extend_from_slice(&str_off_b.to_le_bytes());
+        }
+        table_b.extend(std::iter::repeat_n(b'b', name_len));
+        table_b.push(0);
+        let err_b = parse_name_table(&table_b, 0, table_b.len(), num_b)
+            .expect_err("quadratic duplicate name amplification must be rejected");
+        assert!(matches!(err_b, FormatError::Invalid(_)));
     }
 }

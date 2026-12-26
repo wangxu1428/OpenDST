@@ -182,6 +182,10 @@ impl FsbBankLru {
         self.entries.get_mut(&key)
     }
 
+    fn remove(&mut self, key: &Arc<str>) {
+        self.entries.remove(key);
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
@@ -264,9 +268,27 @@ impl FevPcmLru {
         );
     }
 
+    fn remove_bank(&mut self, bank_key: &Arc<str>) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|(bk, _), entry| {
+            if bk == bank_key {
+                removed_bytes = removed_bytes.saturating_add(entry.byte_size());
+                false
+            } else {
+                true
+            }
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -281,6 +303,7 @@ pub struct FevAudioRouter {
     pcm_cache: FevPcmLru,
     stats: FevAudioStats,
     skipped_fev_files: usize,
+    dir_errors: usize,
 }
 
 impl Default for FevAudioRouter {
@@ -312,6 +335,7 @@ impl FevAudioRouter {
             pcm_cache: FevPcmLru::new(max_pcm_clips, max_pcm_bytes),
             stats: FevAudioStats::default(),
             skipped_fev_files: 0,
+            dir_errors: 0,
         }
     }
 
@@ -324,17 +348,31 @@ impl FevAudioRouter {
     /// Mount all `*.fev` projects and index all `*.fsb` banks directly inside `sound_dir`.
     ///
     /// Non-`.fev`/`.fsb` files and corrupted `.fev` files are skipped without panicking.
+    /// Replacing an already-indexed bank invalidates its cached header and decoded PCM entries.
     pub fn mount_sound_dir(&mut self, sound_dir: &Path) -> usize {
-        if !sound_dir.is_dir() {
+        if !sound_dir.exists() {
             return 0;
         }
-        let Ok(read_dir) = std::fs::read_dir(sound_dir) else {
-            return 0;
+        let read_dir = match std::fs::read_dir(sound_dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                self.dir_errors += 1;
+                log::warn!("failed to read sound dir '{}': {err}", sound_dir.display());
+                return 0;
+            }
         };
 
         let mut fev_paths = Vec::new();
         let mut fsb_paths = Vec::new();
-        for entry in read_dir.filter_map(Result::ok) {
+        for entry_res in read_dir {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    self.dir_errors += 1;
+                    log::warn!("failed to read entry in '{}': {err}", sound_dir.display());
+                    continue;
+                }
+            };
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -356,7 +394,9 @@ impl FevAudioRouter {
                 continue;
             };
             let key = self.intern_bank_lower(stem);
-            self.fsb_paths.insert(key, path);
+            if self.fsb_paths.insert(Arc::clone(&key), path).is_some() {
+                self.invalidate_bank_cache(&key);
+            }
         }
         self.stats.fsb_banks_indexed = self.fsb_paths.len();
 
@@ -387,11 +427,21 @@ impl FevAudioRouter {
         Ok(count)
     }
 
-    /// Register a single `.fsb` path under a case-insensitive bank stem.
+    /// Register or replace a single `.fsb` path under a case-insensitive bank stem.
+    ///
+    /// Replacing an existing bank stem evicts any cached header and decoded PCM entries
+    /// for that bank so stale audio is never served.
     pub fn register_fsb_path(&mut self, bank_stem: &str, path: PathBuf) {
         let key = self.intern_bank_lower(bank_stem);
-        self.fsb_paths.insert(key, path);
+        if self.fsb_paths.insert(Arc::clone(&key), path).is_some() {
+            self.invalidate_bank_cache(&key);
+        }
         self.stats.fsb_banks_indexed = self.fsb_paths.len();
+    }
+
+    fn invalidate_bank_cache(&mut self, bank_key: &Arc<str>) {
+        self.bank_cache.remove(bank_key);
+        self.pcm_cache.remove_bank(bank_key);
     }
 
     /// Current router statistics snapshot.
@@ -402,6 +452,11 @@ impl FevAudioRouter {
     /// Number of `.fev` files that failed to parse and were safely skipped.
     pub fn skipped_fev_files(&self) -> usize {
         self.skipped_fev_files
+    }
+
+    /// Number of directory or directory-entry I/O errors encountered in `mount_sound_dir`.
+    pub fn skipped_dir_errors(&self) -> usize {
+        self.dir_errors
     }
 
     /// Resolve a DST event path via `.fev` metadata, deterministically pick a weighted wave
@@ -1351,6 +1406,63 @@ mod tests {
 
         // 3D event at (500, 0) is culled.
         assert!(!router.ingest_sound_event(&mut eng_2d, 4, "volproj/fx/loud_3d", None, 1.0, (500.0, 0.0), false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_fsb_path_and_remount_invalidate_stale_cache_and_track_dir_errors() {
+        let dir = make_temp_dir("invalidate");
+        let path_v1 = dir.join("swap.fsb");
+        let path_v2 = dir.join("swap_v2.fsb");
+        std::fs::write(&path_v1, build_synthetic_fsb5_pcm16(&[440.0], 44_100, 512))
+            .expect("write v1 fsb");
+        std::fs::write(&path_v2, build_synthetic_fsb5_pcm16(&[880.0], 44_100, 1_024))
+            .expect("write v2 fsb");
+        let fev = build_synthetic_fev(
+            "SwapProj",
+            &["swap"],
+            "fx",
+            &[("ping", 0)],
+            &[("s_ping", &[(1, 0, 0)])],
+        );
+        std::fs::write(dir.join("swap.fev"), fev).expect("write swap.fev");
+
+        let mut router = FevAudioRouter::new();
+        assert_eq!(router.mount_sound_dir(&dir), 1);
+        assert_eq!(router.skipped_dir_errors(), 0);
+
+        let clip1 = router
+            .resolve_and_decode("swapproj/fx/ping", 1)
+            .expect("decode v1");
+        assert_eq!(clip1.samples_stereo.len(), 512 * 2);
+        assert_eq!(router.cache_lens(), (1, 1));
+        assert!(router.pcm_cache.total_bytes() > 0);
+        let decoded_after_v1 = router.stats().pcm_decoded_new;
+
+        // Replacing bank path evicts both bank header and PCM cache entries.
+        router.register_fsb_path("SWAP", path_v2);
+        assert_eq!(router.cache_lens(), (0, 0));
+        assert_eq!(router.pcm_cache.total_bytes(), 0);
+
+        let clip2 = router
+            .resolve_and_decode("swapproj/fx/ping", 1)
+            .expect("decode v2");
+        assert_eq!(clip2.samples_stereo.len(), 1_024 * 2);
+        assert_eq!(router.stats().pcm_decoded_new, decoded_after_v1 + 1);
+
+        // Remounting overwrites swap.fsb and invalidates cached v2 audio.
+        assert_eq!(router.mount_sound_dir(&dir), 1);
+        assert_eq!(router.cache_lens(), (0, 0));
+        assert_eq!(router.pcm_cache.total_bytes(), 0);
+        let clip3 = router
+            .resolve_and_decode("swapproj/fx/ping", 1)
+            .expect("decode remounted v1");
+        assert_eq!(clip3.samples_stereo.len(), 512 * 2);
+
+        // Passing a regular file to mount_sound_dir records a dir error instead of swallowing it.
+        assert_eq!(router.mount_sound_dir(&path_v1), 0);
+        assert_eq!(router.skipped_dir_errors(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

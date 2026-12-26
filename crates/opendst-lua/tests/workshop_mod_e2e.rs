@@ -220,7 +220,8 @@ if pcall then pcall(function() while true do end end) else while true do end end
     .unwrap();
 
     // Mod E: malicious `modmain.lua` probing `GLOBAL.os.execute`, `GLOBAL.io.open`,
-    // `GLOBAL.package.loadlib`, binary `load("\x1bLJ...")`, and partial hook scrub.
+    // `GLOBAL.package.loadlib`, `GLOBAL.package.searchpath`, `GLOBAL.package.cpath`,
+    // binary `load`/`loadstring`, `loadfile` traversal, partial hook scrub, and `AddAction` undo.
     let mod_e = workshop_dir.join("100005");
     fs::create_dir_all(&mod_e).unwrap();
     fs::write(
@@ -241,13 +242,16 @@ assert(GLOBAL.os.execute == nil, "GLOBAL.os.execute must be nil")
 assert(GLOBAL.os.remove == nil, "GLOBAL.os.remove must be nil")
 assert(GLOBAL.io == nil, "GLOBAL.io must be nil")
 assert(GLOBAL.package.loadlib == nil, "GLOBAL.package.loadlib must be nil")
+assert(GLOBAL.package.searchpath == nil, "GLOBAL.package.searchpath must be nil")
+assert(GLOBAL.package.cpath == "", "GLOBAL.package.cpath must be empty")
 local bf, berr = GLOBAL.load("\27LJ\1\0")
 assert(bf == nil and berr ~= nil, "binary load must be rejected")
 local lf, lerr = GLOBAL.loadstring("\27LuaQ\0")
 assert(lf == nil and lerr ~= nil, "binary loadstring must be rejected")
 local hf, herr = GLOBAL.loadfile("../secret.lua")
 assert(hf == nil and herr ~= nil, "host loadfile traversal must be rejected")
--- Register a hook, then fail: staged registration must scrub it so it never fires!
+-- Register a hook and an action, then fail: staged rollback must scrub both immediately!
+AddAction("EVIL_ACTION", "Evil", function() return true end)
 AddPrefabPostInit("wilson", function(inst)
     inst.evil_partial_hook_fired = true
 end)
@@ -256,7 +260,7 @@ error("intentional modmain failure")
     )
     .unwrap();
 
-    // Mod F: `GetModConfigData` honoring `get_local_config` & non-contiguous table.
+    // Mod F: `GetModConfigData` honoring `get_local_config`, non-contiguous table, & sparse `options`.
     let mod_f = workshop_dir.join("100006");
     fs::create_dir_all(&mod_f).unwrap();
     fs::write(
@@ -268,7 +272,16 @@ api_version_dst = 10
 dst_compatible = true
 priority = -1
 configuration_options = {
-    [1] = { name = "OPT_A", default = "def_a", saved_server = "srv_a", saved_client = "cli_a" },
+    [1] = {
+        name = "OPT_A",
+        default = "def_a",
+        saved_server = "srv_a",
+        saved_client = "cli_a",
+        options = {
+            [1] = { description = "First", data = "first" },
+            [5] = { description = "Fifth", data = "fifth" },
+        },
+    },
     [4] = { name = "OPT_B", default = true, saved = false },
 }
 "#,
@@ -277,6 +290,10 @@ configuration_options = {
     fs::write(
         mod_f.join("modmain.lua"),
         r#"
+local opt_a = modinfo.configuration_options[1]
+assert(#opt_a.options == 2, "sparse options must be compacted deterministically")
+assert(opt_a.options[1].data == "first" and opt_a.options[2].data == "fifth", "sparse option order broken")
+assert(not GLOBAL.KnownModIndex:IsModEnabled("workshop-100005"), "failed mod E must already be rolled back before mod F")
 GLOBAL.CFG_F = {
     srv = GetModConfigData("OPT_A", false),
     cli = GetModConfigData("OPT_A", true),
@@ -303,6 +320,22 @@ GLOBAL.CFG_F = {
     let vfs = Arc::new(vfs);
     let provider: Arc<dyn ScriptProvider> = Arc::clone(&vfs) as Arc<dyn ScriptProvider>;
     let lua_rt = LuaRuntime::new(provider).expect("create LuaRuntime");
+    lua_rt.lua().globals().raw_set("ACTIONS", lua_rt.lua().create_table().unwrap()).unwrap();
+    lua_rt
+        .lua()
+        .load(
+            r#"
+            TheNet = {
+                IsDedicated = function() return true end,
+                GetServerIsDedicated = function() return true end,
+                GetIsServer = function() return true end,
+                GetIsServerAdmin = function() return false end,
+                GetIsMasterSimulation = function() return true end,
+            }
+            "#,
+        )
+        .exec()
+        .unwrap();
 
     let report = mod_rt
         .load_into_lua(lua_rt.lua(), vfs)
@@ -378,7 +411,13 @@ GLOBAL.CFG_F = {
             assert(wilson.mod_a_prefab_hit == "A:5", "mod A prefab postinit mutation missing")
             assert(wilson.mod_b_prefab_hit == true, "mod B prefab postinit mutation missing")
             assert(wilson.evil_partial_hook_fired == nil, "failed mod E partial hook leaked!")
+            assert(ACTIONS.EVIL_ACTION == nil, "failed mod E AddAction must be rolled back!")
             assert(not KnownModIndex:IsModEnabled("workshop-100005"), "failed mod E must not be enabled")
+            assert(TheNet:IsDedicated() == true, "load_into_lua must restore TheNet:IsDedicated")
+            assert(TheNet:GetServerIsDedicated() == true, "load_into_lua must restore TheNet:GetServerIsDedicated")
+            assert(TheNet:GetIsServerAdmin() == false, "load_into_lua must restore TheNet:GetIsServerAdmin")
+            assert(KnownModIndex:GetModConfigurationOption("workshop-100001", "DAMAGE_MULT", false) == 5, "KMI config override mismatch")
+            assert(KnownModIndex:GetModConfigurationOption("workshop-100001", "ENABLED", false) == false, "KMI bool false override mismatch")
             local hp = {}
             for _, fn in ipairs(ModManager:GetPostInitFns("ComponentPostInit", "health")) do fn(hp) end
             assert(hp.mod_a_comp_hit == true, "component postinit mutation missing")
@@ -396,12 +435,67 @@ GLOBAL.CFG_F = {
 }
 
 #[test]
+fn nested_modimport_preserves_budget_and_pcall_cannot_swallow_cancel() {
+    let root = unique_temp_dir("budget");
+    let workshop_dir = root.join("workshop/content/322330");
+    let mod_a = workshop_dir.join("200001");
+    fs::create_dir_all(&mod_a).unwrap();
+    fs::write(
+        mod_a.join("modinfo.lua"),
+        "name = 'Budget Test'\nversion = '1'\napi_version_dst = 10\ndst_compatible = true\n",
+    )
+    .unwrap();
+    fs::write(mod_a.join("child.lua"), "local x = 0; for i = 1, 100 do x = x + i end\n").unwrap();
+    fs::write(
+        mod_a.join("modmain.lua"),
+        r#"
+modimport("child")
+pcall(function()
+    while true do end
+end)
+GLOBAL.SHOULD_NEVER_REACH = true
+"#,
+    )
+    .unwrap();
+
+    let install = make_minimal_install(&root);
+    let mut vfs = VirtualFs::open(install).unwrap();
+    let mut mod_rt = WorkshopModRuntime::from_workshop_dir(&workshop_dir, None)
+        .unwrap()
+        .with_modmain_max_ops(25_000);
+    mod_rt.mount_into_vfs(&mut vfs).unwrap();
+    let vfs = Arc::new(vfs);
+    let provider: Arc<dyn ScriptProvider> = Arc::clone(&vfs) as Arc<dyn ScriptProvider>;
+    let lua_rt = LuaRuntime::new(provider).unwrap();
+    let report = mod_rt.load_into_lua(lua_rt.lua(), vfs).unwrap().clone();
+    let rep = report.find("200001").expect("budget mod report");
+    assert!(!rep.modmain_loaded);
+    assert!(
+        rep.error
+            .as_deref()
+            .is_some_and(|e| e.to_lowercase().contains("budget")),
+        "expected budget exceeded error, got {:?}",
+        rep.error
+    );
+    let reached: mlua::Value = lua_rt.lua().globals().raw_get("SHOULD_NEVER_REACH").unwrap();
+    assert!(reached.is_nil(), "mod must not continue after sticky cancellation!");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn real_steam_workshop_five_popular_mods_e2e() {
+    let require_steam = std::env::var("OPENDST_REQUIRE_STEAM_MODS").as_deref() == Ok("1");
     let Ok(install) = DstInstallation::discover() else {
+        if require_steam {
+            panic!("OPENDST_REQUIRE_STEAM_MODS=1 but Steam DST installation not found");
+        }
         eprintln!("SKIP: Steam Don't Starve Together installation not found");
         return;
     };
     let Some(workshop_root) = discover_workshop_root(&install) else {
+        if require_steam {
+            panic!("OPENDST_REQUIRE_STEAM_MODS=1 but Steam Workshop 322330 directory not found");
+        }
         eprintln!("SKIP: Steam Workshop 322330 directory not found");
         return;
     };
@@ -485,6 +579,19 @@ fn real_steam_workshop_five_popular_mods_e2e() {
         + report.total_game_postinits
         + report.total_player_postinits;
     assert!(total_hooks > 0, "expected real workshop mod hooks registered, got 0");
+    assert_eq!(report.total_errors, 0, "expected 0 total errors: {:?}", report.postinit_errors);
+
+    // Explicit per-mod hook/asset regression assertions.
+    let eh = report.find("1185229307").expect("Epic Healthbar");
+    assert!(eh.prefab_postinits >= 4 && eh.component_postinits >= 4 && eh.assets_registered >= 2 && eh.prefab_files_registered >= 1, "{eh:?}");
+    let sm = report.find(show_me_id).expect("Show Me");
+    assert!(sm.prefab_postinits >= 100 && sm.component_postinits >= 3 && sm.class_postconstructs >= 9 && sm.sim_postinits >= 1, "{sm:?}");
+    let cs = report.find("376333686").expect("Combined Status");
+    assert!(cs.class_postconstructs >= 10 && cs.assets_registered >= 5, "{cs:?}");
+    let gp = report.find("351325790").expect("Geometric Placement");
+    assert!(gp.prefab_postinits >= 4 && gp.component_postinits >= 2 && gp.class_postconstructs >= 2 && gp.assets_registered >= 28 && gp.key_handlers_added >= 3, "{gp:?}");
+    let tm = report.find("1365141672").expect("Too Many Items Plus");
+    assert!(tm.class_postconstructs >= 1 && tm.assets_registered >= 8, "{tm:?}");
 
     // Spawn Wilson + a boss entity (deerclops) to exercise real prefab/component/player postinits.
     let wilson_guid = host

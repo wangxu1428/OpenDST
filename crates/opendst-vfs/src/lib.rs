@@ -202,6 +202,8 @@ impl VirtualFs {
     }
 
     /// Mounts a scanned Workshop mod as a read-only overlay ordered by `(priority desc, workshop_id asc)`.
+    /// Builds and validates all archive entries BEFORE mutating VFS state so any error leaves
+    /// existing mounts and entries completely untouched (atomic remount).
     pub fn mount_workshop_mod(&mut self, mod_info: &WorkshopModInfo) -> Result<(), VfsError> {
         if !mod_info.root_path.is_dir() {
             return Err(VfsError::NotFound(mod_info.root_path.display().to_string()));
@@ -212,6 +214,45 @@ impl VirtualFs {
         } else {
             0.0
         };
+
+        // Stage and validate all replacement anim archive entries before mutating `self`.
+        let mut staged_entries: Vec<(String, EntrySource)> = Vec::new();
+        let anim_dir = canonical.join("anim");
+        if anim_dir.is_dir() && is_within_root(&canonical, &anim_dir) {
+            for path in walk_files(&anim_dir)? {
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    && is_within_root(&canonical, &path)
+                {
+                    let canon_zip = fs::canonicalize(&path)?;
+                    if !canon_zip.starts_with(&canonical) {
+                        return Err(VfsError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("workshop archive escapes mod root: {}", path.display()),
+                        )));
+                    }
+                    // Validate archive header before committing mount swap.
+                    let zf = File::open(&canon_zip)?;
+                    let _ = ZipArchive::new(zf).map_err(|e| VfsError::Zip(e.to_string()))?;
+                    let rel = path
+                        .strip_prefix(&canonical)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    staged_entries.push((
+                        rel.to_ascii_lowercase(),
+                        EntrySource {
+                            archive: canon_zip,
+                            name: String::new(),
+                            owner_root: Some(canonical.clone()),
+                            workshop_id: Some(mod_info.workshop_id.clone()),
+                            priority,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Commit atomically (infallible in-memory swap after all I/O validation passed).
         let removed_roots: Vec<PathBuf> = self
             .workshop_mods
             .iter()
@@ -220,8 +261,6 @@ impl VirtualFs {
             .collect();
         self.workshop_mods
             .retain(|m| m.workshop_id != mod_info.workshop_id && m.root_path != canonical);
-        // Drop stale archive entries belonging to the replaced mod root/id so remounting
-        // never serves deleted or reprioritized files from a prior mount.
         for list in self.entries.values_mut() {
             list.retain(|src| {
                 if src.workshop_id.as_deref() == Some(mod_info.workshop_id.as_str()) {
@@ -241,7 +280,7 @@ impl VirtualFs {
             workshop_id: mod_info.workshop_id.clone(),
             mod_dir_name: mod_info.mod_dir_name.clone(),
             priority,
-            root_path: canonical.clone(),
+            root_path: canonical,
         });
         self.workshop_mods.sort_by(|a, b| {
             b.priority
@@ -249,33 +288,15 @@ impl VirtualFs {
                 .then_with(|| a.workshop_id.cmp(&b.workshop_id))
         });
 
-        let anim_dir = canonical.join("anim");
-        if anim_dir.is_dir() && is_within_root(&canonical, &anim_dir) {
-            for path in walk_files(&anim_dir)? {
-                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-                    && is_within_root(&canonical, &path)
-                {
-                    let rel = path
-                        .strip_prefix(&canonical)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let slot = self.entries.entry(rel.to_ascii_lowercase()).or_default();
-                    if !slot.iter().any(|s| s.archive == path) {
-                        slot.push(EntrySource {
-                            archive: path,
-                            name: String::new(),
-                            owner_root: Some(canonical.clone()),
-                            workshop_id: Some(mod_info.workshop_id.clone()),
-                            priority,
-                        });
-                        slot.sort_by(|a, b| {
-                            b.priority
-                                .total_cmp(&a.priority)
-                                .then_with(|| a.workshop_id.cmp(&b.workshop_id))
-                        });
-                    }
-                }
+        for (key, entry) in staged_entries {
+            let slot = self.entries.entry(key).or_default();
+            if !slot.iter().any(|s| s.archive == entry.archive) {
+                slot.push(entry);
+                slot.sort_by(|a, b| {
+                    b.priority
+                        .total_cmp(&a.priority)
+                        .then_with(|| a.workshop_id.cmp(&b.workshop_id))
+                });
             }
         }
         Ok(())
@@ -1081,7 +1102,9 @@ mod tests {
         let mod_b = tmp.join("ws/200");
         fs::create_dir_all(mod_a.join("anim")).unwrap();
         fs::create_dir_all(&mod_b).unwrap();
-        fs::write(mod_a.join("anim/stale.zip"), b"stale_zip").unwrap();
+        let mut empty_zip = Vec::from(b"PK\x05\x06".as_slice());
+        empty_zip.extend_from_slice(&[0u8; 18]);
+        fs::write(mod_a.join("anim/stale.zip"), &empty_zip).unwrap();
         fs::write(mod_a.join("big.lua"), vec![b'a'; 128]).unwrap();
         fs::write(mod_b.join("中文.tex"), b"KTEXutf8").unwrap();
         make_mock_install(&tmp, &[], &[]);

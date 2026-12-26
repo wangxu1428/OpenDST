@@ -72,6 +72,7 @@ impl WorkshopModRegistry {
         }
         let canon_root = fs::canonicalize(workshop_root)?;
         let mut mods = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
 
         for entry_res in fs::read_dir(&canon_root)? {
             let entry = entry_res?;
@@ -83,6 +84,12 @@ impl WorkshopModRegistry {
             let Some(workshop_id) = extract_workshop_id(&dir_name) else {
                 continue;
             };
+            if !seen_ids.insert(workshop_id.to_owned()) {
+                return Err(VfsError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("duplicate canonical workshop mod id '{workshop_id}' ({dir_name})"),
+                )));
+            }
             let canon_mod_root = match fs::canonicalize(&path) {
                 Ok(p) if p.starts_with(&canon_root) && p.is_dir() => p,
                 _ => continue,

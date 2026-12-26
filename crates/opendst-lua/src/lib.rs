@@ -5,6 +5,7 @@
 //! simulations (e.g. Forest + Caves) inside a single host process.
 
 pub mod anim_sound_net;
+pub mod entity_bridge;
 pub mod entity_store;
 pub mod netvar_bindings;
 pub mod save_loader;
@@ -13,6 +14,7 @@ pub mod worldgen_env;
 pub mod worldsim;
 
 pub use anim_sound_net::{install_anim_sound_net, tick_animations_and_dispatch};
+pub use entity_bridge::install_entity_bridge;
 pub use entity_store::{
     attach_to_lua_inst, extract_guid, install_class_table, lock_entities, make_component_instance,
     AnimStateData, DynamicShadowData, EntityRecord, EntityStore, FollowerData, GroundCreepData,
@@ -23,7 +25,8 @@ pub use entity_store::{
 pub use netvar_bindings::{flush_dirty_netvars, install_netvar_constructors, NetVarHandle};
 pub use save_loader::{PersistentStore, StagedWorldSave};
 pub use server_env::{
-    install_server_env, DedicatedServerConfig, MapHandle, PathfinderHandle, ServerRuntimeState,
+    install_server_env, install_server_env_with_bridge, ConnectedClient, DedicatedServerConfig,
+    MapHandle, PathfinderHandle, ServerRuntimeState,
 };
 pub use worldgen_env::{WorldGenConfig, WorldGenOutput, WorldGenPreset};
 pub use worldsim::{install_worldsim, WorldSimHandle};

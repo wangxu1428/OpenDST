@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -255,6 +255,21 @@ enum SpawnOutcome {
     FoleyFallback,
 }
 
+const MIXER_CMD_CHANNEL_CAPACITY: usize = 256;
+
+#[inline]
+fn pack_xz(pos: (f32, f32)) -> u64 {
+    (pos.0.to_bits() as u64) | ((pos.1.to_bits() as u64) << 32)
+}
+
+#[inline]
+fn unpack_xz(bits: u64) -> (f32, f32) {
+    (
+        f32::from_bits(bits as u32),
+        f32::from_bits((bits >> 32) as u32),
+    )
+}
+
 enum MixerCmd {
     PlayFoley {
         kind: FoleyKind,
@@ -277,7 +292,6 @@ enum MixerCmd {
     },
     SetMuted(bool),
     SetVolumes(VolumeControls),
-    SetListener((f32, f32)),
     SetAmbient(AmbientBed, f32),
     Shutdown,
 }
@@ -285,6 +299,8 @@ enum MixerCmd {
 struct SharedTelemetry {
     backend_active: AtomicBool,
     muted: AtomicBool,
+    shutdown: AtomicBool,
+    listener_xz_bits: AtomicU64,
     fsb_banks_indexed: AtomicU32,
     fsb_samples_indexed: AtomicU32,
     voices_played: AtomicU64,
@@ -299,6 +315,8 @@ impl SharedTelemetry {
         Self {
             backend_active: AtomicBool::new(false),
             muted: AtomicBool::new(muted),
+            shutdown: AtomicBool::new(false),
+            listener_xz_bits: AtomicU64::new(pack_xz((0.0, 0.0))),
             fsb_banks_indexed: AtomicU32::new(0),
             fsb_samples_indexed: AtomicU32::new(0),
             voices_played: AtomicU64::new(0),
@@ -617,7 +635,7 @@ pub use crate::fev_audio::FevAudioStats;
 /// Real-time client audio engine with optional WinMM playback and deterministic headless mixing.
 pub struct AudioEngine {
     shared: Arc<SharedTelemetry>,
-    tx: Option<Sender<MixerCmd>>,
+    tx: Option<SyncSender<MixerCmd>>,
     worker: Option<JoinHandle<()>>,
     offline_core: Option<MixerCore>,
     catalog: Vec<AudioCatalogEntry>,
@@ -635,7 +653,7 @@ impl AudioEngine {
     /// If opening fails (e.g. headless VM), gracefully runs silent mixing with `backend_active = false`.
     pub fn new(muted: bool) -> Self {
         let shared = Arc::new(SharedTelemetry::new(muted));
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MIXER_CMD_CHANNEL_CAPACITY);
         let thread_shared = Arc::clone(&shared);
         let (tx, worker) = match thread::Builder::new()
             .name("opendst-audio".into())
@@ -682,7 +700,7 @@ impl AudioEngine {
             core.muted = muted;
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(MixerCmd::SetMuted(muted));
+            let _ = tx.try_send(MixerCmd::SetMuted(muted));
         }
     }
 
@@ -695,17 +713,17 @@ impl AudioEngine {
             core.volumes = volumes;
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(MixerCmd::SetVolumes(volumes));
+            let _ = tx.try_send(MixerCmd::SetVolumes(volumes));
         }
     }
 
     pub fn set_listener(&mut self, listener_xz: (f32, f32)) {
         self.listener_xz = listener_xz;
+        self.shared
+            .listener_xz_bits
+            .store(pack_xz(listener_xz), Ordering::Relaxed);
         if let Some(core) = &mut self.offline_core {
             core.listener_xz = listener_xz;
-        }
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(MixerCmd::SetListener(listener_xz));
         }
     }
 
@@ -715,7 +733,7 @@ impl AudioEngine {
             core.ambient_intensity = intensity.clamp(0.0, 1.0);
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(MixerCmd::SetAmbient(bed, intensity.clamp(0.0, 1.0)));
+            let _ = tx.try_send(MixerCmd::SetAmbient(bed, intensity.clamp(0.0, 1.0)));
         }
     }
 
@@ -831,6 +849,9 @@ impl AudioEngine {
         gain: f32,
     ) {
         self.listener_xz = listener_xz;
+        self.shared
+            .listener_xz_bits
+            .store(pack_xz(listener_xz), Ordering::Relaxed);
         let clip = self.lookup_or_decode_clip_for_foley(kind);
         if let Some(core) = &mut self.offline_core {
             let outcome = core.spawn_voice(kind, world_xz, listener_xz, gain, clip);
@@ -841,7 +862,7 @@ impl AudioEngine {
             return;
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(MixerCmd::PlayFoley {
+            let _ = tx.try_send(MixerCmd::PlayFoley {
                 kind,
                 world_xz,
                 listener_xz,
@@ -911,7 +932,7 @@ impl AudioEngine {
                 }
             }
             return tx
-                .send(MixerCmd::PlayPcmClip {
+                .try_send(MixerCmd::PlayPcmClip {
                     clip,
                     volume: safe_vol,
                     source_xz: safe_source,
@@ -938,7 +959,7 @@ impl AudioEngine {
         }
         if let Some(tx) = &self.tx {
             return tx
-                .send(MixerCmd::StopNamedVoice {
+                .try_send(MixerCmd::StopNamedVoice {
                     guid,
                     name: name.to_owned(),
                 })
@@ -1101,8 +1122,9 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(MixerCmd::Shutdown);
+            let _ = tx.try_send(MixerCmd::Shutdown);
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -1402,8 +1424,16 @@ fn mixer_thread_main(rx: Receiver<MixerCmd>, shared: Arc<SharedTelemetry>, initi
     let mut scratch = vec![0i16; 1024 * 2];
 
     loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        core.listener_xz = unpack_xz(shared.listener_xz_bits.load(Ordering::Relaxed));
         let mut shutdown = false;
         loop {
+            if shared.shutdown.load(Ordering::Acquire) {
+                shutdown = true;
+                break;
+            }
             match rx.try_recv() {
                 Ok(MixerCmd::PlayFoley {
                     kind,
@@ -1451,7 +1481,6 @@ fn mixer_thread_main(rx: Receiver<MixerCmd>, shared: Arc<SharedTelemetry>, initi
                         .store(sink.is_active(), Ordering::Relaxed);
                 }
                 Ok(MixerCmd::SetVolumes(v)) => core.volumes = v,
-                Ok(MixerCmd::SetListener(pos)) => core.listener_xz = pos,
                 Ok(MixerCmd::SetAmbient(bed, intensity)) => {
                     core.ambient_bed = bed;
                     core.ambient_intensity = intensity;

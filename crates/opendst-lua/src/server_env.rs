@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataMethods, Value};
-use opendst_formats::save::{decode_vrsn_tiles, encode_vrsn_tiles};
+use opendst_formats::save::{
+    decode_klei_zip_string, decode_vrsn_tiles, encode_klei_zip_string, encode_vrsn_tiles,
+};
 use opendst_world::map_grid::{PathFlags, PathHandle, PathStatus, Pathfinder, ServerMap};
 use opendst_world::netvars::NetVarStore;
 use opendst_world::world::ShardKind;
@@ -1680,9 +1682,21 @@ fn install_the_sim(
     )?;
     the_sim.set("GetEntitiesAtScreenPoint", ret_empty_tbl.clone())?;
 
-    // String encoding / decoding passthrough.
-    the_sim.set("DecodeAndUnzipString", passthrough_str.clone())?;
-    the_sim.set("ZipAndEncodeString", passthrough_str.clone())?;
+    // Klei DST compressed string encoding / decoding (Base64 + 16B LE header + zlib).
+    the_sim.set(
+        "DecodeAndUnzipString",
+        lua.create_function(|_, (_self, s): (Value, Option<String>)| match s {
+            Some(raw) => Ok(decode_klei_zip_string(&raw).unwrap_or(raw)),
+            None => Ok(String::new()),
+        })?,
+    )?;
+    the_sim.set(
+        "ZipAndEncodeString",
+        lua.create_function(|_, (_self, s): (Value, Option<String>)| {
+            let raw = s.unwrap_or_default();
+            Ok(encode_klei_zip_string(&raw).unwrap_or(raw))
+        })?,
+    )?;
     the_sim.set("DecodeKleiData", passthrough_str)?;
 
     // Persistence (strictly in-memory PersistentStore).
@@ -3417,7 +3431,9 @@ mod tests {
             TheSim:Step()
             assert(TheSim:GetStep() == 1)
             assert(TheSim:DecodeAndUnzipString("abc") == "abc")
-            assert(TheSim:ZipAndEncodeString("xyz") == "xyz")
+            local encoded = TheSim:ZipAndEncodeString("return {{underneath_tiles={{[1]=201,[2]=30}}}}")
+            assert(encoded ~= "return {{underneath_tiles={{[1]=201,[2]=30}}}}")
+            assert(TheSim:DecodeAndUnzipString(encoded) == "return {{underneath_tiles={{[1]=201,[2]=30}}}}")
             assert(TheSim:DecodeKleiData("raw") == "raw")
 
             -- TheNet client table, flags & announcements

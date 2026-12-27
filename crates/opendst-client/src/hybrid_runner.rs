@@ -159,8 +159,49 @@ impl OrderedUiCommandQueue {
     }
 }
 
-/// Handle owning the background 30Hz LuaJIT [`OfficialSimHost`] thread.
-pub struct HybridSimHandle {
+/// Boot source for the background official DST LuaJIT simulation thread.
+#[derive(Debug, Clone)]
+pub enum HybridBootSource {
+    WorldGen { seed: u32 },
+    SteamCluster { cluster_dir: PathBuf, shard: String },
+}
+
+const VANILLA_PLAYER_PREFABS: &[&str] = &[
+    "wilson",
+    "willow",
+    "wolfgang",
+    "wendy",
+    "wx78",
+    "wickerbottom",
+    "woodie",
+    "wes",
+    "waxwell",
+    "wathgrithr",
+    "webber",
+    "winona",
+    "warly",
+    "wortox",
+    "wormwood",
+    "wurt",
+    "walter",
+    "wanda",
+];
+
+fn is_vanilla_player_prefab(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    VANILLA_PLAYER_PREFABS.contains(&lower.as_str())
+}
+
+fn set_boot_status(status: Option<&std::sync::Mutex<String>>, msg: impl Into<String>) {
+    if let Some(lock) = status {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = msg.into();
+        }
+    }
+}
+
+/// Non-blocking handle returned while the background `OfficialSimHost` is booting.
+pub struct HybridSimPending {
     stop: Arc<AtomicBool>,
     cam_dirty: Arc<AtomicBool>,
     cam_packed: Arc<AtomicU64>,
@@ -174,19 +215,16 @@ pub struct HybridSimHandle {
     gameplay_actions: Arc<std::sync::Mutex<std::collections::VecDeque<HybridGameplayAction>>>,
     cmd_tx: mpsc::SyncSender<HybridSimCommand>,
     sound_rx: mpsc::Receiver<HybridSoundEvent>,
+    init_rx: mpsc::Receiver<Result<HybridSimInit, String>>,
+    status: Arc<std::sync::Mutex<String>>,
     join: Option<JoinHandle<Result<HybridSimExitSummary, String>>>,
-    init: HybridSimInit,
 }
 
-pub type HybridSimThread = HybridSimHandle;
-
-impl HybridSimHandle {
-    /// Boots an unmodified official DST Forest world via `OfficialSimHost` on a dedicated
-    /// OS thread, spawns Wilson with a crafted/equipped axe and a lit campfire beside him,
-    /// publishes tick 0, and begins stepping at 30 Hz.
-    pub fn spawn(
+impl HybridSimPending {
+    /// Spawns the background `OfficialSimHost` thread immediately and returns without blocking.
+    pub fn spawn_async(
         vfs: Arc<VirtualFs>,
-        seed: u32,
+        source: HybridBootSource,
         mut producer: SnapshotProducer,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -218,6 +256,18 @@ impl HybridSimHandle {
         let ordered_cmd_thread = Arc::clone(&ordered_cmd_queue);
         let gameplay_actions = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let gameplay_actions_thread = Arc::clone(&gameplay_actions);
+        let initial_status = match &source {
+            HybridBootSource::WorldGen { seed } => format!("generating world (seed={seed})..."),
+            HybridBootSource::SteamCluster { cluster_dir, shard } => {
+                let name = cluster_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("cluster");
+                format!("staging {name}/{shard}...")
+            }
+        };
+        let status = Arc::new(std::sync::Mutex::new(initial_status));
+        let status_thread = Arc::clone(&status);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<HybridSimCommand>(COMMAND_CHANNEL_CAPACITY);
         let (sound_tx, sound_rx) = mpsc::sync_channel::<HybridSoundEvent>(SOUND_CHANNEL_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<HybridSimInit, String>>(1);
@@ -228,7 +278,8 @@ impl HybridSimHandle {
             .spawn(move || {
                 sim_thread_main(
                     vfs,
-                    seed,
+                    source,
+                    status_thread,
                     stop_thread,
                     cam_dirty_thread,
                     cam_packed_thread,
@@ -248,22 +299,6 @@ impl HybridSimHandle {
             })
             .map_err(|e| format!("failed to spawn opendst-hybrid-sim thread: {e}"))?;
 
-        let init = match init_rx.recv() {
-            Ok(Ok(bundle)) => bundle,
-            Ok(Err(err)) => {
-                let _ = join.join();
-                return Err(err);
-            }
-            Err(_) => {
-                let thread_err = match join.join() {
-                    Ok(Err(e)) => e,
-                    Ok(Ok(_)) => "sim thread exited before sending HybridSimInit".to_string(),
-                    Err(_) => "sim thread panicked during startup".to_string(),
-                };
-                return Err(thread_err);
-            }
-        };
-
         Ok(Self {
             stop,
             cam_dirty,
@@ -278,9 +313,119 @@ impl HybridSimHandle {
             gameplay_actions,
             cmd_tx,
             sound_rx,
+            init_rx,
+            status,
             join: Some(join),
-            init,
         })
+    }
+
+    pub fn status_text(&self) -> String {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "booting...".to_string())
+    }
+
+    fn into_handle(&mut self, init: HybridSimInit) -> HybridSimHandle {
+        let (_dummy_tx, dummy_rx) = mpsc::sync_channel(1);
+        HybridSimHandle {
+            stop: Arc::clone(&self.stop),
+            cam_dirty: Arc::clone(&self.cam_dirty),
+            cam_packed: Arc::clone(&self.cam_packed),
+            ui_draw_list: Arc::clone(&self.ui_draw_list),
+            ui_draw_list_gen: Arc::clone(&self.ui_draw_list_gen),
+            world_pointer: Arc::clone(&self.world_pointer),
+            ui_capture_bits: Arc::clone(&self.ui_capture_bits),
+            ui_vp_w_bits: Arc::clone(&self.ui_vp_w_bits),
+            ui_vp_h_bits: Arc::clone(&self.ui_vp_h_bits),
+            ordered_cmd_queue: Arc::clone(&self.ordered_cmd_queue),
+            gameplay_actions: Arc::clone(&self.gameplay_actions),
+            cmd_tx: self.cmd_tx.clone(),
+            sound_rx: std::mem::replace(&mut self.sound_rx, dummy_rx),
+            join: self.join.take(),
+            init,
+        }
+    }
+
+    fn join_disconnected_error(&mut self) -> String {
+        match self.join.take().map(JoinHandle::join) {
+            Some(Ok(Err(e))) => e,
+            Some(Ok(Ok(_))) => "sim thread exited before sending HybridSimInit".to_string(),
+            Some(Err(_)) => "sim thread panicked during startup".to_string(),
+            None => "sim thread already joined".to_string(),
+        }
+    }
+
+    /// Non-blocking poll for completion of `OfficialSimHost` startup.
+    pub fn try_finish(&mut self) -> Option<Result<HybridSimHandle, String>> {
+        match self.init_rx.try_recv() {
+            Ok(Ok(init)) => Some(Ok(self.into_handle(init))),
+            Ok(Err(err)) => {
+                if let Some(join) = self.join.take() {
+                    let _ = join.join();
+                }
+                Some(Err(err))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(self.join_disconnected_error())),
+        }
+    }
+
+    fn wait_finish(mut self) -> Result<HybridSimHandle, String> {
+        match self.init_rx.recv() {
+            Ok(Ok(init)) => Ok(self.into_handle(init)),
+            Ok(Err(err)) => {
+                if let Some(join) = self.join.take() {
+                    let _ = join.join();
+                }
+                Err(err)
+            }
+            Err(_) => Err(self.join_disconnected_error()),
+        }
+    }
+}
+
+impl Drop for HybridSimPending {
+    fn drop(&mut self) {
+        if self.join.is_some() {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.cmd_tx.try_send(HybridSimCommand::Shutdown);
+        }
+    }
+}
+
+/// Handle owning the background 30Hz LuaJIT [`OfficialSimHost`] thread.
+pub struct HybridSimHandle {
+    stop: Arc<AtomicBool>,
+    cam_dirty: Arc<AtomicBool>,
+    cam_packed: Arc<AtomicU64>,
+    ui_draw_list: Arc<std::sync::Mutex<opendst_lua::UiDrawList>>,
+    ui_draw_list_gen: Arc<AtomicU64>,
+    world_pointer: Arc<std::sync::Mutex<([f32; 2], Option<u32>)>>,
+    ui_capture_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_vp_w_bits: Arc<std::sync::atomic::AtomicU32>,
+    ui_vp_h_bits: Arc<std::sync::atomic::AtomicU32>,
+    ordered_cmd_queue: Arc<std::sync::Mutex<OrderedUiCommandQueue>>,
+    gameplay_actions: Arc<std::sync::Mutex<std::collections::VecDeque<HybridGameplayAction>>>,
+    cmd_tx: mpsc::SyncSender<HybridSimCommand>,
+    sound_rx: mpsc::Receiver<HybridSoundEvent>,
+    join: Option<JoinHandle<Result<HybridSimExitSummary, String>>>,
+    init: HybridSimInit,
+}
+
+pub type HybridSimThread = HybridSimHandle;
+
+impl HybridSimHandle {
+    /// Boots an unmodified official DST Forest world via `OfficialSimHost` on a dedicated
+    /// OS thread, spawns Wilson with a crafted/equipped axe and a lit campfire beside him,
+    /// publishes tick 0, and begins stepping at 30 Hz.
+    pub fn spawn(
+        vfs: Arc<VirtualFs>,
+        seed: u32,
+        producer: SnapshotProducer,
+    ) -> Result<Self, String> {
+        HybridSimPending::spawn_async(vfs, HybridBootSource::WorldGen { seed }, producer)?
+            .wait_finish()
     }
 
     pub fn init(&self) -> &HybridSimInit {
@@ -487,7 +632,8 @@ impl Drop for HybridSimHandle {
 #[allow(clippy::too_many_arguments)]
 fn sim_thread_main(
     vfs: Arc<VirtualFs>,
-    seed: u32,
+    source: HybridBootSource,
+    status: Arc<std::sync::Mutex<String>>,
     stop: Arc<AtomicBool>,
     cam_dirty: Arc<AtomicBool>,
     cam_packed: Arc<AtomicU64>,
@@ -504,7 +650,7 @@ fn sim_thread_main(
     init_tx: mpsc::SyncSender<Result<HybridSimInit, String>>,
     producer: &mut SnapshotProducer,
 ) -> Result<HybridSimExitSummary, String> {
-    let init_res = boot_official_hybrid_host(Arc::clone(&vfs), seed);
+    let init_res = boot_official_hybrid_host_from_source(Arc::clone(&vfs), source, Some(&status));
     let (mut host, mut init, world_label) = match init_res {
         Ok(tuple) => tuple,
         Err(err) => {
@@ -830,33 +976,59 @@ pub(crate) fn boot_official_hybrid_host(
     vfs: Arc<VirtualFs>,
     seed: u32,
 ) -> Result<(OfficialSimHost, HybridSimInit, String), String> {
-    let wg_cfg = WorldGenConfig::forest(seed);
-    let srv_cfg = DedicatedServerConfig {
-        shard_kind: ShardKind::Master,
-        shard_id: "1".to_string(),
-        session_id: format!("M42_HYBRID_{seed}"),
-        world_save_lua: "m42_hybrid_forest.lua".to_string(),
-        world_name: format!("M42_HYBRID_{seed}"),
-        seed,
-    };
-    let world_label = srv_cfg.world_name.clone();
-    eprintln!("[M42] sim: boot_from_worldgen(seed={seed})...");
-    let t_wg = Instant::now();
-    let mut host = OfficialSimHost::boot_from_worldgen(Arc::clone(&vfs), &wg_cfg, &srv_cfg)
-        .map_err(|e| format!("OfficialSimHost::boot_from_worldgen failed: {e}"))?;
-    eprintln!("[M42] sim: booted in {:.1}s", t_wg.elapsed().as_secs_f32());
+    boot_official_hybrid_host_from_source(vfs, HybridBootSource::WorldGen { seed }, None)
+}
 
-    let player_guid = host
-        .spawn_player("wilson", "KU_HYBRID_WILSON", "Wilson")
-        .map_err(|e| format!("spawn_player('wilson') failed: {e}"))?;
-    eprintln!("[M42] sim: spawned wilson guid={player_guid}");
+fn attach_anim_meta_resolver(host: &OfficialSimHost, vfs: &Arc<VirtualFs>) -> Result<(), String> {
+    let meta_cache = Arc::new(std::sync::Mutex::new(
+        crate::skeleton::SkeletonCache::new_meta_only(Arc::clone(vfs)).with_tex_id_start(90_000),
+    ));
+    let resolver: opendst_lua::entity_store::AnimClipMetaResolver =
+        Arc::new(move |bank, build, anim| {
+            let mut cache = meta_cache.lock().ok()?;
+            let (frames, fps) = cache.clip_frame_info(bank, build, anim)?;
+            Some((frames as f32 / fps, frames))
+        });
+    opendst_lua::set_anim_clip_meta_resolver(host.runtime().lua(), resolver)
+        .map_err(|e| format!("set_anim_clip_meta_resolver failed: {e}"))
+}
 
-    // Craft and equip a real vanilla axe via unmodified official recipes.
-    let (crafted_axe, px0, pz0): (bool, f64, f64) = host
-        .runtime()
-        .lua()
-        .load(
-            r#"
+fn boot_official_hybrid_host_from_source(
+    vfs: Arc<VirtualFs>,
+    source: HybridBootSource,
+    status: Option<&std::sync::Mutex<String>>,
+) -> Result<(OfficialSimHost, HybridSimInit, String), String> {
+    match source {
+        HybridBootSource::WorldGen { seed } => {
+            set_boot_status(status, format!("generating world (seed={seed})..."));
+            let wg_cfg = WorldGenConfig::forest(seed);
+            let srv_cfg = DedicatedServerConfig {
+                shard_kind: ShardKind::Master,
+                shard_id: "1".to_string(),
+                session_id: format!("M42_HYBRID_{seed}"),
+                world_save_lua: "m42_hybrid_forest.lua".to_string(),
+                world_name: format!("M42_HYBRID_{seed}"),
+                seed,
+            };
+            let world_label = srv_cfg.world_name.clone();
+            eprintln!("[M42] sim: boot_from_worldgen(seed={seed})...");
+            let t_wg = Instant::now();
+            let mut host = OfficialSimHost::boot_from_worldgen(Arc::clone(&vfs), &wg_cfg, &srv_cfg)
+                .map_err(|e| format!("OfficialSimHost::boot_from_worldgen failed: {e}"))?;
+            eprintln!("[M42] sim: booted in {:.1}s", t_wg.elapsed().as_secs_f32());
+
+            set_boot_status(status, "spawning wilson & starting gear...");
+            let player_guid = host
+                .spawn_player("wilson", "KU_HYBRID_WILSON", "Wilson")
+                .map_err(|e| format!("spawn_player('wilson') failed: {e}"))?;
+            eprintln!("[M42] sim: spawned wilson guid={player_guid}");
+
+            // Craft and equip a real vanilla axe via unmodified official recipes.
+            let (crafted_axe, px0, pz0): (bool, f64, f64) = host
+                .runtime()
+                .lua()
+                .load(
+                    r#"
             local guid = ...
             local p = Ents[guid]
             assert(p ~= nil and p.Transform ~= nil, "Wilson missing Transform")
@@ -884,47 +1056,37 @@ pub(crate) fn boot_official_hybrid_host(
             local x, _, z = p.Transform:GetWorldPosition()
             return has_axe == true, x or 0, z or 0
             "#,
-        )
-        .call(player_guid as i64)
-        .map_err(|e| format!("equip official axe failed: {e}"))?;
-    host.set_crafted_axe(crafted_axe);
+                )
+                .call(player_guid as i64)
+                .map_err(|e| format!("equip official axe failed: {e}"))?;
+            host.set_crafted_axe(crafted_axe);
 
-    let campfire_xz = [px0 as f32 + 2.8, pz0 as f32 + 0.6];
-    let campfire_guid = host
-        .spawn_campfire_near(campfire_xz[0], campfire_xz[1])
-        .map_err(|e| format!("spawn_campfire_near failed: {e}"))?;
+            let campfire_xz = [px0 as f32 + 2.8, pz0 as f32 + 0.6];
+            let campfire_guid = host
+                .spawn_campfire_near(campfire_xz[0], campfire_xz[1])
+                .map_err(|e| format!("spawn_campfire_near failed: {e}"))?;
 
-    // Settle jointask, official portal spawn-in fade (~6s), and initial fire/flora state naturally.
-    let _ = host
-        .step_n_ticks_fast(180)
-        .map_err(|e| format!("warmup 180 ticks failed: {e}"))?;
+            // Settle jointask, official portal spawn-in fade (~6s), and initial fire/flora state naturally.
+            set_boot_status(status, "warming up simulation (180 ticks)...");
+            let _ = host
+                .step_n_ticks_fast(180)
+                .map_err(|e| format!("warmup 180 ticks failed: {e}"))?;
 
-    // P1-2: Install authoritative Steam .zip AnimClipMetaResolver BEFORE PlayerHud construction
-    // so startup HUD animations (leaves_canopy/idle1, clouds_ol/idle, etc.) get real durations immediately.
-    {
-        let meta_cache = Arc::new(std::sync::Mutex::new(
-            crate::skeleton::SkeletonCache::new_meta_only(Arc::clone(&vfs)).with_tex_id_start(90_000),
-        ));
-        let resolver: opendst_lua::entity_store::AnimClipMetaResolver =
-            Arc::new(move |bank, build, anim| {
-                let mut cache = meta_cache.lock().ok()?;
-                let (frames, fps) = cache.clip_frame_info(bank, build, anim)?;
-                Some((frames as f32 / fps, frames))
-            });
-        opendst_lua::set_anim_clip_meta_resolver(host.runtime().lua(), resolver)
-            .map_err(|e| format!("set_anim_clip_meta_resolver failed: {e}"))?;
-    }
+            // P1-2: Install authoritative Steam .zip AnimClipMetaResolver BEFORE PlayerHud construction
+            // so startup HUD animations (leaves_canopy/idle1, clouds_ol/idle, etc.) get real durations immediately.
+            set_boot_status(status, "attaching anim resolver & HUD...");
+            attach_anim_meta_resolver(&host, &vfs)?;
 
-    // P1-01: Install shared client frontend/input router AND activate official PlayerHud bound to Wilson.
-    opendst_lua::activate_local_player_hud(host.runtime().lua(), player_guid)
-        .map_err(|e| format!("activate_local_player_hud failed: {e}"))?;
+            // P1-01: Install shared client frontend/input router AND activate official PlayerHud bound to Wilson.
+            opendst_lua::activate_local_player_hud(host.runtime().lua(), player_guid)
+                .map_err(|e| format!("activate_local_player_hud failed: {e}"))?;
 
-    // Query authoritative final positions after warmup.
-    let (px, pz, fx, fz): (f64, f64, f64, f64) = host
-        .runtime()
-        .lua()
-        .load(
-            r#"
+            // Query authoritative final positions after warmup.
+            let (px, pz, fx, fz): (f64, f64, f64, f64) = host
+                .runtime()
+                .lua()
+                .load(
+                    r#"
             local pguid, fguid = ...
             local p = Ents[pguid]
             local f = Ents[fguid]
@@ -934,29 +1096,138 @@ pub(crate) fn boot_official_hybrid_host(
             if f ~= nil and f.Transform ~= nil then fx, _, fz = f.Transform:GetWorldPosition() end
             return px or 0, pz or 0, fx or 0, fz or 0
             "#,
-        )
-        .call((player_guid as i64, campfire_guid as i64))
-        .map_err(|e| format!("query Wilson/campfire positions failed: {e}"))?;
+                )
+                .call((player_guid as i64, campfire_guid as i64))
+                .map_err(|e| format!("query Wilson/campfire positions failed: {e}"))?;
 
-    let terrain = host
-        .export_world_terrain()
-        .map_err(|e| format!("export_world_terrain failed: {e}"))?;
-    let focus_xz = [(px as f32 + fx as f32) * 0.5, (pz as f32 + fz as f32) * 0.5];
-    let initial_frame = host
-        .export_hybrid_frame(focus_xz, DEFAULT_HYBRID_CULL_RADIUS, player_guid)
-        .map_err(|e| format!("initial export_hybrid_frame failed: {e}"))?;
+            set_boot_status(status, "exporting terrain & initial frame...");
+            let terrain = host
+                .export_world_terrain()
+                .map_err(|e| format!("export_world_terrain failed: {e}"))?;
+            let focus_xz = [(px as f32 + fx as f32) * 0.5, (pz as f32 + fz as f32) * 0.5];
+            let initial_frame = host
+                .export_hybrid_frame(focus_xz, DEFAULT_HYBRID_CULL_RADIUS, player_guid)
+                .map_err(|e| format!("initial export_hybrid_frame failed: {e}"))?;
 
-    let init = HybridSimInit {
-        world_label: world_label.clone(),
-        spawn_xz: terrain.spawn_xz,
-        terrain,
-        player_guid,
-        campfire_guid,
-        player_xz: [px as f32, pz as f32],
-        campfire_xz: [fx as f32, fz as f32],
-        initial_frame,
-    };
-    Ok((host, init, world_label))
+            let init = HybridSimInit {
+                world_label: world_label.clone(),
+                spawn_xz: terrain.spawn_xz,
+                terrain,
+                player_guid,
+                campfire_guid,
+                player_xz: [px as f32, pz as f32],
+                campfire_xz: [fx as f32, fz as f32],
+                initial_frame,
+            };
+            Ok((host, init, world_label))
+        }
+        HybridBootSource::SteamCluster { cluster_dir, shard } => {
+            let dir_name = cluster_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cluster");
+            set_boot_status(status, format!("booting Steam save {dir_name}/{shard}..."));
+            eprintln!(
+                "[M42] sim: boot_from_steam_cluster({}, shard={shard})...",
+                cluster_dir.display()
+            );
+            let t_boot = Instant::now();
+            let (mut host, info) =
+                OfficialSimHost::boot_from_steam_cluster(Arc::clone(&vfs), &cluster_dir, &shard)
+                    .map_err(|e| {
+                        format!(
+                            "OfficialSimHost::boot_from_steam_cluster({}, '{shard}') failed: {e}",
+                            cluster_dir.display()
+                        )
+                    })?;
+            eprintln!(
+                "[M42] sim: Steam save '{}' booted in {:.1}s (detected_player={:?})",
+                info.cluster_name,
+                t_boot.elapsed().as_secs_f32(),
+                info.detected_player_prefab
+            );
+
+            let candidate_prefab = info
+                .detected_player_prefab
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| is_vanilla_player_prefab(p))
+                .map(|p| p.to_ascii_lowercase())
+                .unwrap_or_else(|| "wilson".to_string());
+            set_boot_status(status, format!("spawning player ({candidate_prefab})..."));
+            let (player_guid, spawned_prefab) = match host.spawn_player(
+                &candidate_prefab,
+                "KU_HYBRID_WILSON",
+                &candidate_prefab,
+            ) {
+                Ok(guid) => (guid, candidate_prefab.clone()),
+                Err(err) if candidate_prefab != "wilson" => {
+                    eprintln!(
+                        "[M42] sim: spawn_player('{candidate_prefab}') failed ({err}); falling back to 'wilson'"
+                    );
+                    let guid = host
+                        .spawn_player("wilson", "KU_HYBRID_WILSON", "Wilson")
+                        .map_err(|e| format!("spawn_player('wilson') fallback failed: {e}"))?;
+                    (guid, "wilson".to_string())
+                }
+                Err(err) => {
+                    return Err(format!("spawn_player('{candidate_prefab}') failed: {err}"));
+                }
+            };
+            eprintln!("[M42] sim: spawned {spawned_prefab} guid={player_guid}");
+
+            // Do NOT inject synthetic campfire/twigs/flint/axe into a real user save.
+            set_boot_status(status, "warming up simulation (30 ticks)...");
+            let _ = host
+                .step_n_ticks_fast(30)
+                .map_err(|e| format!("warmup 30 ticks failed: {e}"))?;
+
+            set_boot_status(status, "attaching anim resolver & HUD...");
+            attach_anim_meta_resolver(&host, &vfs)?;
+            opendst_lua::activate_local_player_hud(host.runtime().lua(), player_guid)
+                .map_err(|e| format!("activate_local_player_hud failed: {e}"))?;
+
+            let (px, pz): (f64, f64) = host
+                .runtime()
+                .lua()
+                .load(
+                    r#"
+            local p = Ents[...]
+            local px, _, pz = 0, 0, 0
+            if p ~= nil and p.Transform ~= nil then px, _, pz = p.Transform:GetWorldPosition() end
+            return px or 0, pz or 0
+            "#,
+                )
+                .call(player_guid as i64)
+                .map_err(|e| format!("query player position failed: {e}"))?;
+
+            set_boot_status(status, "exporting terrain & initial frame...");
+            let terrain = host
+                .export_world_terrain()
+                .map_err(|e| format!("export_world_terrain failed: {e}"))?;
+            let player_xz = [px as f32, pz as f32];
+            let initial_frame = host
+                .export_hybrid_frame(player_xz, DEFAULT_HYBRID_CULL_RADIUS, player_guid)
+                .map_err(|e| format!("initial export_hybrid_frame failed: {e}"))?;
+
+            let world_label = if info.cluster_name.trim().is_empty() {
+                format!("{dir_name}_{shard}")
+            } else {
+                format!("{}_{shard}", info.cluster_name.trim())
+            };
+            let init = HybridSimInit {
+                world_label: world_label.clone(),
+                spawn_xz: terrain.spawn_xz,
+                terrain,
+                player_guid,
+                campfire_guid: 0,
+                player_xz,
+                campfire_xz: player_xz,
+                initial_frame,
+            };
+            Ok((host, init, world_label))
+        }
+    }
 }
 
 fn move_lua_player_by(host: &OfficialSimHost, player_guid: u32, dx: f32, dz: f32) -> Result<(), String> {

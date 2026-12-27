@@ -1336,4 +1336,476 @@ mod tests {
         let via_dnh = parse_save_bytes(dnh_export.as_bytes()).unwrap();
         assert_eq!(via_dnh, original);
     }
+
+    #[test]
+    fn klei_zip_string_round_trip_and_cluster_7_fixture() {
+        let samples = [
+            "",
+            "return {}",
+            "return {underneath_tiles={[141283]=201,[145946]=201,[84918]=30,[66075]=202}}",
+            &"return {a=1,b=2,c=3}\n".repeat(200),
+        ];
+        for s in samples {
+            let encoded = encode_klei_zip_string(s).expect("encode_klei_zip_string");
+            let decoded = decode_klei_zip_string(&encoded).expect("decode_klei_zip_string");
+            assert_eq!(decoded, s, "round-trip mismatch for len={}", s.len());
+            // Optional legacy KLEI     1D prefix must decode identically.
+            let prefixed = format!("KLEI     1D{encoded}");
+            assert_eq!(decode_klei_zip_string(&prefixed).unwrap(), s);
+        }
+
+        // Invalid input returns Err (callers may fall back gracefully).
+        assert!(decode_klei_zip_string("abc").is_err());
+
+        // Real Cluster_7 undertile payload check if present on disk (strictly read-only).
+        let c7_snap = std::path::Path::new(
+            r"C:\Users\Administrator\Documents\Klei\DoNotStarveTogether\1333988256\Cluster_7\Master\save\session\2D3A401A794ADD8B\0000001869",
+        );
+        if let Ok(raw) = std::fs::read_to_string(c7_snap) {
+            if let Some(pos) = raw.find("undertile={str=\"") {
+                let start = pos + "undertile={str=\"".len();
+                if let Some(end_rel) = raw[start..].find("\"}") {
+                    let b64 = &raw[start..start + end_rel];
+                    let decoded =
+                        decode_klei_zip_string(b64).expect("decode real Cluster_7 undertile");
+                    assert!(
+                        decoded.starts_with("return {underneath_tiles={"),
+                        "unexpected undertile head: {}",
+                        &decoded[..decoded.len().min(64)]
+                    );
+                    assert!(decoded.ends_with("}}"));
+                }
+            }
+        }
+    }
+}
+
+/// Encode a UTF-8 Lua string into Klei DST's `TheSim:ZipAndEncodeString` format:
+/// Base64 of a 16-byte LE header `[version=1, header_len=16, raw_len, comp_len]`
+/// followed by a standard RFC 1950 zlib stream.
+pub fn encode_klei_zip_string(input: &str) -> Result<String, FormatError> {
+    use std::io::Write;
+    let raw = input.as_bytes();
+    let max_u32 = u32::MAX as usize;
+    if raw.len() > max_u32 {
+        return Err(FormatError::Invalid("payload exceeds u32 length".to_string()));
+    }
+
+    let raw_deflate = if raw.is_empty() {
+        vec![0x03, 0x00] // Empty final fixed-Huffman block.
+    } else {
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("d", opts)
+                .map_err(|e| FormatError::Invalid(format!("zip deflate start failed: {e}")))?;
+            zw.write_all(raw)
+                .map_err(|e| FormatError::Invalid(format!("zip deflate write failed: {e}")))?;
+            zw.finish()
+                .map_err(|e| FormatError::Invalid(format!("zip deflate finish failed: {e}")))?;
+        }
+        let archive = cursor.into_inner();
+        if archive.len() < 30 || &archive[0..4] != b"PK\x03\x04" {
+            return Err(FormatError::Invalid("invalid internal zip header".to_string()));
+        }
+        let method = u16::from_le_bytes([archive[8], archive[9]]);
+        let comp_size = u32::from_le_bytes([archive[18], archive[19], archive[20], archive[21]]) as usize;
+        let name_len = u16::from_le_bytes([archive[26], archive[27]]) as usize;
+        let extra_len = u16::from_le_bytes([archive[28], archive[29]]) as usize;
+        let data_start = 30 + name_len + extra_len;
+        if method == 8 && data_start + comp_size <= archive.len() {
+            archive[data_start..data_start + comp_size].to_vec()
+        } else {
+            zlib_stored_blocks(raw)
+        }
+    };
+
+    let mut zlib = Vec::with_capacity(2 + raw_deflate.len() + 4);
+    zlib.extend_from_slice(&[0x78, 0x9c]);
+    zlib.extend_from_slice(&raw_deflate);
+    zlib.extend_from_slice(&adler32(raw).to_be_bytes());
+
+    let mut framed = Vec::with_capacity(16 + zlib.len());
+    framed.extend_from_slice(&1u32.to_le_bytes());
+    framed.extend_from_slice(&16u32.to_le_bytes());
+    framed.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&(zlib.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&zlib);
+
+    Ok(base64::engine::general_purpose::STANDARD.encode(framed))
+}
+
+/// Decode Klei DST's `TheSim:DecodeAndUnzipString` format back into a UTF-8 string.
+/// Accepts an optional legacy `KLEI     1D` prefix before the Base64 payload.
+pub fn decode_klei_zip_string(encoded: &str) -> Result<String, FormatError> {
+    let trimmed = encoded.trim_end_matches('\0').trim();
+    let b64 = trimmed.strip_prefix("KLEI     1D").unwrap_or(trimmed).trim();
+    if b64.is_empty() {
+        return Err(FormatError::Invalid("empty klei zip string".to_string()));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| FormatError::Invalid(format!("invalid klei zip base64: {e}")))?;
+    if bytes.len() < 16 {
+        return Err(FormatError::Invalid("klei zip header truncated".to_string()));
+    }
+    let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let header_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let raw_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let comp_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    if version != 1 || header_len < 16 {
+        return Err(FormatError::Invalid(format!(
+            "unsupported klei zip header: version={version} header_len={header_len}"
+        )));
+    }
+    let Some(end) = header_len.checked_add(comp_len) else {
+        return Err(FormatError::Invalid("klei zip length overflow".to_string()));
+    };
+    if end > bytes.len() {
+        return Err(FormatError::Invalid("klei zip payload truncated".to_string()));
+    }
+    const MAX_RAW_LEN: usize = 64 * 1024 * 1024;
+    if raw_len > MAX_RAW_LEN {
+        return Err(FormatError::Invalid(format!(
+            "klei zip raw_len {raw_len} exceeds safety limit"
+        )));
+    }
+    let out = zlib_decompress(&bytes[header_len..end], raw_len)?;
+    String::from_utf8(out)
+        .map_err(|e| FormatError::Invalid(format!("klei zip output is not UTF-8: {e}")))
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+fn zlib_stored_blocks(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5);
+    let mut offset = 0;
+    loop {
+        let chunk_len = (raw.len() - offset).min(65535);
+        let is_final = offset + chunk_len == raw.len();
+        out.push(if is_final { 0x01 } else { 0x00 });
+        let l = chunk_len as u16;
+        let nl = !l;
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&nl.to_le_bytes());
+        out.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+        if is_final {
+            break;
+        }
+    }
+    out
+}
+
+fn zlib_decompress(zlib: &[u8], expected_len: usize) -> Result<Vec<u8>, FormatError> {
+    if zlib.len() < 6 {
+        return Err(FormatError::Invalid("zlib stream too short".to_string()));
+    }
+    let cmf = zlib[0];
+    let flg = zlib[1];
+    if (cmf & 0x0f) != 8 || (((cmf as u16) << 8) | flg as u16) % 31 != 0 || (flg & 0x20) != 0 {
+        return Err(FormatError::Invalid("invalid zlib header".to_string()));
+    }
+    let mut br = BitReader::new(&zlib[2..zlib.len() - 4]);
+    let mut out = Vec::with_capacity(expected_len);
+    let max_out = expected_len.max(1);
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                let len = br.read_u16_le_aligned()? as usize;
+                let nlen = br.read_u16_le_aligned()? as usize;
+                if (len ^ nlen) != 0xffff {
+                    return Err(FormatError::Invalid("corrupt stored deflate block".to_string()));
+                }
+                if out.len() + len > expected_len {
+                    return Err(FormatError::Invalid("deflate output exceeds header length".to_string()));
+                }
+                br.read_bytes_aligned(len, &mut out)?;
+            }
+            1 => {
+                let mut lit_lens = [0u8; 288];
+                lit_lens[..144].fill(8);
+                lit_lens[144..256].fill(9);
+                lit_lens[256..280].fill(7);
+                lit_lens[280..288].fill(8);
+                let dist_lens = [5u8; 32];
+                let lit_tbl = HuffmanTable::from_lengths(&lit_lens)?;
+                let dist_tbl = HuffmanTable::from_lengths(&dist_lens)?;
+                decode_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out, expected_len)?;
+            }
+            2 => {
+                let hlit = br.read_bits(5)? as usize + 257;
+                let hdist = br.read_bits(5)? as usize + 1;
+                let hclen = br.read_bits(4)? as usize + 4;
+                if hlit > 286 || hdist > 30 {
+                    return Err(FormatError::Invalid("invalid dynamic huffman counts".to_string()));
+                }
+                const CL_ORDER: [usize; 19] = [
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                ];
+                let mut cl_lens = [0u8; 19];
+                for &idx in CL_ORDER.iter().take(hclen) {
+                    cl_lens[idx] = br.read_bits(3)? as u8;
+                }
+                let cl_tbl = HuffmanTable::from_lengths(&cl_lens)?;
+                let total = hlit + hdist;
+                let mut lens = vec![0u8; total];
+                let mut i = 0;
+                while i < total {
+                    let sym = cl_tbl.decode(&mut br)? as usize;
+                    match sym {
+                        0..=15 => {
+                            lens[i] = sym as u8;
+                            i += 1;
+                        }
+                        16 => {
+                            if i == 0 {
+                                return Err(FormatError::Invalid("repeat code at start".to_string()));
+                            }
+                            let rep = br.read_bits(2)? as usize + 3;
+                            let prev = lens[i - 1];
+                            if i + rep > total {
+                                return Err(FormatError::Invalid("repeat code overflow".to_string()));
+                            }
+                            lens[i..i + rep].fill(prev);
+                            i += rep;
+                        }
+                        17 => {
+                            let rep = br.read_bits(3)? as usize + 3;
+                            if i + rep > total {
+                                return Err(FormatError::Invalid("zero repeat overflow".to_string()));
+                            }
+                            i += rep;
+                        }
+                        18 => {
+                            let rep = br.read_bits(7)? as usize + 11;
+                            if i + rep > total {
+                                return Err(FormatError::Invalid("zero repeat overflow".to_string()));
+                            }
+                            i += rep;
+                        }
+                        _ => return Err(FormatError::Invalid("invalid code-length symbol".to_string())),
+                    }
+                }
+                let lit_tbl = HuffmanTable::from_lengths(&lens[..hlit])?;
+                let dist_tbl = HuffmanTable::from_lengths(&lens[hlit..])?;
+                decode_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out, expected_len)?;
+            }
+            _ => return Err(FormatError::Invalid("invalid deflate block type".to_string())),
+        }
+        let _ = max_out;
+        if bfinal != 0 {
+            break;
+        }
+    }
+    let expected_adler = u32::from_be_bytes([
+        zlib[zlib.len() - 4],
+        zlib[zlib.len() - 3],
+        zlib[zlib.len() - 2],
+        zlib[zlib.len() - 1],
+    ]);
+    if adler32(&out) != expected_adler {
+        return Err(FormatError::Invalid("zlib adler32 checksum mismatch".to_string()));
+    }
+    Ok(out)
+}
+
+fn decode_huffman_block(
+    br: &mut BitReader<'_>,
+    lit_tbl: &HuffmanTable,
+    dist_tbl: &HuffmanTable,
+    out: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<(), FormatError> {
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    loop {
+        let sym = lit_tbl.decode(br)? as usize;
+        if sym < 256 {
+            if out.len() >= max_out {
+                return Err(FormatError::Invalid("deflate output exceeds header length".to_string()));
+            }
+            out.push(sym as u8);
+        } else if sym == 256 {
+            return Ok(());
+        } else if sym <= 285 {
+            let lidx = sym - 257;
+            let length = LEN_BASE[lidx] + br.read_bits(LEN_EXTRA[lidx])? as usize;
+            let dsym = dist_tbl.decode(br)? as usize;
+            if dsym >= 30 {
+                return Err(FormatError::Invalid("invalid deflate distance symbol".to_string()));
+            }
+            let dist = DIST_BASE[dsym] + br.read_bits(DIST_EXTRA[dsym])? as usize;
+            if dist == 0 || dist > out.len() {
+                return Err(FormatError::Invalid("deflate distance out of range".to_string()));
+            }
+            if out.len() + length > max_out {
+                return Err(FormatError::Invalid("deflate output exceeds header length".to_string()));
+            }
+            for _ in 0..length {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
+        } else {
+            return Err(FormatError::Invalid("invalid deflate literal/length symbol".to_string()));
+        }
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0, buf: 0, bits: 0 }
+    }
+
+    #[inline]
+    fn fill(&mut self) {
+        while self.bits <= 56 && self.pos < self.data.len() {
+            self.buf |= (self.data[self.pos] as u64) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Result<u32, FormatError> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if self.bits < n {
+            self.fill();
+            if self.bits < n {
+                return Err(FormatError::Invalid("unexpected end of deflate stream".to_string()));
+            }
+        }
+        let val = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.buf >>= n;
+        self.bits -= n;
+        Ok(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bits & 7;
+        self.buf >>= drop;
+        self.bits -= drop;
+    }
+
+    fn read_bytes_aligned(&mut self, mut n: usize, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        while n > 0 && self.bits >= 8 {
+            out.push(self.buf as u8);
+            self.buf >>= 8;
+            self.bits -= 8;
+            n -= 1;
+        }
+        if self.pos + n > self.data.len() {
+            return Err(FormatError::Invalid("truncated stored deflate block".to_string()));
+        }
+        out.extend_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(())
+    }
+
+    fn read_u16_le_aligned(&mut self) -> Result<u16, FormatError> {
+        let mut tmp = Vec::with_capacity(2);
+        self.read_bytes_aligned(2, &mut tmp)?;
+        Ok(u16::from_le_bytes([tmp[0], tmp[1]]))
+    }
+}
+
+struct HuffmanTable {
+    max_bits: usize,
+    counts: [u32; 16],
+    first_code: [u32; 16],
+    first_sym: [usize; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffmanTable {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, FormatError> {
+        let mut counts = [0u32; 16];
+        let mut max_bits = 0usize;
+        for &l in lengths {
+            let l = l as usize;
+            if l > 15 {
+                return Err(FormatError::Invalid("huffman code length > 15".to_string()));
+            }
+            if l > 0 {
+                counts[l] += 1;
+                if l > max_bits {
+                    max_bits = l;
+                }
+            }
+        }
+        let mut first_code = [0u32; 16];
+        let mut first_sym = [0usize; 16];
+        let mut code = 0u32;
+        let mut sym_off = 0usize;
+        for bits in 1..=15 {
+            code = (code + counts[bits - 1]) << 1;
+            first_code[bits] = code;
+            first_sym[bits] = sym_off;
+            sym_off += counts[bits] as usize;
+        }
+        let mut symbols = vec![0u16; sym_off];
+        let mut offsets = first_sym;
+        for (sym, &l) in lengths.iter().enumerate() {
+            let l = l as usize;
+            if l > 0 {
+                symbols[offsets[l]] = sym as u16;
+                offsets[l] += 1;
+            }
+        }
+        Ok(Self { max_bits, counts, first_code, first_sym, symbols })
+    }
+
+    #[inline]
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, FormatError> {
+        let mut code = 0u32;
+        for len in 1..=self.max_bits {
+            code = (code << 1) | br.read_bits(1)?;
+            let count = self.counts[len];
+            if count > 0 {
+                let base = self.first_code[len];
+                if code >= base && code - base < count {
+                    let idx = self.first_sym[len] + (code - base) as usize;
+                    return Ok(self.symbols[idx]);
+                }
+            }
+        }
+        Err(FormatError::Invalid("invalid huffman code".to_string()))
+    }
 }

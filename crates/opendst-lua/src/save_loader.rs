@@ -249,24 +249,26 @@ impl PersistentStore {
         for meta in ["shardindex", "leveldataoverride.lua", "server.ini", "modoverrides.lua"] {
             let p = shard_dir.join(meta);
             if p.is_file() {
-                let content = fs::read_to_string(&p).map_err(|e| {
+                let raw = fs::read_to_string(&p).map_err(|e| {
                     LuaError::Provider(format!(
                         "failed to read metadata file '{}': {e}",
                         p.display()
                     ))
                 })?;
+                let content = strip_trailing_nul(raw);
                 self.set_in_cluster_slot(slot, shard_dir_name, meta, content, false);
             }
         }
 
         let session_root = shard_dir.join("save").join("session");
         let (session_id, snapshot_path) = find_latest_session_snapshot(&session_root)?;
-        let payload = fs::read_to_string(&snapshot_path).map_err(|e| {
+        let raw_payload = fs::read_to_string(&snapshot_path).map_err(|e| {
             LuaError::Provider(format!(
                 "failed to read snapshot '{}': {e}",
                 snapshot_path.display()
             ))
         })?;
+        let payload = strip_trailing_nul(raw_payload);
         let byte_len = payload.len();
         let snap_name = snapshot_path
             .file_name()
@@ -284,6 +286,145 @@ impl PersistentStore {
             byte_len,
         })
     }
+}
+
+/// Strip trailing NUL (`\0`) bytes commonly appended by Klei DST writers.
+fn strip_trailing_nul(mut s: String) -> String {
+    let trimmed_len = s.trim_end_matches('\0').len();
+    s.truncate(trimmed_len);
+    s
+}
+
+/// Strictly read-only lookup of `cluster_name` from `<cluster_dir>/cluster.ini`,
+/// falling back to the directory name when absent or empty.
+pub fn read_cluster_name(cluster_dir: &Path) -> String {
+    let fallback = || {
+        cluster_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Cluster")
+            .to_string()
+    };
+
+    let ini_path = cluster_dir.join("cluster.ini");
+    let Ok(raw) = fs::read_to_string(&ini_path) else {
+        return fallback();
+    };
+    let text = strip_trailing_nul(raw);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("cluster_name") {
+            let name = v.trim().trim_end_matches('\0').trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    fallback()
+}
+
+/// Strictly read-only lookup of the most recent valid player character prefab from
+/// `<cluster_dir>/<shard_dir_name>/save/session/<session_id>/*/*.meta`.
+///
+/// Klei player metadata files typically look like `return {character="wendy"}\0`.
+pub fn detect_latest_player_prefab(
+    cluster_dir: &Path,
+    shard_dir_name: &str,
+    session_id: &str,
+) -> Option<String> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let session_dir = cluster_dir
+        .join(shard_dir_name)
+        .join("save")
+        .join("session")
+        .join(session_id);
+    if !session_dir.is_dir() {
+        return None;
+    }
+
+    let mut best: Option<(u64, std::time::SystemTime, PathBuf)> = None;
+    let user_entries = fs::read_dir(&session_dir).ok()?;
+    for entry in user_entries.flatten() {
+        let udir = entry.path();
+        if !udir.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&udir) else {
+            continue;
+        };
+        for fentry in files.flatten() {
+            let fpath = fentry.path();
+            if !fpath.is_file() {
+                continue;
+            }
+            if fpath.extension().and_then(|e| e.to_str()) != Some("meta") {
+                continue;
+            }
+            let stem_num = fpath
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let mtime = fpath
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let replace = match &best {
+                None => true,
+                Some((bn, bt, _)) => (stem_num, mtime) > (*bn, *bt),
+            };
+            if replace {
+                best = Some((stem_num, mtime, fpath));
+            }
+        }
+    }
+
+    let (_, _, meta_path) = best?;
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let text = strip_trailing_nul(raw);
+    parse_character_from_meta(&text)
+}
+
+fn parse_character_from_meta(text: &str) -> Option<String> {
+    let idx = text.find("character")?;
+    let mut rest = text[idx + "character".len()..].trim_start();
+    // Ensure we matched the key `character`, not a suffix/prefix identifier.
+    if idx > 0 {
+        let prev = text[..idx].chars().next_back()?;
+        if prev.is_ascii_alphanumeric() || prev == '_' {
+            return None;
+        }
+    }
+    rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let after_quote = &rest[quote.len_utf8()..];
+    let end = after_quote.find(quote)?;
+    let prefab = after_quote[..end].trim();
+    if is_valid_prefab_name(prefab) {
+        Some(prefab.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_valid_prefab_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Find the latest numeric snapshot file under `<shard>/save/session/<session_id>/`.
@@ -422,6 +563,80 @@ mod tests {
         assert!(
             err.to_string().contains("server.ini"),
             "expected metadata read error for server.ini, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strips_trailing_nul_and_reads_cluster_name_and_player_prefab() {
+        let base = std::env::temp_dir().join(format!(
+            "opendst-save-meta-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sess_dir = base.join("Master/save/session/SESS1");
+        let player_dir = sess_dir.join("KU_PLAYER");
+        fs::create_dir_all(&player_dir).unwrap();
+
+        fs::write(
+            base.join("cluster.ini"),
+            "[NETWORK]\ncluster_name = 哈基米存档\0\n",
+        )
+        .unwrap();
+        fs::write(base.join("Master/server.ini"), "[SHARD]\nis_master = true\0\0").unwrap();
+        fs::write(sess_dir.join("0000000010"), b"return { ok = true }\0\0").unwrap();
+        fs::write(
+            player_dir.join("0000000009.meta"),
+            b"return {character=\"wilson\"}\0",
+        )
+        .unwrap();
+        fs::write(
+            player_dir.join("0000000010.meta"),
+            b"return {character=\"wendy\"}\0",
+        )
+        .unwrap();
+
+        let store = PersistentStore::new();
+        let staged = store.stage_steam_cluster_shard(&base, 1, "Master").unwrap();
+        assert_eq!(
+            store.get(&staged.save_key).as_deref(),
+            Some("return { ok = true }")
+        );
+        assert_eq!(staged.byte_len, "return { ok = true }".len());
+        assert_eq!(
+            store.get_in_cluster_slot(1, "Master", "server.ini").as_deref(),
+            Some("[SHARD]\nis_master = true")
+        );
+        assert_eq!(read_cluster_name(&base), "哈基米存档");
+        assert_eq!(
+            detect_latest_player_prefab(&base, "Master", "SESS1").as_deref(),
+            Some("wendy")
+        );
+
+        // Invalid/empty character values are ignored.
+        fs::write(
+            player_dir.join("0000000011.meta"),
+            b"return {character=\"\"}\0",
+        )
+        .unwrap();
+        assert_eq!(detect_latest_player_prefab(&base, "Master", "SESS1"), None);
+
+        fs::write(
+            player_dir.join("0000000012.meta"),
+            b"return {character=\"123bad!\"}\0",
+        )
+        .unwrap();
+        assert_eq!(detect_latest_player_prefab(&base, "Master", "SESS1"), None);
+
+        // Fallback to directory name when cluster.ini is missing.
+        let _ = fs::remove_file(base.join("cluster.ini"));
+        assert_eq!(
+            read_cluster_name(&base),
+            base.file_name().unwrap().to_str().unwrap()
         );
 
         let _ = fs::remove_dir_all(&base);

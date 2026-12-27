@@ -91,9 +91,12 @@ struct Args {
     /// 指定本机 Steam DST 存档快照文件路径（默认自动选择最新 Cluster Master 存档）
     #[arg(long)]
     save: Option<PathBuf>,
-    /// 指定要加载的本机 DST 存档集群名或目录名（例如 Cluster_1）
+    /// 指定要加载的本机 DST 存档集群名或目录名（例如 Cluster_1）或绝对路径
     #[arg(long)]
     cluster: Option<String>,
+    /// Steam DST shard directory name for `--hybrid-live --cluster` (`Master` or `Caves`)
+    #[arg(long, default_value = "Master")]
+    shard: String,
     /// 启动真实 Klei 骨骼动画与光影展示场景
     #[arg(long)]
     showcase: bool,
@@ -256,6 +259,63 @@ fn cluster_label(cluster: &SaveClusterInfo) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or(&cluster.name)
         .to_uppercase()
+}
+
+fn resolve_cluster_dir(query: &str) -> Result<PathBuf, String> {
+    let q = query.trim();
+    let candidate = Path::new(q);
+    if candidate.is_dir() {
+        return Ok(candidate.to_path_buf());
+    }
+    let saves = discover_local_saves();
+    let q_lower = q.to_ascii_lowercase();
+    let exact = saves.iter().find(|c| {
+        let dir_name = c
+            .cluster_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        dir_name.eq_ignore_ascii_case(q)
+            || c.name.eq_ignore_ascii_case(q)
+            || c.cluster_dir.to_string_lossy().eq_ignore_ascii_case(q)
+    });
+    let matched = exact.or_else(|| {
+        saves.iter().find(|c| {
+            let dir_name = c
+                .cluster_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let cname = c.name.to_ascii_lowercase();
+            let full = c.cluster_dir.to_string_lossy().to_ascii_lowercase();
+            dir_name.contains(&q_lower) || cname.contains(&q_lower) || full.contains(&q_lower)
+        })
+    });
+    match matched {
+        Some(cluster) => Ok(cluster.cluster_dir.clone()),
+        None => {
+            let available: Vec<String> = saves
+                .iter()
+                .map(|c| {
+                    let dir = c
+                        .cluster_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("?");
+                    format!("{dir} ({})", c.name)
+                })
+                .collect();
+            if available.is_empty() {
+                Err(format!("未找到任何本机 Steam DST 存档集群（请求: '{q}'）"))
+            } else {
+                Err(format!(
+                    "未找到匹配的存档集群 '{q}'，本机可用集群: {}",
+                    available.join(", ")
+                ))
+            }
+        }
+    }
 }
 
 fn find_cluster_save(query: &str) -> Result<(PathBuf, String), String> {
@@ -1106,6 +1166,9 @@ struct InteractiveApp {
     audio: AudioEngine,
     last_v10_audio_emitted: u32,
     hybrid_sim: Option<opendst_client::hybrid_runner::HybridSimHandle>,
+    hybrid_pending: Option<opendst_client::hybrid_runner::HybridSimPending>,
+    hybrid_vfs: Option<Arc<VirtualFs>>,
+    hybrid_boot_started: Option<Instant>,
     hybrid_consumer: Option<opendst_client::interp::SnapshotConsumer>,
     hybrid_fev_router: Option<opendst_client::fev_audio::FevAudioRouter>,
     hybrid_ui: Option<opendst_client::ui_runtime::HybridUiBridge>,
@@ -1465,6 +1528,88 @@ impl InteractiveApp {
         }
         self.dispatch_extended_ui_actions();
     }
+
+    fn poll_hybrid_pending(&mut self) {
+        let outcome = match self.hybrid_pending.as_mut() {
+            Some(pending) => pending.try_finish(),
+            None => return,
+        };
+        match outcome {
+            Some(Ok(sim)) => {
+                self.hybrid_pending = None;
+                let elapsed = self
+                    .hybrid_boot_started
+                    .take()
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                let init = sim.init().clone();
+                let vfs = self
+                    .hybrid_vfs
+                    .clone()
+                    .expect("hybrid_vfs must be set while hybrid_pending is active");
+                let focus_xz = [
+                    (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
+                    (init.player_xz[1] + init.campfire_xz[1]) * 0.5,
+                ];
+                let mut h_scene = WorldScene::from_hybrid_terrain(
+                    Arc::clone(&vfs),
+                    init.terrain.width,
+                    init.terrain.height,
+                    init.terrain.tile_scale,
+                    init.terrain.tiles,
+                    focus_xz,
+                    init.world_label,
+                );
+                h_scene.enable_skeleton_rendering();
+                self.scene = h_scene;
+                self.camera = init_camera(&self.scene, CameraMode::Base);
+                self.camera.target_x = init.player_xz[0];
+                self.camera.target_z = init.player_xz[1];
+                let (vw, vh) = if let Some(ref mut r) = self.renderer {
+                    let ground = self.scene.take_ground_textures();
+                    r.upload_ground_textures(&ground);
+                    r.upload_terrain_mesh(self.scene.terrain_vertices());
+                    r.size()
+                } else {
+                    (self.width, self.height)
+                };
+                let _ = sim.set_ui_viewport(vw as f32, vh as f32);
+                let mut router = opendst_client::fev_audio::FevAudioRouter::new();
+                router.mount_vfs(&vfs);
+                self.hybrid_fev_router = Some(router);
+                self.hybrid_ui = Some(opendst_client::ui_runtime::HybridUiBridge::new(vfs));
+                self.hybrid_last_tick_at = Instant::now();
+                self.hybrid_sim = Some(sim);
+                self.last_title_update = Instant::now() - Duration::from_secs(1);
+                eprintln!(
+                    "[OpenDST] hybrid-live ready in {:.1}s (player=({:.1},{:.1}) guid={})",
+                    elapsed, init.player_xz[0], init.player_xz[1], init.player_guid
+                );
+            }
+            Some(Err(e)) => {
+                self.hybrid_pending = None;
+                eprintln!("[OpenDST] hybrid-live OfficialSimHost boot failed: {e}");
+                std::process::exit(8);
+            }
+            None => {
+                if self.last_title_update.elapsed() >= Duration::from_millis(150) {
+                    if let (Some(ref win), Some(ref pending)) =
+                        (&self.window, &self.hybrid_pending)
+                    {
+                        let elapsed = self
+                            .hybrid_boot_started
+                            .map(|t| t.elapsed().as_secs_f32())
+                            .unwrap_or(0.0);
+                        win.set_title(&format!(
+                            "OpenDST — Loading: {} ({elapsed:.1}s)",
+                            pending.status_text()
+                        ));
+                    }
+                    self.last_title_update = Instant::now();
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for InteractiveApp {
@@ -1499,9 +1644,19 @@ impl ApplicationHandler for InteractiveApp {
         self.window = Some(window);
     }
 
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.hybrid_pending.is_some() {
+            self.poll_hybrid_pending();
+            if let Some(ref win) = self.window {
+                win.request_redraw();
+            }
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                self.hybrid_pending = None;
                 if let Some(ref mut sim) = self.hybrid_sim {
                     match sim.shutdown() {
                         Ok(summary) => eprintln!(
@@ -1883,6 +2038,9 @@ impl ApplicationHandler for InteractiveApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if self.hybrid_pending.is_some() {
+                    self.poll_hybrid_pending();
+                }
                 let now = Instant::now();
                 let wall_dt = now.duration_since(self.last_frame).as_secs_f64();
                 let dt = (wall_dt as f32).clamp(0.0001, 0.1);
@@ -2244,7 +2402,9 @@ impl ApplicationHandler for InteractiveApp {
                         self.last_draw_calls = dc;
                         self.last_triangles = tris;
                     }
-                    if self.last_title_update.elapsed() >= Duration::from_millis(300) {
+                    if self.hybrid_pending.is_none()
+                        && self.last_title_update.elapsed() >= Duration::from_millis(300)
+                    {
                         if let Some(ref win) = self.window {
                             win.set_title(&format!(
                                 "OpenDST — 240Hz Native Rust | {:.0} FPS (P1: {:.0}) | {:.1} ms | {} ents",
@@ -2262,8 +2422,14 @@ impl ApplicationHandler for InteractiveApp {
                             .as_ref()
                             .map(|u| u.atlas_cache_bytes() as f64 / (1024.0 * 1024.0))
                             .unwrap_or(0.0);
+                        let (fev_banks, _fev_pcm_clips, fev_pcm_bytes, fev_dec) = self
+                            .hybrid_fev_router
+                            .as_ref()
+                            .map(|router| router.cache_diag())
+                            .unwrap_or((0, 0, 0, 0));
+                        let fev_pcm_mb = fev_pcm_bytes as f64 / (1024.0 * 1024.0);
                         eprintln!(
-                            "[MEM_DIAG] fps={:.1} vram_mb={:.1} ui_cpu_mb={:.1} sprite_gpu={} ui_atlas_gpu={} ui_anim_gpu={} ui_gen={} ents={} dc={} cam=({:.2},{:.2}) head={:.1} dist={:.1}",
+                            "[MEM_DIAG] fps={:.1} vram_mb={:.1} ui_cpu_mb={:.1} sprite_gpu={} ui_atlas_gpu={} ui_anim_gpu={} ui_gen={} ents={} dc={} cam=({:.2},{:.2}) head={:.1} dist={:.1} fev_banks={} fev_pcm_mb={:.1} fev_dec={}",
                             hud.fps,
                             r.tracked_gpu_bytes() as f64 / (1024.0 * 1024.0),
                             ui_cpu_mb,
@@ -2277,6 +2443,9 @@ impl ApplicationHandler for InteractiveApp {
                             self.camera.target_z,
                             self.camera.heading_deg,
                             self.camera.distance,
+                            fev_banks,
+                            fev_pcm_mb,
+                            fev_dec,
                         );
                         self.last_mem_diag = Instant::now();
                     }
@@ -2786,9 +2955,11 @@ fn main() {
     let mut host_server = None;
     let mut network = None;
     let mut v07_minimap = None;
-    let mut hybrid_sim = None;
+    let hybrid_sim = None;
+    let mut hybrid_pending = None;
+    let mut hybrid_boot_started = None;
     let mut hybrid_consumer = None;
-    let mut hybrid_fev_router = None;
+    let hybrid_fev_router = None;
     let mut hybrid_vfs: Option<Arc<VirtualFs>> = None;
     let (scene, mode) = if args.hybrid_live {
         let root_opt = args.data_root.as_ref().or(args.dst_dir.as_ref());
@@ -2804,38 +2975,38 @@ fn main() {
             eprintln!("[OpenDST] hybrid-live failed to open VFS: {e}");
             std::process::exit(2);
         }));
+        let source = if let Some(ref query) = args.cluster {
+            let cluster_dir = resolve_cluster_dir(query).unwrap_or_else(|e| {
+                eprintln!("[OpenDST] hybrid-live cluster resolution failed: {e}");
+                std::process::exit(2);
+            });
+            opendst_client::hybrid_runner::HybridBootSource::SteamCluster {
+                cluster_dir,
+                shard: args.shard.clone(),
+            }
+        } else {
+            opendst_client::hybrid_runner::HybridBootSource::WorldGen {
+                seed: opendst_client::hybrid_runner::DEFAULT_HYBRID_SEED,
+            }
+        };
         let (producer, consumer) = RenderSnapshotChannel::split();
-        let sim = opendst_client::hybrid_runner::HybridSimHandle::spawn(
+        let pending = opendst_client::hybrid_runner::HybridSimPending::spawn_async(
             Arc::clone(&vfs),
-            opendst_client::hybrid_runner::DEFAULT_HYBRID_SEED,
+            source,
             producer,
         )
         .unwrap_or_else(|e| {
-            eprintln!("[OpenDST] hybrid-live OfficialSimHost boot failed: {e}");
+            eprintln!("[OpenDST] hybrid-live OfficialSimHost spawn failed: {e}");
             std::process::exit(8);
         });
-        let init = sim.init().clone();
-        let focus_xz = [
-            (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
-            (init.player_xz[1] + init.campfire_xz[1]) * 0.5,
-        ];
-        let mut h_scene = WorldScene::from_hybrid_terrain(
-            Arc::clone(&vfs),
-            init.terrain.width,
-            init.terrain.height,
-            init.terrain.tile_scale,
-            init.terrain.tiles,
-            focus_xz,
-            init.world_label,
-        );
-        h_scene.enable_skeleton_rendering();
-        let mut router = opendst_client::fev_audio::FevAudioRouter::new();
-        router.mount_vfs(&vfs);
+        // Instant zero-IO placeholder scene so the Vulkan window opens in <1s while sim boots.
+        let loading_scene =
+            WorldScene::build_day1_ground_scene(Some(Path::new("__opendst_loading__")));
         hybrid_vfs = Some(vfs);
-        hybrid_sim = Some(sim);
+        hybrid_pending = Some(pending);
+        hybrid_boot_started = Some(Instant::now());
         hybrid_consumer = Some(consumer);
-        hybrid_fev_router = Some(router);
-        (h_scene, CameraMode::Base)
+        (loading_scene, CameraMode::Base)
     } else if networked_window {
         let address = if args.host_play {
             let (address, server) = spawn_host_server(1337).unwrap_or_else(|error| {
@@ -2934,10 +3105,14 @@ fn main() {
             .and_then(|inst| VirtualFs::open(inst).ok())
             .map(Arc::new)
     };
-    let icons = optional_vfs
-        .as_deref()
-        .map(IconAtlasCatalog::load)
-        .unwrap_or_else(IconAtlasCatalog::procedural_fallback);
+    let icons = if args.hybrid_live {
+        IconAtlasCatalog::procedural_fallback()
+    } else {
+        optional_vfs
+            .as_deref()
+            .map(IconAtlasCatalog::load)
+            .unwrap_or_else(IconAtlasCatalog::procedural_fallback)
+    };
     let colour_cubes = ColourCubeManager::new(optional_vfs.as_deref());
     let mut audio = AudioEngine::new(args.mute);
     if let Some(ref fs) = optional_vfs {
@@ -2961,9 +3136,7 @@ fn main() {
         scene.enable_skeleton_rendering();
     }
     let last_ui_layout = build_ui_layout(&ui, args.width, args.height, Some(&icons));
-    let hybrid_ui = hybrid_vfs
-        .as_ref()
-        .map(|fs| opendst_client::ui_runtime::HybridUiBridge::new(Arc::clone(fs)));
+    let hybrid_ui = None;
     let mut app = InteractiveApp {
         scene,
         camera,
@@ -2992,6 +3165,9 @@ fn main() {
         audio,
         last_v10_audio_emitted: 0,
         hybrid_sim,
+        hybrid_pending,
+        hybrid_vfs,
+        hybrid_boot_started,
         hybrid_consumer,
         hybrid_fev_router,
         hybrid_ui,

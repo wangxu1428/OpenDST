@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::audio::{resample_to_44k_stereo, AudioEngine};
 
 pub const DEFAULT_MAX_FSB_BANK_CACHE: usize = 64;
-pub const DEFAULT_MAX_PCM_CLIPS: usize = 128;
-pub const DEFAULT_MAX_PCM_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_PCM_CLIPS: usize = 512;
+pub const DEFAULT_MAX_PCM_BYTES: usize = 128 * 1024 * 1024;
 
 const MAX_FSB_HEADER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SAMPLE_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
@@ -770,6 +770,16 @@ impl FevAudioRouter {
 
         let stereo = resample_to_44k_stereo(&pcm_f32, channels, sample_rate);
         (!stereo.is_empty()).then_some((stereo, is_vorbis))
+    }
+
+    /// Read-only cache telemetry: `(bank_entries, pcm_clips, pcm_bytes, pcm_decoded_new)`.
+    pub fn cache_diag(&self) -> (usize, usize, usize, u64) {
+        (
+            self.bank_cache.entries.len(),
+            self.pcm_cache.entries.len(),
+            self.pcm_cache.total_bytes,
+            self.stats.pcm_decoded_new,
+        )
     }
 
     #[cfg(test)]

@@ -628,6 +628,9 @@ pub fn prefab_spec(key: &str) -> Option<PrefabSpec> {
             scale: 0.95,
             light: None,
         },
+        "crow" => spec!("crow", "crow_build.zip", "crow.zip", "idle", 0.72),
+        "robin" => spec!("robin", "robin_build.zip", "crow.zip", "idle", 0.72),
+        "robin_winter" => spec!("robin_winter", "robin_winter_build.zip", "crow.zip", "idle", 0.72),
         _ => return None,
     })
 }
@@ -696,99 +699,270 @@ pub fn select_best_clip(available_clips: &[String], base_clip: &str, state_name:
     available_clips.first().cloned()
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TileTextureSpec {
+    tile: &'static str,
+    diffuse: &'static str,
+    noise: &'static str,
+}
+
+/// Ground image and noise names resolved by `GroundImage` / `GroundNoise` in vanilla
+/// `scripts/tilemanager.lua`, paired with tile IDs in `scripts/tiledefs.lua`.
+const TILE_TEXTURE_SPECS: &[TileTextureSpec] = &[
+    TileTextureSpec { tile: "GRASS", diffuse: "grass", noise: "Ground_noise" },
+    TileTextureSpec { tile: "FOREST", diffuse: "forest", noise: "Ground_noise" },
+    TileTextureSpec { tile: "SAVANNA", diffuse: "yellowgrass", noise: "Ground_noise_grass_detail" },
+    TileTextureSpec { tile: "MARSH", diffuse: "marsh", noise: "Ground_noise_marsh" },
+    TileTextureSpec { tile: "ROCKY", diffuse: "rocky", noise: "noise_rocky" },
+    TileTextureSpec { tile: "DIRT", diffuse: "dirt", noise: "Ground_noise_dirt" },
+    TileTextureSpec { tile: "DESERT_DIRT", diffuse: "desert_dirt", noise: "Ground_noise_dirt" },
+    TileTextureSpec { tile: "DECIDUOUS", diffuse: "deciduous", noise: "Ground_noise_deciduous" },
+    TileTextureSpec { tile: "ROAD", diffuse: "cobblestone", noise: "images/square.tex" },
+    TileTextureSpec { tile: "WOODFLOOR", diffuse: "blocky", noise: "noise_woodfloor" },
+    TileTextureSpec { tile: "CARPET", diffuse: "carpet", noise: "noise_carpet" },
+    TileTextureSpec { tile: "CARPET2", diffuse: "carpet", noise: "noise_carpet2" },
+    TileTextureSpec { tile: "CHECKER", diffuse: "blocky", noise: "noise_checker" },
+    TileTextureSpec { tile: "MUD", diffuse: "cave", noise: "noise_mud" },
+    TileTextureSpec { tile: "FUNGUS", diffuse: "cave", noise: "noise_fungus" },
+    TileTextureSpec { tile: "FUNGUSRED", diffuse: "cave", noise: "noise_fungus_red" },
+    TileTextureSpec { tile: "FUNGUSGREEN", diffuse: "cave", noise: "noise_fungus_green" },
+    TileTextureSpec { tile: "FUNGUSMOON", diffuse: "cave", noise: "Ground_noise_moon_fungus" },
+    TileTextureSpec { tile: "SINKHOLE", diffuse: "cave", noise: "noise_sinkhole" },
+    TileTextureSpec { tile: "UNDERROCK", diffuse: "cave", noise: "noise_rock" },
+    TileTextureSpec { tile: "CAVE", diffuse: "cave", noise: "noise_cave" },
+    TileTextureSpec { tile: "SCALE", diffuse: "cave", noise: "Ground_noise_dragonfly" },
+    TileTextureSpec { tile: "PEBBLEBEACH", diffuse: "rocky", noise: "noise_pebblebeach" },
+    TileTextureSpec { tile: "METEOR", diffuse: "meteor", noise: "noise_meteor" },
+    TileTextureSpec { tile: "SHELLBEACH", diffuse: "cave", noise: "ground_noise_shellbeach" },
+    TileTextureSpec { tile: "ARCHIVE", diffuse: "blocky", noise: "Ground_noise_archive" },
+    TileTextureSpec { tile: "MONKEY_GROUND", diffuse: "cave", noise: "ground_noise_monkeyisland" },
+    TileTextureSpec { tile: "MONKEY_DOCK", diffuse: "cave", noise: "ground_noise_dock" },
+    TileTextureSpec { tile: "FARMING_SOIL", diffuse: "farmsoil", noise: "quagmire_soil_noise" },
+    TileTextureSpec { tile: "OCEAN_COASTAL_SHORE", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "OCEAN_BRINEPOOL_SHORE", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "OCEAN_COASTAL", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "OCEAN_WATERLOG", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "OCEAN_BRINEPOOL", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "OCEAN_SWELL", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "OCEAN_ROUGH", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "OCEAN_HAZARDOUS", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "ICE_FLOE", diffuse: "ocean_ice", noise: "noise_oceanice" },
+    TileTextureSpec { tile: "WEB", diffuse: "web", noise: "web_noise" },
+    TileTextureSpec { tile: "BRICK", diffuse: "cave", noise: "noise_ruinsbrickglow" },
+    TileTextureSpec { tile: "BRICK_GLOW", diffuse: "cave", noise: "noise_ruinsbrick" },
+    TileTextureSpec { tile: "TILES", diffuse: "cave", noise: "noise_ruinstileglow" },
+    TileTextureSpec { tile: "TILES_GLOW", diffuse: "cave", noise: "noise_ruinstile" },
+    TileTextureSpec { tile: "TRIM", diffuse: "cave", noise: "noise_ruinstrimglow" },
+    TileTextureSpec { tile: "TRIM_GLOW", diffuse: "cave", noise: "noise_ruinstrim" },
+    TileTextureSpec { tile: "MOSAIC_GREY", diffuse: "blocky", noise: "noise_mosaictiles_grey" },
+    TileTextureSpec { tile: "MOSAIC_RED", diffuse: "blocky", noise: "noise_mosaictiles_red" },
+    TileTextureSpec { tile: "MOSAIC_BLUE", diffuse: "blocky", noise: "noise_mosaictiles_blue" },
+    TileTextureSpec { tile: "QUAGMIRE_GATEWAY", diffuse: "grass3", noise: "quagmire_gateway_noise" },
+    TileTextureSpec { tile: "QUAGMIRE_CITYSTONE", diffuse: "cave", noise: "quagmire_citystone_noise" },
+    TileTextureSpec { tile: "QUAGMIRE_PARKFIELD", diffuse: "deciduous", noise: "quagmire_parkfield_noise" },
+    TileTextureSpec { tile: "QUAGMIRE_PARKSTONE", diffuse: "cave", noise: "quagmire_parkstone_noise" },
+    TileTextureSpec { tile: "QUAGMIRE_PEATFOREST", diffuse: "grass2", noise: "quagmire_peatforest_noise" },
+    TileTextureSpec { tile: "QUAGMIRE_SOIL", diffuse: "carpet", noise: "quagmire_soil_noise" },
+    TileTextureSpec { tile: "COTL_BRICK", diffuse: "blocky", noise: "ground_noise_cotl_brick" },
+    TileTextureSpec { tile: "COTL_GOLD", diffuse: "blocky", noise: "ground_noise_cotl_gold" },
+    TileTextureSpec { tile: "VENT_FLOORING", diffuse: "cave", noise: "ground_noise_fumarole" },
+    TileTextureSpec { tile: "VAULT", diffuse: "blocky", noise: "Ground_noise_vault" },
+    TileTextureSpec { tile: "VAULT_CLEAN", diffuse: "blocky", noise: "Ground_noise_vault_clean" },
+    TileTextureSpec { tile: "ROPE_BRIDGE", diffuse: "blocky", noise: "noise_woodfloor" },
+    TileTextureSpec { tile: "WAGSTAFF_FLOOR", diffuse: "blocky", noise: "ground_noise_wagstaff_floor" },
+    TileTextureSpec { tile: "LAVAARENA_TRIM", diffuse: "lavaarena_trim_ms", noise: "lavaarena_trim_noise" },
+    TileTextureSpec { tile: "LAVAARENA_FLOOR", diffuse: "lavaarena_floor_ms", noise: "lavaarena_floor_noise" },
+    TileTextureSpec { tile: "LUNAR_RIFT", diffuse: "meteor", noise: "ground_noise_lunarrift" },
+    TileTextureSpec { tile: "IMPASSABLE", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "INVALID", diffuse: "cave", noise: "ocean_noise" },
+    TileTextureSpec { tile: "GROUND_NOISE", diffuse: "grass", noise: "Ground_noise" },
+    TileTextureSpec { tile: "DIRT_NOISE", diffuse: "dirt", noise: "Ground_noise_dirt" },
+    TileTextureSpec { tile: "FUNGUS_NOISE", diffuse: "cave", noise: "noise_fungus" },
+    TileTextureSpec { tile: "FUNGUSMOON_NOISE", diffuse: "cave", noise: "Ground_noise_moon_fungus" },
+    TileTextureSpec { tile: "METEORMINE_NOISE", diffuse: "meteor", noise: "noise_meteor" },
+    TileTextureSpec { tile: "METEORCOAST_NOISE", diffuse: "meteor", noise: "noise_meteor" },
+    TileTextureSpec { tile: "CAVE_NOISE", diffuse: "cave", noise: "noise_cave" },
+    TileTextureSpec { tile: "WALL_ROCKY", diffuse: "rocky", noise: "noise_rocky" },
+    TileTextureSpec { tile: "WALL_MUD", diffuse: "cave", noise: "noise_mud" },
+    TileTextureSpec { tile: "WALL_MARSH", diffuse: "marsh", noise: "Ground_noise_marsh" },
+    TileTextureSpec { tile: "WALL_SINKHOLE", diffuse: "cave", noise: "noise_sinkhole" },
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct GroundTextures {
+    pub diffuse: Vec<TextureUpload>,
+    pub noise: Vec<TextureUpload>,
+}
+
+pub fn tile_texture_assets(name: &str) -> (&'static str, &'static str) {
+    if name.to_ascii_uppercase().starts_with("OCEAN_") {
+        return ("cave", "ocean_noise");
+    }
+    if name.eq_ignore_ascii_case("MOON_FUNGUS") {
+        return ("cave", "Ground_noise_moon_fungus");
+    }
+    TILE_TEXTURE_SPECS
+        .iter()
+        .find(|spec| spec.tile.eq_ignore_ascii_case(name))
+        .map(|spec| (spec.diffuse, spec.noise))
+        .unwrap_or(("grass", "Ground_noise"))
+}
+
+pub fn tile_texture_layer(name: &str) -> u32 {
+    if name.to_ascii_uppercase().starts_with("OCEAN_") {
+        return TILE_TEXTURE_SPECS.iter().position(|spec| spec.tile == "OCEAN_COASTAL").unwrap_or(0) as u32;
+    }
+    if name.eq_ignore_ascii_case("MOON_FUNGUS") {
+        return TILE_TEXTURE_SPECS.iter().position(|spec| spec.tile == "FUNGUSMOON").unwrap_or(0) as u32;
+    }
+    TILE_TEXTURE_SPECS
+        .iter()
+        .position(|spec| spec.tile.eq_ignore_ascii_case(name))
+        .unwrap_or(0) as u32
+}
+
 pub fn tile_visual(name: &str) -> ([f32; 4], u32) {
     let n = name.to_ascii_uppercase();
-    let (rgb, layer, land) = match n.as_str() {
-        "GRASS" => ([0.424, 0.549, 0.259], 0, true),
-        "FOREST" => ([0.286, 0.396, 0.204], 0, true),
-        "SAVANNA" => ([0.725, 0.588, 0.282], 0, true),
-        "DECIDUOUS" => ([0.651, 0.408, 0.220], 0, true),
-        "MARSH" => ([0.333, 0.329, 0.392], 3, true),
-        "ROCKY" => ([0.510, 0.502, 0.471], 1, true),
-        "DIRT" | "DESERT_DIRT" => ([0.588, 0.439, 0.290], 1, true),
-        "ROAD" => ([0.745, 0.648, 0.468], 1, true),
-        "FARMING_SOIL" => ([0.345, 0.235, 0.145], 1, true),
-        "METEOR" => ([0.388, 0.365, 0.361], 1, true),
-        "PEBBLEBEACH" | "SHELLBEACH" => ([0.690, 0.580, 0.424], 1, true),
-        "MONKEY_GROUND" => ([0.365, 0.333, 0.251], 1, true),
-        "MONKEY_DOCK" => ([0.388, 0.333, 0.255], 2, true),
-        "MOON_FUNGUS" | "FUNGUSMOON" => ([0.439, 0.482, 0.420], 0, true),
-        "WOODFLOOR" => ([0.565, 0.369, 0.220], 2, true),
-        "CARPET" | "CARPET2" => ([0.533, 0.286, 0.259], 2, true),
-        "CHECKER" => ([0.447, 0.431, 0.380], 2, true),
-        "CAVE" => ([0.345, 0.315, 0.285], 2, true),
-        "FUNGUS" => ([0.310, 0.415, 0.425], 0, true),
-        "FUNGUSRED" => ([0.465, 0.255, 0.245], 0, true),
-        "FUNGUSGREEN" => ([0.275, 0.445, 0.275], 0, true),
-        "MUD" => ([0.365, 0.295, 0.230], 1, true),
-        "UNDERROCK" => ([0.275, 0.265, 0.280], 1, true),
-        "SINKHOLE" => ([0.305, 0.365, 0.265], 3, true),
-        "IMPASSABLE" | "INVALID" => ([0.110, 0.125, 0.155], 3, false),
-        "OCEAN_COASTAL_SHORE" => ([0.205, 0.515, 0.595], 3, false),
-        "OCEAN_COASTAL" | "OCEAN_WATERLOG" => ([0.135, 0.415, 0.505], 3, false),
-        "OCEAN_SWELL" => ([0.068, 0.265, 0.360], 3, false),
-        "OCEAN_ROUGH" => ([0.048, 0.185, 0.280], 3, false),
-        "OCEAN_HAZARDOUS" => ([0.032, 0.098, 0.165], 3, false),
-        "OCEAN_BRINEPOOL" | "OCEAN_BRINEPOOL_SHORE" => ([0.122, 0.365, 0.365], 3, false),
-        _ if n.starts_with("OCEAN_") => ([0.075, 0.255, 0.355], 3, false),
-        _ if n.contains("BRICK") || n.contains("TILES") || n.contains("FLOOR") => ([0.48, 0.42, 0.34], 2, true),
-        _ => ([0.424, 0.549, 0.259], 0, true),
+    let (rgb, land) = match n.as_str() {
+        "GRASS" => ([0.424, 0.549, 0.259], true),
+        "FOREST" => ([0.286, 0.396, 0.204], true),
+        "SAVANNA" => ([0.725, 0.588, 0.282], true),
+        "DECIDUOUS" => ([0.651, 0.408, 0.220], true),
+        "MARSH" => ([0.333, 0.329, 0.392], true),
+        "ROCKY" => ([0.510, 0.502, 0.471], true),
+        "DIRT" | "DESERT_DIRT" => ([0.588, 0.439, 0.290], true),
+        "DIRT_NOISE" => ([0.588, 0.439, 0.290], true),
+        "ROAD" => ([0.745, 0.648, 0.468], true),
+        "FARMING_SOIL" => ([0.345, 0.235, 0.145], true),
+        "METEOR" => ([0.388, 0.365, 0.361], true),
+        "PEBBLEBEACH" | "SHELLBEACH" => ([0.690, 0.580, 0.424], true),
+        "MONKEY_GROUND" => ([0.365, 0.333, 0.251], true),
+        "MONKEY_DOCK" => ([0.388, 0.333, 0.255], true),
+        "MOON_FUNGUS" | "FUNGUSMOON" | "FUNGUSMOON_NOISE" => ([0.439, 0.482, 0.420], true),
+        "WOODFLOOR" => ([0.565, 0.369, 0.220], true),
+        "CARPET" | "CARPET2" => ([0.533, 0.286, 0.259], true),
+        "CHECKER" => ([0.447, 0.431, 0.380], true),
+        "CAVE" => ([0.345, 0.315, 0.285], true),
+        "CAVE_NOISE" => ([0.345, 0.315, 0.285], true),
+        "FUNGUS" | "FUNGUS_NOISE" => ([0.310, 0.415, 0.425], true),
+        "FUNGUSRED" => ([0.465, 0.255, 0.245], true),
+        "FUNGUSGREEN" => ([0.275, 0.445, 0.275], true),
+        "MUD" => ([0.365, 0.295, 0.230], true),
+        "UNDERROCK" => ([0.275, 0.265, 0.280], true),
+        "WALL_ROCKY" => ([0.510, 0.502, 0.471], true),
+        "WALL_MUD" => ([0.365, 0.295, 0.230], true),
+        "WALL_MARSH" => ([0.333, 0.329, 0.392], true),
+        "WALL_SINKHOLE" => ([0.305, 0.365, 0.265], true),
+        "METEORMINE_NOISE" | "METEORCOAST_NOISE" => ([0.388, 0.365, 0.361], true),
+        "SINKHOLE" => ([0.305, 0.365, 0.265], true),
+        "IMPASSABLE" | "INVALID" => ([0.110, 0.125, 0.155], false),
+        "OCEAN_COASTAL_SHORE" => ([0.205, 0.515, 0.595], false),
+        "OCEAN_COASTAL" | "OCEAN_WATERLOG" => ([0.135, 0.415, 0.505], false),
+        "OCEAN_SWELL" => ([0.068, 0.265, 0.360], false),
+        "OCEAN_ROUGH" => ([0.048, 0.185, 0.280], false),
+        "OCEAN_HAZARDOUS" => ([0.032, 0.098, 0.165], false),
+        "OCEAN_BRINEPOOL" | "OCEAN_BRINEPOOL_SHORE" => ([0.122, 0.365, 0.365], false),
+        _ if n.starts_with("OCEAN_") => ([0.075, 0.255, 0.355], false),
+        _ if n.contains("BRICK") || n.contains("TILES") || n.contains("FLOOR") => ([0.48, 0.42, 0.34], true),
+        _ => ([0.424, 0.549, 0.259], true),
     };
-    ([rgb[0], rgb[1], rgb[2], if land { 1.0 } else { 0.0 }], layer)
+    ([rgb[0], rgb[1], rgb[2], if land { 1.0 } else { 0.0 }], tile_texture_layer(&n))
 }
 
-pub fn load_ground_textures(vfs: &VirtualFs) -> Vec<TextureUpload> {
-    let paths = [
-        "levels/textures/Ground_noise_grass_detail.tex",
-        "levels/textures/Ground_noise_dirt.tex",
-        "levels/textures/Ground_noise.tex",
-        "levels/textures/Ground_noise_marsh.tex",
-    ];
-    let fallbacks = [
-        "levels/tiles/grass.tex",
-        "levels/tiles/dirt.tex",
-        "levels/tiles/carpet.tex",
-        "levels/tiles/cave.tex",
-    ];
-    paths
+pub fn load_ground_textures(vfs: &VirtualFs) -> GroundTextures {
+    let mut tex_cache = HashMap::<String, ktex::DecodedImage>::new();
+    let mut load_opaque_surface = |idx: usize, noise: &str| -> ktex::DecodedImage {
+        let path = if noise.contains('/') {
+            noise.to_string()
+        } else {
+            format!("levels/textures/{noise}.tex")
+        };
+        tex_cache
+            .entry(path.clone())
+            .or_insert_with(|| {
+                load_ground_image(vfs, &path)
+                    .filter(|img| is_mostly_opaque(img))
+                    .or_else(|| {
+                        load_ground_image(vfs, "levels/textures/Ground_noise.tex")
+                            .filter(|img| is_mostly_opaque(img))
+                    })
+                    .unwrap_or_else(|| noise_image(idx as u32))
+            })
+            .clone()
+    };
+    let mut diffuse = Vec::with_capacity(TILE_TEXTURE_SPECS.len());
+    let mut noise = Vec::with_capacity(TILE_TEXTURE_SPECS.len());
+    for (idx, spec) in TILE_TEXTURE_SPECS.iter().enumerate() {
+        // Use the opaque full-surface vanilla KTEX under `levels/textures/*` instead of
+        // `levels/tiles/*.tex`, which are marching-squares edge-cutout masks (30-64% opaque).
+        let image = load_opaque_surface(idx, spec.noise);
+        let surface_label = if spec.noise.contains('/') {
+            spec.noise.to_string()
+        } else {
+            format!("levels/textures/{}.tex", spec.noise)
+        };
+        diffuse.push(TextureUpload {
+            id: idx as u32,
+            label: format!("terrain_diffuse:{}:{}", spec.tile, surface_label),
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba.clone(),
+        });
+        noise.push(TextureUpload {
+            id: idx as u32,
+            label: format!("terrain_noise:{}:{}", spec.tile, surface_label),
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba,
+        });
+    }
+    GroundTextures { diffuse, noise }
+}
+
+fn is_mostly_opaque(image: &ktex::DecodedImage) -> bool {
+    let total = image.rgba.len() / 4;
+    if total == 0 {
+        return false;
+    }
+    let opaque = image.rgba.chunks_exact(4).filter(|p| p[3] >= 250).count();
+    opaque * 100 >= total * 98
+}
+
+pub fn fallback_ground_textures() -> GroundTextures {
+    let diffuse = TILE_TEXTURE_SPECS
         .iter()
-        .zip(fallbacks)
         .enumerate()
-        .map(|(i, (path, fallback))| {
-            let image = vfs
-                .read_file(path)
-                .ok()
-                .and_then(|b| ktex::decode_mip0(&b, true).ok().map(|v| v.0))
-                .or_else(|| {
-                    vfs.read_file(fallback)
-                        .ok()
-                        .and_then(|b| ktex::decode_mip0(&b, true).ok().map(|v| v.0))
-                })
-                .unwrap_or_else(|| noise_image(i as u32));
+        .map(|(idx, spec)| {
+            let image = noise_image(idx as u32);
             TextureUpload {
-                id: i as u32,
-                label: (*path).to_string(),
+                id: idx as u32,
+                label: format!("fallback_diffuse:{}", spec.tile),
                 width: image.width,
                 height: image.height,
                 rgba: image.rgba,
             }
         })
-        .collect()
+        .collect();
+    let noise = TILE_TEXTURE_SPECS
+        .iter()
+        .enumerate()
+        .map(|(idx, spec)| {
+            let image = noise_image(idx as u32 + 97);
+            TextureUpload {
+                id: idx as u32,
+                label: format!("fallback_noise:{}", spec.tile),
+                width: image.width,
+                height: image.height,
+                rgba: image.rgba,
+            }
+        })
+        .collect();
+    GroundTextures { diffuse, noise }
 }
 
-pub fn fallback_ground_textures() -> Vec<TextureUpload> {
-    (0..4u32)
-        .map(|i| {
-            let image = noise_image(i);
-            TextureUpload {
-                id: i,
-                label: format!("procedural_ground_{i}"),
-                width: image.width,
-                height: image.height,
-                rgba: image.rgba,
-            }
-        })
-        .collect()
+fn load_ground_image(vfs: &VirtualFs, path: &str) -> Option<ktex::DecodedImage> {
+    let bytes = vfs.read_file(path).ok()?;
+    Some(ktex::decode_mip0(&bytes, true).ok()?.0)
 }
 
 fn noise_image(seed: u32) -> ktex::DecodedImage {
@@ -1259,6 +1433,9 @@ mod tests {
         "bat",
         "worm",
         "monkey",
+        "crow",
+        "robin",
+        "robin_winter",
         "stalagmite",
         "mushtree_tall",
         // v1.0
@@ -1448,14 +1625,90 @@ mod tests {
         assert_eq!(tile_visual("GRASS").0, [0.424, 0.549, 0.259, 1.0]);
         assert_eq!(tile_visual("OCEAN_HAZARDOUS").0[3], 0.0);
         assert_eq!(tile_visual("OCEAN_WATERLOG").0[3], 0.0);
-        assert_eq!(tile_visual("OCEAN_ROUGH").1, 3);
+        assert_eq!(tile_visual("OCEAN_ROUGH").1, tile_visual("OCEAN_COASTAL").1);
+        assert_eq!(tile_texture_assets("GRASS"), ("grass", "Ground_noise"));
+        assert_eq!(tile_texture_assets("ROAD"), ("cobblestone", "images/square.tex"));
+        assert_eq!(tile_texture_assets("OCEAN_ROUGH"), ("cave", "ocean_noise"));
     }
 
     #[test]
     fn top_prefabs_have_known_mappings() {
-        for k in ["wilson", "wilson_run", "evergreen", "firepit", "pigman", "beefalo", "campfire_fire", "rabbithole"] {
+        for k in ["wilson", "wilson_run", "evergreen", "firepit", "pigman", "beefalo", "campfire_fire", "rabbithole", "crow", "robin", "robin_winter"] {
             assert!(prefab_spec(k).is_some(), "{k}");
         }
+    }
+
+    #[test]
+    fn steam_ground_assets_decode_vanilla_atlases_and_noise_layers() {
+        let Ok(install) = DstInstallation::discover() else {
+            eprintln!("skipping Steam DST ground texture verification: local DST installation not found");
+            return;
+        };
+        let vfs = VirtualFs::open(install).expect("open VirtualFs for terrain texture verification");
+        let textures = load_ground_textures(&vfs);
+        assert_eq!(textures.diffuse.len(), TILE_TEXTURE_SPECS.len());
+        assert_eq!(textures.noise.len(), TILE_TEXTURE_SPECS.len());
+        for tile in [
+            "GRASS", "FOREST", "SAVANNA", "MARSH", "ROCKY", "DIRT", "DESERT_DIRT", "DECIDUOUS", "ROAD",
+            "WOODFLOOR", "CARPET", "CARPET2", "CHECKER", "MUD", "FUNGUS", "FUNGUSRED", "FUNGUSGREEN",
+            "SINKHOLE", "UNDERROCK", "CAVE", "SCALE", "PEBBLEBEACH", "METEOR", "SHELLBEACH", "ARCHIVE",
+            "MONKEY_GROUND", "OCEAN_COASTAL", "OCEAN_ROUGH",
+        ] {
+            let (diffuse, noise) = tile_texture_assets(tile);
+            let diffuse_path = if diffuse.contains('/') { diffuse.to_owned() } else { format!("levels/tiles/{diffuse}.tex") };
+            let noise_path = if noise.contains('/') { noise.to_owned() } else { format!("levels/textures/{noise}.tex") };
+            assert!(vfs.read_file(&diffuse_path).is_ok(), "{tile} vanilla diffuse {diffuse_path}");
+            assert!(vfs.read_file(&noise_path).is_ok(), "{tile} vanilla noise {noise_path}");
+        }
+        for tile in ["GRASS", "FOREST", "SAVANNA", "MARSH", "ROAD", "WOODFLOOR", "CAVE", "FUNGUSRED", "OCEAN_ROUGH"] {
+            let layer = tile_texture_layer(tile) as usize;
+            let d = &textures.diffuse[layer];
+            let n = &textures.noise[layer];
+            assert!(d.width > 0 && d.height > 0, "{tile} diffuse");
+            assert!(n.width > 0 && n.height > 0, "{tile} noise");
+            let stats = |rgba: &[u8]| -> (f32, f32, f32, f32, f32) {
+                let px = (rgba.len() / 4).max(1) as f32;
+                let (mut r, mut g, mut b, mut oq) = (0.0f32, 0.0f32, 0.0f32, 0usize);
+                for p in rgba.chunks_exact(4) {
+                    r += p[0] as f32 / 255.0;
+                    g += p[1] as f32 / 255.0;
+                    b += p[2] as f32 / 255.0;
+                    if p[3] >= 250 { oq += 1; }
+                }
+                let (mr, mg, mb) = (r / px, g / px, b / px);
+                let luma = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+                (oq as f32 / px, mr, mg, mb, luma)
+            };
+            let (doq, dr, dg, db, dl) = stats(&d.rgba);
+            let (noq, nr, ng, nb, nl) = stats(&n.rgba);
+            eprintln!(
+                "DST_TERRAIN {tile}: diff={} {}x{} oq={:.3} rgb=({:.2},{:.2},{:.2}) luma={:.2} | noise={} {}x{} oq={:.3} rgb=({:.2},{:.2},{:.2}) luma={:.2}",
+                d.label, d.width, d.height, doq, dr, dg, db, dl,
+                n.label, n.width, n.height, noq, nr, ng, nb, nl
+            );
+            assert!(
+                doq >= 0.98,
+                "{tile} diffuse must be >=98% opaque (got {:.1}%)",
+                doq * 100.0
+            );
+            assert!(
+                dl > 0.12,
+                "{tile} diffuse average luma must be > 0.12 (got {:.3})",
+                dl
+            );
+            assert!(n.rgba.chunks_exact(4).any(|p| p[0] != p[1] || p[1] != p[2] || p[0] != 0), "{tile} noise pixels");
+        }
+        assert!(
+            textures.diffuse[tile_texture_layer("GRASS") as usize].width >= 256,
+            "GRASS diffuse should use opaque full-surface Ground_noise.tex"
+        );
+        for path in ["levels/tiles/grass.tex", "levels/textures/Ground_noise.tex"] {
+            let bytes = vfs.read_file(path).unwrap_or_else(|err| panic!("missing vanilla KTEX {path}: {err}"));
+            let (image, header) = ktex::decode_mip0(&bytes, true).expect("decode vanilla terrain KTEX");
+            let nontransparent = image.rgba.chunks_exact(4).filter(|pixel| pixel[3] > 0).count();
+            eprintln!("DST_KTEX {path}: {}x{} {:?}, nontransparent={}/{}", image.width, image.height, header.pixel_format, nontransparent, image.width * image.height);
+        }
+        assert!(vfs.read_file("levels/textures/noise_grass.tex").is_err(), "the vanilla grass noise key is Ground_noise, not noise_grass");
     }
 
     #[test]

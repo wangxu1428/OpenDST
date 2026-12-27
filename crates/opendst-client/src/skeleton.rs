@@ -458,6 +458,9 @@ const SKELETON_ENTITY_SPECS: &[SkeletonEntitySpec] = &[
     SkeletonEntitySpec { key: "bat", build_zip: "bat_basic.zip", bank_zips: &["bat_basic.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
     SkeletonEntitySpec { key: "abigail", build_zip: "ghost_abigail_build.zip", bank_zips: &["ghost_abigail.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
     SkeletonEntitySpec { key: "worm", build_zip: "worm.zip", bank_zips: &["worm.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "crow", build_zip: "crow_build.zip", bank_zips: &["crow.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "robin", build_zip: "robin_build.zip", bank_zips: &["crow.zip"], fallback_build_zip: None, category: SkeletonCategory::Mob },
+    SkeletonEntitySpec { key: "robin_winter", build_zip: "robin_winter_build.zip", bank_zips: &["crow.zip"], fallback_build_zip: Some("robin_build.zip"), category: SkeletonCategory::Mob },
     // Boats & Core Interactive Structures (11 + evergreen)
     SkeletonEntitySpec { key: "boat_player", build_zip: "boat_test.zip", bank_zips: &["boat_test.zip"], fallback_build_zip: None, category: SkeletonCategory::Boat },
     SkeletonEntitySpec { key: "cookpot", build_zip: "cook_pot.zip", bank_zips: &["cook_pot.zip"], fallback_build_zip: None, category: SkeletonCategory::Structure },
@@ -2618,6 +2621,29 @@ fn emit_symbol_quads(
             let d = &verts[(t + 1) * 3];
             let e = &verts[(t + 1) * 3 + 1];
             let f = &verts[(t + 1) * 3 + 2];
+            // DST terrain/character atlases commonly store a quad as
+            // `[A,B,C] + [B,D,C]`, sharing the diagonal B-C.
+            if same_build_vert(b, d) && same_build_vert(c, f) {
+                let (p0, uv0, a0) = xform(a);
+                let (p1, uv1, _) = xform(b);
+                let (p2, uv2, _) = xform(e);
+                let (p3, uv3, _) = xform(c);
+                let layer_idx = layers.len();
+                let (corners_local, uvs) = if flip_x {
+                    ([p0, p3, p2, p1], [uv0, uv3, uv2, uv1])
+                } else {
+                    ([p0, p1, p2, p3], [uv0, uv1, uv2, uv3])
+                };
+                layers.push(EvaluatedLayerQuad {
+                    texture_id: build.texture_id_for_atlas(a0),
+                    corners_local,
+                    uvs,
+                    color: tint,
+                    layer_idx,
+                });
+                t += 2;
+                continue;
+            }
             if same_build_vert(a, d) && same_build_vert(c, e) {
                 let (p0, uv0, a0) = xform(a);
                 let (p1, uv1, _) = xform(b);
@@ -3030,6 +3056,120 @@ mod tests {
             w_t0.bounds,
             d_t0.bounds
         );
+    }
+
+    #[test]
+    fn steam_bird_idle_hop_and_flight_geometry_is_cohesive() {
+        let Ok(install) = DstInstallation::discover() else {
+            eprintln!("Steam DST not installed; skipping real bird archive verification");
+            return;
+        };
+        let Ok(vfs) = VirtualFs::open(install) else {
+            eprintln!("Failed to open Steam VirtualFs; skipping real bird archive verification");
+            return;
+        };
+        let bird_graph = String::from_utf8(vfs.read_file("scripts/stategraphs/SGbird.lua").expect("read SGbird.lua"))
+            .expect("SGbird.lua UTF-8");
+        for state in ["idle", "hop", "peck", "caw", "glide", "flyaway"] {
+            assert!(bird_graph.contains(&format!("name = \"{state}\"")), "SGbird state {state}");
+        }
+        let mut cache = SkeletonCache::new(Arc::new(vfs));
+        let evaluator = SkeletonEvaluator::new();
+        let empty = SymbolOverrideMap::new();
+
+        for (key, expected_build) in [("robin", "robin_build.zip"), ("crow", "crow_build.zip")] {
+            let spec = entity_skeleton_spec(key).expect("registered bird skeleton");
+            assert_eq!(spec.build_zip, expected_build);
+            assert!(spec.bank_zips.contains(&"crow.zip"));
+            let package = cache.load_entity_package(key).expect("load bird package").clone();
+            let build_id = package.build_id.expect("bird package build");
+            let build = cache.get_build(build_id).expect("bird BILD");
+            assert_eq!(build.name, expected_build);
+            let bank = package.banks.iter().find(|bank| bank.clips.iter().any(|clip| clip.name == "idle"))
+                .expect("crow.zip animation bank");
+            for expected_clip in ["idle", "hop", "peck", "caw", "sleep_loop", "glide", "takeoff_vertical_pre", "takeoff_vertical_loop", "takeoff_diagonal_pre", "takeoff_diagonal_loop"] {
+                assert!(bank.clips.iter().any(|clip| clip.name == expected_clip), "{key}: crow.zip is missing clip {expected_clip}");
+            }
+            for required_symbol in ["crow_body", "crow_wing", "crow_leg", "crow_beak", "crow_eye", "tail_feather"] {
+                assert!(build.has_symbol(required_symbol), "{key}: missing required bird symbol {required_symbol}");
+            }
+            for (requested, archived_clip) in [("idle", "idle"), ("hop", "hop"), ("fly", "glide")] {
+                let (clip, _) = package.find_clip(archived_clip, FacingDir::Down).unwrap_or_else(|| panic!("{key} missing {archived_clip} clip"));
+                assert!(!clip.frames.is_empty());
+                for elem in &clip.frames[0].elements {
+                    let Some(symbol) = build.find_symbol(elem.symbol_hash) else { continue };
+                    let Some(frame) = select_symbol_frame(symbol, elem.frame_num, false) else { continue };
+                    let end = frame.vb_start.checked_add(frame.num_verts).expect("bird vertex range overflow");
+                    assert!(end as usize <= build.build.vertices.len(), "{key}: {} vb_start={} num_verts={}", symbol.name, frame.vb_start, frame.num_verts);
+                    if matches!(symbol.name.as_str(), "crow_wing" | "crow_body") && frame.num_verts >= 6 {
+                        let verts = &build.build.vertices[frame.vb_start as usize..end as usize];
+                        let first_quad = &verts[..6];
+                        assert!(same_build_vert(&first_quad[1], &first_quad[3]) && same_build_vert(&first_quad[2], &first_quad[5]),
+                            "{key}: {} must use verified Klei (A,B,C)+(B,D,C) triangle pair", symbol.name);
+                    }
+                }
+                let evaluated = evaluator.evaluate(&cache, build_id, clip, 0.0, true, FacingDir::Down, &empty, [1.0; 4]);
+                let bounds = evaluated.bounds;
+                assert!(bounds.is_valid(), "{key}:{requested} invalid bounds {bounds:?}");
+                assert!(bounds.width() > 100.0 && bounds.width() < 460.0, "{key}:{requested} width={} bounds={bounds:?}", bounds.width());
+                assert!(bounds.height() > 100.0 && bounds.height() < 260.0, "{key}:{requested} height={} bounds={bounds:?}", bounds.height());
+                assert!((12..=20).contains(&evaluated.layers.len()), "{key}:{requested} exploded/empty symbol layers={}", evaluated.layers.len());
+                assert!(evaluated.layers.iter().flat_map(|layer| layer.corners_local).all(|p| {
+                    p[0].is_finite() && p[1].is_finite()
+                        && p[0] >= bounds.min_x - 0.01 && p[0] <= bounds.max_x + 0.01
+                        && p[1] >= bounds.min_y - 0.01 && p[1] <= bounds.max_y + 0.01
+                }), "{key}:{requested} geometry escaped its cohesive bounds");
+                for (li, layer) in evaluated.layers.iter().enumerate() {
+                    let c = layer.corners_local;
+                    let tri1 = ((c[1][0] - c[0][0]) * (c[2][1] - c[0][1])
+                        - (c[1][1] - c[0][1]) * (c[2][0] - c[0][0]))
+                        .abs();
+                    let tri2 = ((c[2][0] - c[0][0]) * (c[3][1] - c[0][1])
+                        - (c[2][1] - c[0][1]) * (c[3][0] - c[0][0]))
+                        .abs();
+                    assert!(
+                        tri1 > 0.01 || tri2 > 0.01,
+                        "{key}:{requested} layer {li} has degenerate zero-area quad: {c:?}"
+                    );
+                    for i in 0..4 {
+                        for j in (i + 1)..4 {
+                            let dx = c[i][0] - c[j][0];
+                            let dy = c[i][1] - c[j][1];
+                            assert!(
+                                dx * dx + dy * dy > 1e-4,
+                                "{key}:{requested} layer {li} has collapsed corners {i}/{j}: {c:?}"
+                            );
+                        }
+                    }
+                }
+                if archived_clip == "idle" {
+                    assert!(clip.frames[0].elements.iter().any(|elem| elem.m_b.abs() > 0.1 && elem.m_c.abs() > 0.1),
+                        "{key}: idle must cover actual rotated leg matrices");
+                    let side_left = evaluator.evaluate(&cache, build_id, clip, 0.0, true, FacingDir::SideLeft, &empty, [1.0; 4]);
+                    assert!(side_left.flipped_x, "{key}: horizontal left-facing mirror should be active");
+                    assert!((side_left.bounds.width() - bounds.width()).abs() < 0.01, "{key}: facing mirror changed bird width");
+                }
+                eprintln!("BIRD_GEOMETRY {key}:{requested} -> {} layers, bounds={bounds:?}", evaluated.layers.len());
+            }
+            let (live_idle, _, _) = cache.eval_live_anim_detailed(
+                &evaluator,
+                key,
+                "crow",
+                key,
+                None,
+                "idle",
+                0.0,
+                true,
+                FacingDir::Down,
+                &[],
+                &[],
+                &[],
+                [1.0; 4],
+            ).expect("live build stem resolves through the registered bird spec");
+            assert_eq!(live_idle.clip_name, "idle");
+            assert!(live_idle.bounds.is_valid() && (12..=20).contains(&live_idle.layers.len()));
+        }
+        assert_eq!(entity_skeleton_spec("robin_winter").map(|spec| spec.build_zip), Some("robin_winter_build.zip"));
     }
 
     #[test]

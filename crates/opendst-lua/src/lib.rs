@@ -37,7 +37,7 @@ pub use server_env::{
     install_server_env, install_server_env_with_bridge, set_client_frontend_mode, ConnectedClient,
     DedicatedServerConfig, MapHandle, PathfinderHandle, ServerRuntimeState,
 };
-pub use sim_host::{OfficialSimHost, SimTickTelemetry, OFFICIAL_SIM_DT};
+pub use sim_host::{OfficialSimHost, SimTickTelemetry, SteamClusterBootInfo, OFFICIAL_SIM_DT};
 pub use snapshot::{
     compute_day_phase_01, export_hybrid_frame_from_store, HybridEntitySnapshot, HybridLightSnapshot,
     HybridSimFrame, HybridSoundEvent, HybridWorldTerrain, MAX_SNAPSHOT_ENTITIES,

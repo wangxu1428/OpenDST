@@ -4,11 +4,13 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 use crate::colour_cube::{ColourCubeGpuData, LUT_HEIGHT, LUT_WIDTH};
+use crate::catalog::GroundTextures;
 use crate::hud::{build_hud_vertices, HudVertex};
 use crate::types::{
-    CameraUniform, FrameRenderPacket, HudStats, PointLightGpu, SpriteVertex, TerrainVertex,
-    TextureUpload, UiIconVertex,
+    CameraUniform, FrameRenderPacket, HudStats, PointLightGpu, SpriteVertex, TextureUpload,
+    UiIconVertex,
 };
+use crate::terrain_blend::TerrainBlendVertex;
 use crate::ui_batcher::{UiBatchVertex, UiBitmapFont, UiCompiledBatch, UiTextureKey};
 use crate::ui_layout::UiLayout;
 
@@ -433,6 +435,16 @@ impl WgpuRenderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
@@ -479,7 +491,7 @@ impl WgpuRenderer {
             ..Default::default()
         });
 
-        let default_ground_bg = build_ground_array_bg(&device, &queue, &ground_bgl, &ground_sampler, &[]);
+        let default_ground_bg = build_ground_array_bg(&device, &queue, &ground_bgl, &ground_sampler, &GroundTextures::default());
         let (_, fallback_sprite_bg) = create_sprite_texture_bg(
             &device,
             &queue,
@@ -512,13 +524,16 @@ impl WgpuRenderer {
                 entry_point: Some("vs_terrain"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+                    array_stride: std::mem::size_of::<TerrainBlendVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[
                         wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
                         wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 12, shader_location: 1 },
                         wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 20, shader_location: 2 },
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 36, shader_location: 3 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 36, shader_location: 3 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 52, shader_location: 4 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 56, shader_location: 5 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 60, shader_location: 6 },
                     ],
                 }],
             },
@@ -1004,14 +1019,15 @@ impl WgpuRenderer {
         self.account_release(old_bytes);
     }
 
-    pub fn upload_ground_textures(&mut self, layers: &[TextureUpload]) {
-        let bytes = 512u64 * 512 * 4 * 4;
+    pub fn upload_ground_textures(&mut self, layers: &GroundTextures) {
+        let layer_count = layers.diffuse.len().max(layers.noise.len()).max(1).min(128) as u64;
+        let bytes = 256u64 * 256 * 4 * layer_count * 2;
         self.account_allocation(bytes);
         self.ground_bg = build_ground_array_bg(&self.device, &self.queue, &self.ground_bgl, &self.ground_sampler, layers);
         self.account_release(bytes);
     }
 
-    pub fn upload_terrain_mesh(&mut self, vertices: &[TerrainVertex]) {
+    pub fn upload_terrain_mesh(&mut self, vertices: &[TerrainBlendVertex]) {
         let old_bytes = self.terrain_vb_bytes;
         if vertices.is_empty() {
             self.terrain_vb = None;
@@ -2160,12 +2176,34 @@ fn build_ground_array_bg(
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
-    layers: &[TextureUpload],
+    layers: &GroundTextures,
 ) -> wgpu::BindGroup {
-    const TARGET: u32 = 512;
+    const TARGET: u32 = 256;
+    let layer_count = layers.diffuse.len().max(layers.noise.len()).max(1).min(128) as u32;
+    let diffuse_view = create_ground_texture_array(device, queue, "VanillaGroundDiffuseArray", &layers.diffuse, layer_count, TARGET);
+    let noise_view = create_ground_texture_array(device, queue, "VanillaGroundNoiseArray", &layers.noise, layer_count, TARGET);
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("GroundArrayBG"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&diffuse_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise_view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    })
+}
+
+fn create_ground_texture_array(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    layers: &[TextureUpload],
+    layer_count: u32,
+    target: u32,
+) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("GroundNoiseArray4"),
-        size: wgpu::Extent3d { width: TARGET, height: TARGET, depth_or_array_layers: 4 },
+        label: Some(label),
+        size: wgpu::Extent3d { width: target, height: target, depth_or_array_layers: layer_count },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -2173,23 +2211,22 @@ fn build_ground_array_bg(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    for layer_idx in 0..4usize {
-        let pixels = if let Some(up) = layers.get(layer_idx) {
-            resample_rgba(&up.rgba, up.width, up.height, TARGET, TARGET)
-        } else {
-            let mut p = vec![0u8; (TARGET * TARGET * 4) as usize];
-            for y in 0..TARGET {
-                for x in 0..TARGET {
-                    let v = (170u32 + ((x.wrapping_mul(37) ^ y.wrapping_mul(17) ^ (layer_idx as u32 * 53)) & 31)) as u8;
-                    let i = ((y * TARGET + x) * 4) as usize;
-                    p[i] = v;
-                    p[i + 1] = v;
-                    p[i + 2] = v;
-                    p[i + 3] = 255;
+    for layer_idx in 0..layer_count as usize {
+        let pixels = layers
+            .get(layer_idx)
+            .filter(|up| up.width > 0 && up.height > 0)
+            .map(|up| resample_rgba(&up.rgba, up.width, up.height, target, target))
+            .unwrap_or_else(|| {
+                let mut p = vec![0u8; (target * target * 4) as usize];
+                for y in 0..target {
+                    for x in 0..target {
+                        let grain = 150 + ((x * 17 + y * 29 + layer_idx as u32 * 41) & 63);
+                        let i = ((y * target + x) * 4) as usize;
+                        p[i..i + 4].copy_from_slice(&[grain as u8, grain as u8, grain as u8, 255]);
+                    }
                 }
-            }
-            p
-        };
+                p
+            });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -2200,23 +2237,15 @@ fn build_ground_array_bg(
             &pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(TARGET * 4),
-                rows_per_image: Some(TARGET),
+                bytes_per_row: Some(target * 4),
+                rows_per_image: Some(target),
             },
-            wgpu::Extent3d { width: TARGET, height: TARGET, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: target, height: target, depth_or_array_layers: 1 },
         );
     }
-    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+    tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
-    });
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("GroundArrayBG"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-        ],
     })
 }
 
@@ -2274,12 +2303,12 @@ mod tests {
         let mut r = WgpuRenderer::new_headless(640, 360).expect("init headless GPU");
         eprintln!("GPU Adapter: {}", r.adapter_name());
         r.upload_terrain_mesh(&[
-            TerrainVertex { pos: [-10.0, 0.0, -10.0], uv: [0.0, 0.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
-            TerrainVertex { pos: [ 10.0, 0.0, -10.0], uv: [2.0, 0.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
-            TerrainVertex { pos: [ 10.0, 0.0,  10.0], uv: [2.0, 2.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
-            TerrainVertex { pos: [-10.0, 0.0, -10.0], uv: [0.0, 0.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
-            TerrainVertex { pos: [ 10.0, 0.0,  10.0], uv: [2.0, 2.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
-            TerrainVertex { pos: [-10.0, 0.0,  10.0], uv: [0.0, 2.0], color: [0.45, 0.62, 0.30, 1.0], tex_layer: 0 },
+            TerrainBlendVertex { pos: [-10.0, 0.0, -10.0], uv: [0.0, 0.0], color_a: [0.45, 0.62, 0.30, 1.0], color_b: [0.45, 0.62, 0.30, 1.0], layer_a: 0, layer_b: 0, signed_edge_distance: 0.0 },
+            TerrainBlendVertex { pos: [ 10.0, 0.0, -10.0], uv: [2.0, 0.0], color_a: [0.45, 0.62, 0.30, 1.0], color_b: [0.45, 0.62, 0.30, 1.0], layer_a: 0, layer_b: 0, signed_edge_distance: 0.0 },
+            TerrainBlendVertex { pos: [ 10.0, 0.0,  10.0], uv: [2.0, 2.0], color_a: [0.45, 0.62, 0.30, 1.0], color_b: [0.45, 0.62, 0.30, 1.0], layer_a: 0, layer_b: 0, signed_edge_distance: 0.0 },
+            TerrainBlendVertex { pos: [-10.0, 0.0, -10.0], uv: [0.0, 0.0], color_a: [0.45, 0.62, 0.30, 1.0], color_b: [0.45, 0.62, 0.30, 1.0], layer_a: 0, layer_b: 0, signed_edge_distance: 0.0 },
+            TerrainBlendVertex { pos: [ 10.0, 0.0,  10.0], uv: [2.0, 2.0], color_a: [0.45, 0.62, 0.30, 1.0], color_b: [0.45, 0.62, 0.30, 1.0], layer_a: 0, layer_b: 0, signed_edge_distance: 0.0 },
+            TerrainBlendVertex { pos: [-10.0, 0.0,  10.0], uv: [0.0, 2.0], color_a: [0.45, 0.62, 0.30, 1.0], color_b: [0.45, 0.62, 0.30, 1.0], layer_a: 0, layer_b: 0, signed_edge_distance: 0.0 },
         ]);
         r.upload_sprite_textures(&[TextureUpload {
             id: 1,

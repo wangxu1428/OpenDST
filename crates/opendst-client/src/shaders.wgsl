@@ -131,24 +131,31 @@ fn terrain_organic_tint(base_rgb: vec3<f32>, world_xz: vec2<f32>) -> vec3<f32> {
 }
 
 // ============================================================================
-// 1. Terrain Pipeline (4-layer real Klei ground noise Texture2DArray + Blend + Ocean)
+// 1. Terrain Pipeline (vanilla diffuse/noise arrays + opaque noise-masked edges)
 // ============================================================================
-@group(1) @binding(0) var ground_tex_array: texture_2d_array<f32>;
-@group(1) @binding(1) var ground_sampler: sampler;
+@group(1) @binding(0) var ground_diffuse_array: texture_2d_array<f32>;
+@group(1) @binding(1) var ground_noise_array: texture_2d_array<f32>;
+@group(1) @binding(2) var ground_sampler: sampler;
 
 struct TerrainVsIn {
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) tex_layer: u32,
+    @location(2) color_a: vec4<f32>,
+    @location(3) color_b: vec4<f32>,
+    @location(4) layer_a: u32,
+    @location(5) layer_b: u32,
+    @location(6) signed_edge_distance: f32,
 };
 
 struct TerrainVsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) @interpolate(flat) tex_layer: u32,
+    @location(2) color_a: vec4<f32>,
+    @location(3) color_b: vec4<f32>,
+    @location(4) @interpolate(flat) layer_a: u32,
+    @location(5) @interpolate(flat) layer_b: u32,
+    @location(6) signed_edge_distance: f32,
 };
 
 @vertex
@@ -157,35 +164,55 @@ fn vs_terrain(in: TerrainVsIn) -> TerrainVsOut {
     out.clip_pos = cam.view_proj * vec4<f32>(in.pos, 1.0);
     out.world_pos = in.pos;
     out.uv = in.uv;
-    out.color = in.color;
-    out.tex_layer = in.tex_layer;
+    out.color_a = in.color_a;
+    out.color_b = in.color_b;
+    out.layer_a = in.layer_a;
+    out.layer_b = in.layer_b;
+    out.signed_edge_distance = in.signed_edge_distance;
     return out;
 }
 
 @fragment
 fn fs_terrain(in: TerrainVsOut) -> @location(0) vec4<f32> {
     let time = cam.ambient_color.w;
-    let is_land = in.color.a > 0.5;
-    let layer = min(in.tex_layer, 3u);
     var sample_uv = in.uv;
-    if (!is_land) {
+    if (in.color_a.a < 0.5 && in.color_b.a < 0.5) {
         sample_uv = sample_uv + vec2<f32>(time * 0.015, sin(in.world_pos.x * 0.08 + time * 1.1) * 0.02);
     }
-    let tex = textureSample(ground_tex_array, ground_sampler, sample_uv, i32(layer));
-    let luma = dot(tex.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let layer_a = min(in.layer_a, 127u);
+    let layer_b = min(in.layer_b, 127u);
+    let diffuse_a = textureSample(ground_diffuse_array, ground_sampler, sample_uv, i32(layer_a));
+    let diffuse_b = textureSample(ground_diffuse_array, ground_sampler, sample_uv, i32(layer_b));
+    let noise_a = textureSample(ground_noise_array, ground_sampler, sample_uv * 0.91, i32(layer_a));
+    let noise_b = textureSample(ground_noise_array, ground_sampler, sample_uv * 0.91, i32(layer_b));
+    let noise_luma_a = dot(noise_a.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let noise_luma_b = dot(noise_b.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let edge_noise = mix(noise_luma_a, noise_luma_b, 0.5);
+    var edge_blend = 0.0;
+    if (layer_a != layer_b) {
+        let perturbed_distance = in.signed_edge_distance + (edge_noise - 0.5) * 0.42;
+        edge_blend = smoothstep(-0.08, 0.08, perturbed_distance);
+    }
+    let diffuse = mix(diffuse_a, diffuse_b, edge_blend);
+    let tile_color = mix(in.color_a, in.color_b, edge_blend);
+    let is_land = tile_color.a > 0.5;
+    let luma = dot(diffuse.rgb, vec3<f32>(0.299, 0.587, 0.114));
 
     var base_rgb: vec3<f32>;
     if (is_land) {
-        // Blend genuine Klei hand-drawn noise texture grain + organic world-space variation
-        let grain = mix(0.76, 1.18, luma);
-        base_rgb = terrain_organic_tint(in.color.rgb * grain, in.world_pos.xz);
+        // Sample opaque full-surface vanilla Klei ground textures without crushing dark RGB layers
+        // (woodfloor, fungus, carpets) while still applying full biome tint to neutral noise maps.
+        let chroma = max(diffuse.r, max(diffuse.g, diffuse.b)) - min(diffuse.r, min(diffuse.g, diffuse.b));
+        let tint_mix = 1.0 - smoothstep(0.08, 0.22, chroma) * 0.55;
+        let lifted_diffuse = clamp(diffuse.rgb * mix(1.65, 1.18, smoothstep(0.22, 0.72, luma)), vec3<f32>(0.0), vec3<f32>(1.25));
+        base_rgb = terrain_organic_tint(mix(lifted_diffuse, tile_color.rgb * lifted_diffuse, tint_mix), in.world_pos.xz);
     } else {
-        // Stylized DST ocean waves + shoreline foam highlight for feathered skirt quads
+        // Keep animated ocean color and foam while sampling vanilla ocean noise.
         let wave1 = sin(in.world_pos.x * 0.28 + in.world_pos.z * 0.14 + time * 1.6);
         let wave2 = cos(in.world_pos.z * 0.32 - in.world_pos.x * 0.12 + time * 1.1);
         let crest = smoothstep(0.65, 0.96, (wave1 + wave2) * 0.5);
-        let water_grain = mix(0.84, 1.12, luma);
-        base_rgb = in.color.rgb * water_grain + vec3<f32>(0.10, 0.18, 0.22) * crest;
+        let water_grain = mix(0.86, 1.16, mix(luma, edge_noise, 0.45));
+        base_rgb = tile_color.rgb * water_grain + vec3<f32>(0.10, 0.18, 0.22) * crest;
     }
 
     let pt_light = compute_point_lighting(in.world_pos);

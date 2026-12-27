@@ -1,7 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -116,11 +117,60 @@ pub struct MountedWorkshopMod {
     pub root_path: PathBuf,
 }
 
+/// Maximum number of non-pinned `ZipArchive<File>` handles retained in `VirtualFs`.
+const MAX_CACHED_ZIP_ARCHIVES: usize = 32;
+
+#[derive(Default)]
+struct ZipArchiveCache {
+    pinned: HashMap<PathBuf, Arc<Mutex<ZipArchive<File>>>>,
+    lru_order: VecDeque<PathBuf>,
+    lru: HashMap<PathBuf, Arc<Mutex<ZipArchive<File>>>>,
+}
+
+impl ZipArchiveCache {
+    fn get_or_open(&mut self, path: &Path, pin: bool) -> Result<Arc<Mutex<ZipArchive<File>>>, VfsError> {
+        if let Some(arc) = self.pinned.get(path) {
+            return Ok(Arc::clone(arc));
+        }
+        if let Some(arc) = self.lru.get(path) {
+            let arc = Arc::clone(arc);
+            self.touch(path);
+            return Ok(arc);
+        }
+        let file = File::open(path)?;
+        let archive = ZipArchive::new(file).map_err(|e| VfsError::Zip(e.to_string()))?;
+        let arc = Arc::new(Mutex::new(archive));
+        let key = path.to_path_buf();
+        if pin {
+            self.pinned.insert(key, Arc::clone(&arc));
+        } else {
+            while self.lru_order.len() >= MAX_CACHED_ZIP_ARCHIVES {
+                if let Some(old) = self.lru_order.pop_front() {
+                    self.lru.remove(&old);
+                }
+            }
+            self.lru_order.push_back(key.clone());
+            self.lru.insert(key, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    fn touch(&mut self, path: &Path) {
+        if let Some(pos) = self.lru_order.iter().position(|p| p == path) {
+            if let Some(p) = self.lru_order.remove(pos) {
+                self.lru_order.push_back(p);
+            }
+        }
+    }
+}
+
 pub struct VirtualFs {
     install: DstInstallation,
+    databundles_dir: PathBuf,
     entries: HashMap<String, Vec<EntrySource>>,
     mod_roots: Vec<PathBuf>,
     workshop_mods: Vec<MountedWorkshopMod>,
+    zip_cache: Mutex<ZipArchiveCache>,
 }
 
 impl VirtualFs {
@@ -155,7 +205,15 @@ impl VirtualFs {
                 }
             }
         }
-        Ok(Self { install, entries, mod_roots: Vec::new(), workshop_mods: Vec::new() })
+        let databundles_dir = install.data_dir.join("databundles");
+        Ok(Self {
+            install,
+            databundles_dir,
+            entries,
+            mod_roots: Vec::new(),
+            workshop_mods: Vec::new(),
+            zip_cache: Mutex::new(ZipArchiveCache::default()),
+        })
     }
 
     pub fn entry_count(&self) -> usize {
@@ -383,6 +441,7 @@ impl VirtualFs {
         if disk.is_file() && is_within_root(&self.install.data_dir, &disk) {
             return read_file_bounded(&disk, effective_limit);
         }
+        #[cfg(not(windows))]
         if let Some(found) = find_case_insensitive(&self.install.data_dir, &norm) {
             if found.is_file() && is_within_root(&self.install.data_dir, &found) {
                 return read_file_bounded(&found, effective_limit);
@@ -403,9 +462,34 @@ impl VirtualFs {
             if source.name.is_empty() {
                 return read_file_bounded(&source.archive, effective_limit);
             }
-            return read_zip_entry_bounded(&source.archive, &source.name, effective_limit as u64);
+            return self.read_zip_entry_cached(&source.archive, &source.name, effective_limit as u64);
+        }
+        #[cfg(windows)]
+        if let Some(found) = find_case_insensitive(&self.install.data_dir, &norm) {
+            if found.is_file() && is_within_root(&self.install.data_dir, &found) {
+                return read_file_bounded(&found, effective_limit);
+            }
         }
         Err(VfsError::NotFound(rel_path.to_owned()))
+    }
+
+    fn read_zip_entry_cached(
+        &self,
+        path: &Path,
+        name: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, VfsError> {
+        let pin = path.starts_with(&self.databundles_dir);
+        let archive_arc = {
+            let mut cache = self.zip_cache.lock().map_err(|_| {
+                VfsError::Io(io::Error::new(io::ErrorKind::Other, "zip cache poisoned"))
+            })?;
+            cache.get_or_open(path, pin)?
+        };
+        let mut archive = archive_arc.lock().map_err(|_| {
+            VfsError::Io(io::Error::new(io::ErrorKind::Other, "zip archive lock poisoned"))
+        })?;
+        read_from_open_zip_bounded(&mut archive, name, max_bytes)
     }
 
     pub fn exists(&self, rel_path: &str) -> bool {
@@ -683,10 +767,12 @@ fn read_zip_entry(path: &Path, name: &str) -> Result<Vec<u8>, VfsError> {
     read_zip_entry_bounded(path, name, MAX_ZIP_ENTRY_BYTES as u64)
 }
 
-fn read_zip_entry_bounded(path: &Path, name: &str, max_bytes: u64) -> Result<Vec<u8>, VfsError> {
+fn read_from_open_zip_bounded(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, VfsError> {
     let limit = max_bytes.min(MAX_ZIP_ENTRY_BYTES as u64);
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file).map_err(|e| VfsError::Zip(e.to_string()))?;
     let entry = archive.by_name(name).map_err(|e| VfsError::Zip(e.to_string()))?;
     if entry.size() > limit {
         return Err(VfsError::Zip(format!(
@@ -694,7 +780,7 @@ fn read_zip_entry_bounded(path: &Path, name: &str, max_bytes: u64) -> Result<Vec
             entry.size()
         )));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(entry.size().min(limit) as usize);
     entry
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -704,6 +790,13 @@ fn read_zip_entry_bounded(path: &Path, name: &str, max_bytes: u64) -> Result<Vec
         )));
     }
     Ok(bytes)
+}
+
+#[allow(dead_code)]
+fn read_zip_entry_bounded(path: &Path, name: &str, max_bytes: u64) -> Result<Vec<u8>, VfsError> {
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file).map_err(|e| VfsError::Zip(e.to_string()))?;
+    read_from_open_zip_bounded(&mut archive, name, max_bytes)
 }
 
 fn walk_files(root: &Path) -> io::Result<Vec<PathBuf>> {

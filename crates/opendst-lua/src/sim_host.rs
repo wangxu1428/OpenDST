@@ -7,6 +7,7 @@
 //! `SpawnPrefab` / `playerspawner`, ticks Lua + native physics/anim/netvars at
 //! 30 Hz, and collects real component telemetry with zero process-global statics.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,13 +15,16 @@ use mlua::{Function, Lua, Table, Value};
 use opendst_vfs::VirtualFs;
 use opendst_world::map_grid::{Pathfinder, ServerMap};
 use opendst_world::netvars::NetVarStore;
+use opendst_world::world::ShardKind;
 use serde::{Deserialize, Serialize};
 
 use crate::anim_sound_net::{install_anim_sound_net, tick_animations_and_dispatch};
 use crate::entity_bridge::install_entity_bridge;
 use crate::entity_store::{extract_guid, lock_entities, EntityStore, SimWorldBridge};
 use crate::netvar_bindings::flush_dirty_netvars;
-use crate::save_loader::PersistentStore;
+use crate::save_loader::{
+    detect_latest_player_prefab, read_cluster_name, PersistentStore, StagedWorldSave,
+};
 use crate::server_env::{
     install_server_env_with_bridge, ConnectedClient, DedicatedServerConfig, ServerRuntimeState,
 };
@@ -63,6 +67,15 @@ pub struct SimTickTelemetry {
     pub netvar_flushes: usize,
 }
 
+/// Metadata returned alongside a live [`OfficialSimHost`] booted directly from
+/// a local Steam DST cluster shard (strictly read-only).
+#[derive(Debug, Clone)]
+pub struct SteamClusterBootInfo {
+    pub staged: StagedWorldSave,
+    pub cluster_name: String,
+    pub detected_player_prefab: Option<String>,
+}
+
 /// Strictly per-world isolated host executing unmodified official DST Lua scripts.
 pub struct OfficialSimHost {
     runtime: LuaRuntime,
@@ -83,11 +96,82 @@ impl OfficialSimHost {
         worldgen_cfg: &WorldGenConfig,
         server_cfg: &DedicatedServerConfig,
     ) -> Result<Self, LuaError> {
+        let t0 = Instant::now();
         let provider: Arc<dyn ScriptProvider> = Arc::clone(&vfs) as Arc<dyn ScriptProvider>;
         let wg_rt = LuaRuntime::new(provider)?;
+        let t_wg_rt = t0.elapsed().as_secs_f64();
+        eprintln!("[BOOT_TIMING] wg_rt={t_wg_rt:.3}s");
+
+        let t1 = Instant::now();
         let output = wg_rt.generate_world(worldgen_cfg)?;
+        let t_gen = t1.elapsed().as_secs_f64();
+        eprintln!("[BOOT_TIMING] generate_world={t_gen:.3}s");
+
+        let t2 = Instant::now();
         let world_save_lua = assemble_worldgen_save_lua(&output)?;
-        Self::boot_from_save_lua(vfs, &world_save_lua, server_cfg)
+        let t_asm = t2.elapsed().as_secs_f64();
+        eprintln!(
+            "[BOOT_TIMING] assemble_save={t_asm:.3}s bytes={}",
+            world_save_lua.len()
+        );
+
+        let t3 = Instant::now();
+        let host = Self::boot_from_save_lua(vfs, &world_save_lua, server_cfg)?;
+        let t_boot = t3.elapsed().as_secs_f64();
+        eprintln!("[BOOT_TIMING] boot_from_save_lua={t_boot:.3}s");
+        Ok(host)
+    }
+
+    /// Stages a local Steam DST cluster shard strictly read-only into an isolated
+    /// [`PersistentStore`] (preserving cluster metadata alongside the snapshot)
+    /// and boots unmodified official `scripts/main.lua` + `Start()`.
+    pub fn boot_from_steam_cluster(
+        vfs: Arc<VirtualFs>,
+        cluster_dir: &Path,
+        shard_dir_name: &str,
+    ) -> Result<(Self, SteamClusterBootInfo), LuaError> {
+        let t_stage0 = Instant::now();
+        let persistent_store = PersistentStore::new();
+        let staged = persistent_store.stage_steam_cluster_shard(cluster_dir, 1, shard_dir_name)?;
+        let cluster_name = read_cluster_name(cluster_dir);
+        let detected_player_prefab =
+            detect_latest_player_prefab(cluster_dir, shard_dir_name, &staged.session_id);
+        let t_stage = t_stage0.elapsed().as_secs_f64();
+        let shard_kind = if shard_dir_name.eq_ignore_ascii_case("caves") {
+            ShardKind::Caves
+        } else {
+            ShardKind::Master
+        };
+        let server_cfg = DedicatedServerConfig {
+            shard_kind,
+            shard_id: if shard_kind == ShardKind::Caves {
+                "2".to_string()
+            } else {
+                "1".to_string()
+            },
+            session_id: staged.session_id.clone(),
+            world_save_lua: staged.save_key.clone(),
+            world_name: cluster_name.clone(),
+            seed: 0,
+        };
+        if let Some(raw_save) = persistent_store.get(&staged.save_key) {
+            persistent_store.set(&server_cfg.world_save_lua, raw_save, false);
+        }
+        let t_boot0 = Instant::now();
+        let host = Self::boot_from_save_lua_with_store(vfs, persistent_store, &server_cfg)?;
+        let t_boot = t_boot0.elapsed().as_secs_f64();
+        eprintln!(
+            "[BOOT_TIMING] steam_cluster stage={t_stage:.3}s boot_from_save_lua={t_boot:.3}s bytes={}",
+            staged.byte_len
+        );
+        Ok((
+            host,
+            SteamClusterBootInfo {
+                staged,
+                cluster_name,
+                detected_player_prefab,
+            },
+        ))
     }
 
     /// Boots unmodified official `scripts/main.lua` and calls global `Start()`
@@ -97,10 +181,18 @@ impl OfficialSimHost {
         world_save_lua: &str,
         server_cfg: &DedicatedServerConfig,
     ) -> Result<Self, LuaError> {
-        let provider: Arc<dyn ScriptProvider> = vfs;
-        let runtime = LuaRuntime::new(provider)?;
         let persistent_store = PersistentStore::new();
         persistent_store.set(&server_cfg.world_save_lua, world_save_lua.to_string(), false);
+        Self::boot_from_save_lua_with_store(vfs, persistent_store, server_cfg)
+    }
+
+    fn boot_from_save_lua_with_store(
+        vfs: Arc<VirtualFs>,
+        persistent_store: PersistentStore,
+        server_cfg: &DedicatedServerConfig,
+    ) -> Result<Self, LuaError> {
+        let provider: Arc<dyn ScriptProvider> = vfs;
+        let runtime = LuaRuntime::new(provider)?;
 
         let entities = Arc::new(Mutex::new(EntityStore::new()));
         let map = Arc::new(Mutex::new(ServerMap::from_raw(0, 0, Vec::new())));
@@ -1382,5 +1474,71 @@ mod tests {
         assert!(eh_propagated, "expected error_handler error to propagate");
         assert_eq!(after_ok, "xxx");
         assert!(debug_hook_nil);
+    }
+
+    #[test]
+    fn steam_cluster_7_master_boots_read_only_if_present() {
+        let cluster_buf = std::env::var_os("OPENDST_TEST_CLUSTER_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    r"C:\Users\Administrator\Documents\Klei\DoNotStarveTogether\1333988256\Cluster_7",
+                )
+            });
+        let cluster_dir = cluster_buf.as_path();
+        if !cluster_dir.join("Master").is_dir() {
+            eprintln!("SKIP: Master not found at {}", cluster_dir.display());
+            return;
+        }
+        let Ok(install) = opendst_vfs::DstInstallation::discover() else {
+            eprintln!("SKIP: Steam Don't Starve Together installation not found");
+            return;
+        };
+        let vfs = Arc::new(VirtualFs::open(install).expect("open read-only Steam VFS"));
+        let t0 = Instant::now();
+        let (mut host, info) =
+            OfficialSimHost::boot_from_steam_cluster(vfs, cluster_dir, "Master")
+                .expect("boot_from_steam_cluster Cluster_7 Master");
+        let boot_sec = t0.elapsed().as_secs_f64();
+
+        let (has_world, has_map, num_ents): (bool, bool, i64) = host
+            .runtime()
+            .lua()
+            .load(
+                r#"
+                local w = rawget(_G, "TheWorld")
+                local n = 0
+                if type(rawget(_G, "Ents")) == "table" then
+                    for _ in pairs(Ents) do n = n + 1 end
+                end
+                return w ~= nil, w ~= nil and w.Map ~= nil, n
+                "#,
+            )
+            .eval()
+            .expect("query TheWorld and Ents");
+        assert!(has_world, "TheWorld must be non-nil");
+        assert!(has_map, "TheWorld.Map must be non-nil");
+        assert!(num_ents > 1000, "expected NumEnts > 1000, got {num_ents}");
+
+        let prefab = info
+            .detected_player_prefab
+            .as_deref()
+            .unwrap_or("wilson");
+        let player_guid = host
+            .spawn_player(prefab, "KU_TEST_READONLY", "ReadOnlyTest")
+            .or_else(|_| host.spawn_player("wilson", "KU_TEST_READONLY", "ReadOnlyTest"))
+            .expect("spawn player");
+        assert!(player_guid > 0);
+        let telemetry = host
+            .step_ticks(10, Some(player_guid))
+            .expect("step 10 ticks");
+        eprintln!(
+            "[CLUSTER_7_BOOT] boot={boot_sec:.3}s cluster_name={:?} detected_prefab={:?} num_ents={num_ents} ticks={} session={} save_bytes={}",
+            info.cluster_name,
+            info.detected_player_prefab,
+            telemetry.ticks_executed,
+            info.staged.session_id,
+            info.staged.byte_len
+        );
     }
 }

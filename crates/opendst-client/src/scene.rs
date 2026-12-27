@@ -9,7 +9,7 @@ use opendst_net::QuantizedEntityNetState;
 use opendst_vfs::{DstInstallation, VirtualFs};
 
 use crate::camera::DstCamera;
-use crate::catalog::{fallback_ground_textures, load_ground_textures, prefab_spec, tile_visual, SpriteLibrary};
+use crate::catalog::{fallback_ground_textures, load_ground_textures, prefab_spec, tile_visual, GroundTextures, SpriteLibrary};
 use crate::hybrid_scene::{
     apply_hybrid_ambient, build_world_map_from_hybrid_terrain, facing_dir_from_rad,
     hybrid_uniform_scale, tint_with_add_colour, HybridAnimMeta, HybridSceneStats,
@@ -21,10 +21,10 @@ use crate::skeleton::{
     character_id_by_key, emit_sprite_vertices, entity_skeleton_spec, EquipmentPaperdollSpec,
     FacingDir, SgAnimState, SkeletonCache, SkeletonCategory, SkeletonEvaluator, SymbolOverrideMap,
 };
-use crate::terrain_blend::build_blended_terrain_mesh;
+use crate::terrain_blend::{build_blended_terrain_mesh, TerrainBlendVertex};
 use crate::types::{
     CameraMode, CameraUniform, FrameRenderPacket, PointLightGpu, SpriteBatch, SpriteVertex,
-    TerrainVertex, TextureUpload, TimeOfDay,
+    TextureUpload, TimeOfDay,
 };
 
 /// Klei 2D 骨骼像素坐标 → DST 3D 世界单位换算（约 150px = 1.0 wu）
@@ -71,8 +71,8 @@ pub struct WorldScene {
     pub world_label: String,
     pub world_span: f32,
     pub default_focus: (f32, f32),
-    terrain_vertices: Vec<TerrainVertex>,
-    ground_textures: Vec<TextureUpload>,
+    terrain_vertices: Vec<TerrainBlendVertex>,
+    ground_textures: GroundTextures,
     entities: Vec<SceneEntity>,
     spatial: SpatialGrid2D,
     sprites: SpriteLibrary,
@@ -1302,11 +1302,11 @@ impl WorldScene {
         scene
     }
 
-    pub fn terrain_vertices(&self) -> &[TerrainVertex] {
+    pub fn terrain_vertices(&self) -> &[TerrainBlendVertex] {
         &self.terrain_vertices
     }
 
-    pub fn take_ground_textures(&mut self) -> Vec<TextureUpload> {
+    pub fn take_ground_textures(&mut self) -> GroundTextures {
         std::mem::take(&mut self.ground_textures)
     }
 
@@ -2186,34 +2186,8 @@ fn emit_directional_shadow(
     }
 }
 
-fn build_terrain_mesh(map: &WorldMapData) -> Vec<TerrainVertex> {
-    let w = map.width as usize;
-    let h = map.height as usize;
-    let scale = map.tile_scale;
-    let half_w = map.width as f32 * 0.5;
-    let half_h = map.height as f32 * 0.5;
-    let mut verts = Vec::with_capacity(w * h * 6);
-    for gy in 0..h {
-        let z0 = (gy as f32 - half_h) * scale;
-        let z1 = z0 + scale;
-        let v0 = z0 * 0.125;
-        let v1 = z1 * 0.125;
-        for gx in 0..w {
-            let x0 = (gx as f32 - half_w) * scale;
-            let x1 = x0 + scale;
-            let u0 = x0 * 0.125;
-            let u1 = x1 * 0.125;
-            let tile_name = map.tile_name_at(gx as u32, gy as u32);
-            let (color, tex_layer) = tile_visual(tile_name);
-            let y = if color[3] > 0.5 { 0.0 } else { -0.06 };
-            let tl = TerrainVertex { pos: [x0, y, z0], uv: [u0, v0], color, tex_layer };
-            let tr = TerrainVertex { pos: [x1, y, z0], uv: [u1, v0], color, tex_layer };
-            let bl = TerrainVertex { pos: [x0, y, z1], uv: [u0, v1], color, tex_layer };
-            let br = TerrainVertex { pos: [x1, y, z1], uv: [u1, v1], color, tex_layer };
-            verts.extend_from_slice(&[tl, bl, br, tl, br, tr]);
-        }
-    }
-    verts
+fn build_terrain_mesh(map: &WorldMapData) -> Vec<TerrainBlendVertex> {
+    build_blended_terrain_mesh(map).into_combined_vertices()
 }
 
 pub fn find_best_focus(map: &WorldMapData) -> (f32, f32) {
@@ -2417,7 +2391,7 @@ mod tests {
             world_span: 64.0,
             default_focus: (0.0, 0.0),
             terrain_vertices: Vec::new(),
-            ground_textures: Vec::new(),
+            ground_textures: GroundTextures::default(),
             entities: Vec::new(),
             spatial: SpatialGrid2D::new(8.0),
             sprites: SpriteLibrary::fallback(),

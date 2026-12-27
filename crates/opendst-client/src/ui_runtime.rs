@@ -128,10 +128,14 @@ impl HybridUiBridge {
         self.atlas_cache.resident_ids()
     }
 
+    pub fn atlas_cache_bytes(&self) -> usize {
+        self.atlas_cache.byte_size()
+    }
+
     /// Returns a shared `AnimClipMetaResolver` reading real Steam `.zip` `anim.bin` clip durations.
     pub fn make_anim_clip_meta_resolver(&self) -> opendst_lua::entity_store::AnimClipMetaResolver {
         let cache = Arc::new(std::sync::Mutex::new(
-            SkeletonCache::new(Arc::clone(&self.vfs)).with_tex_id_start(91_000),
+            SkeletonCache::new_meta_only(Arc::clone(&self.vfs)).with_tex_id_start(91_000),
         ));
         Arc::new(move |bank, build, anim| {
             let mut c = cache.lock().ok()?;
@@ -488,13 +492,24 @@ impl HybridUiBridge {
                     looping,
                     mult_colour,
                     override_symbols,
+                    hidden_symbols,
+                    hidden_layers,
                     scissor,
                     ..
                 } => {
+                    // Klei C++ AnimState semantics: an empty animation name (or missing bank+build)
+                    // renders nothing silently without fallback evaluation or log spam.
+                    if anim.trim().is_empty() || (bank.trim().is_empty() && build.trim().is_empty()) {
+                        continue;
+                    }
                     let ov_arcs: Vec<(Arc<str>, Arc<str>, Arc<str>)> = override_symbols
                         .iter()
                         .map(|(a, b, c)| (Arc::from(a.as_str()), Arc::from(b.as_str()), Arc::from(c.as_str())))
                         .collect();
+                    let hid_sym_arcs: Vec<Arc<str>> =
+                        hidden_symbols.iter().map(|s| Arc::from(s.as_str())).collect();
+                    let hid_layer_arcs: Vec<Arc<str>> =
+                        hidden_layers.iter().map(|s| Arc::from(s.as_str())).collect();
                     let (eval_time, eval_looping) = if let Some(pct) = *percent {
                         if let Some((num_frames, fps)) =
                             self.skeleton_cache.clip_frame_info(bank, build, anim)
@@ -521,8 +536,8 @@ impl HybridUiBridge {
                         eval_looping,
                         face_dir,
                         &ov_arcs,
-                        &[],
-                        &[],
+                        &hid_sym_arcs,
+                        &hid_layer_arcs,
                         *mult_colour,
                     ) else {
                         batch.skipped_items += 1;
@@ -535,20 +550,24 @@ impl HybridUiBridge {
                     }
                     let bounds = eval.bounds;
                     if !bounds.is_valid() {
-                        batch.skipped_items += 1;
                         continue;
                     }
+                    let has_explicit_size = size[0].abs() > 0.0 || size[1].abs() > 0.0;
+                    let sign_x = if scale[0] < 0.0 { -1.0 } else { 1.0 };
+                    let sign_y = if scale[1] < 0.0 { -1.0 } else { 1.0 };
                     let sx_mag = scale[0].abs().max(0.01);
                     let sy_mag = scale[1].abs().max(0.01);
-                    let (scale_x, scale_y) = if size[0].abs() > 0.0 || size[1].abs() > 0.0 {
+                    let (scale_x, scale_y, origin_x, origin_y) = if has_explicit_size {
                         let tw = if size[0].abs() > 0.0 { size[0].abs() } else { size[1].abs() };
                         let th = if size[1].abs() > 0.0 { size[1].abs() } else { size[0].abs() };
                         let fit = (tw / bounds.width().max(1.0)).min(th / bounds.height().max(1.0));
-                        (fit, fit)
+                        let [bcx, bcy] = bounds.center();
+                        (fit * sign_x, fit * sign_y, bcx, bcy)
                     } else {
-                        (sx_mag, sy_mag)
+                        // Standard DST UIAnim renders around Klei pivot (0, 0) with signed scale
+                        // (so Badge topperanim SetScale(1, -1, 1) and meter fills align accurately).
+                        (sx_mag * sign_x, sy_mag * sign_y, 0.0, 0.0)
                     };
-                    let [bcx, bcy] = bounds.center();
                     let (sin_r, cos_r) = rotation_deg.to_radians().sin_cos();
                     let sc = convert_scissor(*scissor, vp_w, vp_h)
                         .unwrap_or_else(|| UiScissorPx::full_viewport(vp_w, vp_h));
@@ -560,8 +579,8 @@ impl HybridUiBridge {
                         }
                         let mut corners_px = [[0.0f32; 2]; 4];
                         for (i, c) in layer.corners_local.iter().enumerate() {
-                            let lx = (c[0] - bcx) * scale_x;
-                            let ly = (c[1] - bcy) * scale_y;
+                            let lx = (c[0] - origin_x) * scale_x;
+                            let ly = (c[1] - origin_y) * scale_y;
                             let rx = lx * cos_r - ly * sin_r;
                             let ry = lx * sin_r + ly * cos_r;
                             corners_px[i] = [position[0] + rx, position[1] - ry];

@@ -378,19 +378,26 @@ impl OfficialSimHost {
             Value::Function(f) => Some(f),
             _ => None,
         };
-        let get_phase_fn: Function = lua
-            .load(
-                r#"
-                return function()
-                    local w = rawget(_G, "TheWorld")
-                    if w ~= nil and w.state ~= nil and w.state.phase ~= nil then
-                        return tostring(w.state.phase)
-                    end
-                    return ""
-                end
-                "#,
-            )
-            .eval()?;
+        let get_phase_fn: Function = match lua.globals().raw_get::<Value>("_opendst_get_phase_fn")? {
+            Value::Function(f) => f,
+            _ => {
+                let f: Function = lua
+                    .load(
+                        r#"
+                        return function()
+                            local w = rawget(_G, "TheWorld")
+                            if w ~= nil and w.state ~= nil and w.state.phase ~= nil then
+                                return tostring(w.state.phase)
+                            end
+                            return ""
+                        end
+                        "#,
+                    )
+                    .eval()?;
+                lua.globals().raw_set("_opendst_get_phase_fn", f.clone())?;
+                f
+            }
+        };
 
         let mut latest_tick = self
             .bridge
@@ -449,6 +456,11 @@ impl OfficialSimHost {
             if !phase.is_empty() && !self.phases_observed.iter().any(|p| p == &phase) {
                 self.phases_observed.push(phase);
             }
+            if latest_tick % 5 == 0 {
+                if let Ok(cg) = lua.globals().get::<Function>("collectgarbage") {
+                    let _ = cg.call::<Value>(("step", 400));
+                }
+            }
         }
 
         Ok((latest_tick, anim_events_dispatched, netvar_flushes))
@@ -503,74 +515,83 @@ impl OfficialSimHost {
             (st.tick, st.time_sec, st.season.clone())
         };
 
-        let tbl: Table = self
-            .runtime
-            .lua()
-            .load(
-                r#"
-                local w = rawget(_G, "TheWorld")
-                local clock = (w ~= nil and w.net ~= nil and w.net.components ~= nil and w.net.components.clock)
-                    or (w ~= nil and w.components ~= nil and w.components.clock)
-                    or nil
-                local state = (w ~= nil and w.state) or nil
-                local phase = ""
-                if clock ~= nil and clock.phase ~= nil and tostring(clock.phase) ~= "" then
-                    phase = tostring(clock.phase)
-                elseif state ~= nil and state.phase ~= nil then
-                    phase = tostring(state.phase)
-                end
-                local season = ""
-                if state ~= nil and state.season ~= nil then
-                    season = tostring(state.season)
-                end
-                local timeinphase = nil
-                if state ~= nil and type(state.timeinphase) == "number" then
-                    timeinphase = state.timeinphase
-                elseif clock ~= nil then
-                    if type(clock.GetTimeInPhase) == "function" then
-                        local v = clock:GetTimeInPhase()
-                        if type(v) == "number" then timeinphase = v end
-                    end
-                    if timeinphase == nil and type(clock.timeinphase) == "number" then
-                        timeinphase = clock.timeinphase
-                    end
-                end
-                local segs_tbl = (state ~= nil and type(state.segs) == "table") and state.segs or nil
-                local day_segs, dusk_segs, night_segs = nil, nil, nil
-                if clock ~= nil then
-                    if type(clock.GetDaySegs) == "function" then
-                        local v = clock:GetDaySegs()
-                        if type(v) == "number" then day_segs = v end
-                    end
-                    if type(clock.GetDuskSegs) == "function" then
-                        local v = clock:GetDuskSegs()
-                        if type(v) == "number" then dusk_segs = v end
-                    end
-                    if type(clock.GetNightSegs) == "function" then
-                        local v = clock:GetNightSegs()
-                        if type(v) == "number" then night_segs = v end
-                    end
-                end
-                if day_segs == nil and segs_tbl ~= nil and type(segs_tbl.day) == "number" then
-                    day_segs = segs_tbl.day
-                end
-                if dusk_segs == nil and segs_tbl ~= nil and type(segs_tbl.dusk) == "number" then
-                    dusk_segs = segs_tbl.dusk
-                end
-                if night_segs == nil and segs_tbl ~= nil and type(segs_tbl.night) == "number" then
-                    night_segs = segs_tbl.night
-                end
-                return {
-                    phase = phase,
-                    season = season,
-                    timeinphase = timeinphase or 0.0,
-                    day_segs = day_segs or 8,
-                    dusk_segs = dusk_segs or 6,
-                    night_segs = night_segs or 2,
-                }
-                "#,
-            )
-            .eval()?;
+        let lua = self.runtime.lua();
+        let export_clock_fn: Function = match lua.globals().raw_get::<Value>("_opendst_export_clock_fn")? {
+            Value::Function(f) => f,
+            _ => {
+                let f: Function = lua
+                    .load(
+                        r#"
+                        return function()
+                            local w = rawget(_G, "TheWorld")
+                            local clock = (w ~= nil and w.net ~= nil and w.net.components ~= nil and w.net.components.clock)
+                                or (w ~= nil and w.components ~= nil and w.components.clock)
+                                or nil
+                            local state = (w ~= nil and w.state) or nil
+                            local phase = ""
+                            if clock ~= nil and clock.phase ~= nil and tostring(clock.phase) ~= "" then
+                                phase = tostring(clock.phase)
+                            elseif state ~= nil and state.phase ~= nil then
+                                phase = tostring(state.phase)
+                            end
+                            local season = ""
+                            if state ~= nil and state.season ~= nil then
+                                season = tostring(state.season)
+                            end
+                            local timeinphase = nil
+                            if state ~= nil and type(state.timeinphase) == "number" then
+                                timeinphase = state.timeinphase
+                            elseif clock ~= nil then
+                                if type(clock.GetTimeInPhase) == "function" then
+                                    local v = clock:GetTimeInPhase()
+                                    if type(v) == "number" then timeinphase = v end
+                                end
+                                if timeinphase == nil and type(clock.timeinphase) == "number" then
+                                    timeinphase = clock.timeinphase
+                                end
+                            end
+                            local segs_tbl = (state ~= nil and type(state.segs) == "table") and state.segs or nil
+                            local day_segs, dusk_segs, night_segs = nil, nil, nil
+                            if clock ~= nil then
+                                if type(clock.GetDaySegs) == "function" then
+                                    local v = clock:GetDaySegs()
+                                    if type(v) == "number" then day_segs = v end
+                                end
+                                if type(clock.GetDuskSegs) == "function" then
+                                    local v = clock:GetDuskSegs()
+                                    if type(v) == "number" then dusk_segs = v end
+                                end
+                                if type(clock.GetNightSegs) == "function" then
+                                    local v = clock:GetNightSegs()
+                                    if type(v) == "number" then night_segs = v end
+                                end
+                            end
+                            if day_segs == nil and segs_tbl ~= nil and type(segs_tbl.day) == "number" then
+                                day_segs = segs_tbl.day
+                            end
+                            if dusk_segs == nil and segs_tbl ~= nil and type(segs_tbl.dusk) == "number" then
+                                dusk_segs = segs_tbl.dusk
+                            end
+                            if night_segs == nil and segs_tbl ~= nil and type(segs_tbl.night) == "number" then
+                                night_segs = segs_tbl.night
+                            end
+                            return {
+                                phase = phase,
+                                season = season,
+                                timeinphase = timeinphase or 0.0,
+                                day_segs = day_segs or 8,
+                                dusk_segs = dusk_segs or 6,
+                                night_segs = night_segs or 2,
+                            }
+                        end
+                        "#,
+                    )
+                    .eval()?;
+                lua.globals().raw_set("_opendst_export_clock_fn", f.clone())?;
+                f
+            }
+        };
+        let tbl: Table = export_clock_fn.call(())?;
 
         let phase_name: String = tbl.get("phase")?;
         let lua_season: String = tbl.get("season")?;

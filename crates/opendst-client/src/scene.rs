@@ -1329,6 +1329,65 @@ impl WorldScene {
         self.total_raw_entities.max(self.entities.len())
     }
 
+    /// Screen-space world entity picker (excluding `exclude_guid`, typically local player)
+    /// projecting live entities with `camera.view_proj` and picking the closest frontmost match.
+    pub fn pick_world_entity_at_screen(
+        &self,
+        mx: f32,
+        my: f32,
+        vp_w: f32,
+        vp_h: f32,
+        camera: &DstCamera,
+        exclude_guid: Option<u32>,
+    ) -> Option<u32> {
+        if !(mx.is_finite() && my.is_finite() && vp_w > 1.0 && vp_h > 1.0) {
+            return None;
+        }
+        let vp = camera.view_proj(vp_w / vp_h);
+        let eye = camera.eye_position();
+        let mut best: Option<(f32, f32, u32)> = None;
+        for (idx, ent) in self.entities.iter().enumerate() {
+            if exclude_guid == Some(ent.entity_id) {
+                continue;
+            }
+            // Skip ground/FX layers that aren't normally clickable world objects.
+            if let Some(h) = self.hybrid_entries.get(&idx) {
+                if h.meta.anim.trim().is_empty() && h.meta.build.trim().is_empty() {
+                    continue;
+                }
+            }
+            let base = glam::Vec4::new(ent.x, 0.0, ent.z, 1.0);
+            let top = glam::Vec4::new(ent.x, (2.4 * ent.scale_mul).clamp(1.2, 5.5), ent.z, 1.0);
+            let cb = vp * base;
+            let ct = vp * top;
+            if cb.w <= 0.1 || ct.w <= 0.1 {
+                continue;
+            }
+            let bx = (cb.x / cb.w * 0.5 + 0.5) * vp_w;
+            let by = (0.5 - cb.y / cb.w * 0.5) * vp_h;
+            let ty = (0.5 - ct.y / ct.w * 0.5) * vp_h;
+            let h_px = (by - ty).abs().clamp(28.0, 220.0);
+            let half_w = (h_px * 0.38).clamp(16.0, 96.0);
+            let y_min = by.min(ty) - 6.0;
+            let y_max = by.max(ty) + 8.0;
+            if mx >= bx - half_w && mx <= bx + half_w && my >= y_min && my <= y_max {
+                let cy = (y_min + y_max) * 0.5;
+                let screen_d2 = (mx - bx).powi(2) + (my - cy).powi(2);
+                let cam_d2 = (ent.x - eye.x).powi(2) + (ent.z - eye.z).powi(2);
+                let better = match best {
+                    None => true,
+                    Some((b_cam_d2, b_scr_d2, _)) => {
+                        cam_d2 + 4.0 < b_cam_d2 || ((cam_d2 - b_cam_d2).abs() <= 4.0 && screen_d2 < b_scr_d2)
+                    }
+                };
+                if better {
+                    best = Some((cam_d2, screen_d2, ent.entity_id));
+                }
+            }
+        }
+        best.map(|(_, _, id)| id)
+    }
+
     pub fn build_frame_packet(
         &mut self,
         camera: &DstCamera,
@@ -1498,6 +1557,9 @@ impl WorldScene {
             let ent = self.entities[idx].clone();
             if self.hybrid_mode && self.use_skeletons && skeleton_allowed.contains(&idx) {
                 if let Some(entry) = self.hybrid_entries.get(&idx) {
+                    if entry.meta.anim.trim().is_empty() {
+                        continue;
+                    }
                     let within_budget = skeleton_entities_emitted < MAX_SKELETON_ENTITIES_PER_FRAME
                         && skeleton_quads_emitted < MAX_SKELETON_QUAD_BUDGET;
                     if within_budget {

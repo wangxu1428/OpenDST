@@ -165,6 +165,8 @@ pub struct HybridSimHandle {
     cam_dirty: Arc<AtomicBool>,
     cam_packed: Arc<AtomicU64>,
     ui_draw_list: Arc<std::sync::Mutex<opendst_lua::UiDrawList>>,
+    ui_draw_list_gen: Arc<AtomicU64>,
+    world_pointer: Arc<std::sync::Mutex<([f32; 2], Option<u32>)>>,
     ui_capture_bits: Arc<std::sync::atomic::AtomicU32>,
     ui_vp_w_bits: Arc<std::sync::atomic::AtomicU32>,
     ui_vp_h_bits: Arc<std::sync::atomic::AtomicU32>,
@@ -208,6 +210,10 @@ impl HybridSimHandle {
             commands: Vec::new(),
         }));
         let ui_draw_list_thread = Arc::clone(&ui_draw_list);
+        let ui_draw_list_gen = Arc::new(AtomicU64::new(0));
+        let ui_draw_list_gen_thread = Arc::clone(&ui_draw_list_gen);
+        let world_pointer = Arc::new(std::sync::Mutex::new(([0.0_f32, 0.0_f32], None)));
+        let world_pointer_thread = Arc::clone(&world_pointer);
         let ordered_cmd_queue = Arc::new(std::sync::Mutex::new(OrderedUiCommandQueue::default()));
         let ordered_cmd_thread = Arc::clone(&ordered_cmd_queue);
         let gameplay_actions = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
@@ -230,6 +236,8 @@ impl HybridSimHandle {
                     ui_vp_w_thread,
                     ui_vp_h_thread,
                     ui_draw_list_thread,
+                    ui_draw_list_gen_thread,
+                    world_pointer_thread,
                     ordered_cmd_thread,
                     gameplay_actions_thread,
                     cmd_rx,
@@ -261,6 +269,8 @@ impl HybridSimHandle {
             cam_dirty,
             cam_packed,
             ui_draw_list,
+            ui_draw_list_gen,
+            world_pointer,
             ui_capture_bits,
             ui_vp_w_bits,
             ui_vp_h_bits,
@@ -397,11 +407,38 @@ impl HybridSimHandle {
         self.ui_capture_state().captures_keyboard
     }
 
+    /// Updates the client-computed world ray ground hit `(wx, wz)` and hovered world entity GUID
+    /// for vanilla Lua `TheInput:GetWorldPosition()` / `GetWorldEntityUnderMouse()`.
+    pub fn update_world_pointer(&self, wx: f32, wz: f32, hover_guid: Option<u32>) {
+        if !(wx.is_finite() && wz.is_finite()) {
+            return;
+        }
+        if let Ok(mut guard) = self.world_pointer.lock() {
+            *guard = ([wx, wz], hover_guid);
+        }
+    }
+
     /// Non-blocking poll distinguishing a valid empty draw list from lock contention (P1-04).
     pub fn poll_ui_draw_list(&self) -> UiSnapshotPoll {
         match self.ui_draw_list.try_lock() {
             Ok(guard) => UiSnapshotPoll::Updated(guard.clone()),
             Err(_) => UiSnapshotPoll::Contended,
+        }
+    }
+
+    /// Polls `UiDrawList` ONLY when the sim thread has published a newer generation than `last_gen`,
+    /// avoiding redundant 240Hz+ draw-list cloning & UI recompilation.
+    pub fn poll_ui_draw_list_if_newer(&self, last_gen: &mut u64) -> Option<UiSnapshotPoll> {
+        let cur = self.ui_draw_list_gen.load(Ordering::Acquire);
+        if cur == *last_gen {
+            return None;
+        }
+        match self.ui_draw_list.try_lock() {
+            Ok(guard) => {
+                *last_gen = cur;
+                Some(UiSnapshotPoll::Updated(guard.clone()))
+            }
+            Err(_) => Some(UiSnapshotPoll::Contended),
         }
     }
 
@@ -458,6 +495,8 @@ fn sim_thread_main(
     ui_vp_w_bits: Arc<std::sync::atomic::AtomicU32>,
     ui_vp_h_bits: Arc<std::sync::atomic::AtomicU32>,
     ui_draw_list: Arc<std::sync::Mutex<opendst_lua::UiDrawList>>,
+    ui_draw_list_gen: Arc<AtomicU64>,
+    world_pointer: Arc<std::sync::Mutex<([f32; 2], Option<u32>)>>,
     ordered_cmd_queue: Arc<std::sync::Mutex<OrderedUiCommandQueue>>,
     gameplay_actions: Arc<std::sync::Mutex<std::collections::VecDeque<HybridGameplayAction>>>,
     cmd_rx: mpsc::Receiver<HybridSimCommand>,
@@ -474,15 +513,19 @@ fn sim_thread_main(
         }
     };
     let _ = world_label;
-    // Reuse shared Steam .zip anim clip metadata cache already installed BEFORE PlayerHud construction (P1-2).
+    // Meta-only cache parses only anim.bin headers without decoding KTEX RGBA textures.
     let anim_meta_cache = Arc::new(std::sync::Mutex::new(
-        crate::skeleton::SkeletonCache::new(Arc::clone(&vfs)).with_tex_id_start(90_000),
+        crate::skeleton::SkeletonCache::new_meta_only(Arc::clone(&vfs)).with_tex_id_start(90_000),
     ));
 
-    let mut cam_xz = [
-        (init.player_xz[0] + init.campfire_xz[0]) * 0.5,
-        (init.player_xz[1] + init.campfire_xz[1]) * 0.5,
-    ];
+    let mut cam_xz = init.player_xz;
+    let mut cam_heading_deg = 45.0_f32;
+    let mut cam_distance = 30.0_f32;
+    if let Some((cpos, chead, cdist)) = opendst_lua::query_lua_camera_state(host.runtime().lua()) {
+        cam_xz = [cpos[0], cpos[2]];
+        cam_heading_deg = chead;
+        cam_distance = cdist;
+    }
     let mut sound_events_forwarded = 0u64;
     let mut sound_events_dropped = 0u64;
     for ev in init.initial_frame.sound_events.drain(..) {
@@ -493,7 +536,13 @@ fn sim_thread_main(
     }
 
     producer.publish_with(|slot| {
-        write_hybrid_frame_to_snapshot(&init.initial_frame, cam_xz, 18.0, slot);
+        write_hybrid_frame_to_snapshot_with_cam(
+            &init.initial_frame,
+            cam_xz,
+            cam_heading_deg,
+            cam_distance,
+            slot,
+        );
     });
     let player_guid = init.player_guid;
     let mut ui_vp = [
@@ -577,6 +626,11 @@ fn sim_thread_main(
                 cam_xz = xz;
             }
         }
+        // Sync latest world ray pointer hit before dispatching UI/gameplay inputs.
+        if let Ok(wp) = world_pointer.lock() {
+            let ([wx, wz], hover_guid) = *wp;
+            let _ = opendst_lua::set_world_pointer_hit(host.runtime().lua(), wx, wz, hover_guid);
+        }
         // Drain ordered UI input queue in exact arrival order (P1-03).
         let pending_ui_cmds: Vec<HybridSimCommand> = {
             if let Ok(mut q) = ordered_cmd_queue.lock() {
@@ -633,6 +687,13 @@ fn sim_thread_main(
             .map_err(|e| format!("OfficialSimHost::step_one_tick failed: {e}"))?;
         ticks_executed = tick;
 
+        // Read authoritative FollowCamera state (updated inside WallUpdate -> TheCamera:Update).
+        if let Some((cpos, chead, cdist)) = opendst_lua::query_lua_camera_state(host.runtime().lua()) {
+            cam_xz = [cpos[0], cpos[2]];
+            cam_heading_deg = chead;
+            cam_distance = cdist;
+        }
+
         let mut frame = host
             .export_hybrid_frame(cam_xz, DEFAULT_HYBRID_CULL_RADIUS, player_guid)
             .map_err(|e| format!("export_hybrid_frame failed at tick {tick}: {e}"))?;
@@ -653,7 +714,13 @@ fn sim_thread_main(
         }
 
         producer.publish_with(|slot| {
-            write_hybrid_frame_to_snapshot(&frame, cam_xz, 18.0, slot);
+            write_hybrid_frame_to_snapshot_with_cam(
+                &frame,
+                cam_xz,
+                cam_heading_deg,
+                cam_distance,
+                slot,
+            );
         });
 
         let cap = opendst_lua::query_ui_capture_state(host.runtime().lua());
@@ -663,8 +730,23 @@ fn sim_thread_main(
         ui_capture_bits.store(cap_bits, Ordering::Release);
         match opendst_lua::export_ui_draw_list(host.runtime().lua(), ui_vp[0], ui_vp[1]) {
             Ok(dl) => {
+                let cmd_count = dl.commands.len();
                 if let Ok(mut guard) = ui_draw_list.try_lock() {
                     *guard = dl;
+                    ui_draw_list_gen.fetch_add(1, Ordering::Release);
+                }
+                if tick % 90 == 0 && std::env::var_os("OPENDST_MEM_DIAG").is_some() {
+                    let lua_mb = host.runtime().lua().used_memory() as f64 / (1024.0 * 1024.0);
+                    let (ui_nodes, ent_live) = opendst_lua::get_ui_bridge_handles(host.runtime().lua())
+                        .map(|h| {
+                            let n = h.graph.lock().map(|g| g.len()).unwrap_or(0);
+                            let e = h.entities.lock().map(|s| s.live_count()).unwrap_or(0);
+                            (n, e)
+                        })
+                        .unwrap_or((0, 0));
+                    eprintln!(
+                        "[SIM_MEM] tick={tick} lua_mb={lua_mb:.1} ui_nodes={ui_nodes} ui_cmds={cmd_count} ent_live={ent_live} snd_fwd={sound_events_forwarded} snd_drop={sound_events_dropped}"
+                    );
                 }
             }
             Err(e) => {
@@ -821,7 +903,7 @@ pub(crate) fn boot_official_hybrid_host(
     // so startup HUD animations (leaves_canopy/idle1, clouds_ol/idle, etc.) get real durations immediately.
     {
         let meta_cache = Arc::new(std::sync::Mutex::new(
-            crate::skeleton::SkeletonCache::new(Arc::clone(&vfs)).with_tex_id_start(90_000),
+            crate::skeleton::SkeletonCache::new_meta_only(Arc::clone(&vfs)).with_tex_id_start(90_000),
         ));
         let resolver: opendst_lua::entity_store::AnimClipMetaResolver =
             Arc::new(move |bank, build, anim| {
@@ -990,6 +1072,17 @@ pub fn write_hybrid_frame_to_snapshot(
     camera_zoom: f32,
     out: &mut RenderSnapshot,
 ) {
+    write_hybrid_frame_to_snapshot_with_cam(frame, camera_target_xz, 45.0, camera_zoom, out);
+}
+
+/// Converts a live [`HybridSimFrame`] + `FollowCamera` state in place into a [`RenderSnapshot`].
+pub fn write_hybrid_frame_to_snapshot_with_cam(
+    frame: &HybridSimFrame,
+    camera_target_xz: [f32; 2],
+    camera_heading_deg: f32,
+    camera_zoom: f32,
+    out: &mut RenderSnapshot,
+) {
     out.sim_tick = frame.sim_tick;
     out.sim_time_sec = frame.sim_time_sec;
     out.day_phase_01 = resolve_visual_day_phase_01(&frame.phase_name, frame.day_phase_01);
@@ -998,11 +1091,15 @@ pub fn write_hybrid_frame_to_snapshot(
         0.0,
         if camera_target_xz[1].is_finite() { camera_target_xz[1] } else { 0.0 },
     ];
-    out.camera_yaw = 0.0;
+    out.camera_yaw = if camera_heading_deg.is_finite() {
+        camera_heading_deg.rem_euclid(360.0)
+    } else {
+        45.0
+    };
     out.camera_zoom = if camera_zoom.is_finite() && camera_zoom > 1.0 {
         camera_zoom
     } else {
-        18.0
+        30.0
     };
     out.season = Arc::from(if frame.season.is_empty() {
         "autumn"

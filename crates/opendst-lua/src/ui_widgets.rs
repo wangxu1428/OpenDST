@@ -511,6 +511,10 @@ pub struct UiAnimNode {
     /// is the single authoritative playback owner for this node.
     #[serde(default)]
     pub entity_backed_anim: bool,
+    #[serde(default)]
+    pub hidden_symbols: Vec<String>,
+    #[serde(default)]
+    pub hidden_layers: Vec<String>,
 }
 
 fn default_one_f32() -> f32 {
@@ -542,6 +546,8 @@ impl Default for UiAnimNode {
             done: false,
             percent: None,
             entity_backed_anim: false,
+            hidden_symbols: Vec::new(),
+            hidden_layers: Vec::new(),
         }
     }
 }
@@ -741,6 +747,10 @@ pub enum UiDrawCmd {
         looping: bool,
         mult_colour: [f32; 4],
         override_symbols: Vec<(String, String, String)>,
+        #[serde(default)]
+        hidden_symbols: Vec<String>,
+        #[serde(default)]
+        hidden_layers: Vec<String>,
         /// Screen-space scissor `[x, y, w, h]`, if any.
         scissor: Option<[f32; 4]>,
         z_order: i32,
@@ -776,6 +786,11 @@ pub struct UiWidgetGraph {
     pub mouse_pos: [f32; 2],
     pub viewport: [f32; 2],
     atlas_dims_cache: HashMap<String, Option<HashMap<String, [f32; 2]>>>,
+    pub keys_down: HashSet<i32>,
+    pub mouse_buttons_down: HashSet<i32>,
+    pub controls_down: HashMap<i32, f32>,
+    pub world_mouse_pos: [f32; 3],
+    pub world_hover_guid: Option<u32>,
 }
 
 impl Default for UiWidgetGraph {
@@ -797,6 +812,11 @@ impl UiWidgetGraph {
             mouse_pos: [0.0, 0.0],
             viewport: [DST_UI_WIDTH, DST_UI_HEIGHT],
             atlas_dims_cache: HashMap::new(),
+            keys_down: HashSet::new(),
+            mouse_buttons_down: HashSet::new(),
+            controls_down: HashMap::new(),
+            world_mouse_pos: [0.0, 0.0, 0.0],
+            world_hover_guid: None,
         }
     }
 
@@ -854,6 +874,8 @@ impl UiWidgetGraph {
         delta_time_mult: f32,
         done: bool,
         override_symbols: Vec<(String, String, String)>,
+        hidden_symbols: Vec<String>,
+        hidden_layers: Vec<String>,
     ) {
         let Some(node) = self.nodes.get_mut(&guid) else {
             return;
@@ -872,6 +894,8 @@ impl UiWidgetGraph {
         target.delta_time_mult = finite_or(delta_time_mult, 1.0);
         target.done = done;
         target.override_symbols = override_symbols;
+        target.hidden_symbols = hidden_symbols;
+        target.hidden_layers = hidden_layers;
         target.entity_backed_anim = true;
     }
 
@@ -1280,6 +1304,8 @@ impl UiWidgetGraph {
                             looping: anim.looping,
                             mult_colour: mul_color(r.tint, anim.mult_colour),
                             override_symbols: anim.override_symbols.clone(),
+                            hidden_symbols: anim.hidden_symbols.clone(),
+                            hidden_layers: anim.hidden_layers.clone(),
                             scissor: anim_scissor.map(ScissorRect::to_array),
                             z_order: r.z_order,
                             world_z: r.world_z,
@@ -2403,17 +2429,41 @@ pub fn install_production_client_globals(lua: &Lua) -> mlua::Result<()> {
 
         local ti = rawget(_G, "TheInput") or {}
         rawset(_G, "TheInput", ti)
-        ensure_method(ti, "IsControlPressed", function() return false end)
+        ensure_method(ti, "IsControlPressed", function(_self, c)
+            return TheSim ~= nil and TheSim.GetDigitalControl ~= nil and TheSim:GetDigitalControl(c) == true
+        end)
         ensure_method(ti, "ResolveVirtualControls", function(_self, c) return c end)
-        ensure_method(ti, "IsKeyDown", function() return false end)
-        ensure_method(ti, "IsCTRLDown", function() return false end)
+        ensure_method(ti, "IsKeyDown", function(_self, k)
+            return TheSim ~= nil and TheSim.IsKeyDown ~= nil and TheSim:IsKeyDown(k) == true
+        end)
+        ensure_method(ti, "IsMouseDown", function(_self, btn)
+            return TheSim ~= nil and TheSim.GetMouseButtonState ~= nil and TheSim:GetMouseButtonState(btn) == true
+        end)
+        ensure_method(ti, "IsCTRLDown", function(self)
+            return self:IsKeyDown(306) or self:IsKeyDown(305)
+        end)
         ensure_method(ti, "IsPasteKey", function() return false end)
         ensure_method(ti, "ControllerAttached", function() return false end)
         ensure_method(ti, "GetLocalizedControl", function() return "" end)
-        ensure_method(ti, "GetHUDEntityUnderMouse", function() return nil end)
+        ensure_method(ti, "GetHUDEntityUnderMouse", function(self)
+            return self.mouse_enabled and self.hoverinst ~= nil and self.hoverinst.Transform == nil and self.hoverinst or nil
+        end)
+        ensure_method(ti, "GetWorldEntityUnderMouse", function(self)
+            return self.mouse_enabled and self.hoverinst ~= nil and self.hoverinst.Transform ~= nil and self.hoverinst or nil
+        end)
+        ensure_method(ti, "GetWorldPosition", function()
+            if TheSim ~= nil and TheSim.ProjectScreenPos ~= nil and TheSim.GetPosition ~= nil then
+                local x, y, z = TheSim:ProjectScreenPos(TheSim:GetPosition())
+                if x ~= nil and y ~= nil and z ~= nil then
+                    return Vector3(x, y, z)
+                end
+            end
+            return nil
+        end)
         ensure_method(ti, "AddTextInputHandler", function() return { Remove = function() end } end)
         ensure_method(ti, "AddKeyHandler", function() return { Remove = function() end } end)
         ensure_method(ti, "AddControlHandler", function() return { Remove = function() end } end)
+        ensure_method(ti, "AddGeneralControlHandler", function() return { Remove = function() end } end)
         ensure_method(ti, "AddMouseButtonHandler", function() return { Remove = function() end } end)
         ensure_method(ti, "AddMoveHandler", function() return { Remove = function() end } end)
         ensure_method(ti, "EnableDebugToggle", function() end)
@@ -2422,7 +2472,9 @@ pub fn install_production_client_globals(lua: &Lua) -> mlua::Result<()> {
         ensure_method(ti, "GetControllerID", function() return 0 end)
         ensure_method(ti, "PlatformIsLinux", function() return false end)
         ensure_method(ti, "PlatformUsesVirtualKeyboard", function() return false end)
-        ensure_method(ti, "GetAnalogControlValue", function() return 0 end)
+        ensure_method(ti, "GetAnalogControlValue", function(_self, c)
+            return (TheSim ~= nil and TheSim.GetAnalogControl ~= nil and TheSim:GetAnalogControl(c)) or 0
+        end)
         ensure_method(ti, "GetLocalizedVirtualDirectionalControl", function() return "" end)
         ensure_method(ti, "CacheController", function() end)
         ensure_method(ti, "ClearCachedController", function() end)
@@ -2532,6 +2584,9 @@ pub fn install_production_client_globals(lua: &Lua) -> mlua::Result<()> {
             GetCommandWheelAllowsGameplay = function() return false end,
             GetControlScheme = function() return 1 end,
             GetHidePauseUnderlay = function() return false end,
+            GetInvertCameraRotation = function() return false end,
+            IsBoatCameraEnabled = function() return false end,
+            GetScreenShakeEnabled = function() return true end,
             GetValue = function() return nil end,
         })
         local cam = rawget(_G, "TheCamera")
@@ -2700,8 +2755,15 @@ pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
                         if target ~= nil and target.SetFocus and not target.focus then
                             target:SetFocus()
                         end
-                        if fe ~= nil and type(fe.OnControl) == "function" then
-                            if fe:OnControl(rawget(_G, "CONTROL_PRIMARY") or 0, down) then
+                        local cp = rawget(_G, "CONTROL_PRIMARY") or 0
+                        if type(self.OnControl) == "function" then
+                            rawset(_G, "_opendst_last_fe_ctrl_consumed", false)
+                            local r = self:OnControl(cp, down, down and 1 or 0)
+                            if r == true or rawget(_G, "_opendst_last_fe_ctrl_consumed") == true then
+                                consumed = true
+                            end
+                        elseif fe ~= nil and type(fe.OnControl) == "function" then
+                            if fe:OnControl(cp, down) then
                                 consumed = true
                             end
                         elseif target ~= nil and target.OnControl then
@@ -2710,12 +2772,19 @@ pub fn install_shared_client_ui_router(lua: &Lua) -> mlua::Result<()> {
                             end
                         end
                     elseif button == 1001 then
-                        if fe ~= nil and type(fe.OnControl) == "function" then
-                            if fe:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
+                        local cs = rawget(_G, "CONTROL_SECONDARY") or 1
+                        if type(self.OnControl) == "function" then
+                            rawset(_G, "_opendst_last_fe_ctrl_consumed", false)
+                            local r = self:OnControl(cs, down, down and 1 or 0)
+                            if r == true or rawget(_G, "_opendst_last_fe_ctrl_consumed") == true then
+                                consumed = true
+                            end
+                        elseif fe ~= nil and type(fe.OnControl) == "function" then
+                            if fe:OnControl(cs, down) then
                                 consumed = true
                             end
                         elseif target ~= nil and target.OnControl then
-                            if target:OnControl(rawget(_G, "CONTROL_SECONDARY") or 1, down) then
+                            if target:OnControl(cs, down) then
                                 consumed = true
                             end
                         end
@@ -2889,17 +2958,133 @@ pub fn activate_local_player_hud(lua: &Lua, player_guid: u32) -> mlua::Result<()
         local player = Ents[guid]
         assert(player ~= nil, "activate_local_player_hud: missing Ents[" .. tostring(guid) .. "]")
         rawset(_G, "ThePlayer", player)
-        if player.HUD ~= nil then
-            return true
+
+        -- Instantiate real vanilla FollowCamera targeting the local player (matching scripts/main.lua + player_common.lua).
+        local ok_cam, FollowCamera = pcall(require, "cameras/followcamera")
+        if ok_cam and type(FollowCamera) == "table" then
+            local cam = FollowCamera()
+            cam:SetDefault()
+            cam:SetTarget(player)
+            cam:Snap()
+            cam:Apply()
+            rawset(_G, "TheCamera", cam)
         end
-        local PlayerHud = require("screens/playerhud")
-        local hud = PlayerHud()
-        TheFrontEnd:PushScreen(hud)
-        if TheFrontEnd:GetFocusWidget() == nil and hud.SetFocus then
-            hud:SetFocus()
-        end
-        hud:SetMainCharacter(player)
+
+        -- Ensure TheFrontEnd ticks StartUpdatingWidget widgets (Controls, InventoryBar, Badges) during WallUpdate.
         local fe = rawget(_G, "TheFrontEnd")
+        if fe ~= nil and fe.updating_widgets == nil then
+            fe.updating_widgets = {}
+            local orig_start = fe.StartUpdatingWidget
+            local orig_stop = fe.StopUpdatingWidget
+            local orig_upd = fe.Update
+            fe.StartUpdatingWidget = function(self, w)
+                if w ~= nil then self.updating_widgets[w] = true end
+                if type(orig_start) == "function" then orig_start(self, w) end
+            end
+            fe.StopUpdatingWidget = function(self, w)
+                if w ~= nil then self.updating_widgets[w] = nil end
+                if type(orig_stop) == "function" then orig_stop(self, w) end
+            end
+            fe.Update = function(self, dt)
+                if type(orig_upd) == "function" then orig_upd(self, dt) end
+                local snap = {}
+                for w in pairs(self.updating_widgets) do snap[#snap + 1] = w end
+                for _, w in ipairs(snap) do
+                    if self.updating_widgets[w] and w.OnUpdate ~= nil then
+                        if w.inst == nil or w.inst:IsValid() then
+                            pcall(w.OnUpdate, w, dt)
+                        else
+                            self.updating_widgets[w] = nil
+                        end
+                    end
+                end
+            end
+        end
+
+        local hud = player.HUD
+        if hud == nil then
+            local PlayerHud = require("screens/playerhud")
+            hud = PlayerHud()
+            TheFrontEnd:PushScreen(hud)
+            if TheFrontEnd:GetFocusWidget() == nil and hud.SetFocus then
+                hud:SetFocus()
+            end
+            local cam = rawget(_G, "TheCamera")
+            if cam ~= nil and type(cam.SetOnUpdateFn) == "function" then
+                cam:SetOnUpdateFn(function(camera)
+                    if hud.UpdateClouds then pcall(hud.UpdateClouds, hud, camera) end
+                    if hud.UpdateDrops then pcall(hud.UpdateDrops, hud, camera) end
+                end)
+            end
+            hud:SetMainCharacter(player)
+        end
+
+        -- Reveal & rebuild bottom InventoryBar + CraftingMenu (Inventory:Open ran before HUD existed).
+        if hud ~= nil and hud.controls ~= nil then
+            if hud.controls.ShowCraftingAndInventory ~= nil then
+                hud.controls:ShowCraftingAndInventory()
+            end
+            if hud.controls.inv ~= nil then
+                hud.controls.inv.rebuild_snapping = true
+                if hud.controls.inv.Rebuild ~= nil then
+                    pcall(hud.controls.inv.Rebuild, hud.controls.inv)
+                end
+                if hud.controls.inv.Refresh ~= nil then
+                    pcall(hud.controls.inv.Refresh, hud.controls.inv)
+                end
+                hud.controls.inv:Show()
+            end
+            -- Refresh Health/Hunger/Sanity badges immediately from live player components.
+            if hud.controls.status ~= nil then
+                local st = hud.controls.status
+                if st.SetHealthPercent ~= nil and player.components ~= nil and player.components.health ~= nil then
+                    pcall(st.SetHealthPercent, st, player.components.health:GetPercent())
+                end
+                if st.SetHungerPercent ~= nil and player.components ~= nil and player.components.hunger ~= nil then
+                    pcall(st.SetHungerPercent, st, player.components.hunger:GetPercent())
+                end
+                if st.SetSanityPercent ~= nil and player.components ~= nil and player.components.sanity ~= nil then
+                    pcall(st.SetSanityPercent, st, player.components.sanity:GetPercent())
+                end
+            end
+        end
+
+        -- Attach vanilla active-player & controller components (OnSetOwner ran in dedicated mode during worldgen).
+        if player.components ~= nil then
+            if player.components.playeractionpicker == nil then
+                player:AddComponent("playeractionpicker")
+            end
+            if player.components.playercontroller == nil then
+                player:AddComponent("playercontroller")
+            end
+            if player.components.strafer == nil then
+                pcall(function() player:AddComponent("strafer") end)
+            end
+        end
+        if player.player_classified ~= nil and player.player_classified.iscontrollerenabled ~= nil then
+            pcall(function() player.player_classified.iscontrollerenabled:set(true) end)
+        end
+        if player.components ~= nil and player.components.playercontroller ~= nil then
+            local pc = player.components.playercontroller
+            if pc.classified == nil and player.player_classified ~= nil and pc.AttachClassified ~= nil then
+                pcall(pc.AttachClassified, pc, player.player_classified)
+            end
+            if pc.Activate ~= nil then
+                pcall(pc.Activate, pc)
+            end
+            if player.StartUpdatingComponent ~= nil then
+                pcall(player.StartUpdatingComponent, player, pc)
+            end
+            if player.StartWallUpdatingComponent ~= nil then
+                pcall(player.StartWallUpdatingComponent, player, pc)
+            end
+        end
+        pcall(function() player:PushEvent("playeractivated") end)
+        local w = rawget(_G, "TheWorld")
+        if w ~= nil then
+            pcall(function() w:PushEvent("playeractivated", player) end)
+        end
+
         if fe ~= nil then
             -- Ensure initial fade-in completes in live hybrid client mode so IsControlsDisabled() is false.
             if type(fe.alpha) == "number" and fe.alpha > 0 then
@@ -2914,6 +3099,48 @@ pub fn activate_local_player_hud(lua: &Lua, player_guid: u32) -> mlua::Result<()
     )
     .call::<bool>(player_guid as i64)?;
     Ok(())
+}
+
+/// Updates the world-space pointer ray hit `(wx, 0, wz)` and hovered world entity GUID
+/// used by `TheSim:ProjectScreenPos` and `TheSim:GetEntitiesAtScreenPoint` for vanilla
+/// `TheInput:GetWorldPosition()` / `GetWorldEntityUnderMouse()`.
+pub fn set_world_pointer_hit(
+    lua: &Lua,
+    world_x: f32,
+    world_z: f32,
+    hover_guid: Option<u32>,
+) -> mlua::Result<()> {
+    let Some(handles) = get_ui_bridge_handles(lua) else {
+        return Ok(());
+    };
+    let mut g = lock_graph(&handles.graph)?;
+    if world_x.is_finite() && world_z.is_finite() {
+        g.world_mouse_pos = [world_x, 0.0, world_z];
+    }
+    g.world_hover_guid = hover_guid;
+    Ok(())
+}
+
+/// Reads live `FollowCamera` state `(currentpos [x,y,z], heading_deg, distance)` from Lua `TheCamera`.
+pub fn query_lua_camera_state(lua: &Lua) -> Option<([f32; 3], f32, f32)> {
+    let cam = lua.globals().get::<Table>("TheCamera").ok()?;
+    let pos_tbl = cam.get::<Table>("currentpos").ok()?;
+    let x = pos_tbl.get::<f64>("x").ok()? as f32;
+    let y = pos_tbl.get::<f64>("y").unwrap_or(0.0) as f32;
+    let z = pos_tbl.get::<f64>("z").ok()? as f32;
+    let heading = cam
+        .get::<f64>("heading")
+        .or_else(|_| cam.get::<f64>("headingtarget"))
+        .unwrap_or(45.0) as f32;
+    let distance = cam
+        .get::<f64>("distance")
+        .or_else(|_| cam.get::<f64>("distancetarget"))
+        .unwrap_or(30.0) as f32;
+    if x.is_finite() && z.is_finite() && heading.is_finite() && distance.is_finite() {
+        Some(([x, y, z], heading, distance))
+    } else {
+        None
+    }
 }
 
 /// Installs an authoritative animation clip metadata resolver `(duration_sec, num_frames)`
@@ -2972,6 +3199,8 @@ fn sync_entity_anims(handles: &UiBridgeHandles) -> mlua::Result<()> {
                     .iter()
                     .map(|(sym, (bld, ov))| (sym.clone(), bld.clone(), ov.clone()))
                     .collect();
+                let hidden_symbols: Vec<String> = anim.hidden_symbols.iter().cloned().collect();
+                let hidden_layers: Vec<String> = anim.hidden_layers.iter().cloned().collect();
                 out.push((
                     guid,
                     anim.bank.clone(),
@@ -2987,6 +3216,8 @@ fn sync_entity_anims(handles: &UiBridgeHandles) -> mlua::Result<()> {
                     anim.delta_time_mult,
                     anim.done,
                     overrides,
+                    hidden_symbols,
+                    hidden_layers,
                 ));
             }
         }
@@ -3011,6 +3242,8 @@ fn sync_entity_anims(handles: &UiBridgeHandles) -> mlua::Result<()> {
         delta_time_mult,
         done,
         overrides,
+        hidden_symbols,
+        hidden_layers,
     ) in snapshots
     {
         g.sync_entity_anim(
@@ -3028,6 +3261,8 @@ fn sync_entity_anims(handles: &UiBridgeHandles) -> mlua::Result<()> {
             delta_time_mult,
             done,
             overrides,
+            hidden_symbols,
+            hidden_layers,
         );
     }
     Ok(())
@@ -3108,6 +3343,55 @@ pub fn dispatch_ui_input_with_outcome(
     };
     let capture_before = query_ui_capture_state(lua);
     let te_focused_before = capture_before.captures_keyboard;
+    // Track live digital/analog key, mouse button, and CONTROL_* state for TheSim:GetDigitalControl /
+    // GetAnalogControl / IsKeyDown / GetMouseButtonState (used directly by vanilla PlayerController).
+    let mapped_controls: &'static [i32] = match &event {
+        UiInputEvent::Key { key, .. } => key_to_dst_controls(*key),
+        _ => &[],
+    };
+    {
+        let mut g = lock_graph(&handles.graph)?;
+        match &event {
+            UiInputEvent::Key { key, down } => {
+                if *down {
+                    g.keys_down.insert(*key);
+                } else {
+                    g.keys_down.remove(key);
+                }
+                if te_focused_before {
+                    clear_gameplay_controls(&mut g.controls_down);
+                } else {
+                    for &c in mapped_controls {
+                        if *down {
+                            g.controls_down.insert(c, 1.0);
+                        } else {
+                            g.controls_down.remove(&c);
+                        }
+                    }
+                }
+            }
+            UiInputEvent::MouseButton { button, down, .. } => {
+                if *down {
+                    g.mouse_buttons_down.insert(*button);
+                } else {
+                    g.mouse_buttons_down.remove(button);
+                }
+                let ctrl = match *button {
+                    1000 => Some(0_i32), // CONTROL_PRIMARY
+                    1001 => Some(1_i32), // CONTROL_SECONDARY
+                    _ => None,
+                };
+                if let Some(c) = ctrl {
+                    if *down {
+                        g.controls_down.insert(c, 1.0);
+                    } else {
+                        g.controls_down.remove(&c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let consumed = invoke_lua_input_callback(lua, &event, hit)?;
     // Shared production Enter -> CONTROL_ACCEPT (29) and Escape -> CONTROL_CANCEL (30)
     // translation used identically by BOTH --hybrid-live window input AND --verify-ui-e2e
@@ -3145,15 +3429,103 @@ pub fn dispatch_ui_input_with_outcome(
                 lock_graph(&handles.graph)?.focus_text_edit(None);
                 let _ = lua.globals().raw_set("_opendst_active_text_edit", Value::Nil);
             }
+        } else if !te_focused_before && !consumed && !mapped_controls.is_empty() {
+            for &c in mapped_controls {
+                if invoke_lua_input_callback(
+                    lua,
+                    &UiInputEvent::Control {
+                        control: c,
+                        down: *down,
+                    },
+                    hit,
+                )? {
+                    ctrl_consumed = true;
+                }
+            }
+        }
+    } else if let UiInputEvent::Scroll { delta_y } = &event {
+        if !consumed && delta_y.is_finite() && delta_y.abs() > f32::EPSILON {
+            // Unconsumed world wheel scroll maps to CONTROL_ZOOM_IN (9) / CONTROL_ZOOM_OUT (10)
+            // and nudges FollowCamera directly since wheel events are single-frame impulses.
+            let zoom_in = *delta_y > 0.0;
+            let zoom_ctrl = if zoom_in { 9_i32 } else { 10_i32 };
+            let _ = invoke_lua_input_callback(
+                lua,
+                &UiInputEvent::Control {
+                    control: zoom_ctrl,
+                    down: true,
+                },
+                hit,
+            )?;
+            let _ = invoke_lua_input_callback(
+                lua,
+                &UiInputEvent::Control {
+                    control: zoom_ctrl,
+                    down: false,
+                },
+                hit,
+            )?;
+            let _ = lua.load(
+                r#"
+                local zin = ...
+                local cam = rawget(_G, "TheCamera")
+                if cam ~= nil and type(cam.CanControl) == "function" and cam:CanControl() then
+                    if zin and type(cam.ZoomIn) == "function" then
+                        cam:ZoomIn()
+                    elseif (not zin) and type(cam.ZoomOut) == "function" then
+                        cam:ZoomOut()
+                    end
+                end
+                "#,
+            ).call::<()>(zoom_in);
         }
     }
     let capture_after = query_ui_capture_state(lua);
+    if capture_after.captures_keyboard {
+        if let Ok(mut g) = lock_graph(&handles.graph) {
+            clear_gameplay_controls(&mut g.controls_down);
+        }
+    }
     Ok(UiDispatchOutcome {
         hit,
         consumed: consumed || ctrl_consumed,
         capture_before,
         capture_after,
     })
+}
+
+fn key_to_dst_controls(key: i32) -> &'static [i32] {
+    match key {
+        119 | 273 => &[5],      // W / Up -> CONTROL_MOVE_UP
+        115 | 274 => &[6],      // S / Down -> CONTROL_MOVE_DOWN
+        97 | 276 => &[7],       // A / Left -> CONTROL_MOVE_LEFT
+        100 | 275 => &[8],      // D / Right -> CONTROL_MOVE_RIGHT
+        32 => &[4],             // Space -> CONTROL_ACTION
+        102 => &[2],            // F -> CONTROL_ATTACK
+        113 => &[11],           // Q -> CONTROL_ROTATE_LEFT
+        101 => &[12],           // E -> CONTROL_ROTATE_RIGHT
+        9 => &[14],             // Tab -> CONTROL_MAP
+        308 | 307 => &[38],     // Alt -> CONTROL_FORCE_INSPECT
+        306 | 305 => &[39],     // Ctrl -> CONTROL_FORCE_ATTACK
+        304 | 303 => &[40, 41], // Shift -> CONTROL_FORCE_TRADE / CONTROL_FORCE_STACK
+        49 => &[15],            // 1..0 -> CONTROL_INV_1..10
+        50 => &[16],
+        51 => &[17],
+        52 => &[18],
+        53 => &[19],
+        54 => &[20],
+        55 => &[21],
+        56 => &[22],
+        57 => &[23],
+        48 => &[24],
+        _ => &[],
+    }
+}
+
+fn clear_gameplay_controls(controls: &mut HashMap<i32, f32>) {
+    for c in [2, 4, 5, 6, 7, 8, 11, 12] {
+        controls.remove(&c);
+    }
 }
 
 fn ensure_the_input_hit_test(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua::Result<()> {
@@ -4184,10 +4556,70 @@ fn install_ui_anim_bridge(lua: &Lua, graph: &Arc<Mutex<UiWidgetGraph>>) -> mlua:
         "SetSymbolMultColour",
         "AnimateWhilePaused",
         "MakeFacingDirty",
-        "Hide",
-        "Show",
     ] {
         proto.set(noop_method, lua.create_function(|_, _args: MultiValue| Ok(()))?)?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "Hide",
+            lua.create_function(move |_, (self_val, layer): (Value, String)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                if let Some(rec) = guard.get_mut(guid) {
+                    let node = rec.ui_anim.get_or_insert_with(UiAnimNode::default);
+                    if !node.hidden_layers.iter().any(|l| l == &layer) {
+                        node.hidden_layers.push(layer);
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "Show",
+            lua.create_function(move |_, (self_val, layer): (Value, String)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                if let Some(node) = guard.get_mut(guid).and_then(|n| n.ui_anim.as_mut()) {
+                    node.hidden_layers.retain(|l| l != &layer);
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "HideSymbol",
+            lua.create_function(move |_, (self_val, sym): (Value, String)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                if let Some(rec) = guard.get_mut(guid) {
+                    let node = rec.ui_anim.get_or_insert_with(UiAnimNode::default);
+                    if !node.hidden_symbols.iter().any(|s| s == &sym) {
+                        node.hidden_symbols.push(sym);
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let g = Arc::clone(graph);
+        proto.set(
+            "ShowSymbol",
+            lua.create_function(move |_, (self_val, sym): (Value, String)| {
+                let guid = extract_ui_guid(&self_val)?;
+                let mut guard = lock_graph(&g)?;
+                if let Some(node) = guard.get_mut(guid).and_then(|n| n.ui_anim.as_mut()) {
+                    node.hidden_symbols.retain(|s| s != &sym);
+                }
+                Ok(())
+            })?,
+        )?;
     }
     {
         let g = Arc::clone(graph);

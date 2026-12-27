@@ -42,7 +42,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const WINDOW_TITLE: &str = "OpenDST v2.0 — Pure Rust Don't Starve Together";
+const WINDOW_TITLE: &str = "OpenDST — 240Hz Native Rust Don't Starve Together";
 const DEFAULT_ANIM_TIME_SEC: f32 = 1.2;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1110,11 +1110,17 @@ struct InteractiveApp {
     hybrid_fev_router: Option<opendst_client::fev_audio::FevAudioRouter>,
     hybrid_ui: Option<opendst_client::ui_runtime::HybridUiBridge>,
     hybrid_last_draw_list: Option<opendst_lua::UiDrawList>,
+    hybrid_ui_gen: u64,
+    hybrid_ui_cached_vp: (u32, u32),
+    hybrid_cached_batch: Option<opendst_client::ui_batcher::UiCompiledBatch>,
+    hybrid_cached_active_atlases: std::collections::HashSet<u32>,
+    hybrid_cached_active_anims: std::collections::HashSet<u32>,
     hybrid_pending_evict_atlases: std::collections::BTreeSet<u32>,
     hybrid_pending_evict_anims: std::collections::BTreeSet<u32>,
     hybrid_ime_enabled: bool,
     hybrid_last_tick_at: Instant,
-    hybrid_last_cam_send: Instant,
+    last_title_update: Instant,
+    last_mem_diag: Instant,
     lan_browser: Option<LanServerBrowser>,
     last_lan_poll: Instant,
     use_v20_ui: bool,
@@ -1541,6 +1547,17 @@ impl ApplicationHandler for InteractiveApp {
                         .as_ref()
                         .map(|r| r.size())
                         .unwrap_or((self.width, self.height));
+                    if let Some((wx, wz)) = screen_to_world_ground(mx, my, vw as f32, vh as f32, &self.camera) {
+                        let hover_guid = self.scene.pick_world_entity_at_screen(
+                            mx,
+                            my,
+                            vw as f32,
+                            vh as f32,
+                            &self.camera,
+                            Some(sim.init().player_guid),
+                        );
+                        sim.update_world_pointer(wx, wz, hover_guid);
+                    }
                     if let Err(e) = sim.send_ui_input(
                         vw as f32,
                         vh as f32,
@@ -1578,6 +1595,17 @@ impl ApplicationHandler for InteractiveApp {
                         .map(|r| r.size())
                         .unwrap_or((self.width, self.height));
                     let (mx, my) = self.ui.pointer_position.unwrap_or((0.0, 0.0));
+                    if let Some((wx, wz)) = screen_to_world_ground(mx, my, vw as f32, vh as f32, &self.camera) {
+                        let hover_guid = self.scene.pick_world_entity_at_screen(
+                            mx,
+                            my,
+                            vw as f32,
+                            vh as f32,
+                            &self.camera,
+                            Some(sim.init().player_guid),
+                        );
+                        sim.update_world_pointer(wx, wz, hover_guid);
+                    }
                     // P2-02: Preserve exact mouse button identity (left=1000, right=1001, middle=1002).
                     let dst_btn = match button {
                         MouseButton::Left => 1000,
@@ -1624,15 +1652,11 @@ impl ApplicationHandler for InteractiveApp {
                         .as_ref()
                         .map(|r| r.size())
                         .unwrap_or((self.width, self.height));
-                    // P1-03: Camera zoom ONLY fires if the sim thread's ordered UI dispatch
-                    // does NOT consume or capture the scroll event.
-                    if let Err(e) = sim.send_ui_input_with_action(
+                    // Route wheel natively through Lua TheInput -> UI scroll or CONTROL_ZOOM_IN/OUT -> FollowCamera.
+                    if let Err(e) = sim.send_ui_input(
                         vw as f32,
                         vh as f32,
                         opendst_lua::UiInputEvent::Scroll { delta_y: y },
-                        Some(opendst_client::hybrid_runner::HybridGameplayAction::ScrollZoom {
-                            delta_y: y,
-                        }),
                     ) {
                         eprintln!("[OpenDST] hybrid-live Scroll send error: {e}");
                     }
@@ -1712,27 +1736,8 @@ impl ApplicationHandler for InteractiveApp {
                             KeyCode::Digit9 => Some(b'9' as i32),
                             _ => None,
                         };
-                        // P1-03: Attach candidate gameplay action to the SAME ordered sim-thread UI event
-                        // so movement/rotation/time shortcuts NEVER race or leak while UI captures keyboard.
+                        // WASD / Q / E / Space / F / 1..0 route directly through Lua TheInput -> PlayerController -> FollowCamera.
                         let fallback = match code {
-                            KeyCode::KeyW | KeyCode::ArrowUp => {
-                                Some(opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot: 0, down: pressed })
-                            }
-                            KeyCode::KeyS | KeyCode::ArrowDown => {
-                                Some(opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot: 1, down: pressed })
-                            }
-                            KeyCode::KeyA | KeyCode::ArrowLeft => {
-                                Some(opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot: 2, down: pressed })
-                            }
-                            KeyCode::KeyD | KeyCode::ArrowRight => {
-                                Some(opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot: 3, down: pressed })
-                            }
-                            KeyCode::KeyQ if pressed => {
-                                Some(opendst_client::hybrid_runner::HybridGameplayAction::RotateCamera { deg: -45.0 })
-                            }
-                            KeyCode::KeyE if pressed => {
-                                Some(opendst_client::hybrid_runner::HybridGameplayAction::RotateCamera { deg: 45.0 })
-                            }
                             KeyCode::KeyT if pressed => {
                                 Some(opendst_client::hybrid_runner::HybridGameplayAction::CycleTimeOfDay)
                             }
@@ -1896,48 +1901,16 @@ impl ApplicationHandler for InteractiveApp {
                     if let Some(ref mut router) = self.hybrid_fev_router {
                         hybrid_sim.drain_sounds(router, &mut self.audio);
                     }
-                    // P1-03: Apply ONLY unconsumed gameplay actions approved by the sim thread's
-                    // ordered UI dispatcher, and clear held keys BEFORE camera integration.
                     for act in hybrid_sim.drain_gameplay_actions() {
                         match act {
                             opendst_client::hybrid_runner::HybridGameplayAction::ClearMoveKeys => {
                                 self.keys_held = [false; 4];
                             }
-                            opendst_client::hybrid_runner::HybridGameplayAction::MoveKey { slot, down } => {
-                                if slot < 4 {
-                                    self.keys_held[slot] = down;
-                                }
-                            }
-                            opendst_client::hybrid_runner::HybridGameplayAction::RotateCamera { deg } => {
-                                self.camera.rotate_step(deg);
-                            }
                             opendst_client::hybrid_runner::HybridGameplayAction::CycleTimeOfDay => {
                                 self.time_of_day = self.time_of_day.next();
                             }
-                            opendst_client::hybrid_runner::HybridGameplayAction::ScrollZoom { delta_y } => {
-                                if delta_y > 0.0 {
-                                    self.camera.zoom_by(0.86);
-                                } else if delta_y < 0.0 {
-                                    self.camera.zoom_by(1.16);
-                                }
-                            }
+                            _ => {}
                         }
-                    }
-                    if hybrid_sim.ui_capture_state().captures_keyboard {
-                        self.keys_held = [false; 4];
-                    }
-                    let pan_speed = self.camera.distance * 0.85 * dt;
-                    let fwd = (self.keys_held[0] as i32 - self.keys_held[1] as i32) as f32 * pan_speed;
-                    let right = (self.keys_held[3] as i32 - self.keys_held[2] as i32) as f32 * pan_speed;
-                    if fwd != 0.0 || right != 0.0 {
-                        self.camera.pan_screen(right, fwd);
-                    }
-                    self.audio.set_listener((self.camera.target_x, self.camera.target_z));
-                    if self.hybrid_last_cam_send.elapsed() >= Duration::from_millis(33) {
-                        if let Err(e) = hybrid_sim.move_camera_target([self.camera.target_x, self.camera.target_z]) {
-                            eprintln!("[OpenDST] hybrid-live move_camera_target failed: {e}");
-                        }
-                        self.hybrid_last_cam_send = Instant::now();
                     }
                     if let Some(ref mut consumer) = self.hybrid_consumer {
                         if consumer.poll_latest() {
@@ -1947,6 +1920,12 @@ impl ApplicationHandler for InteractiveApp {
                             let alpha = (self.hybrid_last_tick_at.elapsed().as_secs_f32() * WORLD_SIM_HZ as f32)
                                 .clamp(0.0, 1.0);
                             let interp = consumer.sample(alpha, dt.max(1.0 / 2400.0));
+                            // Drive DstCamera directly from vanilla Lua FollowCamera (zero free-camera pan).
+                            self.camera.target_x = interp.camera_target[0];
+                            self.camera.target_z = interp.camera_target[2];
+                            self.camera.target_heading_deg = interp.camera_yaw;
+                            self.camera.target_distance = interp.camera_zoom.clamp(12.0, 60.0);
+                            self.audio.set_listener((self.camera.target_x, self.camera.target_z));
                             self.time_of_day = if interp.day_phase_01 >= 0.75 {
                                 TimeOfDay::Night
                             } else if interp.day_phase_01 >= 0.50 {
@@ -1961,6 +1940,20 @@ impl ApplicationHandler for InteractiveApp {
                                 interp.anim_phase_sec as f32,
                             );
                             self.scene.apply_hybrid_interpolated_frame(&interp, ls, packed);
+                            if let (Some((mx, my)), Some(ref r)) = (self.ui.pointer_position, self.renderer.as_ref()) {
+                                let (vw, vh) = r.size();
+                                if let Some((wx, wz)) = screen_to_world_ground(mx, my, vw as f32, vh as f32, &self.camera) {
+                                    let hover_guid = self.scene.pick_world_entity_at_screen(
+                                        mx,
+                                        my,
+                                        vw as f32,
+                                        vh as f32,
+                                        &self.camera,
+                                        Some(hybrid_sim.init().player_guid),
+                                    );
+                                    hybrid_sim.update_world_pointer(wx, wz, hover_guid);
+                                }
+                            }
                         }
                     }
                 } else if let Some(network) = &mut self.network {
@@ -2153,33 +2146,37 @@ impl ApplicationHandler for InteractiveApp {
                         world_label: self.scene.world_label.clone(),
                         gameplay,
                     };
-                    let (hybrid_batch, active_atlases, active_anims, cpu_resident_atlases) =
-                        if let (Some(ref sim), Some(ref mut ui_bridge)) =
-                            (&self.hybrid_sim, &mut self.hybrid_ui)
-                        {
-                            let cap = sim.ui_capture_state();
-                            let ime_now = cap.captures_keyboard;
-                            if ime_now {
-                                self.keys_held = [false; 4];
+                    let cpu_resident_atlases = if let (Some(ref sim), Some(ref mut ui_bridge)) =
+                        (&self.hybrid_sim, &mut self.hybrid_ui)
+                    {
+                        let cap = sim.ui_capture_state();
+                        let ime_now = cap.captures_keyboard;
+                        if ime_now {
+                            self.keys_held = [false; 4];
+                        }
+                        if ime_now != self.hybrid_ime_enabled {
+                            if let Some(ref win) = self.window {
+                                win.set_ime_allowed(ime_now);
                             }
-                            if ime_now != self.hybrid_ime_enabled {
-                                if let Some(ref win) = self.window {
-                                    win.set_ime_allowed(ime_now);
-                                }
-                                self.hybrid_ime_enabled = ime_now;
-                            }
-                            // P1-04: Distinguish valid empty draw list from transient lock contention.
-                            match sim.poll_ui_draw_list() {
+                            self.hybrid_ime_enabled = ime_now;
+                        }
+                        // Only clone & recompile UI when 30Hz sim published a new UiDrawList generation or viewport changed.
+                        let mut needs_recompile = self.hybrid_ui_cached_vp != (w, h);
+                        if let Some(poll) = sim.poll_ui_draw_list_if_newer(&mut self.hybrid_ui_gen) {
+                            match poll {
                                 opendst_client::hybrid_runner::UiSnapshotPoll::Updated(dl) => {
                                     self.hybrid_last_draw_list = if dl.commands.is_empty() {
                                         None
                                     } else {
                                         Some(dl)
                                     };
+                                    needs_recompile = true;
                                 }
                                 opendst_client::hybrid_runner::UiSnapshotPoll::Contended => {}
                             }
-                            let cpu_res = ui_bridge.atlas_resident_ids();
+                        }
+                        if needs_recompile {
+                            self.hybrid_ui_cached_vp = (w, h);
                             if let Some(dl) = self.hybrid_last_draw_list.as_ref() {
                                 let frame = ui_bridge.compile_draw_list(dl, w, h, &[]);
                                 let _ = r.upload_ui_batch_resources(
@@ -2195,47 +2192,44 @@ impl ApplicationHandler for InteractiveApp {
                                     .extend(frame.evicted_atlas_ids.iter().copied());
                                 self.hybrid_pending_evict_anims
                                     .extend(frame.anim_evicted_ids.iter().copied());
-                                let atlas_ids: std::collections::HashSet<u32> =
+                                self.hybrid_cached_active_atlases =
                                     frame.batch.retained_atlases.keys().copied().collect();
-                                (
-                                    Some(frame.batch),
-                                    atlas_ids,
-                                    frame.active_anim_tex_ids,
-                                    ui_bridge.atlas_resident_ids(),
-                                )
+                                self.hybrid_cached_active_anims = frame.active_anim_tex_ids;
+                                self.hybrid_cached_batch = Some(frame.batch);
                             } else {
-                                (
-                                    None,
-                                    std::collections::HashSet::new(),
-                                    std::collections::HashSet::new(),
-                                    cpu_res,
-                                )
+                                self.hybrid_cached_batch = None;
+                                self.hybrid_cached_active_atlases.clear();
+                                self.hybrid_cached_active_anims.clear();
                             }
-                        } else {
-                            (
-                                None,
-                                std::collections::HashSet::new(),
-                                std::collections::HashSet::new(),
-                                std::collections::HashSet::new(),
-                            )
-                        };
+                        }
+                        ui_bridge.atlas_resident_ids()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
                     let render_res = if self.hybrid_sim.is_some() {
-                        let res = r.render_to_surface_with_ui_batch(&pkt, &hud, hybrid_batch.as_ref());
-                        // P1-04: Persist deferred GPU atlas/anim retirements strictly AFTER queue.submit(),
-                        // NEVER discarding evicted IDs that were still retained by the just-submitted batch.
-                        let evict_atlases: Vec<u32> =
-                            self.hybrid_pending_evict_atlases.iter().copied().collect();
-                        let still_atlases = r.retire_pending_ui_atlas_textures(
-                            &evict_atlases,
-                            &active_atlases,
-                            &cpu_resident_atlases,
+                        let res = r.render_to_surface_with_ui_batch(
+                            &pkt,
+                            &hud,
+                            self.hybrid_cached_batch.as_ref(),
                         );
-                        self.hybrid_pending_evict_atlases = still_atlases.into_iter().collect();
-                        let evict_anims: Vec<u32> =
-                            self.hybrid_pending_evict_anims.iter().copied().collect();
-                        r.retire_ui_anim_textures(&evict_anims, &active_anims);
-                        self.hybrid_pending_evict_anims
-                            .retain(|id| active_anims.contains(id));
+                        // P1-04: Persist deferred GPU atlas/anim retirements strictly AFTER queue.submit().
+                        if !self.hybrid_pending_evict_atlases.is_empty() {
+                            let evict_atlases: Vec<u32> =
+                                self.hybrid_pending_evict_atlases.iter().copied().collect();
+                            let still_atlases = r.retire_pending_ui_atlas_textures(
+                                &evict_atlases,
+                                &self.hybrid_cached_active_atlases,
+                                &cpu_resident_atlases,
+                            );
+                            self.hybrid_pending_evict_atlases = still_atlases.into_iter().collect();
+                        }
+                        if !self.hybrid_pending_evict_anims.is_empty() {
+                            let evict_anims: Vec<u32> =
+                                self.hybrid_pending_evict_anims.iter().copied().collect();
+                            r.retire_ui_anim_textures(&evict_anims, &self.hybrid_cached_active_anims);
+                            self.hybrid_pending_evict_anims
+                                .retain(|id| self.hybrid_cached_active_anims.contains(id));
+                        }
                         res
                     } else {
                         let ui_opt = if self.use_v20_ui {
@@ -2249,6 +2243,42 @@ impl ApplicationHandler for InteractiveApp {
                     if let Ok((dc, tris)) = render_res {
                         self.last_draw_calls = dc;
                         self.last_triangles = tris;
+                    }
+                    if self.last_title_update.elapsed() >= Duration::from_millis(300) {
+                        if let Some(ref win) = self.window {
+                            win.set_title(&format!(
+                                "OpenDST — 240Hz Native Rust | {:.0} FPS (P1: {:.0}) | {:.1} ms | {} ents",
+                                hud.fps, hud.p1_low_fps, hud.frame_ms, hud.visible_entities
+                            ));
+                        }
+                        self.last_title_update = Instant::now();
+                    }
+                    if self.hybrid_sim.is_some()
+                        && std::env::var_os("OPENDST_MEM_DIAG").is_some()
+                        && self.last_mem_diag.elapsed() >= Duration::from_secs(3)
+                    {
+                        let ui_cpu_mb = self
+                            .hybrid_ui
+                            .as_ref()
+                            .map(|u| u.atlas_cache_bytes() as f64 / (1024.0 * 1024.0))
+                            .unwrap_or(0.0);
+                        eprintln!(
+                            "[MEM_DIAG] fps={:.1} vram_mb={:.1} ui_cpu_mb={:.1} sprite_gpu={} ui_atlas_gpu={} ui_anim_gpu={} ui_gen={} ents={} dc={} cam=({:.2},{:.2}) head={:.1} dist={:.1}",
+                            hud.fps,
+                            r.tracked_gpu_bytes() as f64 / (1024.0 * 1024.0),
+                            ui_cpu_mb,
+                            r.sprite_gpu_count(),
+                            r.ui_atlas_gpu_count(),
+                            r.ui_anim_gpu_count(),
+                            self.hybrid_ui_gen,
+                            hud.visible_entities,
+                            self.last_draw_calls,
+                            self.camera.target_x,
+                            self.camera.target_z,
+                            self.camera.heading_deg,
+                            self.camera.distance,
+                        );
+                        self.last_mem_diag = Instant::now();
                     }
                 }
                 if let Some(ref win) = self.window {
@@ -2966,11 +2996,17 @@ fn main() {
         hybrid_fev_router,
         hybrid_ui,
         hybrid_last_draw_list: None,
+        hybrid_ui_gen: 0,
+        hybrid_ui_cached_vp: (0, 0),
+        hybrid_cached_batch: None,
+        hybrid_cached_active_atlases: std::collections::HashSet::new(),
+        hybrid_cached_active_anims: std::collections::HashSet::new(),
         hybrid_pending_evict_atlases: std::collections::BTreeSet::new(),
         hybrid_pending_evict_anims: std::collections::BTreeSet::new(),
         hybrid_ime_enabled: false,
         hybrid_last_tick_at: Instant::now(),
-        hybrid_last_cam_send: Instant::now() - Duration::from_millis(33),
+        last_title_update: Instant::now() - Duration::from_secs(1),
+        last_mem_diag: Instant::now(),
         lan_browser: None,
         last_lan_poll: Instant::now() - Duration::from_secs(1),
         use_v20_ui,

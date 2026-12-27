@@ -28,9 +28,10 @@ use opendst_formats::ktex::{decode_mip0, KtexHeader};
 use opendst_vfs::VirtualFs;
 
 /// Default maximum number of decoded UI atlases kept resident in [`UiAtlasCache`].
-pub const DEFAULT_MAX_ATLAS_COUNT: usize = 64;
-/// Default maximum decoded RGBA byte budget (128 MiB) in [`UiAtlasCache`].
-pub const DEFAULT_MAX_ATLAS_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_ATLAS_COUNT: usize = 128;
+/// Default maximum decoded RGBA byte budget (512 MiB) in [`UiAtlasCache`] so vanilla DST
+/// HUD + `inventoryimages1/2/3.xml` + crafting atlases never thrash mid-frame.
+pub const DEFAULT_MAX_ATLAS_BYTES: usize = 512 * 1024 * 1024;
 /// Default maximum number of missing/invalid atlas keys cached negatively.
 pub const DEFAULT_MAX_NEGATIVE_CACHE: usize = 1024;
 /// Pre-allocation ceiling for raw atlas XML files read from VFS.

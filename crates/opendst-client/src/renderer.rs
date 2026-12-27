@@ -170,6 +170,7 @@ pub struct WgpuRenderer {
 
     colour_cube_tex: wgpu::Texture,
     colour_cube_strength: f32,
+    colour_cube_last_rgba: Vec<u8>,
 
     ground_bgl: wgpu::BindGroupLayout,
     ground_sampler: wgpu::Sampler,
@@ -816,6 +817,7 @@ impl WgpuRenderer {
             ui_batch_pipeline,
             colour_cube_tex,
             colour_cube_strength: 0.0,
+            colour_cube_last_rgba: Vec::new(),
             ground_bgl,
             ground_sampler,
             ground_bg: default_ground_bg,
@@ -1165,6 +1167,14 @@ impl WgpuRenderer {
         self.ui_atlas_textures.len()
     }
 
+    pub fn ui_anim_gpu_count(&self) -> usize {
+        self.ui_anim_textures.len()
+    }
+
+    pub fn sprite_gpu_count(&self) -> usize {
+        self.sprite_textures.len()
+    }
+
     pub fn upload_ui_font_if_needed(&mut self, font: &UiBitmapFont) -> usize {
         let max_dim = self.device.limits().max_texture_dimension_2d;
         let mut uploaded = 0usize;
@@ -1483,6 +1493,7 @@ impl WgpuRenderer {
         }
         self.queue.submit(Some(encoder.finish()));
         frame.present();
+        self.device.poll(wgpu::Maintain::Poll);
         Ok((dc, tris))
     }
 
@@ -1591,6 +1602,12 @@ impl WgpuRenderer {
         if !lut.validate() {
             return;
         }
+        let next_strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+        if self.colour_cube_last_rgba == lut.rgba
+            && (self.colour_cube_strength - next_strength).abs() < 1e-4
+        {
+            return;
+        }
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.colour_cube_tex,
@@ -1606,7 +1623,9 @@ impl WgpuRenderer {
             },
             wgpu::Extent3d { width: LUT_WIDTH, height: LUT_HEIGHT, depth_or_array_layers: 1 },
         );
-        self.colour_cube_strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+        self.colour_cube_last_rgba.clear();
+        self.colour_cube_last_rgba.extend_from_slice(&lut.rgba);
+        self.colour_cube_strength = next_strength;
     }
 
     fn record_frame(

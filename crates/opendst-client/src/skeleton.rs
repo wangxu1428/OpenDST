@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use opendst_formats::anim::{
-    klei_hash, load_anim_zip, AnimClip, AnimElement, AnimFrame, BuildSymbol, BuildSymbolFrame,
-    KleiAnimBank, KleiBuild,
+    klei_hash, load_anim_zip, parse_anim_bin, AnimClip, AnimElement, AnimFrame, BuildSymbol,
+    BuildSymbolFrame, KleiAnimBank, KleiBuild,
 };
 use opendst_formats::dyn_anim::DynAnimPackage;
 use opendst_vfs::VirtualFs;
@@ -1094,6 +1094,7 @@ pub struct SkeletonCache {
     pending_textures: Vec<TextureUpload>,
     pending_evicted_textures: Vec<u32>,
     next_tex_id: u32,
+    meta_only: bool,
 }
 
 impl SkeletonCache {
@@ -1116,7 +1117,16 @@ impl SkeletonCache {
             pending_textures: Vec::new(),
             pending_evicted_textures: Vec::new(),
             next_tex_id: 10_000,
+            meta_only: false,
         }
+    }
+
+    /// Lightweight metadata-only cache that parses only `anim.bin` clip headers
+    /// without decoding `build.bin` or KTEX RGBA textures (zero `pending_textures` buildup).
+    pub fn new_meta_only(vfs: Arc<VirtualFs>) -> Self {
+        let mut s = Self::new(vfs);
+        s.meta_only = true;
+        s
     }
 
     /// Construct a VFS-free cache for offline evaluation and deterministic unit testing.
@@ -1139,6 +1149,7 @@ impl SkeletonCache {
             pending_textures: Vec::new(),
             pending_evicted_textures: Vec::new(),
             next_tex_id: 10_000,
+            meta_only: false,
         }
     }
 
@@ -1473,6 +1484,37 @@ impl SkeletonCache {
             self.record_missing_zip(neg_key);
             return None;
         };
+        if self.meta_only {
+            use std::io::Read;
+            let cursor = std::io::Cursor::new(bytes.as_slice());
+            let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
+                self.record_missing_zip(neg_key);
+                return None;
+            };
+            let mut anim_bytes: Option<Vec<u8>> = None;
+            for idx in 0..archive.len() {
+                if let Ok(mut entry) = archive.by_index(idx) {
+                    if entry.name().eq_ignore_ascii_case("anim.bin") {
+                        let mut buf = Vec::with_capacity(entry.size() as usize);
+                        if entry.read_to_end(&mut buf).is_ok() {
+                            anim_bytes = Some(buf);
+                        }
+                        break;
+                    }
+                }
+            }
+            let Some(abuf) = anim_bytes else {
+                self.record_missing_zip(neg_key);
+                return None;
+            };
+            let Ok(raw_bank) = parse_anim_bin(&abuf) else {
+                self.record_missing_zip(neg_key);
+                return None;
+            };
+            let bank = Arc::new(raw_bank);
+            self.insert_bank_bounded(norm, Arc::clone(&bank));
+            return Some(bank);
+        }
         let Ok(loaded) = load_anim_zip(&bytes) else {
             self.record_missing_zip(neg_key);
             return None;
@@ -2449,6 +2491,7 @@ fn is_default_hidden_element(
 fn select_symbol_frame<'a>(
     symbol: &'a BuildSymbol,
     anim_frame_num: u32,
+    allow_first_fallback: bool,
 ) -> Option<&'a BuildSymbolFrame> {
     symbol
         .frames
@@ -2458,7 +2501,13 @@ fn select_symbol_frame<'a>(
             candidate.frame_num <= anim_frame_num
                 && anim_frame_num < candidate.frame_num.saturating_add(duration)
         })
-        .or_else(|| symbol.frames.first())
+        .or_else(|| {
+            if allow_first_fallback {
+                symbol.frames.first()
+            } else {
+                None
+            }
+        })
 }
 
 fn resolve_symbol<'a>(
@@ -2471,14 +2520,16 @@ fn resolve_symbol<'a>(
         if let Some(ov_build) = cache.get_build(ov.build_id) {
             if let Some(ov_sym) = ov_build.find_symbol(ov.symbol_hash) {
                 let target_frame = (elem.frame_num as i64 + ov.frame_offset as i64).max(0) as u32;
-                if let Some(frame) = select_symbol_frame(ov_sym, target_frame) {
+                if let Some(frame) = select_symbol_frame(ov_sym, target_frame, true) {
                     return Some((ov_build, ov_sym, frame));
                 }
             }
         }
     }
     let sym = base_build.find_symbol(elem.symbol_hash)?;
-    let frame = select_symbol_frame(sym, elem.frame_num)?;
+    // Klei C++ BILD semantics: if an animation frame index (e.g. status_meter empty frame 160)
+    // is absent from a base symbol's frame spans, that symbol is intentionally invisible on this frame.
+    let frame = select_symbol_frame(sym, elem.frame_num, false)?;
     Some((base_build, sym, frame))
 }
 
@@ -3112,8 +3163,22 @@ mod tests {
         ] {
             for &key in list {
                 let loaded = cache.load_entity_package(key).cloned();
+                // In vanilla Klei DST, `tentacle` clip `idle` intentionally references
+                // omitted build frame 29 (underground hidden); verify emerged `sg_state=8`.
+                let eval_sg = if key == "tentacle" {
+                    let hidden = loaded.as_ref().and_then(|pkg| {
+                        evaluator.evaluate_sg_state(&cache, pkg, 0, 0.0, FacingDir::Down, &empty, [1.0; 4])
+                    });
+                    assert!(
+                        hidden.as_ref().is_some_and(|e| e.layers.is_empty()),
+                        "tentacle idle must stay underground-hidden (omitted BILD frame 29)"
+                    );
+                    8
+                } else {
+                    0
+                };
                 let ev = loaded.as_ref().and_then(|pkg| {
-                    evaluator.evaluate_sg_state(&cache, pkg, 0, 0.0, FacingDir::Down, &empty, [1.0; 4])
+                    evaluator.evaluate_sg_state(&cache, pkg, eval_sg, 0.0, FacingDir::Down, &empty, [1.0; 4])
                 });
                 match ev {
                     Some(e) if !e.layers.is_empty() => {

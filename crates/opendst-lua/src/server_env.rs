@@ -808,17 +808,16 @@ pub fn set_client_frontend_mode(lua: &Lua, is_dedicated: bool) -> mlua::Result<(
                     if !(x.is_finite() && y.is_finite()) {
                         return Ok(tbl);
                     }
-                    let (vp_h, hit) = {
+                    let (hit, world_hit) = {
                         let graph = g.lock().map_err(|_| {
                             mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
                         })?;
                         let [vp_w, vp_h] = graph.viewport;
                         // DST screen points are bottom-origin Y; UiWidgetGraph hit-test is top-origin Y.
                         let hit = graph.hit_test(vp_w, vp_h, x as f32, vp_h - y as f32);
-                        (vp_h, hit)
+                        (hit, graph.world_hover_guid)
                     };
-                    let _ = vp_h;
-                    if let Some(guid) = hit {
+                    if let Some(guid) = hit.or(world_hit) {
                         if let Ok(ents) = lua.globals().get::<Table>("Ents") {
                             if let Ok(inst) = ents.get::<Value>(guid as i64) {
                                 if !matches!(inst, Value::Nil) {
@@ -828,6 +827,60 @@ pub fn set_client_frontend_mode(lua: &Lua, is_dedicated: bool) -> mlua::Result<(
                         }
                     }
                     Ok(tbl)
+                })?,
+            )?;
+            let g_proj = Arc::clone(&handles.graph);
+            the_sim.set(
+                "ProjectScreenPos",
+                lua.create_function(move |_, (_self, _x, _y, height): (Value, Option<f64>, Option<f64>, Option<f64>)| {
+                    let pos = g_proj
+                        .lock()
+                        .map_err(|_| {
+                            mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                        })?
+                        .world_mouse_pos;
+                    let y_out = height.unwrap_or(pos[1] as f64);
+                    Ok((pos[0] as f64, y_out, pos[2] as f64))
+                })?,
+            )?;
+            let g_dc = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetDigitalControl",
+                lua.create_function(move |_, (_self, ctrl): (Value, i32)| {
+                    let graph = g_dc.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                    })?;
+                    Ok(graph.controls_down.get(&ctrl).copied().unwrap_or(0.0) > 0.5)
+                })?,
+            )?;
+            let g_ac = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetAnalogControl",
+                lua.create_function(move |_, (_self, ctrl): (Value, i32)| {
+                    let graph = g_ac.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                    })?;
+                    Ok(graph.controls_down.get(&ctrl).copied().unwrap_or(0.0) as f64)
+                })?,
+            )?;
+            let g_kd = Arc::clone(&handles.graph);
+            the_sim.set(
+                "IsKeyDown",
+                lua.create_function(move |_, (_self, key): (Value, i32)| {
+                    let graph = g_kd.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                    })?;
+                    Ok(graph.keys_down.contains(&key))
+                })?,
+            )?;
+            let g_mb = Arc::clone(&handles.graph);
+            the_sim.set(
+                "GetMouseButtonState",
+                lua.create_function(move |_, (_self, btn): (Value, i32)| {
+                    let graph = g_mb.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("UiWidgetGraph mutex poisoned".to_string())
+                    })?;
+                    Ok(graph.mouse_buttons_down.contains(&btn))
                 })?,
             )?;
             let g_sz = Arc::clone(&handles.graph);
@@ -1866,7 +1919,64 @@ fn install_the_sim(
     the_sim.set("FeedbackEnabled", ret_false.clone())?;
     the_sim.set("IsSteamChinaClient", ret_false.clone())?;
     the_sim.set("ShouldWarnModsLoaded", ret_false.clone())?;
-    the_sim.set("AtlasContains", ret_false.clone())?;
+    {
+        let atlas_elem_cache: Arc<
+            Mutex<std::collections::HashMap<String, Option<std::collections::HashSet<String>>>>,
+        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        the_sim.set(
+            "AtlasContains",
+            lua.create_function(move |lua, (_self, atlas, tex): (Value, String, String)| {
+                let norm_atlas = atlas.trim().replace('\\', "/").to_ascii_lowercase();
+                let norm_tex = tex.trim().replace('\\', "/").to_ascii_lowercase();
+                if norm_atlas.is_empty() || norm_tex.is_empty() {
+                    return Ok(false);
+                }
+                let cached = {
+                    let guard = atlas_elem_cache.lock().map_err(|_| {
+                        mlua::Error::RuntimeError("atlas_elem_cache poisoned".to_string())
+                    })?;
+                    guard.get(&norm_atlas).cloned()
+                };
+                let elems_opt = if let Some(hit) = cached {
+                    hit
+                } else {
+                    let parsed = lua
+                        .app_data_ref::<crate::ScriptProviderHandle>()
+                        .and_then(|h| {
+                            let bytes = h.0.read_asset_bytes(&norm_atlas).ok()?;
+                            let xml = std::str::from_utf8(&bytes).ok()?;
+                            let mut set = std::collections::HashSet::new();
+                            let mut rest = xml;
+                            while let Some(pos) = rest.find("<Element ") {
+                                rest = &rest[pos + 9..];
+                                let end = rest.find("/>").or_else(|| rest.find('>'))?;
+                                let tag = &rest[..end];
+                                if let Some(n_pos) = tag.find("name=\"") {
+                                    let vs = &tag[n_pos + 6..];
+                                    if let Some(ve) = vs.find('"') {
+                                        let name = vs[..ve].replace('\\', "/").to_ascii_lowercase();
+                                        if let Some(base) = name.rsplit('/').next() {
+                                            set.insert(base.to_string());
+                                        }
+                                        set.insert(name);
+                                    }
+                                }
+                                rest = &rest[end..];
+                            }
+                            Some(set)
+                        });
+                    if let Ok(mut guard) = atlas_elem_cache.lock() {
+                        guard.insert(norm_atlas.clone(), parsed.clone());
+                    }
+                    parsed
+                };
+                let base_tex = norm_tex.rsplit('/').next().unwrap_or(&norm_tex);
+                Ok(elems_opt
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&norm_tex) || s.contains(base_tex)))
+            })?,
+        )?;
+    }
     the_sim.set("IsLoggedOn", ret_false.clone())?;
     the_sim.set("IsNetbookMode", ret_false.clone())?;
     the_sim.set("GetDigitalControl", ret_false.clone())?;

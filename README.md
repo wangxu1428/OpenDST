@@ -2,7 +2,7 @@
 
 > **许可证**　`LicenseRef-Freeware-Non-Commercial` / All Rights Reserved（全仓禁 MIT、禁商用）
 
-**当前主线 `main` · Phase 4（`v4.0` → `v4.5`）** 采用 OpenMW 范式。继 `v4.0`–`v4.3` 后，最新结项标签 **`v4.4-community-workshop-mods`** 已完整打通原生社区创意工坊 Mod 运行时兼容与事务回滚，实测本机 5 大热门 Steam 工坊 Mod 全载运行 `total_errors=0`。收官阶段 M4.5 正在推进混合引擎多人联机、地表↔洞穴切服与云端 A100 压测。
+**当前主线 `main` · Phase 4（`v4.0` → `v4.5` 已全部竣工结项）** 采用 OpenMW 范式。全 6 阶段（`v4.0` → **`v4.5-multiplayer-240hz-a100-bench`**）均已 0 警告验收、跨厂零上下文盲审 `APPROVED` 并封板：覆盖正版 `worldgen_main.lua` / `sim_main.lua` 权威模拟、240Hz+ Vulkan 亚帧插值与 `.fev`→FSB5 Vorbis 真音频、正版 `PlayerHud` + CJK + GPU Scissor UI、5 大热门 Steam 工坊 Mod 全载兼容、多客户端 TCP 同步与地表↔洞穴 2PC 原子跨分片迁移，以及双端 `FindEntities` 319×–366× 空间加速与云端 A100 2 天长稳浸泡。详见 [Phase 4 终审总报告](docs/V45_HYBRID_PARITY_REPORT.md)。
 
 **已归档 · Phase 1–3** 纯 Rust 里程碑（Stage 0–18，`v0.4-n5` → `v3.4-a100-deep-perf-and-final-signoff`）已完整验收，136k LOC，453/453 单测通过，永久封存于远端分支 `archive/v3.4-pure-rust`（`72badd3`）。详见 [路线图与验收总账](docs/ROADMAP.md) 和 [Phase 3 总审报告](docs/V34_PHASE3_PARITY_REPORT.md)。
 
@@ -26,7 +26,9 @@
 - [x] **Stage M4.4 (`v4.4-community-workshop-mods`)** — 原生社区创意工坊 Mod 运行时兼容与事务回滚，跨厂 Codex R13 盲审 `APPROVED`。
   - 实装工坊 VFS 覆盖挂载、隔离 `modinfo.lua` 求值、Lua 5.1 隐式 `arg` 词法注入、`modworldgenmain.lua` 准备态世界生成、`VmBudget` 粘性取消与所有权链式事务回滚（Action/RPC/ComponentAction/Prefab/Module/NetVar）。
   - `OPENDST_REQUIRE_STEAM_MODS=1` 实机跑通 5 大 Steam 热门订阅 Mod（`Epic Healthbar` 实机 `deerclops` 触发 `epichealth_proxy`、`Show Me (New)`、`Combined Status`、`Geometric Placement`、`Too Many Items Plus`）：`workshop_mod_e2e` **8/8 PASS**、`ents=19,389 == rust_ents=19,389`、`total_errors=0`、`callback_errors=[]`，`opendst-vfs` 11/11、Linux `musl` 0w、`n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**。
-- [ ] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`)** — 打通多人联机与地表、洞穴切服，完成热点加速、云端 A100 压测和最终验收。
+- [x] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`)** — 多客户端 TCP 实时同步、地表↔洞穴 2PC 原子跨分片迁移、热点加速与云端 A100 压测收官，跨厂 Codex R9 盲审 `APPROVED`（[V45_HYBRID_PARITY_REPORT.md](docs/V45_HYBRID_PARITY_REPORT.md)）。
+  - **本地 Windows RTX 4060**：全 10-Crate Release `611/611 PASS`（+3 专项真 Steam E2E = 614，0 警告）；`--hybrid-mp-e2e` 双分片往返全绿（C→F 2PC **`39.60ms`**、`ghost=false`、斧头与三围/AOI 全保真）；`--hybrid-bench-spatial` `16,224` 实体 **0 误差**、O(1) `2.58µs` vs O(N) `822.63µs` = **`319.39×`**（`r=4: 968.74×`）。
+  - **云端 A100 Linux `musl` 静态 ELF**（`static-pie linked`, `DT_NEEDED=0`）：`--hybrid-bench-spatial` `19,266` 实体 **0 误差** **`366.28×`**（`r=4: 1,525.68×`）；`--hybrid-mp-e2e` `93.23s`（C→F **`67.57ms`**）全断言通过；2 完整饥荒日 **`28,800` ticks** 长稳浸泡 `313.20s`（**`3.07×` 实时**、`20,878` 实体 1:1 零漂移、`1,462,857` 动画事件、临时资产即焚清零）；`n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS**。
 
 ## 项目架构与 v4 净室工程边界
 
@@ -36,7 +38,7 @@ v4 复用 **85%+ 的纯 Rust 240Hz 引擎底座**，包括 VFS、格式编解码
 
 1. **版权资产零入库**。禁止提交 Klei 或 Mod 作者的脚本、资源包及提取内容，禁止绕过 Klei 官服鉴权或付费皮肤校验。
 2. **全仓 0 MIT、禁商用**。统一使用 `LicenseRef-Freeware-Non-Commercial` / All Rights Reserved。
-3. **Lua 运行时严格隔离**。仅限 `opendst-lua` 与入口层，严禁渗透 `opendst-formats`、`opendst-world`、`opendst-sim`、`opendst-persistence`、`opendst-net`、`opendst-vfs`。M4.1 的 `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` 审计结果为 **5/5 PASS**。
+3. **Lua 运行时严格隔离**。仅限 `opendst-lua` 与入口层，严禁渗透 `opendst-formats`、`opendst-world`、`opendst-sim`、`opendst-persistence`、`opendst-net`、`opendst-vfs`。全阶段（`M4.0` → `M4.5`）`n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` 审计结果均为 **5/5 PASS**。
 4. **无头专服零图形与音频依赖**。Linux `x86_64-unknown-linux-musl` 静态专服保持 0 GPU、GUI、音频及 Vorbis 依赖。
 
 ## 10-Crate 工作区结构
@@ -66,8 +68,18 @@ v4 复用 **85%+ 的纯 Rust 240Hz 引擎底座**，包括 VFS、格式编解码
 # 构建 Windows Release 专服与客户端
 .\tools\cargo_run.ps1 build -p opendst-server -p opendst-client --release
 
-# 无头运行本机正版脚本，验证 Wilson 造斧与烹饪肉丸
+# 无头运行本机正版脚本，验证 Wilson 造斧与烹饪肉丸（支持 2 天 28,800 ticks 长稳压测）
 .\target\release\opendst-server.exe --hybrid-lua-day --hybrid-ticks 14400
+
+# 双分片真多人联机 & 地表↔洞穴 2PC 原子迁移 E2E
+.\target\release\opendst-server.exe --hybrid-mp-e2e --data-root "D:\Steam\steamapps\common\Don't Starve Together\data"
+
+# TheSim:FindEntities O(1) 空间网格 vs O(N) 暴力查询精确对照压测
+.\target\release\opendst-server.exe --hybrid-bench-spatial --data-root "D:\Steam\steamapps\common\Don't Starve Together\data" --queries 3000
+
+# 本地 RTX 4060 实机 240Hz 混合渲染与官方 PlayerHud + CJK UI 实机验收
+.\target\release\opendst-client.exe --verify-hybrid-240hz
+.\target\release\opendst-client.exe --verify-ui-e2e
 
 # 全工作区 Release 测试
 .\tools\cargo_run.ps1 test --workspace --release

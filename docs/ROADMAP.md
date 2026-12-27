@@ -235,8 +235,11 @@
     - [x] 本地 Steam 真实订阅 5 大热门工坊 Mod 全量实测零报错通关（`OPENDST_REQUIRE_STEAM_MODS=1`，`workshop_mod_e2e` **8/8 PASS**，`168.35s`）：`1185229307`（**Epic Healthbar** v105，实机生成 `deerclops` 触发 `b.epichealth.prefab == "epichealth_proxy"`）、`2287303119`（**Show Me (New)** v1.0.0，`115` prefab postinits）、`376333686`（**Combined Status** v1.9.8，`10` class postconstructs）、`351325790`（**Geometric Placement** v3.2.0，`28` assets / `2` prefabs / `3` keys，无头态使用官方 `CONTROLLEROFFSET=true` 覆盖）、`1365141672`（**Too Many Items Plus** v1.1.3），全 5 项真实工坊预制体实机生成校验通过、`ticks=30`、`ents=19,389 == rust_ents=19,389`、`total_errors=0`、`callback_errors=[]`
     - [x] 双端 Release 0 警告全绿（`opendst-vfs` 11/11、`workshop_mod_e2e` 8/8、Windows 客户端/专服 + Linux `musl` 静态无头专服 0w）+ `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS** + 跨厂 Codex R13 `APPROVED`
 
-- [ ] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`) — 真多人联机/洞穴切服 + 热点加速 + 云端 A100 压测与终审收官**
-  - **目标交付**：
-    - [ ] 打通 `TheNet` / `TheShard` 多客户端联机同步与地表↔洞穴无缝切服
-    - [ ] 本地 RTX 4060 240Hz 渲染实测 + 云端 A100 Linux `musl` 长稳浸泡与 `FindEntities` O(1) vs O(N) 性能对比实测（严格双端分表、零造假）
-    - [ ] 全仓单测 0 警告 + 双端复建 + 零上下文独立盲审 `APPROVED`（0 P0/P1/P2）+ 打标推送 `private` 并同步云盘交付件
+- [x] **Stage M4.5 (`v4.5-multiplayer-240hz-a100-bench`) — 真多人联机/洞穴切服 + 热点加速 + 云端 A100 压测与终审收官**
+  - **状态**：已完成并验收结项 · Tag: `v4.5-multiplayer-240hz-a100-bench`（代码合并定格 `28d92b4` / `f6283c5`，跨厂原生 Codex `gpt-6.3-astra` 9 轮零上下文盲审 `codex_eb5960dc93daaf34` `VERDICT: APPROVED`，0 P0/P1/P2；详单见 [V45_HYBRID_PARITY_REPORT.md](V45_HYBRID_PARITY_REPORT.md)）
+  - **已交付核验**：
+    - [x] 打通 `TheNet` / `TheShard` 多客户端 TCP 实时同步与地表↔洞穴 2PC 原子跨分片迁移（含租约防幽灵、不可丢弃物品校验、丢 ACK 对账恢复、AOI 边界隔离）；合成 2PC `mp_shard_e2e` 5/5 PASS、`opendst-server live_tests` 21/21 PASS
+    - [x] 严格双端分表实测全绿（零造假）：
+      - **本地 Windows RTX 4060**：全 10-Crate Release `611/611 PASS` (+3 长程真 Steam E2E = 614，0w)；`--hybrid-mp-e2e` (`341.09s`, Forest `15,030` / Caves `11,478`, F→C `3,328.44ms` + C→F **`39.60ms`**, `ghost=false`, 斧头与三围保真, AOI 与回归互见全绿)；`--hybrid-bench-spatial --queries 3000`（`16,224` 实体, **`0` 误差**, O(1) `2.58µs` vs O(N) `822.63µs` = **`319.39×`**，`r=4: 968.74×`）；M4.2 240Hz 实绘 `486.10 FPS` & M4.3 正版 `PlayerHud` + CJK + Scissor 主控亲眼 10/10 核验
+      - **云端 A100 Linux `musl` 静态 ELF**（`17.06 MiB`, `static-pie linked`, `HAS_PT_INTERP=False`, `DT_NEEDED=0`）：`--hybrid-bench-spatial --queries 3000`（`19,266` 实体, **`0` 误差**, O(1) `7.01µs` vs O(N) `2,567.86µs` = **`366.28×`**, **`r=4: 1,525.68×`**）；`--hybrid-mp-e2e`（`93.23s`, Forest `18,812` / Caves `16,701`, F→C `945.01ms` + C→F **`67.57ms`**, 全断言 PASS）；**2 完整饥荒日 `28,800`-tick 长稳浸泡**（`960s` 模拟 / `313.20s` 墙钟 = **`3.07×` 实时**, `20,878` 实体 Lua/Rust 1:1 零漂移, `1,462,857` 动画事件, `8,874` NetVar 刷新, 跑完即焚 `ephemeral_dst` 清零核验 PASS）
+    - [x] `n0_isolation_audit.py --policy v4-hybrid --run-cargo-tree` **5/5 PASS** + 跨厂 Codex R9 `APPROVED` + 打标 `v4.5-multiplayer-240hz-a100-bench` 推送 `private` 并同步云盘交付件
